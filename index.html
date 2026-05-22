@@ -1,0 +1,1342 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RCM Daily Submissions And Transactions</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link href="https://cdn.jsdelivr.net/npm/remixicon@4.2.0/fonts/remixicon.css" rel="stylesheet">
+    <style>
+        body, input, textarea, select, button, table { direction: rtl; font-family: 'Segoe UI', 'Tajawal', system-ui, sans-serif; }
+        .toast { position: fixed; bottom: 20px; right: 20px; z-index: 1000; padding: 12px 20px; border-radius: 8px; color: white; font-size: 14px; animation: slideIn 0.3s ease; box-shadow: 0 4px 12px rgba(0,0,0,0.15); z-index: 1000; }
+        .toast-success { background-color: #22c55e; }
+        .toast-error { background-color: #ef4444; }
+        .toast-info { background-color: #3b82f6; }
+        @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+        .dropdown-items { position: absolute; top: 100%; right: 0; left: 0; z-index: 50; background: white; border: 1px solid #e2e8f0; border-radius: 0.5rem; max-height: 250px; overflow-y: auto; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); }
+        .dropdown-item { padding: 0.5rem 1rem; cursor: pointer; border-bottom: 1px solid #f1f5f9; transition: background 0.1s; }
+        .dropdown-item:hover { background-color: #f0f9ff; }
+        .stats-card { transition: all 0.3s ease; cursor: pointer; }
+        .stats-card:hover { transform: translateY(-5px); box-shadow: 0 10px 25px -5px rgba(0,0,0,0.2); }
+        .report-tab { border-bottom: 2px solid transparent; transition: all 0.2s; cursor: pointer; }
+        .report-tab.active { border-bottom-color: #4f46e5; color: #4f46e5; }
+        .dashboard-chart { background: white; border-radius: 1rem; padding: 1rem; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .stat-number { font-size: 2rem; font-weight: bold; }
+        .auto-expiry-badge { background-color: #e0f2fe; color: #0369a1; font-size: 0.7rem; padding: 0.2rem 0.5rem; border-radius: 20px; display: inline-block; margin-right: 8px; }
+        .status-open { background-color: #dcfce7; color: #166534; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
+        .status-closed { background-color: #fee2e2; color: #991b1b; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
+        .status-pending { background-color: #fef3c7; color: #92400e; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
+    </style>
+</head>
+<body class="bg-gray-50">
+
+<div id="app">
+    <!-- Login Screen -->
+    <div id="loginScreen" class="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-700 to-slate-900">
+        <div class="bg-white rounded-2xl shadow-2xl p-8 w-96">
+            <div class="text-center mb-8">
+                <i class="ri-hospital-line text-5xl text-indigo-600"></i>
+                <h2 class="text-2xl font-bold mt-2">Insurance Approvals</h2>
+                <h3 class="text-lg font-semibold text-gray-600">& Dispensing System</h3>
+                <p class="text-gray-500 text-sm mt-1">RCM Daily Submissions And Transactions</p>
+            </div>
+            <input type="email" id="loginEmail" placeholder="البريد الإلكتروني" class="w-full p-3 border rounded-lg mb-3">
+            <input type="password" id="loginPassword" placeholder="كلمة المرور" class="w-full p-3 border rounded-lg mb-4">
+            <button onclick="login()" class="w-full bg-indigo-600 text-white p-3 rounded-lg font-semibold hover:bg-indigo-700">دخول</button>
+            <p id="loginError" class="text-red-500 text-sm mt-3 text-center hidden"></p>
+        </div>
+    </div>
+
+    <!-- Main App -->
+    <div id="mainApp" class="hidden">
+        <nav class="bg-white shadow-md border-b sticky top-0 z-20">
+            <div class="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center">
+                <div class="flex items-center space-x-3">
+                    <i class="ri-hospital-line text-2xl text-indigo-600"></i>
+                    <div>
+                        <span class="font-bold text-lg text-slate-800">RCM Daily Submissions And Transactions</span>
+                        <p class="text-xs text-gray-500">Full REPORTING</p>
+                    </div>
+                </div>
+                <div class="flex items-center space-x-4">
+                    <span id="userDisplay" class="text-gray-700 text-sm"></span>
+                    <button onclick="logout()" class="text-red-500 hover:text-red-700"><i class="ri-logout-box-r-line text-xl"></i></button>
+                </div>
+            </div>
+        </nav>
+
+        <div class="flex">
+            <div class="w-64 bg-white shadow-md h-screen sticky top-16 overflow-y-auto">
+                <div class="p-4 space-y-2">
+                    <button onclick="showSection('dashboard')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>Dashboard</span><i class="ri-dashboard-line"></i></button>
+                    <button onclick="showSection('patients')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>المرضى</span><i class="ri-user-line"></i></button>
+                    <button onclick="showSection('approvals')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>اضافة موافقه جديده</span><i class="ri-file-copy-line"></i></button>
+                    <button onclick="showSection('purchases')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>صرف جديد</span><i class="ri-shopping-cart-line"></i></button>
+                    <button onclick="showSection('monitor')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>متابعة القرارات المغلقة</span><i class="ri-eye-line"></i></button>
+                    <div id="reportsBtn" class="hidden"><button onclick="showSection('reports')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>تقارير الموافقات والصرف -تأمين صحي-</span><i class="ri-bar-chart-line"></i></button></div>
+                    <div id="adminBtn" class="hidden"><button onclick="showSection('admin')" class="sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between"><span>اضافة وصف موافقه جديد</span><i class="ri-settings-line"></i></button></div>
+                </div>
+            </div>
+
+            <div class="flex-1 p-6 bg-gray-50 min-h-screen">
+                <!-- Dashboard Section -->
+                <div id="dashboardSection" class="section">
+                    <div class="mb-6 flex justify-between items-center">
+                        <h2 class="text-2xl font-bold">Dashboard </h2>
+                        <button onclick="refreshDashboard()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition">تحديث البيانات</button>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-6" id="statsCards"></div>
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">الموافقات الشهرية</h3><canvas id="approvalsChart" height="200"></canvas></div>
+                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">حجم الصرف الشهري</h3><canvas id="purchasesChart" height="200"></canvas></div>
+                    </div>
+                </div>
+
+                <!-- Patients Section -->
+                <div id="patientsSection" class="section hidden">
+                    <div class="flex justify-between items-center mb-6"><h2 class="text-2xl font-bold">المرضى</h2><button onclick="showAddPatientModal()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">+ إضافة مريض</button></div>
+                    <input type="text" id="patientSearch" placeholder="بحث بالاسم أو الرقم القومي أو رقم الملف..." class="w-full p-3 border rounded-xl mb-4" onkeyup="searchPatients()">
+                    <div id="patientsList" class="bg-white rounded-xl shadow overflow-hidden"></div>
+                </div>
+
+                <!-- Approvals Section -->
+                <div id="approvalsSection" class="section hidden">
+                    <div class="flex justify-between items-center mb-6"><h2 class="text-2xl font-bold">الموافقات</h2><button onclick="showAddApprovalModal()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">+ إضافة موافقة</button></div>
+                    <div id="approvalsList" class="space-y-4"></div>
+                </div>
+
+                <!-- Purchase Section -->
+                <div id="purchasesSection" class="section hidden">
+                    <h2 class="text-2xl font-bold mb-6">تسجيل صرف متعدد الأصناف</h2>
+                    <div class="bg-white rounded-xl shadow p-6">
+                        <div class="mb-4">
+                            <label class="block text-sm font-medium mb-2">بحث عن مريض</label>
+                            <input type="text" id="purchasePatientSearch" placeholder="أدخل رقم الملف أو الرقم القومي أو الاسم" class="w-full p-3 border rounded-xl" onkeyup="searchPatientsForPurchase()">
+                            <div id="purchasePatientResults" class="mt-2 border rounded-xl max-h-48 overflow-y-auto hidden bg-white"></div>
+                        </div>
+                        <div id="purchaseForm" class="hidden">
+                            <div class="mb-4"><label class="block text-sm font-medium mb-2">اختر الموافقة</label><select id="purchaseApproval" class="w-full p-3 border rounded-xl" onchange="onApprovalChange()"></select><div id="approvalDescription" class="mt-2 p-3 bg-blue-50 text-sm rounded"></div></div>
+                            <div class="border-t pt-4"><h3 class="font-semibold mb-3">إضافة أصناف</h3>
+                                <div class="grid md:grid-cols-2 gap-4 mb-4">
+                                    <select id="purchaseType" class="p-3 border rounded-xl" onchange="filterServiceItemsDropdown()">
+                                        <option value="">اختر النوع</option>
+                                    </select>
+                                    <div class="relative">
+                                        <input type="text" id="serviceItemSearchInput" 
+                                               placeholder="بحث عن صنف (اكتب اسم الخدمة)..." 
+                                               class="w-full p-3 border rounded-xl" 
+                                               autocomplete="off"
+                                               onfocus="showServiceItemsDropdown()" 
+                                               onkeyup="filterServiceItemsDropdown()">
+                                        <div id="serviceItemsDropdown" class="dropdown-items hidden"></div>
+                                        <input type="hidden" id="selectedServiceItemId">
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-3 gap-4 mb-4"><input type="number" id="cartQuantity" placeholder="الكمية" class="p-3 border rounded-xl" value="1"><input type="number" id="cartPrice" placeholder="السعر" class="p-3 border rounded-xl" step="0.01"><button onclick="addItemToCart()" class="bg-indigo-600 text-white px-4 py-2 rounded-xl">➕ إضافة</button></div>
+                            </div>
+                            <div class="mt-4"><h3 class="font-semibold">سلة الأصناف</h3><table class="w-full text-sm"><thead class="bg-gray-100"><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody id="cartItemsBody"></tbody><tfoot> hilab<td colspan="3" class="font-bold">الإجمالي</td><td id="cartTotal" class="font-bold">0</td><td></td></tr></tfoot>}</table></div>
+                            <div class="mt-4"><label class="block text-sm font-medium mb-2">تاريخ الخدمة</label><input type="date" id="purchaseDate" class="w-full p-3 border rounded-xl"><p class="text-xs text-gray-500 mt-1">يمكن إدخال تاريخ قديم للصرف</p></div>
+                            <button onclick="submitMultiPurchase()" class="bg-emerald-600 text-white px-6 py-3 rounded-xl mt-4 w-full">حفظ الفاتورة</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Monitor Section -->
+                <div id="monitorSection" class="section hidden">
+                    <div class="bg-white rounded-xl shadow p-6 mb-6">
+                        <h2 class="text-2xl font-bold mb-6">تسجيل قرار مغلق يحتاج متابعة</h2>
+                        
+                        <div class="grid md:grid-cols-2 gap-6">
+                            <div>
+                                <label class="block text-sm font-medium mb-2">المريض *</label>
+                                <input type="text" id="monitorPatientSearch" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف" 
+                                       class="w-full p-3 border rounded-xl" autocomplete="off" onkeyup="searchPatientsForMonitoring()">
+                                <input type="hidden" id="monitorPatientId">
+                                <div id="monitorPatientDropdown" class="mt-2 border rounded-xl max-h-48 overflow-y-auto hidden bg-white"></div>
+                            </div>
+                            
+                            <div>
+                                <label class="block text-sm font-medium mb-2">رقم القرار *</label>
+                                <input type="text" id="monitorDecreeNumber" placeholder="مثال: 202536047230" 
+                                       class="w-full p-3 border rounded-xl">
+                            </div>
+                            
+                            <div>
+                                <label class="block text-sm font-medium mb-2">الإجراء المطلوب *</label>
+                                <select id="monitorActionType" class="w-full p-3 border rounded-xl" onchange="toggleActionDetails()">
+                                    <option value="">اختر الإجراء</option>
+                                    <option value="dispense">صرف خدمة</option>
+                                    <option value="review">مراجعة القرار</option>
+                                    <option value="other">إجراء آخر</option>
+                                </select>
+                            </div>
+                            
+                            <div id="monitorServiceDiv" class="hidden">
+                                <label class="block text-sm font-medium mb-2">اختر الخدمة</label>
+                                <select id="monitorServiceItem" class="w-full p-3 border rounded-xl">
+                                    <option value="">اختر الخدمة</option>
+                                </select>
+                            </div>
+                            
+                            <div id="monitorValueDiv" class="hidden">
+                                <label class="block text-sm font-medium mb-2">القيمة</label>
+                                <input type="number" id="monitorValue" placeholder="القيمة المالية" 
+                                       class="w-full p-3 border rounded-xl" step="0.01">
+                            </div>
+                            
+                            <div id="monitorOtherDiv" class="hidden">
+                                <label class="block text-sm font-medium mb-2">وصف الإجراء</label>
+                                <textarea id="monitorOtherAction" rows="2" class="w-full p-3 border rounded-xl" 
+                                          placeholder="وصف الإجراء المطلوب..."></textarea>
+                            </div>
+                            
+                            <div>
+                                <label class="block text-sm font-medium mb-2">ملاحظات إضافية</label>
+                                <textarea id="monitorNotes" rows="2" class="w-full p-3 border rounded-xl" 
+                                          placeholder="أي ملاحظات إضافية..."></textarea>
+                            </div>
+                        </div>
+                        
+                        <div class="flex gap-3 mt-6">
+                            <button onclick="savePendingDecree()" class="bg-amber-600 text-white px-6 py-3 rounded-xl hover:bg-amber-700">
+                                <i class="ri-save-line"></i> تسجيل للمتابعة
+                            </button>
+                            <button onclick="clearMonitorForm()" class="bg-gray-300 text-gray-700 px-6 py-3 rounded-xl hover:bg-gray-400">
+                                <i class="ri-refresh-line"></i> مسح
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="bg-white rounded-xl shadow overflow-hidden">
+                        <div class="p-4 border-b bg-gray-50 flex justify-between items-center">
+                            <h3 class="font-bold text-lg">القرارات المغلقة قيد المتابعة</h3>
+                            <button onclick="loadPendingDecrees()" class="text-indigo-600 hover:text-indigo-800">
+                                <i class="ri-refresh-line"></i> تحديث
+                            </button>
+                        </div>
+                        <div id="pendingDecreesList" class="p-4">
+                            <div class="text-center text-gray-400 py-8">جاري التحميل...</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Reports Section -->
+                <div id="reportsSection" class="section hidden">
+                    <h2 class="text-2xl font-bold mb-6">تقارير الموافقات والصرف -تأمين صحي-</h2>
+                    <div class="flex border-b mb-6 gap-6">
+                        <button onclick="setReportTab('approvals')" id="tabApprovalsBtn" class="report-tab pb-2 px-4 font-semibold active">الموافقات</button>
+                        <button onclick="setReportTab('purchases')" id="tabPurchasesBtn" class="report-tab pb-2 px-4 font-semibold">المشتريات والصرف</button>
+                        <button onclick="setReportTab('items')" id="tabItemsBtn" class="report-tab pb-2 px-4 font-semibold">الأصناف</button>
+                    </div>
+                    <div class="bg-white rounded-xl shadow p-6 mb-6">
+                        <div class="grid md:grid-cols-4 gap-4">
+                            <div><label class="block text-sm font-medium mb-1">من تاريخ</label><input type="date" id="reportStartDate" class="w-full p-2 border rounded-lg"></div>
+                            <div><label class="block text-sm font-medium mb-1">إلى تاريخ</label><input type="date" id="reportEndDate" class="w-full p-2 border rounded-lg"></div>
+                            <div id="itemFilterDiv" class="hidden"><label class="block text-sm font-medium mb-1">اختر الصنف</label><select id="reportItemFilter" class="w-full p-2 border rounded-lg"><option value="">جميع الأصناف</option></select></div>
+                            <div><label class="block text-sm font-medium mb-1">حالة الموافقة</label><select id="reportApprovalStatus" class="w-full p-2 border rounded-lg"><option value="all">الجميع</option><option value="active">سارية</option><option value="expired">منتهية</option></select></div>
+                            <div class="flex items-end"><button onclick="generateReport()" class="bg-indigo-600 text-white px-6 py-2 rounded-lg w-full">إنشاء التقرير</button></div>
+                        </div>
+                    </div>
+                    <div class="bg-white rounded-xl shadow overflow-hidden">
+                        <div class="p-4 border-b flex justify-between items-center">
+                            <h3 id="reportTitle" class="font-bold text-lg">نتائج التقرير</h3>
+                            <button onclick="exportReportToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm flex items-center gap-2"><i class="ri-file-excel-line"></i> تصدير Excel</button>
+                        </div>
+                        <div id="reportResults" class="overflow-x-auto p-4 max-h-[600px] overflow-y-auto"></div>
+                    </div>
+                </div>
+
+                <!-- Admin Section -->
+                <div id="adminSection" class="section hidden">
+                    <div class="bg-white rounded-xl p-6">
+                        <h3 class="font-bold text-lg mb-4">الأوصاف الجاهزة للموافقات</h3>
+                        <div id="predefinedDescsList" class="space-y-2 mb-4 max-h-64 overflow-y-auto border rounded-lg p-2 bg-gray-50"></div>
+                        <div class="flex gap-2 mt-2">
+                            <input type="text" id="newPredefinedDesc" placeholder="أدخل وصف جديد" class="flex-1 p-2 border rounded-lg">
+                            <button onclick="addPredefinedDescription()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">إضافة</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modals -->
+<div id="addPatientModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white p-6 w-[500px] rounded-xl"><h3 class="font-bold mb-4">إضافة مريض</h3><input type="text" id="patientFileNumber" placeholder="رقم الملف" class="w-full p-2 border rounded mb-2"><input type="text" id="patientNationalId" placeholder="الرقم القومي" class="w-full p-2 border rounded mb-2"><input type="text" id="patientName" placeholder="الاسم" class="w-full p-2 border rounded mb-2"><select id="patientFinancialState" class="w-full p-2 border rounded mb-2"></select><div class="flex gap-2"><button onclick="addPatient()" class="bg-indigo-600 text-white px-4 py-2 rounded flex-1">حفظ</button><button onclick="closeModal('addPatientModal')" class="bg-gray-300 px-4 py-2 rounded flex-1">إلغاء</button></div></div></div>
+
+<div id="addApprovalModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white p-6 w-[600px] rounded-xl"><h3 class="font-bold mb-4">موافقة جديدة</h3>
+    <div class="relative mb-2">
+        <input type="text" id="approvalPatientSearchInput" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف" class="w-full p-2 border rounded" autocomplete="off" onkeyup="filterPatientDropdown()">
+        <div id="approvalPatientDropdown" class="dropdown-items hidden"></div>
+    </div>
+    <input type="hidden" id="approvalPatientId">
+    <input type="text" id="approvalNumber" placeholder="رقم الموافقة" class="w-full p-2 border rounded mb-2">
+    <div class="grid grid-cols-2 gap-2 mb-2"><input type="date" id="approvalIssueDate" placeholder="تاريخ الإصدار" class="w-full p-2 border rounded" onchange="calculateAutoExpiry()"><input type="date" id="approvalExpiryDate" placeholder="تاريخ الانتهاء" class="w-full p-2 border rounded"></div>
+    <span id="autoExpiryPreview" class="text-xs text-gray-500 block mb-2"></span>
+    <div class="mb-2"><label class="block text-sm font-medium">اختر وصف جاهز</label><select id="predefinedDescSelect" class="w-full p-2 border rounded" onchange="fillDescriptionFromPredefined()"><option value="">-- اختر وصفاً --</option></select></div>
+    <input type="text" id="approvalDescriptionInput" placeholder="الوصف" class="w-full p-2 border rounded mb-4">
+    <div class="flex gap-2"><button onclick="addApproval()" class="bg-indigo-600 text-white px-4 py-2 rounded flex-1">حفظ</button><button onclick="closeModal('addApprovalModal')" class="bg-gray-300 px-4 py-2 rounded flex-1">إلغاء</button></div>
+</div></div>
+
+<div id="detailModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white rounded-xl w-full max-w-4xl max-h-[80vh] overflow-y-auto"><div class="p-6"><div class="flex justify-between items-center mb-4"><h3 id="modalTitle" class="text-xl font-bold">التفاصيل</h3><button onclick="closeModal('detailModal')" class="text-gray-500 hover:text-gray-700"><i class="ri-close-line text-2xl"></i></button></div><div id="modalContent"></div></div></div></div>
+
+<script>
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdzc3FicWVmanl4a2Vnc2ZkbmZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwOTExNjAsImV4cCI6MjA5MzY2NzE2MH0.z0urhFj7denStUvzQ-oU-7-l6XrMvHCoU0jPjr3x5Ic';
+    
+    let currentUser = null, currentUserProfile = null, allPatients = [], allServiceItems = [], serviceTypes = [], cartItems = [], currentReportData = [], currentReportType = 'approvals';
+    let predefinedDescriptions = [], selectedPatientForPurchase = null;
+    let allServiceItemsForSearch = [];
+    let approvalsChart, purchasesChart;
+    let currentPatientPage = 1;
+    let totalPatientPages = 1;
+
+    function showToast(msg, type='info'){ const t=document.createElement('div'); t.className=`toast toast-${type}`; t.innerHTML=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),4000); }
+    function getHeaders(){ return {apikey:SUPABASE_ANON_KEY, 'Content-Type':'application/json', Authorization:localStorage.getItem('access_token')?`Bearer ${localStorage.getItem('access_token')}`:''}; }
+
+    async function login() {
+    const email = document.getElementById('loginEmail').value;
+    const password = document.getElementById('loginPassword').value;
+    try {
+        const resp = await axios.post(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, { email, password }, { headers: { apikey: SUPABASE_ANON_KEY } });
+        localStorage.setItem('access_token', resp.data.access_token);
+        currentUser = resp.data;
+        window.currentUser = currentUser;  // IMPORTANT: Set global reference
+        
+        const profileRes = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=eq.${currentUser.user.id}`, { headers: getHeaders() });
+        if (profileRes.data?.length) currentUserProfile = profileRes.data[0];
+        else { 
+            await axios.post(`${SUPABASE_URL}/rest/v1/profiles`, { 
+                id: currentUser.user.id, 
+                username: email.split('@')[0], 
+                full_name: email.split('@')[0], 
+                role: 'staff', 
+                can_view_reports: true 
+            }, { headers: getHeaders() }); 
+            currentUserProfile = { role: 'staff', full_name: email.split('@')[0] }; 
+        }
+        
+        document.getElementById('loginScreen').classList.add('hidden');
+        document.getElementById('mainApp').classList.remove('hidden');
+        document.getElementById('userDisplay').innerHTML = `${currentUserProfile.full_name} (${currentUserProfile.role === 'admin' ? 'مدير' : 'موظف'})`;
+        if (currentUserProfile.role === 'admin' || currentUserProfile.can_view_reports) document.getElementById('reportsBtn').classList.remove('hidden');
+        if (currentUserProfile.role === 'admin') document.getElementById('adminBtn').classList.remove('hidden');
+        
+        // Refresh sidebar after login
+        if (typeof window.refreshSidebar === 'function') {
+            setTimeout(() => window.refreshSidebar(), 500);
+        }
+        
+        await loadAllData();
+        showToast('تم الدخول بنجاح', 'success');
+    } catch(e) { 
+        console.error('Login error:', e);
+        showToast('خطأ في الدخول: ' + (e.response?.data?.message || e.message), 'error'); 
+    }
+}
+    async function loadAllData() {
+        await loadAllServiceItems();
+        await loadDashboard();
+        await loadFinancialCategories();
+        await loadPredefinedDescriptions();
+        await loadPatients(1);
+        await loadApprovals();
+        await updateExpiredApprovals();
+        initializeCharts();
+        await loadAllServiceItemsForSearch();
+    }
+
+    async function loadAllServiceItems() {
+        try {
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id`, { headers: getHeaders() });
+            allServiceItems = res.data || [];
+            const types = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name`, { headers: getHeaders() });
+            serviceTypes = types.data || [];
+            
+            const filterSelect = document.getElementById('reportItemFilter');
+            if(filterSelect) filterSelect.innerHTML = '<option value="">جميع الأصناف</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
+            
+            const typeSelect = document.getElementById('purchaseType');
+            if(typeSelect) typeSelect.innerHTML = '<option value="">اختر النوع</option>' + serviceTypes.map(t => `<option value="${t.id}">${t.type_name}</option>`).join('');
+            
+            const monitorServiceSelect = document.getElementById('monitorServiceItem');
+            if(monitorServiceSelect) monitorServiceSelect.innerHTML = '<option value="">اختر الخدمة</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
+            
+            await loadAllServiceItemsForSearch();
+        } catch(e) { console.error(e); }
+    }
+
+    async function loadAllServiceItemsForSearch() {
+        try {
+            const response = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id`, { 
+                headers: getHeaders() 
+            });
+            allServiceItemsForSearch = response.data;
+        } catch(e) {
+            console.error('Failed to load service items:', e);
+            allServiceItemsForSearch = [];
+        }
+    }
+
+    function showServiceItemsDropdown() {
+        const searchInput = document.getElementById('serviceItemSearchInput');
+        const searchTerm = searchInput.value.trim();
+        const dropdown = document.getElementById('serviceItemsDropdown');
+        
+        let filtered = allServiceItemsForSearch;
+        if (searchTerm) {
+            filtered = allServiceItemsForSearch.filter(item => 
+                item.item_name.toLowerCase().includes(searchTerm.toLowerCase())
+            );
+        }
+        
+        const typeId = document.getElementById('purchaseType').value;
+        if (typeId) {
+            filtered = filtered.filter(item => item.type_id == typeId);
+        }
+        
+        if (filtered.length > 0) {
+            dropdown.innerHTML = filtered.map(item => `
+                <div class="dropdown-item" onclick="selectServiceItem('${item.id}', '${item.item_name.replace(/'/g, "\\'")}')">
+                    <div class="font-semibold">${item.item_name}</div>
+                    <div class="text-xs text-gray-500">${serviceTypes.find(t => t.id == item.type_id)?.type_name || ''}</div>
+                </div>
+            `).join('');
+            dropdown.classList.remove('hidden');
+        } else {
+            dropdown.innerHTML = '<div class="dropdown-item text-gray-500">❌ لا توجد أصناف تطابق البحث</div>';
+            dropdown.classList.remove('hidden');
+        }
+    }
+
+    function filterServiceItemsDropdown() {
+        showServiceItemsDropdown();
+    }
+
+    function selectServiceItem(id, name) {
+        document.getElementById('serviceItemSearchInput').value = name;
+        document.getElementById('selectedServiceItemId').value = id;
+        document.getElementById('serviceItemsDropdown').classList.add('hidden');
+    }
+
+    async function updateExpiredApprovals() {
+        const today = new Date().toISOString().split('T')[0];
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?expiry_date=lt.${today}&status=eq.active`, 
+                { status: 'expired' }, 
+                { headers: getHeaders() });
+        } catch(e) { console.error('Error updating expired approvals:', e); }
+    }
+
+    async function loadDashboard() {
+        try {
+            await updateExpiredApprovals();
+            const [patientsRes, approvalsRes, purchasesRes] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id`, { headers: getHeaders() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,status,issue_date`, { headers: getHeaders() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date`, { headers: getHeaders() })
+            ]);
+            const patients = patientsRes.data.length;
+            const activeApprovals = approvalsRes.data.filter(a => a.status === 'active').length;
+            const expiredApprovals = approvalsRes.data.filter(a => a.status === 'expired').length;
+            const totalPurchases = purchasesRes.data.length;
+            const totalSpent = purchasesRes.data.reduce((sum, p) => sum + (p.quantity * p.unit_price), 0);
+            
+            document.getElementById('statsCards').innerHTML = `
+                <div class="stats-card bg-gradient-to-br from-blue-500 to-blue-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${patients}</div><div class="text-sm opacity-90">إجمالي المرضى</div></div></div>
+                <div class="stats-card bg-gradient-to-br from-emerald-500 to-emerald-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${activeApprovals}</div><div class="text-sm opacity-90">موافقات سارية</div></div></div>
+                <div class="stats-card bg-gradient-to-br from-rose-500 to-rose-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${expiredApprovals}</div><div class="text-sm opacity-90">موافقات منتهية</div></div></div>
+                <div class="stats-card bg-gradient-to-br from-purple-500 to-purple-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${totalPurchases}</div><div class="text-sm opacity-90">عمليات الصرف</div><div class="text-xs">${totalSpent.toLocaleString()} ج.م</div></div></div>
+            `;
+            
+            updateCharts(approvalsRes.data, purchasesRes.data);
+        } catch(e) { console.error(e); }
+    }
+
+    function initializeCharts() {
+    // Destroy existing charts if they exist
+    if (approvalsChart) {
+        try {
+            approvalsChart.destroy();
+        } catch(e) { console.warn('Error destroying approvalsChart:', e); }
+        approvalsChart = null;
+    }
+    if (purchasesChart) {
+        try {
+            purchasesChart.destroy();
+        } catch(e) { console.warn('Error destroying purchasesChart:', e); }
+        purchasesChart = null;
+    }
+    
+    // Get canvas elements and ensure they exist
+    const canvas1 = document.getElementById('approvalsChart');
+    const canvas2 = document.getElementById('purchasesChart');
+    
+    if (!canvas1 || !canvas2) {
+        console.warn('Canvas elements not found');
+        return;
+    }
+    
+    const ctx1 = canvas1.getContext('2d');
+    const ctx2 = canvas2.getContext('2d');
+    
+    approvalsChart = new Chart(ctx1, { 
+        type: 'bar', 
+        data: { labels: [], datasets: [{ label: 'عدد الموافقات', data: [], backgroundColor: '#4f46e5' }] }, 
+        options: { responsive: true, maintainAspectRatio: true } 
+    });
+    
+    purchasesChart = new Chart(ctx2, { 
+        type: 'line', 
+        data: { labels: [], datasets: [{ label: 'قيمة الصرف (ج.م)', data: [], borderColor: '#22c55e', tension: 0.4 }] }, 
+        options: { responsive: true, maintainAspectRatio: true } 
+    });
+}
+
+    async function loadFinancialCategories() {
+        try { const res = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=*`, { headers: getHeaders() }); const select = document.getElementById('patientFinancialState'); if(select) select.innerHTML = '<option value="">الحالة المالية</option>' + (res.data||[]).map(c=>`<option value="${c.category_name}">${c.category_name}</option>`).join(''); } catch(e){}
+    }
+
+    async function loadPredefinedDescriptions() {
+        try {
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/predefined_descriptions?select=*&order=created_at.asc`, { headers: getHeaders() });
+            predefinedDescriptions = res.data || [];
+            const container = document.getElementById('predefinedDescsList');
+            if(container) container.innerHTML = predefinedDescriptions.length ? predefinedDescriptions.map(desc => `<div class="flex justify-between items-center p-2 border-b"><span>${desc.description_text}</span><button onclick="deletePredefinedDescription('${desc.id}')" class="text-red-500"><i class="ri-delete-bin-line"></i></button></div>`).join('') : '<div class="text-center p-4 text-gray-400">لا توجد أوصاف</div>';
+            const select = document.getElementById('predefinedDescSelect');
+            if(select) select.innerHTML = '<option value="">-- اختر وصفاً --</option>' + predefinedDescriptions.map(d => `<option value="${d.description_text}">${d.description_text}</option>`).join('');
+        } catch(e) { console.warn(e); }
+    }
+
+    async function addPredefinedDescription() {
+        const newDesc = document.getElementById('newPredefinedDesc').value.trim();
+        if(!newDesc) return showToast('أدخل وصفاً', 'error');
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/predefined_descriptions`, { description_text: newDesc }, { headers: getHeaders() });
+            showToast('تم الإضافة', 'success');
+            document.getElementById('newPredefinedDesc').value = '';
+            await loadPredefinedDescriptions();
+        } catch(e) { showToast('خطأ في الإضافة', 'error'); }
+    }
+    
+    function updateCharts(approvals, purchases) {
+    const months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+    const monthlyApprovals = new Array(12).fill(0);
+    const monthlyPurchases = new Array(12).fill(0);
+    
+    approvals.forEach(a => {
+        if(a.issue_date) {
+            const month = new Date(a.issue_date).getMonth();
+            monthlyApprovals[month]++;
+        }
+    });
+    
+    purchases.forEach(p => {
+        if(p.service_date) {
+            const month = new Date(p.service_date).getMonth();
+            monthlyPurchases[month] += (p.quantity * p.unit_price);
+        }
+    });
+    
+    if(approvalsChart) {
+        approvalsChart.data.labels = months;
+        approvalsChart.data.datasets[0].data = monthlyApprovals;
+        approvalsChart.update();
+    }
+    
+    if(purchasesChart) {
+        purchasesChart.data.labels = months;
+        purchasesChart.data.datasets[0].data = monthlyPurchases;
+        purchasesChart.update();
+    }
+}
+
+    async function deletePredefinedDescription(id) {
+        if(!confirm('تأكيد الحذف؟')) return;
+        try { await axios.delete(`${SUPABASE_URL}/rest/v1/predefined_descriptions?id=eq.${id}`, { headers: getHeaders() }); showToast('تم الحذف', 'success'); await loadPredefinedDescriptions(); } catch(e) { showToast('خطأ', 'error'); }
+    }
+
+    function fillDescriptionFromPredefined() { const select = document.getElementById('predefinedDescSelect'); if(select.value) document.getElementById('approvalDescriptionInput').value = select.value; }
+
+    // Patients with Pagination
+    async function loadPatients(page = 1) {
+        try {
+            const pageSize = 50;
+            const from = (page - 1) * pageSize;
+            
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&limit=${pageSize}&offset=${from}`, 
+                { headers: getHeaders() }
+            );
+            
+            const countResponse = await axios.head(
+                `${SUPABASE_URL}/rest/v1/patients?select=id`, 
+                { headers: { ...getHeaders(), 'Prefer': 'count=exact' } }
+            );
+            const totalCount = parseInt(countResponse.headers['content-range']?.split('/')[1] || '0');
+            totalPatientPages = Math.ceil(totalCount / pageSize);
+            currentPatientPage = page;
+            
+            allPatients = response.data;
+            displayPatientsWithPagination(allPatients, page, totalPatientPages);
+        } catch(e) {
+            console.error('Error loading patients:', e);
+            showToast('خطأ في تحميل المرضى', 'error');
+        }
+    }
+    
+    function displayPatientsWithPagination(patients, currentPage, totalPages) {
+        const patientsHtml = `
+            <table class="w-full">
+                <thead class="bg-gray-50">
+                    <tr><th class="p-3 text-right">الاسم</th><th class="p-3 text-right">الرقم القومي</th><th class="p-3 text-right">رقم الملف</th><th class="p-3 text-right">الحالة المالية</th></tr>
+                </thead>
+                <tbody>
+                    ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td></tr>`).join('')}
+                </tbody>
+              </div>
+            <div class="flex justify-between items-center mt-4 p-3">
+                <button onclick="changePatientPage(${currentPage - 1})" ${currentPage === 1 ? 'disabled' : ''} class="px-4 py-2 bg-gray-200 rounded ${currentPage === 1 ? 'opacity-50' : 'hover:bg-gray-300'}">السابق</button>
+                <span>الصفحة ${currentPage} من ${totalPages}</span>
+                <button onclick="changePatientPage(${currentPage + 1})" ${currentPage === totalPages ? 'disabled' : ''} class="px-4 py-2 bg-gray-200 rounded ${currentPage === totalPages ? 'opacity-50' : 'hover:bg-gray-300'}">التالي</button>
+            </div>
+        `;
+        document.getElementById('patientsList').innerHTML = patientsHtml;
+    }
+
+    function changePatientPage(newPage) {
+        if(newPage >= 1 && newPage <= totalPatientPages) {
+            loadPatients(newPage);
+        }
+    }
+    
+    async function searchPatients() {
+        const term = document.getElementById('patientSearch').value.trim();
+        
+        if(!term) {
+            loadPatients(1);
+            return;
+        }
+        
+        try {
+            let allResults = [];
+            
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&name=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
+            const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
+            allResults.push(...nameRes.data);
+            
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&national_id=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
+            const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
+            allResults.push(...nationalIdRes.data);
+            
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
+            const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
+            allResults.push(...fileNumberRes.data);
+            
+            const uniqueResults = [];
+            const seenIds = new Set();
+            
+            for (const item of allResults) {
+                if (!seenIds.has(item.id)) {
+                    seenIds.add(item.id);
+                    uniqueResults.push(item);
+                }
+            }
+            
+            displayPatientsWithPagination(uniqueResults, 1, 1);
+        } catch(e) {
+            console.error('Search error:', e);
+            showToast('خطأ في البحث', 'error');
+        }
+    }
+    
+    async function addPatient() { 
+        const name = document.getElementById('patientName').value.trim();
+        const nationalId = document.getElementById('patientNationalId').value.trim();
+        const fileNumber = document.getElementById('patientFileNumber').value.trim();
+        const financialState = document.getElementById('patientFinancialState').value;
+        
+        if(!name || !nationalId) {
+            showToast('الاسم والرقم القومي مطلوبان', 'error');
+            return;
+        }
+        
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/patients`, { 
+                name: name, 
+                national_id: nationalId, 
+                patient_file_number: fileNumber || null, 
+                financial_state: financialState || null 
+            }, { headers: getHeaders() }); 
+            closeModal('addPatientModal'); 
+            await loadPatients(currentPatientPage); 
+            showToast('تمت الإضافة', 'success');
+            document.getElementById('patientName').value = '';
+            document.getElementById('patientNationalId').value = '';
+            document.getElementById('patientFileNumber').value = '';
+        } catch(e) {
+            showToast('خطأ في الإضافة: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+    
+    function showAddPatientModal() { 
+        document.getElementById('addPatientModal').classList.remove('hidden'); 
+    }
+
+    // Approvals
+    async function loadApprovals() { 
+        const res = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=*,patients(name,national_id)`, { headers: getHeaders() }); 
+        document.getElementById('approvalsList').innerHTML = `<div class="bg-white p-4 rounded shadow space-y-2">${res.data.map(a=>`<div class="border-b py-2"><strong>${a.patients?.name || 'غير محدد'}</strong> - ${a.approval_number} - ${a.status === 'active' ? 'سارية' : 'منتهية'} - تنتهي: ${a.expiry_date}</div>`).join('')}</div>`; 
+    }
+    
+    async function showAddApprovalModal() { 
+        await loadPredefinedDescriptions(); 
+        document.getElementById('approvalPatientSearchInput').value = '';
+        document.getElementById('approvalPatientId').value = '';
+        document.getElementById('approvalNumber').value = '';
+        document.getElementById('approvalIssueDate').value = '';
+        document.getElementById('approvalExpiryDate').value = '';
+        document.getElementById('approvalDescriptionInput').value = '';
+        document.getElementById('autoExpiryPreview').innerHTML = '';
+        document.getElementById('approvalPatientDropdown').classList.add('hidden');
+        document.getElementById('addApprovalModal').classList.remove('hidden');
+        document.getElementById('addApprovalModal').classList.add('flex');
+    }
+    
+    async function filterPatientDropdown() {
+        const searchTerm = document.getElementById('approvalPatientSearchInput').value.trim();
+        const dropdown = document.getElementById('approvalPatientDropdown');
+        
+        if (searchTerm.length < 2) {
+            dropdown.classList.add('hidden');
+            return;
+        }
+        
+        try {
+            let allResults = [];
+            
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
+            allResults.push(...nameRes.data);
+            
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
+            allResults.push(...nationalIdRes.data);
+            
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
+            allResults.push(...fileNumberRes.data);
+            
+            const uniqueResults = [];
+            const seenIds = new Set();
+            
+            for (const item of allResults) {
+                if (!seenIds.has(item.id)) {
+                    seenIds.add(item.id);
+                    uniqueResults.push(item);
+                }
+            }
+            
+            const filtered = uniqueResults.slice(0, 50);
+            
+            if (filtered.length > 0) {
+                dropdown.innerHTML = filtered.map(p => `<div class="dropdown-item" onclick="selectPatient(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id}')">
+                    <div class="font-semibold">${p.name}</div>
+                    <div class="text-sm text-gray-600">📄 ${p.national_id} ${p.patient_file_number ? '| 📁 ملف: ' + p.patient_file_number : ''}</div>
+                </div>`).join('');
+                dropdown.classList.remove('hidden');
+            } else {
+                dropdown.innerHTML = '<div class="dropdown-item text-gray-500">❌ لا توجد نتائج تطابق البحث</div>';
+                dropdown.classList.remove('hidden');
+            }
+        } catch(e) {
+            console.error('Search error for approval:', e);
+            dropdown.innerHTML = '<div class="dropdown-item text-gray-500">خطأ في البحث</div>';
+            dropdown.classList.remove('hidden');
+        }
+    }
+    
+    function selectPatient(id, name, nationalId) { 
+        document.getElementById('approvalPatientSearchInput').value = `${name} (${nationalId})`; 
+        document.getElementById('approvalPatientId').value = id; 
+        document.getElementById('approvalPatientDropdown').classList.add('hidden'); 
+    }
+    
+    async function addApproval() {
+        const pid = document.getElementById('approvalPatientId').value;
+        const num = document.getElementById('approvalNumber').value.trim();
+        const issue = document.getElementById('approvalIssueDate').value;
+        const expiry = document.getElementById('approvalExpiryDate').value;
+        const desc = document.getElementById('approvalDescriptionInput').value.trim();
+        
+        if(!pid || !num || !issue || !expiry) {
+            showToast('املأ جميع البيانات','error');
+            return;
+        }
+        
+        const status = expiry < new Date().toISOString().split('T')[0] ? 'expired' : 'active';
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, { 
+                patient_id: parseInt(pid), 
+                approval_number: num, 
+                issue_date: issue, 
+                expiry_date: expiry, 
+                description: desc || null, 
+                status: status, 
+                created_by: currentUser.user.id 
+            }, { headers: getHeaders() });
+            closeModal('addApprovalModal'); 
+            await loadApprovals(); 
+            await loadDashboard();
+            showToast('تمت الإضافة', 'success');
+        } catch(e) {
+            showToast('خطأ في الإضافة: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+    
+    function calculateAutoExpiry() { 
+        const issueDate = document.getElementById('approvalIssueDate').value; 
+        if(issueDate) { 
+            const expiry = new Date(issueDate); 
+            expiry.setDate(expiry.getDate()+30); 
+            const expiryDateStr = expiry.toISOString().split('T')[0];
+            document.getElementById('approvalExpiryDate').value = expiryDateStr; 
+            document.getElementById('autoExpiryPreview').innerHTML = `<span class="auto-expiry-badge">📅 تنتهي تلقائياً: ${expiryDateStr}</span>`; 
+        } else {
+            document.getElementById('autoExpiryPreview').innerHTML = '';
+        }
+    }
+
+    // Purchases
+    async function searchPatientsForPurchase() {
+        const searchTerm = document.getElementById('purchasePatientSearch').value.trim();
+        const resultsDiv = document.getElementById('purchasePatientResults');
+        
+        if(searchTerm.length < 2) {
+            resultsDiv.classList.add('hidden');
+            return;
+        }
+        
+        try {
+            let allResults = [];
+            
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
+            allResults.push(...nameRes.data);
+            
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
+            allResults.push(...nationalIdRes.data);
+            
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
+            allResults.push(...fileNumberRes.data);
+            
+            const uniqueResults = [];
+            const seenIds = new Set();
+            
+            for (const item of allResults) {
+                if (!seenIds.has(item.id)) {
+                    seenIds.add(item.id);
+                    uniqueResults.push(item);
+                }
+            }
+            
+            const filtered = uniqueResults.slice(0, 50);
+            
+            if(filtered.length > 0) { 
+                resultsDiv.innerHTML = filtered.map(p => `<div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForPurchase(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id}')">
+                    <div class="font-semibold">${p.name}</div>
+                    <div class="text-sm text-gray-600">الرقم القومي: ${p.national_id} ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}</div>
+                </div>`).join(''); 
+                resultsDiv.classList.remove('hidden'); 
+            } else { 
+                resultsDiv.innerHTML = '<div class="p-3 text-center text-gray-500">لا توجد نتائج</div>';
+                resultsDiv.classList.remove('hidden');
+            }
+        } catch(e) {
+            console.error('Search error:', e);
+            resultsDiv.innerHTML = '<div class="p-3 text-center text-red-500">خطأ في البحث</div>';
+            resultsDiv.classList.remove('hidden');
+        }
+    }
+    
+    async function selectPatientForPurchase(id, name, nationalId) {
+        document.getElementById('purchasePatientSearch').value = `${name} (${nationalId})`;
+        selectedPatientForPurchase = id;
+        document.getElementById('purchasePatientResults').classList.add('hidden');
+        document.getElementById('purchaseForm').classList.remove('hidden');
+        cartItems = [];
+        renderCartTable();
+        
+        try {
+            const approvalsRes = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description&patient_id=eq.${id}&status=eq.active`, { headers: getHeaders() });
+            const selectApproval = document.getElementById('purchaseApproval');
+            if(approvalsRes.data.length) {
+                selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' + approvalsRes.data.map(a => `<option value="${a.id}">${a.approval_number} - ${a.description || 'بدون وصف'}</option>`).join('');
+            } else {
+                selectApproval.innerHTML = '<option value="">لا توجد موافقات سارية لهذا المريض</option>';
+                showToast('لا توجد موافقات سارية لهذا المريض', 'warning');
+            }
+        } catch(e) {
+            console.error('Error loading approvals:', e);
+            showToast('خطأ في تحميل الموافقات', 'error');
+        }
+    }
+    
+    function onApprovalChange() { 
+        const sel = document.getElementById('purchaseApproval'); 
+        const descDiv = document.getElementById('approvalDescription'); 
+        if(sel.value && sel.selectedIndex > 0) { 
+            const selectedText = sel.options[sel.selectedIndex]?.text; 
+            if(selectedText) descDiv.innerText = 'الوصف: ' + (selectedText.split(' - ')[1] || ''); 
+        } else { 
+            descDiv.innerText = ''; 
+        } 
+    }
+    
+    function addItemToCart() {
+        const itemId = document.getElementById('selectedServiceItemId').value;
+        const itemName = document.getElementById('serviceItemSearchInput').value;
+        const quantity = parseInt(document.getElementById('cartQuantity').value) || 1;
+        const price = parseFloat(document.getElementById('cartPrice').value) || 0;
+        if(!itemId || !itemName) { showToast('اختر صنفاً أولاً', 'error'); return; }
+        if(quantity <= 0) { showToast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
+        if(price <= 0) { showToast('السعر يجب أن يكون أكبر من صفر', 'error'); return; }
+        const existingItem = cartItems.find(item => item.service_item_id === parseInt(itemId));
+        if(existingItem) {
+            existingItem.quantity += quantity;
+            existingItem.total = existingItem.quantity * existingItem.unit_price;
+        } else {
+            cartItems.push({ service_item_id: parseInt(itemId), item_name: itemName, quantity, unit_price: price, total: quantity*price });
+        }
+        renderCartTable();
+        document.getElementById('cartQuantity').value = '1';
+        document.getElementById('cartPrice').value = '';
+        document.getElementById('serviceItemSearchInput').value = '';
+        document.getElementById('selectedServiceItemId').value = '';
+        showToast('تم إضافة الصنف', 'success');
+    }
+    
+    function renderCartTable() {
+        const tbody = document.getElementById('cartItemsBody');
+        let total = 0;
+        tbody.innerHTML = cartItems.map((item, idx) => { total += item.total; return `<tr class="border-b"><td class="p-2">${item.item_name}</td><td class="p-2">${item.quantity}</td><td class="p-2">${item.unit_price}</td><td class="p-2">${item.total.toFixed(2)}</td><td class="p-2"><button onclick="removeCartItem(${idx})" class="text-red-500"><i class="ri-delete-bin-line"></i></button></td></tr>`; }).join('');
+        document.getElementById('cartTotal').innerText = total.toFixed(2);
+    }
+    
+    function removeCartItem(idx) { cartItems.splice(idx,1); renderCartTable(); }
+    
+    async function submitMultiPurchase() {
+        const approvalId = document.getElementById('purchaseApproval').value;
+        const serviceDate = document.getElementById('purchaseDate').value;
+        if(!approvalId) { showToast('اختر الموافقة', 'error'); return; }
+        if(!serviceDate) { showToast('أدخل تاريخ الخدمة', 'error'); return; }
+        if(cartItems.length === 0) { showToast('أضف أصنافاً', 'error'); return; }
+        
+        try {
+            for(const item of cartItems) {
+                await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, { 
+                    approval_id: parseInt(approvalId), 
+                    service_item_id: item.service_item_id, 
+                    quantity: item.quantity, 
+                    unit_price: item.unit_price, 
+                    service_date: serviceDate, 
+                    created_by: currentUser.user.id 
+                }, { headers: getHeaders() });
+            }
+            showToast(`تم تسجيل ${cartItems.length} صنف بنجاح`, 'success');
+            cartItems = []; 
+            renderCartTable(); 
+            document.getElementById('purchaseForm').classList.add('hidden'); 
+            document.getElementById('purchasePatientSearch').value = ''; 
+            document.getElementById('purchaseDate').value = '';
+            document.getElementById('purchaseApproval').innerHTML = '<option value="">اختر الموافقة</option>';
+            await loadDashboard();
+        } catch(e) {
+            showToast('خطأ في حفظ البيانات: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // PENDING DECREES MONITORING
+    
+    async function searchPatientsForMonitoring() {
+        const searchTerm = document.getElementById('monitorPatientSearch').value.trim();
+        const resultsDiv = document.getElementById('monitorPatientDropdown');
+        
+        if(searchTerm.length < 2) {
+            resultsDiv.classList.add('hidden');
+            return;
+        }
+        
+        try {
+            let allResults = [];
+            
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
+            allResults.push(...nameRes.data);
+            
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
+            allResults.push(...nationalIdRes.data);
+            
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
+            allResults.push(...fileNumberRes.data);
+            
+            const uniqueResults = [];
+            const seenIds = new Set();
+            
+            for (const item of allResults) {
+                if (!seenIds.has(item.id)) {
+                    seenIds.add(item.id);
+                    uniqueResults.push(item);
+                }
+            }
+            
+            const filtered = uniqueResults.slice(0, 50);
+            
+            if(filtered.length > 0) { 
+                resultsDiv.innerHTML = filtered.map(p => `<div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForMonitoring(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id}')">
+                    <div class="font-semibold">${p.name}</div>
+                    <div class="text-sm text-gray-600">الرقم القومي: ${p.national_id} ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}</div>
+                </div>`).join(''); 
+                resultsDiv.classList.remove('hidden'); 
+            } else { 
+                resultsDiv.innerHTML = '<div class="p-3 text-center text-gray-500">لا توجد نتائج</div>';
+                resultsDiv.classList.remove('hidden');
+            }
+        } catch(e) {
+            console.error('Search error for monitor:', e);
+            resultsDiv.innerHTML = '<div class="p-3 text-center text-red-500">خطأ في البحث</div>';
+            resultsDiv.classList.remove('hidden');
+        }
+    }
+    
+    function selectPatientForMonitoring(id, name, nationalId) {
+        document.getElementById('monitorPatientSearch').value = `${name} (${nationalId})`;
+        document.getElementById('monitorPatientId').value = id;
+        document.getElementById('monitorPatientDropdown').classList.add('hidden');
+    }
+    
+    function toggleActionDetails() {
+        const actionType = document.getElementById('monitorActionType').value;
+        document.getElementById('monitorServiceDiv').classList.add('hidden');
+        document.getElementById('monitorValueDiv').classList.add('hidden');
+        document.getElementById('monitorOtherDiv').classList.add('hidden');
+        
+        if (actionType === 'dispense') {
+            document.getElementById('monitorServiceDiv').classList.remove('hidden');
+            document.getElementById('monitorValueDiv').classList.remove('hidden');
+        } else if (actionType === 'other') {
+            document.getElementById('monitorOtherDiv').classList.remove('hidden');
+        }
+    }
+    
+    async function savePendingDecree() {
+        const patientId = document.getElementById('monitorPatientId').value;
+        const decreeNumber = document.getElementById('monitorDecreeNumber').value.trim();
+        const actionType = document.getElementById('monitorActionType').value;
+        const notes = document.getElementById('monitorNotes').value;
+        
+        if (!patientId) {
+            showToast('الرجاء اختيار مريض', 'error');
+            return;
+        }
+        if (!decreeNumber) {
+            showToast('الرجاء إدخال رقم القرار', 'error');
+            return;
+        }
+        if (!actionType) {
+            showToast('الرجاء اختيار الإجراء المطلوب', 'error');
+            return;
+        }
+        
+        let actionNeeded = '';
+        let serviceItemId = null;
+        let serviceValue = null;
+        
+        if (actionType === 'dispense') {
+            serviceItemId = document.getElementById('monitorServiceItem').value;
+            serviceValue = document.getElementById('monitorValue').value;
+            if (!serviceItemId) {
+                showToast('الرجاء اختيار الخدمة', 'error');
+                return;
+            }
+            const serviceName = document.getElementById('monitorServiceItem').selectedOptions[0]?.text;
+            actionNeeded = `صرف: ${serviceName}`;
+            if (serviceValue) actionNeeded += ` (${serviceValue} ج.م)`;
+        } else if (actionType === 'review') {
+            actionNeeded = 'مراجعة القرار';
+        } else if (actionType === 'other') {
+            actionNeeded = document.getElementById('monitorOtherAction').value;
+            if (!actionNeeded) {
+                showToast('الرجاء كتابة وصف الإجراء', 'error');
+                return;
+            }
+        }
+        
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_actions`, {
+                patient_id: parseInt(patientId),
+                decree_number: decreeNumber,
+                action_needed: actionNeeded,
+                service_item_id: serviceItemId ? parseInt(serviceItemId) : null,
+                service_value: serviceValue ? parseFloat(serviceValue) : null,
+                current_status: 'closed',
+                status: 'pending',
+                notes: notes || null,
+                created_by: currentUser.user.id
+            }, { headers: getHeaders() });
+            
+            showToast('تم تسجيل القرار للمتابعة', 'success');
+            clearMonitorForm();
+            loadPendingDecrees();
+        } catch(e) {
+            showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+    
+    async function loadPendingDecrees() {
+        try {
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id)&status=neq.completed&order=created_at.desc`,
+                { headers: getHeaders() }
+            );
+            
+            const container = document.getElementById('pendingDecreesList');
+            
+            if (!response.data.length) {
+                container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد قرارات قيد المتابعة</div>';
+                return;
+            }
+            
+            container.innerHTML = `
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm">
+                        <thead class="bg-gray-100">
+                            <tr>
+                                <th class="p-3 text-right">المريض</th>
+                                <th class="p-3 text-right">رقم القرار</th>
+                                <th class="p-3 text-right">الحالة الحالية</th>
+                                <th class="p-3 text-right">الإجراء المطلوب</th>
+                                <th class="p-3 text-right">تاريخ التسجيل</th>
+                                <th class="p-3 text-right">إجراءات</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${response.data.map(record => `
+                                <tr class="border-b hover:bg-gray-50">
+                                    <td class="p-3">${record.patients?.name || record.patient_id}</td>
+                                    <td class="p-3 font-mono">${record.decree_number}</td>
+                                    <td class="p-3">
+                                        ${record.current_status === 'open' ? 
+                                            '<span class="status-open">🟢 مفتوح - يحتاج تنفيذ</span>' : 
+                                            record.current_status === 'closed' ?
+                                            '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>' :
+                                            '<span class="status-pending">⏳ لم يتم الفحص</span>'
+                                        }
+                                    </td>
+                                    <td class="p-3">${record.action_needed}</td>
+                                    <td class="p-3">${new Date(record.created_at).toLocaleDateString('ar-EG')}</td>
+                                    <td class="p-3">
+                                        ${record.current_status === 'open' ? 
+                                            `<button onclick="markDecreeCompleted(${record.id})" class="bg-green-500 text-white px-3 py-1 rounded text-xs hover:bg-green-600">
+                                                ✅ تم التنفيذ
+                                            </button>` :
+                                            `<button onclick="deletePendingDecree(${record.id})" class="text-red-500 hover:text-red-700 text-xs">
+                                                <i class="ri-delete-bin-line"></i> حذف
+                                            </button>`
+                                        }
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                      </div>
+                </div>
+            `;
+        } catch(e) {
+            console.error('Error loading pending decrees:', e);
+            document.getElementById('pendingDecreesList').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
+        }
+    }
+    
+    async function markDecreeCompleted(id) {
+        if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
+        
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}`, 
+                { status: 'completed', completed_at: new Date().toISOString() }, 
+                { headers: getHeaders() });
+            showToast('تم تسجيل الإجراء بنجاح', 'success');
+            loadPendingDecrees();
+            refreshDashboard();
+        } catch(e) {
+            showToast('خطأ: ' + e.message, 'error');
+        }
+    }
+    
+    async function deletePendingDecree(id) {
+        if (!confirm('هل أنت متأكد من حذف هذا القرار من المتابعة؟')) return;
+        
+        try {
+            await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}`, 
+                { headers: getHeaders() });
+            showToast('تم الحذف', 'success');
+            loadPendingDecrees();
+        } catch(e) {
+            showToast('خطأ في الحذف', 'error');
+        }
+    }
+    
+    function clearMonitorForm() {
+        document.getElementById('monitorPatientSearch').value = '';
+        document.getElementById('monitorPatientId').value = '';
+        document.getElementById('monitorDecreeNumber').value = '';
+        document.getElementById('monitorActionType').value = '';
+        document.getElementById('monitorNotes').value = '';
+        document.getElementById('monitorServiceDiv').classList.add('hidden');
+        document.getElementById('monitorValueDiv').classList.add('hidden');
+        document.getElementById('monitorOtherDiv').classList.add('hidden');
+        document.getElementById('monitorOtherAction').value = '';
+        document.getElementById('monitorValue').value = '';
+        document.getElementById('monitorServiceItem').value = '';
+    }
+
+    // Reports
+    function setReportTab(tab) {
+        currentReportType = tab;
+        document.getElementById('tabApprovalsBtn').classList.toggle('active', tab==='approvals');
+        document.getElementById('tabPurchasesBtn').classList.toggle('active', tab==='purchases');
+        document.getElementById('tabItemsBtn').classList.toggle('active', tab==='items');
+        document.getElementById('itemFilterDiv').classList.toggle('hidden', tab!=='items');
+        generateReport();
+    }
+
+    async function generateReport() {
+        const startDate = document.getElementById('reportStartDate').value;
+        const endDate = document.getElementById('reportEndDate').value;
+        const status = document.getElementById('reportApprovalStatus')?.value || 'all';
+        const itemId = document.getElementById('reportItemFilter')?.value || '';
+        
+        let results = [];
+        try {
+            if (currentReportType === 'approvals') {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=*,patients(name,national_id),profiles(full_name)`, { headers: getHeaders() });
+                let data = res.data;
+                if(status !== 'all') data = data.filter(a => a.status === status);
+                if(startDate) data = data.filter(a => a.issue_date >= startDate);
+                if(endDate) data = data.filter(a => a.issue_date <= endDate);
+                results = data.map(a => ({ 
+                    'رقم الموافقة': a.approval_number, 
+                    'المريض': a.patients?.name, 
+                    'الرقم القومي': a.patients?.national_id, 
+                    'تاريخ الإصدار': a.issue_date, 
+                    'تاريخ الانتهاء': a.expiry_date, 
+                    'الحالة': a.status === 'active' ? 'سارية' : 'منتهية', 
+                    'الوصف': a.description || '', 
+                    'تم الإدخال بواسطة': a.profiles?.full_name || '' 
+                }));
+                document.getElementById('reportTitle').innerHTML = 'تقرير الموافقات';
+            } 
+            else if (currentReportType === 'purchases') {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=*,approvals(approval_number,patients(name,national_id)),service_items(item_name),profiles(full_name)`, { headers: getHeaders() });
+                let data = res.data;
+                if(startDate) data = data.filter(p => p.service_date >= startDate);
+                if(endDate) data = data.filter(p => p.service_date <= endDate);
+                results = data.map(p => ({ 
+                    'تاريخ الصرف': p.service_date, 
+                    'المريض': p.approvals?.patients?.name, 
+                    'الرقم القومي': p.approvals?.patients?.national_id, 
+                    'رقم الموافقة': p.approvals?.approval_number, 
+                    'الصنف': p.service_items?.item_name, 
+                    'الكمية': p.quantity, 
+                    'سعر الوحدة': p.unit_price, 
+                    'الإجمالي': (p.quantity * p.unit_price).toFixed(2), 
+                    'تم الصرف بواسطة': p.profiles?.full_name || '' 
+                }));
+                document.getElementById('reportTitle').innerHTML = 'تقرير المشتريات والصرف';
+            }
+            else if (currentReportType === 'items') {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=*,approvals(patients(name,national_id)),service_items(item_name),profiles(full_name)`, { headers: getHeaders() });
+                let data = res.data;
+                if(itemId) data = data.filter(p => p.service_item_id == itemId);
+                if(startDate) data = data.filter(p => p.service_date >= startDate);
+                if(endDate) data = data.filter(p => p.service_date <= endDate);
+                results = data.map(p => ({ 
+                    'الصنف': p.service_items?.item_name, 
+                    'تاريخ الصرف': p.service_date, 
+                    'المريض': p.approvals?.patients?.name, 
+                    'الكمية': p.quantity, 
+                    'الإجمالي': (p.quantity * p.unit_price).toFixed(2), 
+                    'بواسطة': p.profiles?.full_name || '' 
+                }));
+                document.getElementById('reportTitle').innerHTML = 'تقرير حركة الأصناف';
+            }
+            
+            currentReportData = results;
+            const container = document.getElementById('reportResults');
+            if (!results.length) { 
+                container.innerHTML = '<div class="text-center text-gray-400 py-10">لا توجد بيانات</div>'; 
+                return; 
+            }
+            const columns = Object.keys(results[0]);
+            container.innerHTML = `<div class="overflow-x-auto"><table class="min-w-full text-sm border"><thead class="bg-gray-100"><tr>${columns.map(c => `<th class="p-2 border text-right">${c}</th>`).join('')}</tr></thead><tbody>${results.map(row => `<tr class="border-b hover:bg-gray-50">${columns.map(c => `<td class="p-2 border">${row[c] || '-'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+        } catch(e) {
+            console.error('Report generation error:', e);
+            showToast('خطأ في إنشاء التقرير', 'error');
+            document.getElementById('reportResults').innerHTML = '<div class="text-center text-red-500 py-10">حدث خطأ في تحميل البيانات</div>';
+        }
+    }
+
+    function exportReportToExcel() {
+        if(!currentReportData.length) { showToast('لا توجد بيانات للتصدير', 'error'); return; }
+        const ws = XLSX.utils.json_to_sheet(currentReportData);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Report');
+        XLSX.writeFile(wb, `report_${currentReportType}_${new Date().toISOString().slice(0,19)}.xlsx`);
+        showToast('تم التصدير بنجاح', 'success');
+    }
+
+    async function refreshDashboard() { await loadDashboard(); showToast('Dashboard Was Re-Activated', 'success'); }
+    
+    function showSection(s) { 
+        document.querySelectorAll('.section').forEach(sec=>sec.classList.add('hidden')); 
+        document.getElementById(`${s}Section`).classList.remove('hidden'); 
+        if(s==='patients') loadPatients(1); 
+        if(s==='approvals') loadApprovals(); 
+        if(s==='dashboard') refreshDashboard(); 
+        if(s==='admin') loadPredefinedDescriptions(); 
+        if(s==='reports') generateReport();
+        if(s==='monitor') loadPendingDecrees();
+    }
+    
+    function closeModal(id) { 
+        const modal = document.getElementById(id);
+        modal.classList.add('hidden'); 
+        modal.classList.remove('flex');
+    }
+    
+    function logout() { localStorage.clear(); location.reload(); }
+
+    // Close dropdowns when clicking outside
+    document.addEventListener('click', (e) => { 
+        if(!e.target.closest('.dropdown-items') && 
+           e.target.id !== 'approvalPatientSearchInput' && 
+           e.target.id !== 'serviceItemSearchInput' &&
+           e.target.id !== 'purchasePatientSearch' &&
+           e.target.id !== 'monitorPatientSearch') {
+            document.getElementById('approvalPatientDropdown')?.classList.add('hidden');
+            document.getElementById('serviceItemsDropdown')?.classList.add('hidden');
+            document.getElementById('purchasePatientResults')?.classList.add('hidden');
+            document.getElementById('monitorPatientDropdown')?.classList.add('hidden');
+        }
+    });
+</script>
+<script src="modules/loader.js"></script>
+</body>
+</html>
