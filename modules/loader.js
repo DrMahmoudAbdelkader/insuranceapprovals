@@ -1,6 +1,6 @@
 /**
  * Module Loader - Dynamically loads feature modules with RBAC
- * OPTIMIZED: Added caching for user role lookups (5-minute cache)
+ * UPDATED: Includes Revenue Statistics module
  */
 
 (function() {
@@ -24,11 +24,6 @@
     
     // Store chart instances
     window.chartInstances = window.chartInstances || {};
-    
-    // ============ ROLE CACHING ============
-    let cachedUserRole = null;
-    let cachedUserRoleTime = null;
-    const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
     
     // Define sidebar buttons with required roles
     const SIDEBAR_BUTTONS = [
@@ -111,14 +106,8 @@
         return null;
     }
     
-    // Get current user role from profiles table - OPTIMIZED with caching
+    // Get current user role from profiles table
     async function getCurrentUserRole() {
-        // Check cache first
-        if (cachedUserRole && cachedUserRoleTime && (Date.now() - cachedUserRoleTime < CACHE_DURATION)) {
-            console.log('🔄 Using cached user role:', cachedUserRole);
-            return cachedUserRole;
-        }
-        
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
@@ -143,8 +132,6 @@
         
         if (!userId) {
             console.log('No user ID found, using default role: staff');
-            cachedUserRole = 'staff';
-            cachedUserRoleTime = Date.now();
             return 'staff';
         }
         
@@ -156,30 +143,16 @@
             if (response.data && response.data.length > 0) {
                 const role = response.data[0].role;
                 console.log(`✅ User role detected: ${role}`);
-                // Cache the result
-                cachedUserRole = role;
-                cachedUserRoleTime = Date.now();
                 return role;
             } else {
                 console.log('No profile found for user, using staff');
-                cachedUserRole = 'staff';
-                cachedUserRoleTime = Date.now();
                 return 'staff';
             }
         } catch(e) {
             console.error('Error getting user role:', e);
-            cachedUserRole = 'staff';
-            cachedUserRoleTime = Date.now();
             return 'staff';
         }
     }
-    
-    // Function to clear role cache (call after login/logout/role change)
-    window.clearRoleCache = function() {
-        console.log('🔄 Clearing role cache');
-        cachedUserRole = null;
-        cachedUserRoleTime = null;
-    };
     
     // Render sidebar based on user role
     async function renderSidebar() {
@@ -194,7 +167,7 @@
         const existingBtns = sidebar.querySelectorAll('.sidebar-btn');
         existingBtns.forEach(btn => btn.remove());
         
-        // Get current user role (uses cache if available)
+        // Get current user role
         currentUserRole = await getCurrentUserRole();
         console.log(`🎨 Rendering sidebar for role: ${currentUserRole}`);
         
@@ -218,6 +191,8 @@
                     sectionId = 'enhancedMonitorSection';
                 } else if (btn.id === 'revenuestats') {
                     sectionId = 'revenueStatsSection';
+                } else if (btn.id === 'claimsreports') {
+                    sectionId = 'claimsreportsSection';
                 } else {
                     sectionId = `${btn.id}Section`;
                 }
@@ -241,8 +216,6 @@
     // Expose function to refresh sidebar (call after login)
     window.refreshSidebar = async function() {
         console.log('🔄 Refreshing sidebar...');
-        // Clear cache when refreshing sidebar (user may have new role)
-        window.clearRoleCache();
         currentUserRole = null;
         await renderSidebar();
     };
@@ -354,7 +327,7 @@
                 ensureSectionExists('refundsSection', 'مرتجع صرف', 'ri-refund-line');
             }
             if (typeof window.claimsReportsReady !== 'undefined' && window.claimsReportsReady) {
-                ensureSectionExists('claimsReportsSection', 'تقارير المطالبات', 'ri-bar-chart-2-line');
+                ensureSectionExists('claimsreportsSection', 'تقارير المطالبات', 'ri-bar-chart-2-line');
             }
             if (typeof window.revenueModuleReady !== 'undefined' && window.revenueModuleReady) {
                 ensureSectionExists('revenueSection', 'الإيرادات اليومية', 'ri-money-dollar-circle-line');

@@ -45,7 +45,7 @@
                 
                 <div class="grid md:grid-cols-4 gap-4 mb-6">
                     <div>
-                        <label class="block text-sm font-medium mb-2">من تاريخ (تاريخ إصدار الموافقة)</label>
+                        <label class="block text-sm font-medium mb-2">من تاريخ (تاريخ الخدمة)</label>
                         <input type="date" id="claimDateFrom" class="w-full p-3 border rounded-xl">
                     </div>
                     <div>
@@ -104,65 +104,73 @@
         try {
             window.showToast('جاري البحث...', 'info');
             
-            const approvalsResponse = await axios.get(
-                `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,patient_id&issue_date=gte.${dateFrom}&issue_date=lte.${dateTo}`,
+            // Step 1: Find all non-refunded purchases in the service_date range
+            const purchasesResponse = await axios.get(
+                `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,service_items(item_name,type_id,service_types(type_name)),is_refunded&service_date=gte.${dateFrom}&service_date=lte.${dateTo}&is_refunded=neq.true&order=approval_id.asc`,
                 { headers: headers }
             );
             
-            const approvals = approvalsResponse.data;
+            const allPurchases = purchasesResponse.data || [];
             
-            if (approvals.length === 0) {
-                window.showToast('لا توجد موافقات في هذه الفترة', 'info');
+            if (allPurchases.length === 0) {
+                window.showToast('لا توجد عمليات صرف في هذه الفترة', 'info');
                 currentApprovals = [];
                 displayApprovalsForClaim();
                 return;
             }
             
-            const results = [];
-            const today = new Date().toISOString().split('T')[0];
+            // Step 2: Group purchases by approval_id
+            const purchasesByApproval = {};
+            for (const p of allPurchases) {
+                const aid = p.approval_id;
+                if (!purchasesByApproval[aid]) purchasesByApproval[aid] = [];
+                purchasesByApproval[aid].push(p);
+            }
             
-            for (const approval of approvals) {
+            const uniqueApprovalIds = Object.keys(purchasesByApproval);
+            const today = new Date().toISOString().split('T')[0];
+            const results = [];
+            
+            // Step 3: Fetch approval + patient details for each unique approval
+            for (const approvalId of uniqueApprovalIds) {
+                let approvalData = null;
                 let patientName = 'غير معروف';
                 let patientNationalId = '-';
+                
                 try {
-                    const patientResponse = await axios.get(
-                        `${SUPABASE_URL}/rest/v1/patients?select=name,national_id&id=eq.${approval.patient_id}`,
+                    const approvalRes = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,patient_id&id=eq.${approvalId}`,
                         { headers: headers }
                     );
-                    if (patientResponse.data && patientResponse.data.length > 0) {
-                        patientName = patientResponse.data[0].name;
-                        patientNationalId = patientResponse.data[0].national_id;
+                    if (approvalRes.data && approvalRes.data.length > 0) {
+                        approvalData = approvalRes.data[0];
+                        
+                        const patientRes = await axios.get(
+                            `${SUPABASE_URL}/rest/v1/patients?select=name,national_id&id=eq.${approvalData.patient_id}`,
+                            { headers: headers }
+                        );
+                        if (patientRes.data && patientRes.data.length > 0) {
+                            patientName = patientRes.data[0].name;
+                            patientNationalId = patientRes.data[0].national_id;
+                        }
                     }
                 } catch(e) {
-                    console.warn('Could not fetch patient:', e);
+                    console.warn('Could not fetch approval/patient:', e);
                 }
                 
-                const purchasesResponse = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,service_item_id,service_items(item_name,type_id,type_name),is_refunded&approval_id=eq.${approval.id}&is_refunded=eq.false`,
-                    { headers: headers }
-                );
-                
-                const purchases = purchasesResponse.data;
-                
-                if (purchases.length === 0) continue;
-                
+                const purchases = purchasesByApproval[approvalId];
                 let totalValue = 0;
                 const purchasesByType = {};
                 
                 for (const p of purchases) {
-                    const typeName = p.service_items?.type_name || 'أخرى';
+                    const typeName = p.service_items?.service_types?.type_name || 'أخرى';
                     const typeId = p.service_items?.type_id || 'unknown';
                     const itemTotal = p.quantity * p.unit_price;
                     totalValue += itemTotal;
                     
                     if (!purchasesByType[typeId]) {
-                        purchasesByType[typeId] = {
-                            type_name: typeName,
-                            items: [],
-                            subtotal: 0
-                        };
+                        purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0 };
                     }
-                    
                     purchasesByType[typeId].items.push({
                         item_name: p.service_items?.item_name || 'غير معروف',
                         quantity: p.quantity,
@@ -173,13 +181,13 @@
                     purchasesByType[typeId].subtotal += itemTotal;
                 }
                 
-                const isExpired = approval.expiry_date < today;
+                const isExpired = approvalData ? approvalData.expiry_date < today : false;
                 
                 results.push({
-                    id: approval.id,
-                    approval_number: approval.approval_number,
-                    issue_date: approval.issue_date,
-                    expiry_date: approval.expiry_date,
+                    id: parseInt(approvalId),
+                    approval_number: approvalData?.approval_number || `#${approvalId}`,
+                    issue_date: approvalData?.issue_date || '-',
+                    expiry_date: approvalData?.expiry_date || '-',
                     status: isExpired ? 'منتهي' : 'نشط',
                     status_class: isExpired ? 'text-red-600' : 'text-green-600',
                     patient_name: patientName,

@@ -1,6 +1,6 @@
 /**
  * Revenue Management Module - Daily revenue entry and reporting
- * OPTIMIZED: Batch user name fetching + caching
+ * FULLY CORRECTED: Removed problematic profiles join, added proper user name fetching
  */
 
 (function() {
@@ -14,81 +14,6 @@
     let currentRevenueData = [];
     let patientSearchTimeout = null;
     let editingRevenueId = null;
-    
-    // Cache for user names
-    const userNameCache = new Map();
-    
-    // OPTIMIZED: Fetch multiple user names in a single API call
-    async function fetchUserNamesBatch(userIds) {
-        if (!userIds || userIds.length === 0) return {};
-        
-        // Remove duplicates
-        const uniqueIds = [...new Set(userIds.filter(id => id))];
-        if (uniqueIds.length === 0) return {};
-        
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
-        try {
-            // Single API call for ALL users
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
-                { headers: headers }
-            );
-            
-            const nameMap = {};
-            response.data.forEach(profile => {
-                nameMap[profile.id] = profile.full_name || 'غير معروف';
-                // Also update cache
-                userNameCache.set(profile.id, profile.full_name || 'غير معروف');
-            });
-            
-            // Fill in missing ones
-            uniqueIds.forEach(id => {
-                if (!nameMap[id]) {
-                    nameMap[id] = 'غير معروف';
-                    if (!userNameCache.has(id)) userNameCache.set(id, 'غير معروف');
-                }
-            });
-            
-            return nameMap;
-        } catch(e) {
-            console.error('Error fetching user names batch:', e);
-            const fallback = {};
-            uniqueIds.forEach(id => fallback[id] = 'غير معروف');
-            return fallback;
-        }
-    }
-    
-    // Get user name by ID (with caching for any remaining individual lookups)
-    async function getUserName(userId) {
-        if (!userId) return 'غير معروف';
-        
-        // Check cache first
-        if (userNameCache.has(userId)) {
-            return userNameCache.get(userId);
-        }
-        
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
-        try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
-                { headers: headers }
-            );
-            let name = 'غير معروف';
-            if (response.data && response.data.length > 0 && response.data[0].full_name) {
-                name = response.data[0].full_name;
-            }
-            // Cache the result
-            userNameCache.set(userId, name);
-            return name;
-        } catch(e) {
-            console.warn('Could not get user name:', e);
-            return 'غير معروف';
-        }
-    }
     
     // Create Revenue section
     function createRevenueSection() {
@@ -294,6 +219,27 @@
         return null;
     }
     
+    // Get user name by ID (without joining profiles)
+    async function getUserName(userId) {
+        if (!userId) return 'غير معروف';
+        
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        
+        try {
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
+                { headers: headers }
+            );
+            if (response.data && response.data.length > 0 && response.data[0].full_name) {
+                return response.data[0].full_name;
+            }
+        } catch(e) {
+            console.warn('Could not get user name:', e);
+        }
+        return 'غير معروف';
+    }
+    
     // Check if current user is admin or manager (can see all data)
     async function canViewAllData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
@@ -375,7 +321,7 @@
         }
     }
     
-    // Load revenue entries list for editing - OPTIMIZED with batch user name fetching
+    // Load revenue entries list for editing
     async function loadRevenueEntriesList() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
@@ -393,13 +339,13 @@
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
             
-            // OPTIMIZED: Batch fetch ALL user names in ONE API call
-            if (viewAll && data.length > 0) {
-                const userIds = data.map(r => r.created_by).filter(id => id);
-                if (userIds.length > 0) {
-                    const userNames = await fetchUserNamesBatch(userIds);
-                    for (let i = 0; i < data.length; i++) {
-                        data[i].created_by_name = userNames[data[i].created_by] || 'غير معروف';
+            // Fetch user names for each record if viewing all
+            if (viewAll) {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i].created_by) {
+                        data[i].created_by_name = await getUserName(data[i].created_by);
+                    } else {
+                        data[i].created_by_name = 'غير معروف';
                     }
                 }
             }
@@ -461,13 +407,13 @@
                                     <i class="ri-edit-line"></i> تعديل
                                 </button>
                               </td>
-                          </tr>
+                         </td>
                     `).join('')}
                 </tbody>
                 <tfoot class="bg-gray-100 font-bold">
                     <tr><td colspan="6" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${totalRevenue.toLocaleString()} ج.م<\/td>${viewAll ? '<td class="p-2 border"></td>' : ''}<td class="p-2 border"></td></tr>
                 </tfoot>
-              </table>
+             </table>
         `;
     }
     
@@ -700,29 +646,20 @@
                 }
             });
             
-            // OPTIMIZED: Batch fetch user names for stats
+            // Get user names for stats
             const userMap = new Map();
-            if (viewAll && data.length > 0) {
-                const userIds = data.map(r => r.created_by).filter(id => id);
-                const uniqueUserIds = [...new Set(userIds)];
-                if (uniqueUserIds.length > 0) {
-                    const batchNames = await fetchUserNamesBatch(uniqueUserIds);
-                    for (const [id, name] of Object.entries(batchNames)) {
-                        userMap.set(id, name);
-                    }
+            for (const r of data) {
+                if (r.created_by && !userMap.has(r.created_by)) {
+                    const userName = await getUserName(r.created_by);
+                    userMap.set(r.created_by, userName);
                 }
             }
             
             const userStats = {};
-            for (const r of data) {
-                let userName = 'غير معروف';
-                if (viewAll && r.created_by) {
-                    userName = userMap.get(r.created_by) || 'غير معروف';
-                } else if (!viewAll) {
-                    userName = 'أنا';
-                }
+            data.forEach(r => {
+                const userName = r.created_by ? (userMap.get(r.created_by) || 'غير معروف') : 'غير معروف';
                 userStats[userName] = (userStats[userName] || 0) + r.total_value;
-            }
+            });
             
             const statsHtml = `
                 <div class="bg-blue-50 p-3 rounded-lg text-center">
@@ -768,7 +705,7 @@
         }
     }
     
-    // Generate revenue report - OPTIMIZED with batch user name fetching
+    // Generate revenue report
     async function generateRevenueReport() {
         const startDate = document.getElementById('revenueReportStartDate').value;
         const endDate = document.getElementById('revenueReportEndDate').value;
@@ -805,13 +742,13 @@
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
             
-            // OPTIMIZED: Batch fetch ALL user names in ONE API call
-            if (viewAll && data.length > 0) {
-                const userIds = data.map(r => r.created_by).filter(id => id);
-                if (userIds.length > 0) {
-                    const userNames = await fetchUserNamesBatch(userIds);
-                    for (let i = 0; i < data.length; i++) {
-                        data[i].created_by_name = userNames[data[i].created_by] || 'غير معروف';
+            // Fetch user names for each record if viewing all
+            if (viewAll) {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i].created_by) {
+                        data[i].created_by_name = await getUserName(data[i].created_by);
+                    } else {
+                        data[i].created_by_name = 'غير معروف';
                     }
                 }
             }
@@ -877,7 +814,7 @@
                                 <td class="p-2 border">${r.revenue_date}</td>
                                 <td class="p-2 border font-mono">${r.decree_number || '-'}</td>
                                 <td class="p-2 border">${r.patients?.name || '-'}</td>
-                                <td class="p-2 border">${r.patients?.national_id || '-'}</td>
+                                <td class="p-2 border">${r.patients?.national_id || '-'}<td>
                                 <td class="p-2 border">${r.main_department?.name_ar || '-'}</td>
                                 <td class="p-2 border">${r.sub_department?.name_ar || '-'}</td>
                                 <td class="p-2 border">${r.financial_categories?.category_name || '-'}</td>

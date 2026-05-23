@@ -11,10 +11,10 @@
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) return false;
         
-        if (document.getElementById('claimsReportsSection')) return true;
+        if (document.getElementById('claimsreportsSection')) return true;
         
         const reportsSection = document.createElement('div');
-        reportsSection.id = 'claimsReportsSection';
+        reportsSection.id = 'claimsreportsSection';
         reportsSection.className = 'section hidden';
         reportsSection.innerHTML = `
             <div class="bg-white rounded-xl shadow p-6">
@@ -58,14 +58,14 @@
         
         // Add to sidebar
         const sidebar = document.querySelector('.w-64 .space-y-2, .p-4.space-y-2');
-        if (sidebar && !document.querySelector('button[data-module="claimsReportsSection"]')) {
+        if (sidebar && !document.querySelector('button[data-module="claimsreportsSection"]')) {
             const button = document.createElement('button');
-            button.setAttribute('data-module', 'claimsReportsSection');
+            button.setAttribute('data-module', 'claimsreportsSection');
             button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
             button.innerHTML = `<span>تقارير المطالبات</span><i class="ri-bar-chart-2-line"></i>`;
             button.onclick = () => {
                 document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
-                document.getElementById('claimsReportsSection').classList.remove('hidden');
+                document.getElementById('claimsreportsSection').classList.remove('hidden');
             };
             sidebar.appendChild(button);
         }
