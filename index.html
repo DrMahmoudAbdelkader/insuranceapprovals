@@ -137,7 +137,7 @@
                                 </div>
                                 <div class="grid grid-cols-3 gap-4 mb-4"><input type="number" id="cartQuantity" placeholder="الكمية" class="p-3 border rounded-xl" value="1"><input type="number" id="cartPrice" placeholder="السعر" class="p-3 border rounded-xl" step="0.01"><button onclick="addItemToCart()" class="bg-indigo-600 text-white px-4 py-2 rounded-xl">➕ إضافة</button></div>
                             </div>
-                            <div class="mt-4"><h3 class="font-semibold">سلة الأصناف</h3><table class="w-full text-sm"><thead class="bg-gray-100"><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody id="cartItemsBody"></tbody><tfoot> hilab<td colspan="3" class="font-bold">الإجمالي</td><td id="cartTotal" class="font-bold">0</td><td></td></tr></tfoot>}</table></div>
+                            <div class="mt-4"><h3 class="font-semibold">سلة الأصناف</h3><table class="w-full text-sm"><thead class="bg-gray-100"><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody id="cartItemsBody"></tbody><tfoot> hilab<td colspan="3" class="font-bold">الإجمالي</td><td id="cartTotal" class="font-bold">0</td><td></td></tr></tfoot></table></div>
                             <div class="mt-4"><label class="block text-sm font-medium mb-2">تاريخ الخدمة</label><input type="date" id="purchaseDate" class="w-full p-3 border rounded-xl"><p class="text-xs text-gray-500 mt-1">يمكن إدخال تاريخ قديم للصرف</p></div>
                             <button onclick="submitMultiPurchase()" class="bg-emerald-600 text-white px-6 py-3 rounded-xl mt-4 w-full">حفظ الفاتورة</button>
                         </div>
@@ -305,7 +305,7 @@
         const resp = await axios.post(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, { email, password }, { headers: { apikey: SUPABASE_ANON_KEY } });
         localStorage.setItem('access_token', resp.data.access_token);
         currentUser = resp.data;
-        window.currentUser = currentUser;  // IMPORTANT: Set global reference
+        window.currentUser = currentUser;
         
         const profileRes = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=eq.${currentUser.user.id}`, { headers: getHeaders() });
         if (profileRes.data?.length) currentUserProfile = profileRes.data[0];
@@ -326,7 +326,6 @@
         if (currentUserProfile.role === 'admin' || currentUserProfile.can_view_reports) document.getElementById('reportsBtn').classList.remove('hidden');
         if (currentUserProfile.role === 'admin') document.getElementById('adminBtn').classList.remove('hidden');
         
-        // Refresh sidebar after login
         if (typeof window.refreshSidebar === 'function') {
             setTimeout(() => window.refreshSidebar(), 500);
         }
@@ -376,6 +375,10 @@
                 headers: getHeaders() 
             });
             allServiceItemsForSearch = response.data;
+            // Silent check - no alert to avoid disruption
+            if(allServiceItemsForSearch.length === 0) {
+                console.warn('No service items found in database');
+            }
         } catch(e) {
             console.error('Failed to load service items:', e);
             allServiceItemsForSearch = [];
@@ -418,6 +421,10 @@
     }
 
     function selectServiceItem(id, name) {
+        if(!id || !name) {
+            console.error('Invalid service item selection');
+            return;
+        }
         document.getElementById('serviceItemSearchInput').value = name;
         document.getElementById('selectedServiceItemId').value = id;
         document.getElementById('serviceItemsDropdown').classList.add('hidden');
@@ -458,7 +465,6 @@
     }
 
     function initializeCharts() {
-    // Destroy existing charts if they exist
     if (approvalsChart) {
         try {
             approvalsChart.destroy();
@@ -472,7 +478,6 @@
         purchasesChart = null;
     }
     
-    // Get canvas elements and ensure they exist
     const canvas1 = document.getElementById('approvalsChart');
     const canvas2 = document.getElementById('purchasesChart');
     
@@ -899,14 +904,31 @@
         } 
     }
     
+    // FIXED: Enhanced addItemToCart with better validation
     function addItemToCart() {
         const itemId = document.getElementById('selectedServiceItemId').value;
         const itemName = document.getElementById('serviceItemSearchInput').value;
         const quantity = parseInt(document.getElementById('cartQuantity').value) || 1;
         const price = parseFloat(document.getElementById('cartPrice').value) || 0;
-        if(!itemId || !itemName) { showToast('اختر صنفاً أولاً', 'error'); return; }
-        if(quantity <= 0) { showToast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
-        if(price <= 0) { showToast('السعر يجب أن يكون أكبر من صفر', 'error'); return; }
+        
+        // Enhanced validation with specific error messages
+        if(!itemId || itemId === '') { 
+            showToast('برجاء اختيار خدمة من القائمة أولاً', 'error'); 
+            return; 
+        }
+        if(!itemName || itemName === '') { 
+            showToast('برجاء اختيار خدمة من القائمة', 'error'); 
+            return; 
+        }
+        if(quantity <= 0) { 
+            showToast('الكمية يجب أن تكون أكبر من صفر', 'error'); 
+            return; 
+        }
+        if(price <= 0) { 
+            showToast('السعر يجب أن يكون أكبر من صفر', 'error'); 
+            return; 
+        }
+        
         const existingItem = cartItems.find(item => item.service_item_id === parseInt(itemId));
         if(existingItem) {
             existingItem.quantity += quantity;
