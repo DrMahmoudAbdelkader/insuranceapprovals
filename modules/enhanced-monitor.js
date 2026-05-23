@@ -6,9 +6,9 @@
 
 (function() {
     console.log('🔧 Enhanced Monitor Module loading...');
-    
+
     window.enhancedMonitorReady = false;
-    
+
     let serviceTypes = [];
     let serviceItems = [];
     let filteredServiceItems = [];
@@ -16,35 +16,35 @@
     let itemSearchTimeout = null;
     let editingOrderId = null;
     let cartItems = [];
-    
+
     // Cache for user names
     const userNameCache = new Map();
-    
+
     // OPTIMIZED: Fetch multiple user names in a single API call
     async function fetchUserNamesBatch(userIds) {
         if (!userIds || userIds.length === 0) return {};
-        
+
         // Remove duplicates
         const uniqueIds = [...new Set(userIds.filter(id => id))];
         if (uniqueIds.length === 0) return {};
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             // Single API call for ALL users
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
                 { headers: headers }
             );
-            
+
             const nameMap = {};
             response.data.forEach(profile => {
                 nameMap[profile.id] = profile.full_name || 'غير معروف';
                 // Also update cache
                 userNameCache.set(profile.id, profile.full_name || 'غير معروف');
             });
-            
+
             // Fill in missing ones
             uniqueIds.forEach(id => {
                 if (!nameMap[id]) {
@@ -52,7 +52,7 @@
                     if (!userNameCache.has(id)) userNameCache.set(id, 'غير معروف');
                 }
             });
-            
+
             return nameMap;
         } catch(e) {
             console.error('Error fetching user names batch:', e);
@@ -61,19 +61,19 @@
             return fallback;
         }
     }
-    
+
     // Get user name by ID (with caching for any remaining individual lookups)
     async function getUserName(userId) {
         if (!userId) return 'غير معروف';
-        
+
         // Check cache first
         if (userNameCache.has(userId)) {
             return userNameCache.get(userId);
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
@@ -91,14 +91,14 @@
             return 'غير معروف';
         }
     }
-    
+
     // Create the enhanced monitor section
     function createEnhancedMonitorSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) return false;
-        
+
         if (document.getElementById('enhancedMonitorSection')) return true;
-        
+
         const monitorSection = document.createElement('div');
         monitorSection.id = 'enhancedMonitorSection';
         monitorSection.className = 'section hidden';
@@ -110,7 +110,7 @@
                         <i class="ri-edit-line"></i> وضع التعديل
                     </div>
                 </div>
-                
+
                 <!-- Search Existing Submissions -->
                 <div class="bg-gray-50 rounded-lg p-4 mb-6">
                     <h3 class="font-bold mb-3">🔍 البحث عن خدمات مسجلة سابقاً</h3>
@@ -136,7 +136,7 @@
                         <div id="searchResultsList" class="max-h-40 overflow-y-auto"></div>
                     </div>
                 </div>
-                
+
                 <!-- Main Form -->
                 <div class="grid md:grid-cols-2 gap-6">
                     <!-- Patient Search -->
@@ -147,7 +147,7 @@
                         <input type="hidden" id="emPatientId">
                         <div id="emPatientDropdown" class="absolute z-50 w-full bg-white border rounded-xl shadow-lg max-h-60 overflow-y-auto hidden" style="top: 100%; left: 0; right: 0;"></div>
                     </div>
-                    
+
                     <!-- Decree Number -->
                     <div>
                         <label class="block text-sm font-medium mb-2">رقم القرار *</label>
@@ -158,11 +158,11 @@
                         </div>
                     </div>
                 </div>
-                
+
                 <!-- Cart Section -->
                 <div class="mt-6 border rounded-xl p-4 bg-gray-50">
                     <h3 class="font-bold mb-3">🛒 سلة الخدمات</h3>
-                    
+
                     <!-- Add Item Form -->
                     <div class="grid md:grid-cols-5 gap-3 mb-4">
                         <div>
@@ -191,12 +191,12 @@
                             <input type="number" id="cartUnitPrice" class="w-full p-2 border rounded-lg" value="0" min="0" step="0.01">
                         </div>
                         <div class="flex items-end">
-                            <button onclick="addItemToCart()" class="bg-emerald-600 text-white w-full py-2 rounded-lg">
+                            <button onclick="emAddItemToCart()" class="bg-emerald-600 text-white w-full py-2 rounded-lg">
                                 <i class="ri-add-line"></i> إضافة
                             </button>
                         </div>
                     </div>
-                    
+
                     <!-- Cart Items Table -->
                     <div class="overflow-x-auto max-h-60 overflow-y-auto">
                         <table class="w-full text-sm border">
@@ -218,7 +218,7 @@
                                     <td colspan="4" class="p-2 border text-left">الإجمالي الكلي</td>
                                     <td id="cartGrandTotal" class="p-2 border">0 ج.م</td>
                                     <td class="p-2 border">
-                                        <button onclick="clearCart()" class="text-red-500 text-sm">
+                                        <button onclick="emClearCart()" class="text-red-500 text-sm">
                                             <i class="ri-delete-bin-line"></i> تفريغ
                                         </button>
                                     </td>
@@ -227,14 +227,14 @@
                         </table>
                     </div>
                 </div>
-                
+
                 <!-- Notes -->
                 <div class="mt-4">
                     <label class="block text-sm font-medium mb-2">ملاحظات إضافية</label>
                     <textarea id="emMonitorNotes" rows="2" class="w-full p-3 border rounded-xl" 
                               placeholder="أي ملاحظات إضافية..."></textarea>
                 </div>
-                
+
                 <div class="flex gap-3 mt-6">
                     <button onclick="savePendingDecreeEnhanced()" id="saveMonitorBtn" class="bg-amber-600 text-white px-6 py-3 rounded-xl hover:bg-amber-700">
                         <i class="ri-save-line"></i> تسجيل الخدمات للمتابعة
@@ -244,7 +244,7 @@
                     </button>
                 </div>
             </div>
-            
+
             <!-- Pending Decrees List -->
             <div class="bg-white rounded-xl shadow overflow-hidden">
                 <div class="p-4 border-b bg-gray-50 flex justify-between items-center">
@@ -258,31 +258,31 @@
                 </div>
             </div>
         `;
-        
+
         mainContainer.appendChild(monitorSection);
         console.log('✅ Enhanced Monitor section created');
-        
+
         addSidebarButton();
-        
+
         return true;
     }
-    
+
     function addSidebarButton() {
         if (document.querySelector('button[data-module="enhancedMonitorSection"]')) return true;
-        
+
         let sidebar = document.querySelector('.w-64 .space-y-2');
         if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
         if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
-        
+
         if (!sidebar) {
             const buttons = document.querySelectorAll('.sidebar-btn');
             if (buttons.length > 0 && buttons[0].parentElement) {
                 sidebar = buttons[0].parentElement;
             }
         }
-        
+
         if (!sidebar) return false;
-        
+
         const button = document.createElement('button');
         button.setAttribute('data-module', 'enhancedMonitorSection');
         button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
@@ -302,16 +302,16 @@
         console.log('✅ Enhanced Monitor sidebar button added');
         return true;
     }
-    
+
     // ============ HELPER FUNCTIONS ============
-    
+
     function escapeHtml(text) {
         if (!text) return '';
         const div = document.createElement('div');
         div.textContent = text;
         return div.innerHTML;
     }
-    
+
     function getCurrentUserId() {
         if (window.currentUser && window.currentUser.user && window.currentUser.user.id) {
             return window.currentUser.user.id;
@@ -325,13 +325,13 @@
         }
         return null;
     }
-    
+
     async function canViewAllData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         if (!userId) return false;
-        
+
         try {
             if (window.currentUserProfile && window.currentUserProfile.role) {
                 return window.currentUserProfile.role === 'admin' || window.currentUserProfile.role === 'manager';
@@ -347,40 +347,40 @@
         } catch(e) {}
         return false;
     }
-    
+
     // ============ PATIENT SEARCH - SERVER-SIDE (WORKING) ============
-    
+
     async function searchPatientsForMonitor() {
         const searchTerm = document.getElementById('emPatientSearch').value.trim();
         const dropdown = document.getElementById('emPatientDropdown');
-        
+
         console.log('🔍 Search triggered for:', searchTerm);
-        
+
         if (searchTerm.length < 2) {
             dropdown.classList.add('hidden');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         // Clear previous timeout
         if (patientSearchTimeout) clearTimeout(patientSearchTimeout);
-        
+
         // Debounce the search - wait 400ms after user stops typing
         patientSearchTimeout = setTimeout(async () => {
             try {
                 console.log('🚀 Making API call for:', searchTerm);
-                
+
                 // Server-side search using Supabase REST API with ilike operators
                 const response = await axios.get(
                     `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50&order=name.asc`,
                     { headers: headers }
                 );
-                
+
                 const results = response.data;
                 console.log(`✅ API returned ${results.length} patients`);
-                
+
                 if (results.length > 0) {
                     dropdown.innerHTML = results.map(p => `
                         <div class="dropdown-item p-3 border-b cursor-pointer hover:bg-gray-100" 
@@ -401,7 +401,7 @@
             }
         }, 400);
     }
-    
+
     function selectPatientForMonitor(id, name, nationalId) {
         console.log('✅ Patient selected:', name);
         document.getElementById('emPatientSearch').value = `${name} (${nationalId})`;
@@ -410,32 +410,32 @@
         // Re-check existing services after patient selection
         checkExistingServicesForDecree();
     }
-    
+
     // ============ CHECK EXISTING SERVICES ============
-    
+
     async function checkExistingServicesForDecree() {
         const decreeNumber = document.getElementById('emDecreeNumber').value.trim();
         const patientId = document.getElementById('emPatientId').value;
-        
+
         if (!decreeNumber) {
             document.getElementById('existingServicesWarning').classList.add('hidden');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id,decree_number,patient_id,status,items:pending_decree_items(*),patients(name)&decree_number=eq.${decreeNumber}&status=neq.completed`;
-            
+
             const response = await axios.get(query, { headers: headers });
             const orders = response.data;
-            
+
             if (orders.length > 0) {
                 let totalValue = 0;
                 let itemCount = 0;
                 let orderDetails = [];
-                
+
                 for (const order of orders) {
                     if (order.items) {
                         for (const item of order.items) {
@@ -449,10 +449,10 @@
                         }
                     }
                 }
-                
+
                 const warningDiv = document.getElementById('existingServicesWarning');
                 const messageSpan = document.getElementById('existingServicesMessage');
-                
+
                 if (orderDetails.length > 0) {
                     let detailsHtml = `<div class="font-semibold">⚠️ يوجد ${orderDetails.length} خدمة مسجلة سابقاً على هذا القرار:</div>`;
                     detailsHtml += `<ul class="mt-1 list-disc pr-5">`;
@@ -462,7 +462,7 @@
                     detailsHtml += `</ul>`;
                     detailsHtml += `<div class="mt-2 text-red-600 font-semibold">إجمالي القيمة المسجلة سابقاً: ${totalValue.toLocaleString()} ج.م</div>`;
                     detailsHtml += `<div class="mt-1 text-amber-700">يرجى التأكد من أن رصيد القرار يغطي هذه القيمة بالإضافة إلى قيمة الخدمات الجديدة.</div>`;
-                    
+
                     messageSpan.innerHTML = detailsHtml;
                     warningDiv.classList.remove('hidden');
                 } else {
@@ -475,50 +475,50 @@
             console.error('Error checking existing services:', e);
         }
     }
-    
+
     async function searchExistingSubmissions() {
         const decreeNumber = document.getElementById('searchDecreeNumber').value.trim();
         const patientName = document.getElementById('searchPatientName').value.trim();
-        
+
         if (!decreeNumber && !patientName) {
             window.showToast('الرجاء إدخال رقم القرار أو اسم المريض للبحث', 'error');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id),items:pending_decree_items(*)&status=neq.completed&order=created_at.desc`;
-            
+
             if (decreeNumber) {
                 query += `&decree_number=ilike.%25${encodeURIComponent(decreeNumber)}%25`;
             }
-            
+
             const response = await axios.get(query, { headers: headers });
             let orders = response.data;
-            
+
             // Filter by patient name client-side
             if (patientName) {
                 orders = orders.filter(o => o.patients?.name?.toLowerCase().includes(patientName.toLowerCase()));
             }
-            
+
             // Filter by user if not admin
             if (!viewAll) {
                 orders = orders.filter(o => o.created_by === userId);
             }
-            
+
             const resultsDiv = document.getElementById('searchResults');
             const resultsList = document.getElementById('searchResultsList');
-            
+
             if (orders.length === 0) {
                 resultsList.innerHTML = '<div class="text-gray-500 p-2">لا توجد نتائج</div>';
                 resultsDiv.classList.remove('hidden');
                 return;
             }
-            
+
             // Batch fetch user names for search results if viewing all
             let userNames = {};
             if (viewAll && orders.length > 0) {
@@ -527,10 +527,10 @@
                     userNames = await fetchUserNamesBatch(userIds);
                 }
             }
-            
+
             let totalValue = 0;
             let totalItems = 0;
-            
+
             resultsList.innerHTML = orders.map(order => {
                 const orderTotal = order.items?.reduce((sum, i) => sum + i.total_value, 0) || 0;
                 totalValue += orderTotal;
@@ -553,28 +553,28 @@
                     </div>
                 `;
             }).join('');
-            
+
             resultsDiv.classList.remove('hidden');
-            
+
             const summaryHtml = `<div class="bg-blue-50 p-2 rounded mt-2 text-sm">📊 إجمالي ${totalItems} خدمة بقيمة ${totalValue.toLocaleString()} ج.م</div>`;
             resultsList.insertAdjacentHTML('beforeend', summaryHtml);
-            
+
         } catch(e) {
             console.error('Search error:', e);
             window.showToast('خطأ في البحث', 'error');
         }
     }
-    
+
     // ============ LOAD SERVICE DATA ============
-    
+
     async function loadServiceData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const typesRes = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&order=type_name.asc`, { headers });
             serviceTypes = typesRes.data;
-            
+
             const typeSelect = document.getElementById('cartServiceType');
             if (typeSelect) {
                 typeSelect.innerHTML = '<option value="">اختر نوع الخدمة</option>' + 
@@ -583,18 +583,18 @@
                                                                       t.type_name === 'scans' ? 'أشعة' :
                                                                       t.type_name === 'consumables' ? 'مستهلكات' : t.type_name}</option>`).join('');
             }
-            
+
             const itemsRes = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id&order=item_name.asc`, { headers });
             serviceItems = itemsRes.data;
-            
+
             console.log(`Loaded ${serviceTypes.length} types and ${serviceItems.length} items`);
         } catch(e) {
             console.error('Error loading service data:', e);
         }
     }
-    
+
     // ============ CART FUNCTIONS ============
-    
+
     function filterCartServiceItems() {
         const typeId = document.getElementById('cartServiceType').value;
         if (!typeId) {
@@ -604,13 +604,13 @@
         filteredServiceItems = serviceItems.filter(item => item.type_id == typeId);
         showCartServiceItemsDropdown();
     }
-    
+
     function filterCartServiceItemsBySearch() {
         const searchTerm = document.getElementById('cartServiceItemSearch').value.trim();
         const typeId = document.getElementById('cartServiceType').value;
-        
+
         if (itemSearchTimeout) clearTimeout(itemSearchTimeout);
-        
+
         itemSearchTimeout = setTimeout(() => {
             let filtered = serviceItems;
             if (typeId) filtered = filtered.filter(item => item.type_id == typeId);
@@ -623,7 +623,7 @@
             showCartServiceItemsDropdown();
         }, 300);
     }
-    
+
     function showCartServiceItemsDropdown() {
         const dropdown = document.getElementById('cartServiceItemDropdown');
         if (filteredServiceItems.length === 0) {
@@ -640,20 +640,20 @@
         `).join('');
         dropdown.classList.remove('hidden');
     }
-    
+
     function selectCartServiceItem(id, name) {
         document.getElementById('cartServiceItemSearch').value = name;
         document.getElementById('cartSelectedServiceItemId').value = id;
         document.getElementById('cartServiceItemDropdown').classList.add('hidden');
     }
-    
-    function addItemToCart() {
+
+    function emAddItemToCart() {
         const serviceItemId = document.getElementById('cartSelectedServiceItemId').value;
         const serviceName = document.getElementById('cartServiceItemSearch').value;
         const serviceTypeId = document.getElementById('cartServiceType').value;
         const quantity = parseFloat(document.getElementById('emCartQuantity').value) || 1;
         const unitPrice = parseFloat(document.getElementById('cartUnitPrice').value) || 0;
-        
+
         if (!serviceItemId) {
             window.showToast('الرجاء اختيار خدمة', 'error');
             return;
@@ -666,10 +666,10 @@
             window.showToast('سعر الوحدة يجب أن يكون أكبر من صفر', 'error');
             return;
         }
-        
+
         const typeName = serviceTypes.find(t => t.id == serviceTypeId)?.type_name || 'أخرى';
         const total = quantity * unitPrice;
-        
+
         cartItems.push({
             service_item_id: parseInt(serviceItemId),
             service_item_name: serviceName,
@@ -679,27 +679,27 @@
             unit_price: unitPrice,
             total_value: total
         });
-        
+
         renderCartTable();
-        
+
         document.getElementById('cartServiceItemSearch').value = '';
         document.getElementById('cartSelectedServiceItemId').value = '';
         document.getElementById('emCartQuantity').value = '1';
         document.getElementById('cartUnitPrice').value = '';
-        
+
         window.showToast('تم إضافة الخدمة', 'success');
     }
-    
+
     function renderCartTable() {
         const tbody = document.getElementById('emCartItemsBody');
         let grandTotal = 0;
-        
+
         if (cartItems.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-4">لا توجد خدمات مضافة</td></tr>';
             document.getElementById('cartGrandTotal').innerHTML = '0 ج.م';
             return;
         }
-        
+
         tbody.innerHTML = cartItems.map((item, index) => {
             grandTotal += item.total_value;
             return `
@@ -710,38 +710,38 @@
                     <td class="p-2">${item.unit_price.toLocaleString()} ج.م</td>
                     <td class="p-2">${item.total_value.toLocaleString()} ج.م</td>
                     <td class="p-2">
-                        <button onclick="removeCartItem(${index})" class="text-red-500 hover:text-red-700">
+                        <button onclick="emRemoveCartItem(${index})" class="text-red-500 hover:text-red-700">
                             <i class="ri-delete-bin-line"></i>
                         </button>
                     </td>
                 </tr>
             `;
         }).join('');
-        
+
         document.getElementById('cartGrandTotal').innerHTML = `${grandTotal.toLocaleString()} ج.م`;
     }
-    
-    function removeCartItem(index) {
+
+    function emRemoveCartItem(index) {
         cartItems.splice(index, 1);
         renderCartTable();
     }
-    
-    function clearCart() {
+
+    function emClearCart() {
         if (cartItems.length > 0 && confirm('هل أنت متأكد من تفريغ السلة؟')) {
             cartItems = [];
             renderCartTable();
             window.showToast('تم تفريغ السلة', 'info');
         }
     }
-    
+
     // ============ SAVE FUNCTION ============
     async function savePendingDecreeEnhanced() {
     const patientId = document.getElementById('emPatientId').value;
     const decreeNumber = document.getElementById('emDecreeNumber').value.trim();
     const notes = document.getElementById('emMonitorNotes').value;
-    
+
     console.log('Saving - Patient ID:', patientId, 'Decree:', decreeNumber);
-    
+
     if (!patientId) {
         window.showToast('الرجاء اختيار مريض', 'error');
         return;
@@ -754,17 +754,17 @@
         window.showToast('الرجاء إضافة خدمة واحدة على الأقل', 'error');
         return;
     }
-    
+
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const headers = window.getHeaders ? window.getHeaders() : {};
-    
+
     try {
         // Check existing orders for this decree
         const existingCheck = await axios.get(
             `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id,items:pending_decree_items(*)&decree_number=eq.${decreeNumber}&status=neq.completed`,
             { headers: headers }
         );
-        
+
         let existingTotalValue = 0;
         for (const order of existingCheck.data) {
             if (order.items) {
@@ -773,25 +773,25 @@
                 }
             }
         }
-        
+
         const newTotalValue = cartItems.reduce((sum, item) => sum + item.total_value, 0);
         const totalWithExisting = existingTotalValue + newTotalValue;
-        
+
         if (existingTotalValue > 0) {
             const confirmMessage = `⚠️ تحذير: يوجد خدمات مسجلة سابقاً على هذا القرار بقيمة ${existingTotalValue.toLocaleString()} ج.م\n\n` +
                 `قيمة الخدمات الجديدة: ${newTotalValue.toLocaleString()} ج.م\n` +
                 `الإجمالي المطلوب: ${totalWithExisting.toLocaleString()} ج.م\n\n` +
                 `يرجى التأكد من أن رصيد القرار في موقع الدولة يغطي هذا المبلغ.\n\n` +
                 `هل تريد المتابعة مع تسجيل هذه الخدمات؟`;
-            
+
             if (!confirm(confirmMessage)) {
                 window.showToast('تم إلغاء تسجيل الخدمات', 'info');
                 return;
             }
         }
-        
+
         const userId = getCurrentUserId();
-        
+
         if (editingOrderId) {
             // Update existing order
             await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${editingOrderId}`, {
@@ -800,10 +800,10 @@
                 notes: notes || null,
                 updated_at: new Date().toISOString()
             }, { headers: headers });
-            
+
             // Delete existing items
             await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_items?order_id=eq.${editingOrderId}`, { headers: headers });
-            
+
             // Add new items
             for (const item of cartItems) {
                 await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
@@ -817,7 +817,7 @@
                     total_value: item.total_value
                 }, { headers: headers });
             }
-            
+
             window.showToast('تم تحديث القرار بنجاح', 'success');
         } else {
             // Create new order
@@ -834,12 +834,12 @@
                     'Prefer': 'return=representation'
                 }
             });
-            
+
             console.log('Order response:', orderResponse.data);
-            
+
             // Extract order ID from response
             let orderId = null;
-            
+
             if (orderResponse.data) {
                 if (Array.isArray(orderResponse.data) && orderResponse.data.length > 0) {
                     orderId = orderResponse.data[0].id;
@@ -849,7 +849,7 @@
                     orderId = orderResponse.data;
                 }
             }
-            
+
             // If still no orderId, fetch it
             if (!orderId) {
                 console.log('Fetching order ID from database...');
@@ -861,13 +861,13 @@
                     orderId = fetchResponse.data[0].id;
                 }
             }
-            
+
             if (!orderId) {
                 throw new Error('Could not retrieve created order ID');
             }
-            
+
             console.log('Created order with ID:', orderId);
-            
+
             // Add items with the correct order_id
             for (const item of cartItems) {
                 await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
@@ -881,44 +881,44 @@
                     total_value: item.total_value
                 }, { headers: headers });
             }
-            
+
             window.showToast(`تم تسجيل ${cartItems.length} خدمة للمتابعة`, 'success');
         }
-        
+
         cancelEdit();
         clearMonitorFormEnhanced();
         loadPendingDecreesEnhanced();
-        
+
     } catch(e) {
         console.error('Save error:', e);
         window.showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
     }
 } 
     // ============ LOAD PENDING DECREES - OPTIMIZED ============
-    
+
     async function loadPendingDecreesEnhanced() {
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const headers = window.getHeaders ? window.getHeaders() : {};
     const userId = getCurrentUserId();
     const viewAll = await canViewAllData();
-    
+
     try {
         // Get orders
         let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc`;
         if (!viewAll && userId) query += `&created_by=eq.${userId}`;
-        
+
         const ordersResponse = await axios.get(query, { headers: headers });
         let orders = ordersResponse.data;
-        
+
         if (orders.length === 0) {
             document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
             return;
         }
-        
+
         // Get ALL items in ONE query (not one per order)
         const orderIds = orders.map(o => o.id);
         let itemsMap = {};
-        
+
         if (orderIds.length > 0) {
             const itemsResponse = await axios.get(
                 `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${orderIds.join(',')})`,
@@ -930,7 +930,7 @@
                 itemsMap[item.order_id].push(item);
             });
         }
-        
+
         // Calculate totals and attach items
         for (let i = 0; i < orders.length; i++) {
             const items = itemsMap[orders[i].id] || [];
@@ -938,7 +938,7 @@
             orders[i].total_value = items.reduce((sum, item) => sum + item.total_value, 0);
             orders[i].item_count = items.length;
         }
-        
+
         // Batch fetch user names
         if (viewAll) {
             const userIds = orders.map(o => o.created_by).filter(id => id);
@@ -949,7 +949,7 @@
                 }
             }
         }
-        
+
         // Display table
         const container = document.getElementById('pendingDecreesListEnhanced');
         container.innerHTML = `
@@ -1006,11 +1006,11 @@
         document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
     }
 }
-    
+
     async function viewOrderDetails(orderId) {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const orderRes = await axios.get(
                 `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&id=eq.${orderId}`,
@@ -1020,10 +1020,10 @@
                 `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=eq.${orderId}`,
                 { headers: headers }
             );
-            
+
             const order = orderRes.data[0];
             const items = itemsRes.data;
-            
+
             let itemsHtml = '';
             let grandTotal = 0;
             for (const item of items) {
@@ -1038,7 +1038,7 @@
                       </tr>
                 `;
             }
-            
+
             // Create modal if doesn't exist
             if (!document.getElementById('detailModal')) {
                 const modal = document.createElement('div');
@@ -1057,7 +1057,7 @@
                 `;
                 document.body.appendChild(modal);
             }
-            
+
             document.getElementById('modalTitle').innerHTML = 'تفاصيل الخدمات المسجلة';
             document.getElementById('modalContent').innerHTML = `
                 <div class="space-y-4">
@@ -1068,7 +1068,7 @@
                         <div><strong>تاريخ التسجيل:</strong> ${new Date(order.created_at).toLocaleDateString('ar-EG')}</div>
                         ${order.notes ? `<div class="col-span-2"><strong>ملاحظات:</strong> ${escapeHtml(order.notes)}</div>` : ''}
                     </div>
-                    
+
                     <div><strong>الخدمات المسجلة:</strong></div>
                     <div class="overflow-x-auto">
                         <table class="w-full text-sm border">
@@ -1087,37 +1087,37 @@
             window.showToast('خطأ في تحميل التفاصيل', 'error');
         }
     }
-    
+
     async function editOrder(orderId) {
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const headers = window.getHeaders ? window.getHeaders() : {};
-    
+
     try {
         const orderRes = await axios.get(
             `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(id,name,national_id)&id=eq.${orderId}`,
             { headers: headers }
         );
-        
+
         if (!orderRes.data || orderRes.data.length === 0) {
             window.showToast('لم يتم العثور على القرار', 'error');
             return;
         }
-        
+
         const order = orderRes.data[0];
-        
+
         const itemsRes = await axios.get(
             `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=eq.${orderId}`,
             { headers: headers }
         );
-        
+
         editingOrderId = orderId;
-        
+
         // Use correct element IDs (emPatientId, emPatientSearch, emDecreeNumber, emMonitorNotes)
         document.getElementById('emPatientId').value = order.patient_id;
         document.getElementById('emPatientSearch').value = `${order.patients?.name} (${order.patients?.national_id})`;
         document.getElementById('emDecreeNumber').value = order.decree_number;
         document.getElementById('emMonitorNotes').value = order.notes || '';
-        
+
         cartItems = itemsRes.data.map(item => ({
             service_item_id: item.service_item_id,
             service_item_name: item.service_item_name,
@@ -1127,13 +1127,13 @@
             unit_price: item.unit_price,
             total_value: item.total_value
         }));
-        
+
         renderCartTable();
-        
+
         document.getElementById('emEditModeIndicator').classList.remove('hidden');
         const saveBtn = document.getElementById('saveMonitorBtn');
         if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> تحديث الخدمات';
-        
+
         document.getElementById('enhancedMonitorSection').scrollIntoView({ behavior: 'smooth' });
         window.showToast('يمكنك الآن تعديل الخدمات', 'info');
     } catch(e) {
@@ -1141,13 +1141,13 @@
         window.showToast('خطأ في تحميل البيانات للتعديل', 'error');
     }
 }
-    
+
     async function markDecreeCompletedEnhanced(id) {
         if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${id}`, 
                 { status: 'completed', completed_at: new Date().toISOString() }, 
@@ -1158,14 +1158,14 @@
             window.showToast('خطأ: ' + e.message, 'error');
         }
     }
-    
+
     function cancelEdit() {
         editingOrderId = null;
         document.getElementById('emEditModeIndicator').classList.add('hidden');
         const saveBtn = document.getElementById('saveMonitorBtn');
         if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> تسجيل الخدمات للمتابعة';
     }
-    
+
     function clearMonitorFormEnhanced() {
         document.getElementById('emPatientSearch').value = '';
         document.getElementById('emPatientId').value = '';
@@ -1180,12 +1180,12 @@
         document.getElementById('searchResults').classList.add('hidden');
         document.getElementById('searchDecreeNumber').value = '';
         document.getElementById('searchPatientName').value = '';
-        
+
         cartItems = [];
         renderCartTable();
         cancelEdit();
     }
-    
+
     function setupClickOutside() {
         document.addEventListener('click', function(e) {
             const patientDropdown = document.getElementById('emPatientDropdown');
@@ -1193,7 +1193,7 @@
             if (patientDropdown && patientInput && !patientInput.contains(e.target) && !patientDropdown.contains(e.target)) {
                 patientDropdown.classList.add('hidden');
             }
-            
+
             const itemDropdown = document.getElementById('cartServiceItemDropdown');
             const itemInput = document.getElementById('cartServiceItemSearch');
             if (itemDropdown && itemInput && !itemInput.contains(e.target) && !itemDropdown.contains(e.target)) {
@@ -1201,7 +1201,7 @@
             }
         });
     }
-    
+
     function attachEventListeners() {
         const searchInput = document.getElementById('emPatientSearch');
         if (searchInput) {
@@ -1210,13 +1210,13 @@
         }
         setupClickOutside();
     }
-    
+
     async function init() {
         console.log('🔧 Initializing Enhanced Monitor Module...');
-        
+
         try {
             createEnhancedMonitorSection();
-            
+
             // Expose globals immediately (before async ops) so handlers work right away
             window.searchPatientsForMonitor = searchPatientsForMonitor;
             window.selectPatientForMonitor = selectPatientForMonitor;
@@ -1224,9 +1224,9 @@
             window.filterCartServiceItemsBySearch = filterCartServiceItemsBySearch;
             window.showCartServiceItemsDropdown = showCartServiceItemsDropdown;
             window.selectCartServiceItem = selectCartServiceItem;
-            window.addItemToCart = addItemToCart;
-            window.removeCartItem = removeCartItem;
-            window.clearCart = clearCart;
+            window.emAddItemToCart = emAddItemToCart;
+            window.emRemoveCartItem = emRemoveCartItem;
+            window.emClearCart = emClearCart;
             window.savePendingDecreeEnhanced = savePendingDecreeEnhanced;
             window.loadPendingDecreesEnhanced = loadPendingDecreesEnhanced;
             window.viewOrderDetails = viewOrderDetails;
@@ -1236,11 +1236,11 @@
             window.clearMonitorFormEnhanced = clearMonitorFormEnhanced;
             window.checkExistingServicesForDecree = checkExistingServicesForDecree;
             window.searchExistingSubmissions = searchExistingSubmissions;
-            
+
             await loadServiceData();
             attachEventListeners();
             await loadPendingDecreesEnhanced();
-            
+
             console.log('✅ Enhanced Monitor Module ready');
             window.enhancedMonitorReady = true;
         } catch(e) {
@@ -1248,7 +1248,7 @@
             window.enhancedMonitorReady = false;
         }
     }
-    
+
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {
