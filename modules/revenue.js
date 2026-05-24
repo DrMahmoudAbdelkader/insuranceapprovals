@@ -1,27 +1,102 @@
 /**
  * Revenue Management Module - Daily revenue entry and reporting
- * FULLY CORRECTED: Removed problematic profiles join, added proper user name fetching
+ * OPTIMIZED: Batch user name fetching + caching
  */
 
 (function() {
     console.log('💰 Revenue Management Module loading...');
-    
+
     window.revenueModuleReady = false;
-    
+
     let allPatients = [];
     let departments = [];
     let financialCategories = [];
     let currentRevenueData = [];
     let patientSearchTimeout = null;
     let editingRevenueId = null;
-    
+
+    // Cache for user names
+    const userNameCache = new Map();
+
+    // OPTIMIZED: Fetch multiple user names in a single API call
+    async function fetchUserNamesBatch(userIds) {
+        if (!userIds || userIds.length === 0) return {};
+
+        // Remove duplicates
+        const uniqueIds = [...new Set(userIds.filter(id => id))];
+        if (uniqueIds.length === 0) return {};
+
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            // Single API call for ALL users
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
+                { headers: headers }
+            );
+
+            const nameMap = {};
+            response.data.forEach(profile => {
+                nameMap[profile.id] = profile.full_name || 'غير معروف';
+                // Also update cache
+                userNameCache.set(profile.id, profile.full_name || 'غير معروف');
+            });
+
+            // Fill in missing ones
+            uniqueIds.forEach(id => {
+                if (!nameMap[id]) {
+                    nameMap[id] = 'غير معروف';
+                    if (!userNameCache.has(id)) userNameCache.set(id, 'غير معروف');
+                }
+            });
+
+            return nameMap;
+        } catch(e) {
+            console.error('Error fetching user names batch:', e);
+            const fallback = {};
+            uniqueIds.forEach(id => fallback[id] = 'غير معروف');
+            return fallback;
+        }
+    }
+
+    // Get user name by ID (with caching for any remaining individual lookups)
+    async function getUserName(userId) {
+        if (!userId) return 'غير معروف';
+
+        // Check cache first
+        if (userNameCache.has(userId)) {
+            return userNameCache.get(userId);
+        }
+
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
+                { headers: headers }
+            );
+            let name = 'غير معروف';
+            if (response.data && response.data.length > 0 && response.data[0].full_name) {
+                name = response.data[0].full_name;
+            }
+            // Cache the result
+            userNameCache.set(userId, name);
+            return name;
+        } catch(e) {
+            console.warn('Could not get user name:', e);
+            return 'غير معروف';
+        }
+    }
+
     // Create Revenue section
     function createRevenueSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) return false;
-        
+
         if (document.getElementById('revenueSection')) return true;
-        
+
         const revenueSection = document.createElement('div');
         revenueSection.id = 'revenueSection';
         revenueSection.className = 'section hidden';
@@ -35,7 +110,7 @@
                             <i class="ri-edit-line"></i> وضع التعديل
                         </div>
                     </div>
-                    
+
                     <div class="mb-4 relative">
                         <label class="block text-sm font-medium mb-2">البحث عن مريض *</label>
                         <input type="text" id="revenuePatientSearch" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف" 
@@ -43,26 +118,26 @@
                         <input type="hidden" id="revenuePatientId">
                         <div id="revenuePatientDropdown" class="absolute z-50 w-full bg-white border rounded-lg shadow-lg max-h-60 overflow-y-auto hidden" style="top: 100%; left: 0; right: 0;"></div>
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">رقم القرار (اختياري)</label>
                         <input type="text" id="revenueDecreeNumber" placeholder="مثال: 202536047230" 
                                class="w-full p-2 border rounded-lg">
                         <p class="text-xs text-gray-500 mt-1">رقم القرار غير مطلوب - يمكن تركه فارغاً</p>
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">تاريخ تقديم الخدمة *</label>
                         <input type="date" id="revenueDate" class="w-full p-2 border rounded-lg">
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">القسم الرئيسي *</label>
                         <select id="revenueDepartment" class="w-full p-2 border rounded-lg">
                             <option value="">اختر القسم الرئيسي</option>
                         </select>
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">القسم الفرعي</label>
                         <select id="revenueSubDepartment" class="w-full p-2 border rounded-lg">
@@ -70,24 +145,24 @@
                         </select>
                         <p class="text-xs text-gray-500 mt-1">يمكن اختيار أي قسم كقسم فرعي، مستقل عن القسم الرئيسي</p>
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">الفئة المالية *</label>
                         <select id="revenueFinancialCategory" class="w-full p-2 border rounded-lg">
                             <option value="">اختر الفئة المالية</option>
                         </select>
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">قيمة الإيراد (ج.م) *</label>
                         <input type="number" id="revenueValue" placeholder="0.00" class="w-full p-2 border rounded-lg" step="0.01">
                     </div>
-                    
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">ملاحظات</label>
                         <textarea id="revenueNotes" rows="2" class="w-full p-2 border rounded-lg" placeholder="أي ملاحظات إضافية..."></textarea>
                     </div>
-                    
+
                     <div class="flex gap-3">
                         <button onclick="saveRevenueEntry()" id="saveRevenueBtn" class="bg-emerald-600 text-white flex-1 py-2 rounded-lg hover:bg-emerald-700">
                             <i class="ri-save-line"></i> تسجيل الإيراد
@@ -97,7 +172,7 @@
                         </button>
                     </div>
                 </div>
-                
+
                 <!-- Today's Quick Stats -->
                 <div class="bg-white rounded-xl shadow p-6">
                     <h2 class="text-xl font-bold mb-4">إحصائيات اليوم</h2>
@@ -106,11 +181,11 @@
                     </div>
                 </div>
             </div>
-            
+
             <!-- Reports Section -->
             <div class="mt-6 bg-white rounded-xl shadow p-6">
                 <h2 class="text-xl font-bold mb-4">تقارير الإيرادات</h2>
-                
+
                 <div class="grid md:grid-cols-6 gap-3 mb-4">
                     <div>
                         <label class="block text-sm font-medium mb-1">من تاريخ</label>
@@ -144,13 +219,13 @@
                         </button>
                     </div>
                 </div>
-                
+
                 <div id="revenueSummaryCards" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4"></div>
-                
+
                 <div id="revenueReportResults" class="overflow-x-auto max-h-[400px] overflow-y-auto">
                     <div class="text-center text-gray-400 py-8">اختر الفترة لعرض التقرير</div>
                 </div>
-                
+
                 <div class="flex gap-3 mt-4">
                     <button onclick="exportRevenueToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
                         <i class="ri-file-excel-line"></i> تصدير Excel
@@ -161,28 +236,28 @@
                 </div>
             </div>
         `;
-        
+
         mainContainer.appendChild(revenueSection);
         console.log('✅ Revenue section created');
         return true;
     }
-    
+
     function addRevenueSidebarButton() {
         let sidebar = document.querySelector('.w-64 .space-y-2');
         if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
         if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
-        
+
         if (!sidebar) {
             const buttons = document.querySelectorAll('.sidebar-btn');
             if (buttons.length > 0 && buttons[0].parentElement) {
                 sidebar = buttons[0].parentElement;
             }
         }
-        
+
         if (!sidebar) return false;
-        
+
         if (document.querySelector('button[data-module="revenueSection"]')) return true;
-        
+
         const button = document.createElement('button');
         button.setAttribute('data-module', 'revenueSection');
         button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
@@ -200,13 +275,13 @@
         console.log('✅ Revenue sidebar button added');
         return true;
     }
-    
+
     // Get current user ID
     function getCurrentUserId() {
         if (window.currentUser && window.currentUser.user && window.currentUser.user.id) {
             return window.currentUser.user.id;
         }
-        
+
         const accessToken = localStorage.getItem('access_token');
         if (accessToken) {
             try {
@@ -218,36 +293,15 @@
         }
         return null;
     }
-    
-    // Get user name by ID (without joining profiles)
-    async function getUserName(userId) {
-        if (!userId) return 'غير معروف';
-        
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
-        try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
-                { headers: headers }
-            );
-            if (response.data && response.data.length > 0 && response.data[0].full_name) {
-                return response.data[0].full_name;
-            }
-        } catch(e) {
-            console.warn('Could not get user name:', e);
-        }
-        return 'غير معروف';
-    }
-    
+
     // Check if current user is admin or manager (can see all data)
     async function canViewAllData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
-        
+
         if (!userId) return false;
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`,
@@ -262,116 +316,116 @@
         }
         return false;
     }
-    
+
     // Load departments and financial categories
     async function loadRevenueData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             console.log('Loading departments...');
             const deptRes = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers });
             departments = deptRes.data;
             console.log(`Loaded ${departments.length} departments`);
-            
+
             const deptSelect = document.getElementById('revenueDepartment');
             if (deptSelect) {
                 deptSelect.innerHTML = '<option value="">اختر القسم الرئيسي</option>' + 
                     departments.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
-            
+
             const subDeptSelect = document.getElementById('revenueSubDepartment');
             if (subDeptSelect) {
                 subDeptSelect.innerHTML = '<option value="">اختر القسم الفرعي (اختياري)</option>' + 
                     departments.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
-            
+
             const reportDeptSelect = document.getElementById('revenueReportDepartment');
             if (reportDeptSelect) {
                 reportDeptSelect.innerHTML = '<option value="all">جميع الأقسام الرئيسية</option>' + 
                     departments.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
-            
+
             const reportSubDeptSelect = document.getElementById('revenueReportSubDepartment');
             if (reportSubDeptSelect) {
                 reportSubDeptSelect.innerHTML = '<option value="all">جميع الأقسام الفرعية</option>' + 
                     departments.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
-            
+
             console.log('Loading financial categories...');
             const catRes = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=*&order=category_name.asc`, { headers });
             financialCategories = catRes.data;
             console.log(`Loaded ${financialCategories.length} categories`);
-            
+
             const catSelect = document.getElementById('revenueFinancialCategory');
             if (catSelect) {
                 catSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' + 
                     financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
             }
-            
+
             const reportCatSelect = document.getElementById('revenueReportFinancialCategory');
             if (reportCatSelect) {
                 reportCatSelect.innerHTML = '<option value="all">جميع الفئات</option>' + 
                     financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
             }
-            
+
             console.log('✅ Revenue data loaded successfully');
         } catch(e) {
             console.error('Error loading revenue data:', e);
         }
     }
-    
-    // Load revenue entries list for editing
+
+    // Load revenue entries list for editing - OPTIMIZED with batch user name fetching
     async function loadRevenueEntriesList() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&order=created_at.desc&limit=100`;
-            
+
             // If not admin/manager, filter by user
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
             }
-            
+
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
-            
-            // Fetch user names for each record if viewing all
-            if (viewAll) {
-                for (let i = 0; i < data.length; i++) {
-                    if (data[i].created_by) {
-                        data[i].created_by_name = await getUserName(data[i].created_by);
-                    } else {
-                        data[i].created_by_name = 'غير معروف';
+
+            // OPTIMIZED: Batch fetch ALL user names in ONE API call
+            if (viewAll && data.length > 0) {
+                const userIds = data.map(r => r.created_by).filter(id => id);
+                if (userIds.length > 0) {
+                    const userNames = await fetchUserNamesBatch(userIds);
+                    for (let i = 0; i < data.length; i++) {
+                        data[i].created_by_name = userNames[data[i].created_by] || 'غير معروف';
                     }
                 }
             }
-            
+
             const container = document.getElementById('revenueReportResults');
             if (!container) return;
-            
+
             if (data.length === 0) {
                 return;
             }
-            
+
             const tableHtml = generateRevenueTableWithEdit(data, viewAll);
             container.innerHTML = tableHtml;
-            
+
         } catch(e) {
             console.error('Error loading revenue entries:', e);
         }
     }
-    
+
     function generateRevenueTableWithEdit(data, viewAll = false) {
         if (data.length === 0) {
             return '<div class="text-center text-gray-400 py-8">لا توجد إيرادات مسجلة</div>';
         }
-        
+
         const totalRevenue = data.reduce((sum, r) => sum + r.total_value, 0);
-        
+
         return `
             <div class="mb-4 p-3 bg-blue-50 rounded-lg flex justify-between items-center">
                 <span><strong>${viewAll ? 'إجمالي إيرادات جميع المستخدمين:' : 'إجمالي إيراداتك:'}</strong> ${totalRevenue.toLocaleString()} ج.م</span>
@@ -407,40 +461,40 @@
                                     <i class="ri-edit-line"></i> تعديل
                                 </button>
                               </td>
-                         </td>
+                          </tr>
                     `).join('')}
                 </tbody>
                 <tfoot class="bg-gray-100 font-bold">
                     <tr><td colspan="6" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${totalRevenue.toLocaleString()} ج.م<\/td>${viewAll ? '<td class="p-2 border"></td>' : ''}<td class="p-2 border"></td></tr>
                 </tfoot>
-             </table>
+              </table>
         `;
     }
-    
+
     // Search patients with debounce for large database
     async function searchPatientsForRevenue() {
         const searchTerm = document.getElementById('revenuePatientSearch').value.trim();
         const dropdown = document.getElementById('revenuePatientDropdown');
-        
+
         if (searchTerm.length < 2) {
             dropdown.classList.add('hidden');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         if (patientSearchTimeout) clearTimeout(patientSearchTimeout);
-        
+
         patientSearchTimeout = setTimeout(async () => {
             try {
                 const response = await axios.get(
                     `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50&order=name.asc`,
                     { headers: headers }
                 );
-                
+
                 const results = response.data;
-                
+
                 if (results.length > 0) {
                     dropdown.innerHTML = results.map(p => `
                         <div class="dropdown-item p-3 border-b cursor-pointer hover:bg-gray-100" 
@@ -461,29 +515,29 @@
             }
         }, 300);
     }
-    
+
     function selectPatientForRevenue(id, name, nationalId) {
         document.getElementById('revenuePatientSearch').value = `${name} (${nationalId})`;
         document.getElementById('revenuePatientId').value = id;
         document.getElementById('revenuePatientDropdown').classList.add('hidden');
     }
-    
+
     // Edit revenue entry
     async function editRevenueEntry(id) {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(id,name,national_id)&id=eq.${id}`,
                 { headers: headers }
             );
-            
+
             if (response.data && response.data.length > 0) {
                 const entry = response.data[0];
-                
+
                 editingRevenueId = entry.id;
-                
+
                 document.getElementById('revenuePatientId').value = entry.patient_id;
                 document.getElementById('revenuePatientSearch').value = `${entry.patients?.name} (${entry.patients?.national_id})`;
                 document.getElementById('revenueDecreeNumber').value = entry.decree_number || '';
@@ -493,13 +547,13 @@
                 document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
                 document.getElementById('revenueValue').value = entry.total_value;
                 document.getElementById('revenueNotes').value = entry.notes || '';
-                
+
                 document.getElementById('editModeIndicator').classList.remove('hidden');
                 document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تحديث الإيراد';
                 document.getElementById('cancelEditBtn').classList.remove('hidden');
-                
+
                 document.getElementById('revenueSection').scrollIntoView({ behavior: 'smooth' });
-                
+
                 window.showToast('يمكنك الآن تعديل البيانات', 'info');
             }
         } catch(e) {
@@ -507,7 +561,7 @@
             window.showToast('خطأ في تحميل البيانات للتعديل', 'error');
         }
     }
-    
+
     // Cancel edit
     function cancelEditRevenue() {
         editingRevenueId = null;
@@ -517,7 +571,7 @@
         document.getElementById('cancelEditBtn').classList.add('hidden');
         loadRevenueEntriesList();
     }
-    
+
     // Save or update revenue entry
     async function saveRevenueEntry() {
         const patientId = document.getElementById('revenuePatientId').value;
@@ -528,7 +582,7 @@
         const financialCategoryId = document.getElementById('revenueFinancialCategory').value;
         const totalValue = document.getElementById('revenueValue').value;
         const notes = document.getElementById('revenueNotes').value;
-        
+
         if (!patientId) {
             window.showToast('الرجاء اختيار مريض', 'error');
             return;
@@ -549,11 +603,11 @@
             window.showToast('الرجاء إدخال قيمة صحيحة للإيراد', 'error');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
-        
+
         const revenueData = {
             patient_id: parseInt(patientId),
             revenue_date: revenueDate,
@@ -563,15 +617,15 @@
             notes: notes || null,
             created_by: userId
         };
-        
+
         if (decreeNumber) {
             revenueData.decree_number = decreeNumber;
         }
-        
+
         if (subDepartmentId) {
             revenueData.sub_department_id = parseInt(subDepartmentId);
         }
-        
+
         try {
             if (editingRevenueId) {
                 await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${editingRevenueId}`, revenueData, { headers: headers });
@@ -582,21 +636,21 @@
                 window.showToast('تم تسجيل الإيراد بنجاح', 'success');
                 clearRevenueForm();
             }
-            
+
             loadTodayStats();
-            
+
             if (document.getElementById('revenueReportStartDate').value && document.getElementById('revenueReportEndDate').value) {
                 generateRevenueReport();
             }
-            
+
             loadRevenueEntriesList();
-            
+
         } catch(e) {
             console.error('Save error:', e);
             window.showToast('خطأ في التسجيل: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
-    
+
     function clearRevenueForm() {
         document.getElementById('revenuePatientSearch').value = '';
         document.getElementById('revenuePatientId').value = '';
@@ -608,7 +662,7 @@
         document.getElementById('revenueValue').value = '';
         document.getElementById('revenueNotes').value = '';
     }
-    
+
     // Load today's statistics
     async function loadTodayStats() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
@@ -616,27 +670,27 @@
         const today = new Date().toISOString().split('T')[0];
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,total_value,decree_number,created_by&revenue_date=eq.${today}&is_refunded=eq.false`;
-            
+
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
             }
-            
+
             const response = await axios.get(query, { headers });
             const data = response.data;
-            
+
             const totalRevenue = data.reduce((sum, r) => sum + r.total_value, 0);
             const totalEntries = data.length;
-            
+
             const deptStats = {};
             data.forEach(r => {
                 const dept = departments.find(d => d.id === r.department_id);
                 const deptName = dept?.name_ar || 'غير معروف';
                 deptStats[deptName] = (deptStats[deptName] || 0) + r.total_value;
             });
-            
+
             const subDeptStats = {};
             data.forEach(r => {
                 if (r.sub_department_id) {
@@ -645,22 +699,31 @@
                     subDeptStats[subDeptName] = (subDeptStats[subDeptName] || 0) + r.total_value;
                 }
             });
-            
-            // Get user names for stats
+
+            // OPTIMIZED: Batch fetch user names for stats
             const userMap = new Map();
-            for (const r of data) {
-                if (r.created_by && !userMap.has(r.created_by)) {
-                    const userName = await getUserName(r.created_by);
-                    userMap.set(r.created_by, userName);
+            if (viewAll && data.length > 0) {
+                const userIds = data.map(r => r.created_by).filter(id => id);
+                const uniqueUserIds = [...new Set(userIds)];
+                if (uniqueUserIds.length > 0) {
+                    const batchNames = await fetchUserNamesBatch(uniqueUserIds);
+                    for (const [id, name] of Object.entries(batchNames)) {
+                        userMap.set(id, name);
+                    }
                 }
             }
-            
+
             const userStats = {};
-            data.forEach(r => {
-                const userName = r.created_by ? (userMap.get(r.created_by) || 'غير معروف') : 'غير معروف';
+            for (const r of data) {
+                let userName = 'غير معروف';
+                if (viewAll && r.created_by) {
+                    userName = userMap.get(r.created_by) || 'غير معروف';
+                } else if (!viewAll) {
+                    userName = 'أنا';
+                }
                 userStats[userName] = (userStats[userName] || 0) + r.total_value;
-            });
-            
+            }
+
             const statsHtml = `
                 <div class="bg-blue-50 p-3 rounded-lg text-center">
                     <div class="text-2xl font-bold text-blue-600">${totalRevenue.toLocaleString()} ج.م</div>
@@ -696,36 +759,36 @@
                     `).join('')}
                 </div>
             `;
-            
+
             document.getElementById('todayStats').innerHTML = statsHtml;
-            
+
         } catch(e) {
             console.error('Error loading today stats:', e);
             document.getElementById('todayStats').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد إيرادات اليوم</div>';
         }
     }
-    
-    // Generate revenue report
+
+    // Generate revenue report - OPTIMIZED with batch user name fetching
     async function generateRevenueReport() {
         const startDate = document.getElementById('revenueReportStartDate').value;
         const endDate = document.getElementById('revenueReportEndDate').value;
         const departmentId = document.getElementById('revenueReportDepartment').value;
         const subDepartmentId = document.getElementById('revenueReportSubDepartment').value;
         const financialCategoryId = document.getElementById('revenueReportFinancialCategory').value;
-        
+
         if (!startDate || !endDate) {
             window.showToast('الرجاء اختيار الفترة الزمنية', 'error');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&is_refunded=eq.false&order=revenue_date.desc`;
-            
+
             if (departmentId !== 'all') {
                 query += `&department_id=eq.${departmentId}`;
             }
@@ -738,35 +801,35 @@
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
             }
-            
+
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
-            
-            // Fetch user names for each record if viewing all
-            if (viewAll) {
-                for (let i = 0; i < data.length; i++) {
-                    if (data[i].created_by) {
-                        data[i].created_by_name = await getUserName(data[i].created_by);
-                    } else {
-                        data[i].created_by_name = 'غير معروف';
+
+            // OPTIMIZED: Batch fetch ALL user names in ONE API call
+            if (viewAll && data.length > 0) {
+                const userIds = data.map(r => r.created_by).filter(id => id);
+                if (userIds.length > 0) {
+                    const userNames = await fetchUserNamesBatch(userIds);
+                    for (let i = 0; i < data.length; i++) {
+                        data[i].created_by_name = userNames[data[i].created_by] || 'غير معروف';
                     }
                 }
             }
-            
+
             currentRevenueData = data.map(r => ({
                 ...r,
                 created_by_name: r.created_by_name || 'غير معروف'
             }));
-            
+
             const totalRevenue = currentRevenueData.reduce((sum, r) => sum + r.total_value, 0);
             const totalPatients = new Set(currentRevenueData.map(r => r.patient_id)).size;
-            
+
             const deptSummary = {};
             currentRevenueData.forEach(r => {
                 const deptName = r.main_department?.name_ar || 'غير معروف';
                 deptSummary[deptName] = (deptSummary[deptName] || 0) + r.total_value;
             });
-            
+
             document.getElementById('revenueSummaryCards').innerHTML = `
                 <div class="bg-blue-50 p-3 rounded-lg text-center">
                     <div class="text-xl font-bold text-blue-600">${totalRevenue.toLocaleString()} ج.م</div>
@@ -785,12 +848,12 @@
                     <div class="text-xs text-gray-600">الأقسام النشطة</div>
                 </div>
             `;
-            
+
             if (currentRevenueData.length === 0) {
                 document.getElementById('revenueReportResults').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات في هذه الفترة</div>';
                 return;
             }
-            
+
             document.getElementById('revenueReportResults').innerHTML = `
                 <table class="w-full text-sm border">
                     <thead class="bg-gray-100 sticky top-0">
@@ -814,7 +877,7 @@
                                 <td class="p-2 border">${r.revenue_date}</td>
                                 <td class="p-2 border font-mono">${r.decree_number || '-'}</td>
                                 <td class="p-2 border">${r.patients?.name || '-'}</td>
-                                <td class="p-2 border">${r.patients?.national_id || '-'}<td>
+                                <td class="p-2 border">${r.patients?.national_id || '-'}</td>
                                 <td class="p-2 border">${r.main_department?.name_ar || '-'}</td>
                                 <td class="p-2 border">${r.sub_department?.name_ar || '-'}</td>
                                 <td class="p-2 border">${r.financial_categories?.category_name || '-'}</td>
@@ -834,19 +897,19 @@
                     </tfoot>
                 </table>
             `;
-            
+
         } catch(e) {
             console.error('Report error:', e);
             window.showToast('خطأ في إنشاء التقرير: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
-    
+
     function exportRevenueToExcel() {
         if (!currentRevenueData.length) {
             window.showToast('لا توجد بيانات للتصدير', 'error');
             return;
         }
-        
+
         const exportData = currentRevenueData.map(r => ({
             'التاريخ': r.revenue_date,
             'رقم القرار': r.decree_number || '-',
@@ -859,20 +922,20 @@
             'تم بواسطة': r.created_by_name || '-',
             'ملاحظات': r.notes || '-'
         }));
-        
+
         const ws = XLSX.utils.json_to_sheet(exportData);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Revenue Report');
         XLSX.writeFile(wb, `revenue_report_${new Date().toISOString().slice(0,10)}.xlsx`);
         window.showToast('تم التصدير بنجاح', 'success');
     }
-    
+
     function printRevenueReport() {
         const content = document.getElementById('revenueReportResults').innerHTML;
         const summary = document.getElementById('revenueSummaryCards').innerHTML;
         const startDate = document.getElementById('revenueReportStartDate').value;
         const endDate = document.getElementById('revenueReportEndDate').value;
-        
+
         const printWindow = window.open('', '_blank');
         printWindow.document.write(`
             <html dir="rtl">
@@ -900,7 +963,7 @@
         printWindow.document.close();
         printWindow.print();
     }
-    
+
     function setupClickOutside() {
         document.addEventListener('click', function(e) {
             const dropdown = document.getElementById('revenuePatientDropdown');
@@ -912,33 +975,33 @@
             }
         });
     }
-    
+
     function attachEventListeners() {
         const searchInput = document.getElementById('revenuePatientSearch');
         if (searchInput) {
             searchInput.removeEventListener('input', searchPatientsForRevenue);
             searchInput.addEventListener('input', searchPatientsForRevenue);
         }
-        
+
         const today = new Date().toISOString().split('T')[0];
         const dateInput = document.getElementById('revenueDate');
         if (dateInput) dateInput.value = today;
-        
+
         const now = new Date();
         const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
         const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
-        
+
         const startDateInput = document.getElementById('revenueReportStartDate');
         const endDateInput = document.getElementById('revenueReportEndDate');
         if (startDateInput) startDateInput.value = firstDay;
         if (endDateInput) endDateInput.value = lastDay;
-        
+
         setupClickOutside();
     }
-    
+
     async function init() {
         console.log('💰 Initializing Revenue Management Module...');
-        
+
         try {
             createRevenueSection();
             addRevenueSidebarButton();
@@ -947,7 +1010,7 @@
             await loadTodayStats();
             await generateRevenueReport();
             await loadRevenueEntriesList();
-            
+
             window.searchPatientsForRevenue = searchPatientsForRevenue;
             window.selectPatientForRevenue = selectPatientForRevenue;
             window.saveRevenueEntry = saveRevenueEntry;
@@ -956,16 +1019,16 @@
             window.generateRevenueReport = generateRevenueReport;
             window.exportRevenueToExcel = exportRevenueToExcel;
             window.printRevenueReport = printRevenueReport;
-            
+
             console.log('✅ Revenue Management Module ready');
             window.revenueModuleReady = true;
-            
+
         } catch(e) {
             console.error('❌ Revenue Management Module failed:', e);
             window.revenueModuleReady = false;
         }
     }
-    
+
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {
