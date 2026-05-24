@@ -10,31 +10,31 @@
 
 (function() {
     console.log('📊 Revenue Statistics Module loading...');
-    
+
     window.revenueStatsReady = false;
-    
+
     let departments = [];
     let financialCategories = [];
     let currentStatsData = [];
     let currentReportType = 'full';
-    
+
     // Cache for user names
     const userNameCache = new Map();
-    
+
     // Create the statistics section
     function createRevenueStatsSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) return false;
-        
+
         if (document.getElementById('revenueStatsSection')) return true;
-        
+
         const statsSection = document.createElement('div');
         statsSection.id = 'revenueStatsSection';
         statsSection.className = 'section hidden';
         statsSection.innerHTML = `
             <div class="bg-white rounded-xl shadow p-6 mb-6">
                 <h2 class="text-2xl font-bold mb-6">📈 التحليلات الإحصائية للإيرادات</h2>
-                
+
                 <!-- Date Range Selection -->
                 <div class="grid md:grid-cols-5 gap-4 mb-6">
                     <div>
@@ -47,13 +47,8 @@
                     </div>
                     <div>
                         <label class="block text-sm font-medium mb-2">نوع التقرير</label>
-                        <select id="reportType" class="w-full p-2 border rounded-lg" onchange="toggleReportType()">
-                            <option value="full">تقرير كامل (جميع الجداول)</option>
-                            <option value="collected">الإيرادات المحصلة فقط</option>
-                            <option value="provided">الخدمات المقدمة فقط</option>
-                            <option value="cross">الخدمات المتقاطعة فقط</option>
-                            <option value="gap">تحليل الفجوة فقط</option>
-                            <option value="financial">حسب الفئة المالية فقط</option>
+                        <select id="reportType" class="w-full p-2 border rounded-lg bg-gray-50 text-gray-500 cursor-default" disabled>
+                            <option value="full">تقرير موحد كامل</option>
                         </select>
                     </div>
                     <div>
@@ -70,7 +65,7 @@
                         </button>
                     </div>
                 </div>
-                
+
                 <!-- Export Buttons -->
                 <div class="flex gap-3 mb-6">
                     <button onclick="exportStatsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
@@ -83,41 +78,41 @@
                         <i class="ri-printer-line"></i> طباعة
                     </button>
                 </div>
-                
+
                 <!-- Summary Cards -->
                 <div id="statsSummaryCards" class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6"></div>
-                
+
                 <!-- Results Container -->
                 <div id="statsResults" class="space-y-8">
                     <div class="text-center text-gray-400 py-8">اختر الفترة الزمنية ثم اضغط إنشاء التحليل</div>
                 </div>
             </div>
         `;
-        
+
         mainContainer.appendChild(statsSection);
         console.log('✅ Revenue Statistics section created');
-        
+
         addSidebarButton();
-        
+
         return true;
     }
-    
+
     function addSidebarButton() {
         let sidebar = document.querySelector('.w-64 .space-y-2');
         if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
         if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
-        
+
         if (!sidebar) {
             const buttons = document.querySelectorAll('.sidebar-btn');
             if (buttons.length > 0 && buttons[0].parentElement) {
                 sidebar = buttons[0].parentElement;
             }
         }
-        
+
         if (!sidebar) return false;
-        
+
         if (document.querySelector('button[data-module="revenueStatsSection"]')) return true;
-        
+
         const button = document.createElement('button');
         button.setAttribute('data-module', 'revenueStatsSection');
         button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
@@ -138,7 +133,7 @@
         console.log('✅ Revenue Statistics sidebar button added');
         return true;
     }
-    
+
     // Get current user ID
     function getCurrentUserId() {
         if (window.currentUser && window.currentUser.user && window.currentUser.user.id) {
@@ -153,16 +148,16 @@
         }
         return null;
     }
-    
+
     // OPTIMIZED: Fetch multiple user names in a single API call
     async function fetchUserNamesBatch(userIds) {
         if (!userIds || userIds.length === 0) return {};
         const uniqueIds = [...new Set(userIds.filter(id => id))];
         if (uniqueIds.length === 0) return {};
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
@@ -182,15 +177,15 @@
             return fallback;
         }
     }
-    
+
     // Get user name with caching
     async function getUserName(userId) {
         if (!userId) return 'غير معروف';
         if (userNameCache.has(userId)) return userNameCache.get(userId);
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
@@ -206,14 +201,14 @@
             return 'غير معروف';
         }
     }
-    
+
     // Check if user can view all data
     async function canViewAllData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         if (!userId) return false;
-        
+
         try {
             if (window.currentUserProfile && window.currentUserProfile.role) {
                 return window.currentUserProfile.role === 'admin' || window.currentUserProfile.role === 'manager';
@@ -229,69 +224,69 @@
         } catch(e) {}
         return false;
     }
-    
+
     function toggleReportType() {
         currentReportType = document.getElementById('reportType').value;
     }
-    
+
     // Load departments and financial categories
     async function loadStatsData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         try {
             const deptRes = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers });
             departments = deptRes.data;
-            
+
             const catRes = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers });
             financialCategories = catRes.data;
-            
+
             console.log(`Loaded ${departments.length} departments and ${financialCategories.length} categories`);
         } catch(e) {
             console.error('Error loading stats data:', e);
         }
     }
-    
+
     // Generate revenue statistics
     async function generateRevenueStats() {
         const startDate = document.getElementById('statsStartDate').value;
         const endDate = document.getElementById('statsEndDate').value;
         const viewBy = document.getElementById('viewBy').value;
-        
+
         if (!startDate || !endDate) {
             window.showToast('الرجاء اختيار الفترة الزمنية', 'error');
             return;
         }
-        
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
-        
+
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&is_refunded=eq.false&order=revenue_date.asc`;
-            
+
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
             }
-            
+
             const response = await axios.get(query, { headers: headers });
             const data = response.data;
             currentStatsData = data;
-            
+
             if (data.length === 0) {
                 document.getElementById('statsResults').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات في هذه الفترة</div>';
                 document.getElementById('statsSummaryCards').innerHTML = '';
                 return;
             }
-            
+
             // Calculate summary cards
             const totalCollected = calculateCollectedRevenue(data);
             const totalProvided = calculateTotalServicesProvided(data);
             const totalCross = calculateCrossServices(data);
             const totalPatients = new Set(data.map(r => r.patient_id)).size;
             const uniqueDays = new Set(data.map(r => r.revenue_date)).size;
-            
+
             document.getElementById('statsSummaryCards').innerHTML = `
                 <div class="bg-blue-50 p-3 rounded-lg text-center">
                     <div class="text-xl font-bold text-blue-600">${totalCollected.toLocaleString()} ج.م</div>
@@ -314,935 +309,648 @@
                     <div class="text-xs text-gray-600">عدد الأيام</div>
                 </div>
             `;
-            
-            // Generate reports based on type
+
+            // Generate consolidated reports
             let resultsHtml = '';
-            const reportType = document.getElementById('reportType').value;
-            
-            if (reportType === 'full' || reportType === 'collected') {
-                resultsHtml += generateCollectedRevenueReport(data, startDate, endDate, viewBy);
+            const viewBy = document.getElementById('viewBy').value;
+
+            resultsHtml += generateMasterPivotTable(data, startDate, endDate);
+            resultsHtml += generateCrossFlowMatrix(data, startDate, endDate);
+            resultsHtml += generateFinancialBreakdown(data, startDate, endDate);
+            if (viewBy === 'daily' || viewBy === 'both') {
+                resultsHtml += generateDailyBreakdown(data, startDate, endDate);
             }
-            
-            if (reportType === 'full' || reportType === 'provided') {
-                resultsHtml += generateServicesProvidedReport(data, startDate, endDate, viewBy);
-            }
-            
-            if (reportType === 'full' || reportType === 'cross') {
-                resultsHtml += generateCrossServicesReport(data, startDate, endDate);
-            }
-            
-            if (reportType === 'full' || reportType === 'gap') {
-                resultsHtml += generateGapAnalysisReport(data, startDate, endDate);
-            }
-            
-            if (reportType === 'full' || reportType === 'financial') {
-                resultsHtml += generateFinancialStatusReport(data, startDate, endDate, viewBy);
-            }
-            
+
             document.getElementById('statsResults').innerHTML = resultsHtml;
-            
+
         } catch(e) {
             console.error('Stats generation error:', e);
             window.showToast('خطأ في إنشاء التحليل: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
-    
+
     // Calculate Collected Revenue (main_dept = sub_dept)
     function calculateCollectedRevenue(data) {
         return data.filter(r => r.department_id === r.sub_department_id || !r.sub_department_id)
                    .reduce((sum, r) => sum + r.total_value, 0);
     }
-    
+
     // Calculate Total Services Provided (all records where main_dept = department)
     function calculateTotalServicesProvided(data) {
         return data.reduce((sum, r) => sum + r.total_value, 0);
     }
-    
+
     // Calculate Cross Services (main_dept ≠ sub_dept)
     function calculateCrossServices(data) {
         return data.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id)
                    .reduce((sum, r) => sum + r.total_value, 0);
     }
+
     
-    // Report 1: الإيرادات المحصلة (Collected Revenue)
-    function generateCollectedRevenueReport(data, startDate, endDate, viewBy) {
-        const collectedData = data.filter(r => r.department_id === r.sub_department_id || !r.sub_department_id);
-        
-        const deptRevenue = {};
-        const dailyDeptRevenue = {};
-        
-        collectedData.forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            const date = r.revenue_date;
-            
-            deptRevenue[deptName] = (deptRevenue[deptName] || 0) + r.total_value;
-            
-            if (!dailyDeptRevenue[date]) dailyDeptRevenue[date] = {};
-            dailyDeptRevenue[date][deptName] = (dailyDeptRevenue[date][deptName] || 0) + r.total_value;
-        });
-        
-        const allDepts = Object.keys(deptRevenue).sort();
-        const totalCollected = collectedData.reduce((sum, r) => sum + r.total_value, 0);
-        
-        let summaryHtml = '';
-        if (viewBy === 'summary' || viewBy === 'both') {
-            let summaryRows = '';
-            for (const dept of allDepts) {
-                const total = deptRevenue[dept] || 0;
-                const percentage = totalCollected > 0 ? ((total / totalCollected) * 100).toFixed(1) : 0;
-                summaryRows += `<tr class="border-b hover:bg-gray-50">
-                    <td class="p-2 border">${dept}</td>
-                    <td class="p-2 border text-left">${total.toLocaleString()} ج.م</td>
-                    <td class="p-2 border text-left">${percentage}%</td>
-                  </tr>`;
-            }
-            
-            summaryHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📊 ملخص الإيرادات المحصلة حسب القسم</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">القسم</th>
-                                    <th class="p-2 border text-right">الإيرادات المحصلة (ج.م)</th>
-                                    <th class="p-2 border text-right">النسبة المئوية</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${summaryRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">${totalCollected.toLocaleString()} ج.م</td>
-                                    <td class="p-2 border">100%</td>
-                                  </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        let dailyHtml = '';
-        if (viewBy === 'daily' || viewBy === 'both') {
-            const allDates = Object.keys(dailyDeptRevenue).sort();
-            let dailyRows = '';
-            for (const date of allDates) {
-                const dayTotal = Object.values(dailyDeptRevenue[date]).reduce((a, b) => a + b, 0);
-                dailyRows += `<tr class="border-b">
-                    <td class="p-2 border font-mono">${date}</td>
-                    ${allDepts.map(dept => `<td class="p-2 border text-left">${(dailyDeptRevenue[date][dept] || 0).toLocaleString()} ج.م</td>`).join('')}
-                    <td class="p-2 border font-bold">${dayTotal.toLocaleString()} ج.م</td>
-                  </tr>`;
-            }
-            
-            dailyHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📅 تفصيل الإيرادات المحصلة اليومي</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">التاريخ</th>
-                                    ${allDepts.map(dept => `<th class="p-2 border text-right">${dept}</th>`).join('')}
-                                    <th class="p-2 border text-right">الإجمالي اليومي</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${dailyRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    ${allDepts.map(dept => `<td class="p-2 border">${(deptRevenue[dept] || 0).toLocaleString()} ج.م</td>`).join('')}
-                                    <td class="p-2 border">${totalCollected.toLocaleString()} ج.م</td>
-                                  </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        return `
-            <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                <div class="p-4 bg-blue-50 border-b">
-                    <h3 class="text-xl font-bold">💰 الإيرادات المحصلة للأقسام</h3>
-                    <p class="text-sm text-gray-600">الإيرادات التي حصلت عليها الأقسام فعلياً (القسم الرئيسي = القسم الفرعي)</p>
-                    <p class="text-sm text-gray-500">الفترة: من ${startDate} إلى ${endDate}</p>
-                </div>
-                <div class="p-4">
-                    ${summaryHtml}
-                    ${dailyHtml}
-                </div>
-            </div>
-        `;
-    }
-    
-    // Report 2: الخدمات المقدمة (Services Provided)
-    function generateServicesProvidedReport(data, startDate, endDate, viewBy) {
-        const deptProvided = {};
-        const dailyDeptProvided = {};
-        
+    // ============================================================
+    // MASTER PIVOT REPORT — builds all dept stats in one pass
+    // ============================================================
+    function buildDeptStats(data) {
+        // Per-dept accumulators
+        const totalProvided   = {};   // all records (main_dept)
+        const ownCollected    = {};   // main == sub
+        const crossGiven      = {};   // main != sub  → from main's perspective
+        const crossReceived   = {};   // main != sub  → from sub's perspective
+
         data.forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            const date = r.revenue_date;
-            
-            deptProvided[deptName] = (deptProvided[deptName] || 0) + r.total_value;
-            
-            if (!dailyDeptProvided[date]) dailyDeptProvided[date] = {};
-            dailyDeptProvided[date][deptName] = (dailyDeptProvided[date][deptName] || 0) + r.total_value;
-        });
-        
-        const allDepts = Object.keys(deptProvided).sort();
-        const totalProvided = data.reduce((sum, r) => sum + r.total_value, 0);
-        
-        let summaryHtml = '';
-        if (viewBy === 'summary' || viewBy === 'both') {
-            let summaryRows = '';
-            for (const dept of allDepts) {
-                const total = deptProvided[dept] || 0;
-                const percentage = totalProvided > 0 ? ((total / totalProvided) * 100).toFixed(1) : 0;
-                summaryRows += `<tr class="border-b hover:bg-gray-50">
-                    <td class="p-2 border">${dept}</td>
-                    <td class="p-2 border text-left">${total.toLocaleString()} ج.م</td>
-                    <td class="p-2 border text-left">${percentage}%</td>
-                  </tr>`;
-            }
-            
-            summaryHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📊 ملخص الخدمات المقدمة حسب القسم</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">القسم</th>
-                                    <th class="p-2 border text-right">قيمة الخدمات المقدمة (ج.م)</th>
-                                    <th class="p-2 border text-right">النسبة المئوية</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${summaryRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">${totalProvided.toLocaleString()} ج.م</td>
-                                    <td class="p-2 border">100%</td>
-                                  </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        let dailyHtml = '';
-        if (viewBy === 'daily' || viewBy === 'both') {
-            const allDates = Object.keys(dailyDeptProvided).sort();
-            let dailyRows = '';
-            for (const date of allDates) {
-                const dayTotal = Object.values(dailyDeptProvided[date]).reduce((a, b) => a + b, 0);
-                dailyRows += `<tr class="border-b">
-                    <td class="p-2 border font-mono">${date}</td>
-                    ${allDepts.map(dept => `<td class="p-2 border text-left">${(dailyDeptProvided[date][dept] || 0).toLocaleString()} ج.م</td>`).join('')}
-                    <td class="p-2 border font-bold">${dayTotal.toLocaleString()} ج.م</td>
-                  </tr>`;
-            }
-            
-            dailyHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📅 تفصيل الخدمات المقدمة اليومي</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">التاريخ</th>
-                                    ${allDepts.map(dept => `<th class="p-2 border text-right">${dept}</th>`).join('')}
-                                    <th class="p-2 border text-right">الإجمالي اليومي</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${dailyRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    ${allDepts.map(dept => `<td class="p-2 border">${(deptProvided[dept] || 0).toLocaleString()} ج.م</td>`).join('')}
-                                    <td class="p-2 border">${totalProvided.toLocaleString()} ج.م</td>
-                                  </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        return `
-            <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                <div class="p-4 bg-green-50 border-b">
-                    <h3 class="text-xl font-bold">🩺 إجمالي الخدمات المقدمة</h3>
-                    <p class="text-sm text-gray-600">إجمالي قيمة الخدمات التي قدمها كل قسم (بغض النظر عن من قام بتحصيل الإيراد)</p>
-                    <p class="text-sm text-gray-500">الفترة: من ${startDate} إلى ${endDate}</p>
-                </div>
-                <div class="p-4">
-                    ${summaryHtml}
-                    ${dailyHtml}
-                </div>
-            </div>
-        `;
-    }
-    
-    // Report 3: الخدمات المتقاطعة (Cross Services)
-    function generateCrossServicesReport(data, startDate, endDate) {
-        const crossData = data.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id);
-        
-        if (crossData.length === 0) {
-            return `
-                <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                    <div class="p-4 bg-orange-50 border-b">
-                        <h3 class="text-xl font-bold">🔄 الخدمات المتقاطعة</h3>
-                        <p class="text-sm text-gray-600">الخدمات التي تم تقديمها في قسم وتحصيلها في قسم آخر</p>
-                    </div>
-                    <div class="p-4 text-center text-gray-400 py-8">
-                        لا توجد خدمات متقاطعة في هذه الفترة
-                    </div>
-                </div>
-            `;
-        }
-        
-        const crossMatrix = {};
-        let totalCross = 0;
-        
-        crossData.forEach(r => {
-            const mainDept = r.main_department?.name_ar || 'غير معروف';
-            const subDept = r.sub_department?.name_ar || 'غير معروف';
-            
-            if (!crossMatrix[mainDept]) crossMatrix[mainDept] = {};
-            crossMatrix[mainDept][subDept] = (crossMatrix[mainDept][subDept] || 0) + r.total_value;
-            totalCross += r.total_value;
-        });
-        
-        const allMainDepts = Object.keys(crossMatrix).sort();
-        
-        let detailedRows = '';
-        for (const mainDept of allMainDepts) {
-            const subDepts = Object.keys(crossMatrix[mainDept]).sort();
-            for (const subDept of subDepts) {
-                detailedRows += `<tr class="border-b">
-                    <td class="p-2 border">${mainDept}</td>
-                    <td class="p-2 border">${subDept}</td>
-                    <td class="p-2 border text-left">${crossMatrix[mainDept][subDept].toLocaleString()} ج.م</td>
-                  </tr>`;
-            }
-        }
-        
-        let summaryRows = '';
-        for (const mainDept of allMainDepts) {
-            const mainTotal = Object.values(crossMatrix[mainDept]).reduce((a, b) => a + b, 0);
-            const subDepts = Object.keys(crossMatrix[mainDept]).sort();
-            summaryRows += `<tr class="border-b">
-                <td class="p-2 border">${mainDept}</td>
-                <td class="p-2 border">${subDepts.join(', ')}</td>
-                <td class="p-2 border text-left">${mainTotal.toLocaleString()} ج.م</td>
-              </tr>`;
-        }
-        
-        return `
-            <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                <div class="p-4 bg-orange-50 border-b">
-                    <h3 class="text-xl font-bold">🔄 الخدمات المتقاطعة</h3>
-                    <p class="text-sm text-gray-600">الخدمات التي تم تقديمها في قسم وتحصيلها في قسم آخر</p>
-                    <p class="text-sm text-gray-500">الفترة: من ${startDate} إلى ${endDate}</p>
-                </div>
-                <div class="p-4">
-                    <h4 class="font-bold mb-3">📊 ملخص حسب القسم المقدم للخدمة</h4>
-                    <div class="overflow-x-auto mb-6">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">القسم المقدم للخدمة</th>
-                                    <th class="p-2 border text-right">الأقسام التي جمعت الإيراد</th>
-                                    <th class="p-2 border text-right">الإجمالي</th>
-                                </table>
-                            </thead>
-                            <tbody>
-                                ${summaryRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">-</td>
-                                    <td class="p-2 border">${totalCross.toLocaleString()} ج.م</td>
-                                  </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    
-                    <h4 class="font-bold mb-3">📋 تفصيل الخدمات المتقاطعة</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">الخدمة قدمت بواسطة (Main)</th>
-                                    <th class="p-2 border text-right">تم تحصيلها بواسطة (Sub)</th>
-                                    <th class="p-2 border text-right">القيمة</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${detailedRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">-</td>
-                                    <td class="p-2 border">${totalCross.toLocaleString()} ج.م</td>
-                                  </tr>
-                            </tbody>
-                        <tr>
-                    </div>
-                </div>
-            </div>
-        `;
-    }
-    
-    // Report 4: تحليل الفجوة (Gap Analysis)
-    function generateGapAnalysisReport(data, startDate, endDate) {
-        const collected = {};
-        data.filter(r => r.department_id === r.sub_department_id || !r.sub_department_id).forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            collected[deptName] = (collected[deptName] || 0) + r.total_value;
-        });
-        
-        const provided = {};
-        data.forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            provided[deptName] = (provided[deptName] || 0) + r.total_value;
-        });
-        
-        const allDepts = [...new Set([...Object.keys(provided), ...Object.keys(collected)])].sort();
-        
-        let gapRows = '';
-        let totalProvided = 0;
-        let totalCollected = 0;
-        
-        for (const dept of allDepts) {
-            const providedVal = provided[dept] || 0;
-            const collectedVal = collected[dept] || 0;
-            const gap = providedVal - collectedVal;
-            
-            totalProvided += providedVal;
-            totalCollected += collectedVal;
-            
-            let gapClass = '';
-            let gapIcon = '';
-            if (gap > 0) {
-                gapClass = 'text-orange-600';
-                gapIcon = '📤';
-            } else if (gap < 0) {
-                gapClass = 'text-green-600';
-                gapIcon = '📥';
+            const main = r.main_department?.name_ar || 'غير معروف';
+            const sub  = r.sub_department?.name_ar  || null;
+            const val  = r.total_value || 0;
+            const isCross = sub && r.department_id !== r.sub_department_id;
+
+            // Every record contributes to the providing dept's total
+            totalProvided[main] = (totalProvided[main] || 0) + val;
+
+            if (!isCross) {
+                // Same dept provides AND collects
+                ownCollected[main] = (ownCollected[main] || 0) + val;
             } else {
-                gapClass = 'text-gray-600';
-                gapIcon = '✅';
+                // Cross: main provided, sub collects
+                crossGiven[main]        = (crossGiven[main]      || 0) + val;
+                crossReceived[sub]      = (crossReceived[sub]    || 0) + val;
+                // Ensure sub also appears in totalProvided keys if not already
+                if (totalProvided[sub] === undefined) totalProvided[sub] = 0;
+                if (ownCollected[sub]  === undefined) ownCollected[sub]  = 0;
+                if (crossGiven[sub]    === undefined) crossGiven[sub]    = 0;
             }
-            
-            gapRows += `<tr class="border-b hover:bg-gray-50">
-                <td class="p-2 border">${dept}</td>
-                <td class="p-2 border text-left">${providedVal.toLocaleString()} ج.م</td>
-                <td class="p-2 border text-left">${collectedVal.toLocaleString()} ج.م</td>
-                <td class="p-2 border text-left ${gapClass}">${gapIcon} ${gap > 0 ? '+' : ''}${gap.toLocaleString()} ج.م</td>
-                <td class="p-2 border text-left">${gap > 0 ? 'خدمات قدمها القسم وحصلت عليها أقسام أخرى' : gap < 0 ? 'القسم حصل على إيرادات من خدمات قدمتها أقسام أخرى' : 'متوازن'}</td>
-              </tr>`;
-        }
-        
-        const totalGap = totalProvided - totalCollected;
-        
-        return `
-            <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                <div class="p-4 bg-amber-50 border-b">
-                    <h3 class="text-xl font-bold">⚖️ تحليل الفجوة (الخدمات المقدمة vs الإيرادات المحصلة)</h3>
-                    <p class="text-sm text-gray-600">يوضح هذا التقرير الفرق بين قيمة الخدمات التي قدمها القسم والإيرادات التي حصل عليها</p>
-                    <p class="text-sm text-gray-500">الفترة: من ${startDate} إلى ${endDate}</p>
-                </div>
-                <div class="p-4">
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">القسم</th>
-                                    <th class="p-2 border text-right">الخدمات المقدمة (ج.م)</th>
-                                    <th class="p-2 border text-right">الإيرادات المحصلة (ج.م)</th>
-                                    <th class="p-2 border text-right">الفجوة</th>
-                                    <th class="p-2 border text-right">التفسير</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${gapRows}
-                                <tr class="bg-gray-100 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">${totalProvided.toLocaleString()} ج.م</td>
-                                    <td class="p-2 border">${totalCollected.toLocaleString()} ج.م</td>
-                                    <td class="p-2 border ${totalGap > 0 ? 'text-orange-600' : totalGap < 0 ? 'text-green-600' : 'text-gray-600'}">
-                                        ${totalGap > 0 ? '📤 +' : totalGap < 0 ? '📥 ' : '✅ '}${Math.abs(totalGap).toLocaleString()} ج.م
-                                    </td>
-                                    <td class="p-2 border">${totalGap > 0 ? 'إجمالي الخدمات المقدمة أكبر من الإيرادات المحصلة' : totalGap < 0 ? 'الإيرادات المحصلة أكبر من الخدمات المقدمة' : 'متوازن'}</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    
-                    <div class="mt-4 p-3 bg-gray-50 rounded-lg text-sm">
-                        <p class="font-semibold mb-2">📖 توضيح:</p>
-                        <ul class="list-disc pr-5 space-y-1">
-                            <li><span class="text-orange-600">📤 فجوة موجبة (+)</span>: هذا القسم قدم خدمات بقيمة أكبر مما حصل عليه من إيرادات - تم تحصيل بعض إيراداته بواسطة أقسام أخرى</li>
-                            <li><span class="text-green-600">📥 فجوة سالبة (-)</span>: هذا القسم حصل على إيرادات أكبر مما قدم من خدمات - حصل على إيرادات من خدمات قدمتها أقسام أخرى</li>
-                            <li><span class="text-gray-600">✅ صفر</span>: الخدمات المقدمة = الإيرادات المحصلة - متوازن</li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-        `;
-    }
-    
-    // Report 5: الإيرادات حسب الفئة المالية
-    function generateFinancialStatusReport(data, startDate, endDate, viewBy) {
-        const statusRevenue = {};
-        const dailyStatusRevenue = {};
-        
-        data.forEach(r => {
-            const status = r.financial_categories?.category_name || 'غير معروف';
-            const date = r.revenue_date;
-            
-            statusRevenue[status] = (statusRevenue[status] || 0) + r.total_value;
-            
-            if (!dailyStatusRevenue[date]) dailyStatusRevenue[date] = {};
-            dailyStatusRevenue[date][status] = (dailyStatusRevenue[date][status] || 0) + r.total_value;
         });
-        
-        const allStatuses = Object.keys(statusRevenue).sort();
-        const totalRevenue = data.reduce((sum, r) => sum + r.total_value, 0);
-        
-        let summaryHtml = '';
-        if (viewBy === 'summary' || viewBy === 'both') {
-            let summaryRows = '';
-            for (const status of allStatuses) {
-                const total = statusRevenue[status] || 0;
-                const percentage = totalRevenue > 0 ? ((total / totalRevenue) * 100).toFixed(1) : 0;
-                summaryRows += `<tr class="border-b hover:bg-gray-50">
-                    <td class="p-2 border">${status}</td>
-                    <td class="p-2 border text-left">${total.toLocaleString()} ج.م</td>
-                    <td class="p-2 border text-left">${percentage}%</td>
-                </tr>`;
-            }
-            
-            summaryHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📊 ملخص الإيرادات حسب الفئة المالية</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">الفئة المالية</th>
-                                    <th class="p-2 border text-right">الإيرادات (ج.م)</th>
-                                    <th class="p-2 border text-right">النسبة المئوية</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${summaryRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    <td class="p-2 border">${totalRevenue.toLocaleString()} ج.م</td>
-                                    <td class="p-2 border">100%</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        let dailyHtml = '';
-        if (viewBy === 'daily' || viewBy === 'both') {
-            const allDates = Object.keys(dailyStatusRevenue).sort();
-            let dailyRows = '';
-            for (const date of allDates) {
-                const dayTotal = Object.values(dailyStatusRevenue[date]).reduce((a, b) => a + b, 0);
-                dailyRows += `<tr class="border-b">
-                    <td class="p-2 border font-mono">${date}</td>
-                    ${allStatuses.map(status => `<td class="p-2 border text-left">${(dailyStatusRevenue[date][status] || 0).toLocaleString()} ج.م</td>`).join('')}
-                    <td class="p-2 border font-bold">${dayTotal.toLocaleString()} ج.م</td>
-                  </tr>`;
-            }
-            
-            dailyHtml = `
-                <div class="mb-6">
-                    <h4 class="font-bold mb-3">📅 تفصيل الإيرادات اليومي حسب الفئة المالية</h4>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm border">
-                            <thead class="bg-gray-100">
-                                <tr>
-                                    <th class="p-2 border text-right">التاريخ</th>
-                                    ${allStatuses.map(status => `<th class="p-2 border text-right">${status}</th>`).join('')}
-                                    <th class="p-2 border text-right">الإجمالي اليومي</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${dailyRows}
-                                <tr class="bg-gray-50 font-bold">
-                                    <td class="p-2 border">الإجمالي</td>
-                                    ${allStatuses.map(status => `<td class="p-2 border">${(statusRevenue[status] || 0).toLocaleString()} ج.م</td>`).join('')}
-                                    <td class="p-2 border">${totalRevenue.toLocaleString()} ج.م</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-        }
-        
-        return `
-            <div class="bg-white rounded-xl shadow overflow-hidden mb-8">
-                <div class="p-4 bg-purple-50 border-b">
-                    <h3 class="text-xl font-bold">🏦 الإيرادات حسب الفئة المالية</h3>
-                    <p class="text-sm text-gray-600">توزيع الإيرادات حسب الفئة المالية للمريض</p>
-                    <p class="text-sm text-gray-500">الفترة: من ${startDate} إلى ${endDate}</p>
-                </div>
-                <div class="p-4">
-                    ${summaryHtml}
-                    ${dailyHtml}
-                </div>
-            </div>
-        `;
+
+        const allDepts = [...new Set([
+            ...Object.keys(totalProvided),
+            ...Object.keys(crossReceived)
+        ])].sort();
+
+        return allDepts.map(dept => {
+            const provided  = totalProvided[dept]  || 0;
+            const own       = ownCollected[dept]   || 0;
+            const given     = crossGiven[dept]     || 0;
+            const received  = crossReceived[dept]  || 0;
+            const net       = own + received;
+            const gap       = given - received;   // +ve = net donor; -ve = net receiver
+            return { dept, provided, own, given, received, net, gap };
+        });
     }
-    
-    // Export to Excel (Multiple Sheets)
+
+    function buildCrossMatrix(data) {
+        const crossData = data.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id);
+        const matrix    = {};   // matrix[main][sub] = value
+        const mains     = new Set();
+        const subs      = new Set();
+
+        crossData.forEach(r => {
+            const main = r.main_department?.name_ar || 'غير معروف';
+            const sub  = r.sub_department?.name_ar  || 'غير معروف';
+            if (!matrix[main]) matrix[main] = {};
+            matrix[main][sub] = (matrix[main][sub] || 0) + r.total_value;
+            mains.add(main);
+            subs.add(sub);
+        });
+
+        return {
+            matrix,
+            mains: [...mains].sort(),
+            subs:  [...subs].sort(),
+            total: crossData.reduce((s, r) => s + r.total_value, 0)
+        };
+    }
+
+    // ============================================================
+    // UI: Master Pivot Table
+    // ============================================================
+    function generateMasterPivotTable(data, startDate, endDate) {
+        const stats = buildDeptStats(data);
+        const grandTotal = stats.reduce((s, r) => s + r.provided, 0);
+        const grandNet   = stats.reduce((s, r) => s + r.net,      0);
+
+        const rows = stats.map(r => {
+            const pct     = grandTotal > 0 ? ((r.provided / grandTotal) * 100).toFixed(1) : '0.0';
+            const gapAbs  = Math.abs(r.gap);
+            const gapSign = r.gap > 0 ? '+' : r.gap < 0 ? '-' : '';
+            const gapColor = r.gap > 0 ? 'text-amber-600' : r.gap < 0 ? 'text-blue-600' : 'text-green-600';
+            const gapLabel = r.gap > 0 ? 'منح أكثر مما حصّل' : r.gap < 0 ? 'حصّل أكثر مما قدّم' : 'متوازن';
+            const gapBadge = r.gap > 0 ? 'bg-amber-50 border-amber-300' : r.gap < 0 ? 'bg-blue-50 border-blue-300' : 'bg-green-50 border-green-300';
+
+            return `
+                <tr class="border-b hover:bg-gray-50">
+                    <td class="p-2 border font-semibold">${r.dept}</td>
+                    <td class="p-2 border text-left font-bold text-gray-800">${r.provided.toLocaleString()}</td>
+                    <td class="p-2 border text-left text-blue-700">${r.own.toLocaleString()}</td>
+                    <td class="p-2 border text-left text-amber-700">${r.given.toLocaleString()}</td>
+                    <td class="p-2 border text-left text-indigo-700">${r.received.toLocaleString()}</td>
+                    <td class="p-2 border text-left font-bold text-green-700">${r.net.toLocaleString()}</td>
+                    <td class="p-2 border text-left">
+                        <span class="px-2 py-0.5 rounded border text-xs font-semibold ${gapBadge} ${gapColor}">
+                            ${gapSign}${gapAbs.toLocaleString()}
+                        </span>
+                        <div class="text-xs text-gray-400 mt-0.5">${gapLabel}</div>
+                    </td>
+                    <td class="p-2 border text-left text-gray-500">${pct}%</td>
+                </tr>`;
+        }).join('');
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-gradient-to-l from-indigo-50 to-blue-50 border-b flex justify-between items-center">
+                    <div>
+                        <h3 class="text-xl font-bold text-gray-800">📊 جدول الإيرادات الموحد — كل الأقسام</h3>
+                        <p class="text-sm text-gray-500 mt-1">الفترة: ${startDate} → ${endDate}</p>
+                    </div>
+                    <div class="text-right text-xs text-gray-500 leading-6">
+                        <div><span class="inline-block w-3 h-3 rounded-sm bg-blue-100 border border-blue-300 ml-1"></span>الإيرادات المحصلة الخاصة</div>
+                        <div><span class="inline-block w-3 h-3 rounded-sm bg-amber-100 border border-amber-300 ml-1"></span>منحها للأقسام الأخرى</div>
+                        <div><span class="inline-block w-3 h-3 rounded-sm bg-indigo-100 border border-indigo-300 ml-1"></span>حصل عليها من أقسام أخرى</div>
+                    </div>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100 text-gray-700">
+                                <th class="p-2 border text-right font-bold">القسم</th>
+                                <th class="p-2 border text-right">إجمالي الخدمات المقدمة (ج.م)</th>
+                                <th class="p-2 border text-right bg-blue-50">الإيرادات المحصلة الخاصة (ج.م)</th>
+                                <th class="p-2 border text-right bg-amber-50">منحها للأقسام الأخرى (ج.م)</th>
+                                <th class="p-2 border text-right bg-indigo-50">حصل عليها من الأقسام الأخرى (ج.م)</th>
+                                <th class="p-2 border text-right bg-green-50">صافي الإيراد الفعلي (ج.م)</th>
+                                <th class="p-2 border text-right">الفجوة (منح − حصّل)</th>
+                                <th class="p-2 border text-right">% من الإجمالي</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${rows}
+                            <tr class="bg-gray-100 font-bold text-sm">
+                                <td class="p-2 border">الإجمالي</td>
+                                <td class="p-2 border text-left">${grandTotal.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-blue-50">${stats.reduce((s,r)=>s+r.own,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-amber-50">${stats.reduce((s,r)=>s+r.given,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-indigo-50">${stats.reduce((s,r)=>s+r.received,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-green-50">${grandNet.toLocaleString()} ج.م</td>
+                                <td class="p-2 border">—</td>
+                                <td class="p-2 border text-left">100%</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="p-3 bg-gray-50 border-t text-xs text-gray-600 grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <div class="flex items-start gap-1"><span class="text-gray-800 font-semibold">إجمالي الخدمات المقدمة:</span> جميع السجلات التي قدّمها القسم، بصرف النظر عن من يحصّل الإيراد</div>
+                    <div class="flex items-start gap-1"><span class="text-blue-700 font-semibold">الإيرادات المحصلة الخاصة:</span> القسم قدّم الخدمة وحصّل إيرادها بنفسه (القسم الرئيسي = الفرعي)</div>
+                    <div class="flex items-start gap-1"><span class="text-amber-700 font-semibold">منحها للأقسام الأخرى:</span> قدّم الخدمة لكن قسم آخر يحصّل إيرادها</div>
+                    <div class="flex items-start gap-1"><span class="text-indigo-700 font-semibold">صافي الإيراد الفعلي:</span> ما يحصّله القسم فعلياً = محصّل خاص + حصّله من خدمات أقسام أخرى</div>
+                </div>
+            </div>`;
+    }
+
+    // ============================================================
+    // UI: Cross-Flow Matrix
+    // ============================================================
+    function generateCrossFlowMatrix(data, startDate, endDate) {
+        const { matrix, mains, subs, total } = buildCrossMatrix(data);
+
+        if (!mains.length) {
+            return `
+                <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                    <div class="p-4 bg-orange-50 border-b">
+                        <h3 class="text-xl font-bold">🔄 مصفوفة تدفق الخدمات المتقاطعة</h3>
+                    </div>
+                    <div class="p-8 text-center text-gray-400">لا توجد خدمات متقاطعة في هذه الفترة</div>
+                </div>`;
+        }
+
+        // All depts that appear in either row or column
+        const allDepts = [...new Set([...mains, ...subs])].sort();
+
+        // Header row
+        const headerCols = allDepts.map(d => `<th class="p-2 border text-right bg-indigo-50 text-xs">${d}<br><span class="text-gray-400 font-normal">(محصّل)</span></th>`).join('');
+
+        // Data rows
+        const dataRows = mains.map(main => {
+            const rowTotal = Object.values(matrix[main] || {}).reduce((a, b) => a + b, 0);
+            const cells = allDepts.map(sub => {
+                const val = (matrix[main]?.[sub]) || 0;
+                if (val === 0) return `<td class="p-2 border text-center text-gray-200">—</td>`;
+                return `<td class="p-2 border text-left text-amber-700 font-semibold">${val.toLocaleString()}</td>`;
+            }).join('');
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-2 border font-semibold bg-amber-50">${main}<br><span class="text-xs text-gray-400 font-normal">(مقدّم)</span></td>
+                ${cells}
+                <td class="p-2 border text-left font-bold text-amber-800 bg-amber-50">${rowTotal.toLocaleString()}</td>
+            </tr>`;
+        }).join('');
+
+        // Column totals
+        const colTotals = allDepts.map(sub => {
+            const t = mains.reduce((s, main) => s + (matrix[main]?.[sub] || 0), 0);
+            return `<td class="p-2 border text-left font-bold text-indigo-700 bg-indigo-50">${t > 0 ? t.toLocaleString() : '—'}</td>`;
+        }).join('');
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-orange-50 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">🔄 مصفوفة تدفق الخدمات المتقاطعة</h3>
+                    <p class="text-sm text-gray-600 mt-1">الصفوف = القسم مقدّم الخدمة &nbsp;|&nbsp; الأعمدة = القسم محصّل الإيراد &nbsp;|&nbsp; إجمالي ${total.toLocaleString()} ج.م</p>
+                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                </div>
+                <div class="overflow-x-auto p-4">
+                    <table class="text-sm border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="p-2 border text-right">مقدّم \\ محصّل</th>
+                                ${headerCols}
+                                <th class="p-2 border text-right bg-amber-100">إجمالي منح (ج.م)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${dataRows}
+                            <tr class="bg-gray-100 font-bold">
+                                <td class="p-2 border">إجمالي حصّل (ج.م)</td>
+                                ${colTotals}
+                                <td class="p-2 border text-left">${total.toLocaleString()}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+    }
+
+    // ============================================================
+    // UI: Financial Category Breakdown
+    // ============================================================
+    function generateFinancialBreakdown(data, startDate, endDate) {
+        // By financial category — show total provided and collected for each
+        const catStats = {};
+        data.forEach(r => {
+            const cat  = r.financial_categories?.category_name || 'غير معروف';
+            const main = r.main_department?.name_ar || 'غير معروف';
+            const val  = r.total_value || 0;
+            const isCross = r.sub_department_id && r.department_id !== r.sub_department_id;
+
+            if (!catStats[cat]) catStats[cat] = { total: 0, own: 0, cross: 0, depts: {} };
+            catStats[cat].total += val;
+            if (!isCross) catStats[cat].own += val; else catStats[cat].cross += val;
+            catStats[cat].depts[main] = (catStats[cat].depts[main] || 0) + val;
+        });
+
+        const grandTotal = Object.values(catStats).reduce((s, c) => s + c.total, 0);
+        const cats = Object.keys(catStats).sort();
+
+        const rows = cats.map(cat => {
+            const c   = catStats[cat];
+            const pct = grandTotal > 0 ? ((c.total / grandTotal) * 100).toFixed(1) : '0.0';
+            const topDepts = Object.entries(c.depts)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 3)
+                .map(([d, v]) => `${d}: ${v.toLocaleString()}`)
+                .join(' | ');
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-2 border font-semibold">${cat}</td>
+                <td class="p-2 border text-left font-bold">${c.total.toLocaleString()}</td>
+                <td class="p-2 border text-left text-blue-700">${c.own.toLocaleString()}</td>
+                <td class="p-2 border text-left text-amber-700">${c.cross.toLocaleString()}</td>
+                <td class="p-2 border text-left">${pct}%</td>
+                <td class="p-2 border text-xs text-gray-500">${topDepts}</td>
+            </tr>`;
+        }).join('');
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-purple-50 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">🏦 توزيع الإيرادات حسب الفئة المالية</h3>
+                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                </div>
+                <div class="overflow-x-auto p-4">
+                    <table class="w-full text-sm border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="p-2 border text-right">الفئة المالية</th>
+                                <th class="p-2 border text-right">إجمالي الخدمات (ج.م)</th>
+                                <th class="p-2 border text-right bg-blue-50">محصّل خاص (ج.م)</th>
+                                <th class="p-2 border text-right bg-amber-50">متقاطع (ج.م)</th>
+                                <th class="p-2 border text-right">%</th>
+                                <th class="p-2 border text-right">أعلى الأقسام</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${rows}
+                            <tr class="bg-gray-100 font-bold">
+                                <td class="p-2 border">الإجمالي</td>
+                                <td class="p-2 border text-left">${grandTotal.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-blue-50">${cats.reduce((s,c)=>s+catStats[c].own,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-amber-50">${cats.reduce((s,c)=>s+catStats[c].cross,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left">100%</td>
+                                <td class="p-2 border">—</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+    }
+
+    // ============================================================
+    // UI: Daily Breakdown (compact pivot per dept)
+    // ============================================================
+    function generateDailyBreakdown(data, startDate, endDate) {
+        const daily = {};
+        data.forEach(r => {
+            const date = r.revenue_date;
+            const dept = r.main_department?.name_ar || 'غير معروف';
+            const val  = r.total_value || 0;
+            if (!daily[date]) daily[date] = {};
+            daily[date][dept] = (daily[date][dept] || 0) + val;
+        });
+
+        const allDepts = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
+        const allDates = Object.keys(daily).sort();
+        const deptTotals = {};
+        allDepts.forEach(d => deptTotals[d] = 0);
+
+        const rows = allDates.map(date => {
+            const dayTotal = allDepts.reduce((s, d) => s + (daily[date][d] || 0), 0);
+            const cells = allDepts.map(d => {
+                const val = daily[date][d] || 0;
+                deptTotals[d] += val;
+                return `<td class="p-1.5 border text-left text-xs ${val>0?'text-gray-800':'text-gray-200'}">${val>0?val.toLocaleString():'—'}</td>`;
+            }).join('');
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-1.5 border font-mono text-xs">${date}</td>
+                ${cells}
+                <td class="p-1.5 border text-left text-xs font-bold">${dayTotal.toLocaleString()}</td>
+            </tr>`;
+        }).join('');
+
+        const totalRow = allDepts.map(d => `<td class="p-1.5 border text-left text-xs font-bold">${deptTotals[d].toLocaleString()}</td>`).join('');
+        const grandTotal = allDepts.reduce((s, d) => s + deptTotals[d], 0);
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-cyan-50 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">📅 التفصيل اليومي — الخدمات المقدمة</h3>
+                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                </div>
+                <div class="overflow-x-auto p-4">
+                    <table class="text-xs border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="p-1.5 border text-right">التاريخ</th>
+                                ${allDepts.map(d=>`<th class="p-1.5 border text-right">${d}</th>`).join('')}
+                                <th class="p-1.5 border text-right bg-gray-200">الإجمالي اليومي</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${rows}
+                            <tr class="bg-gray-100 font-bold">
+                                <td class="p-1.5 border">الإجمالي</td>
+                                ${totalRow}
+                                <td class="p-1.5 border text-left">${grandTotal.toLocaleString()}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+    }
+
+    // ============================================================
+    // EXCEL EXPORT — consolidated well-structured workbook
+    // ============================================================
     async function exportStatsToExcel() {
         if (!currentStatsData.length) {
             window.showToast('لا توجد بيانات للتصدير', 'error');
             return;
         }
-        
-        const startDate = document.getElementById('statsStartDate').value;
-        const endDate = document.getElementById('statsEndDate').value;
-        const viewAll = await canViewAllData();
-        
+
+        const startDate  = document.getElementById('statsStartDate').value;
+        const endDate    = document.getElementById('statsEndDate').value;
+        const data       = currentStatsData;
+
         window.showToast('جاري تجهيز التقرير...', 'info');
-        
-        // Prepare all data for export
-        const collectedData = currentStatsData.filter(r => r.department_id === r.sub_department_id || !r.sub_department_id);
-        const providedData = currentStatsData;
-        const crossData = currentStatsData.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id);
-        
-        // 1. Collected Revenue Summary
-        const collectedSummary = {};
-        collectedData.forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            collectedSummary[deptName] = (collectedSummary[deptName] || 0) + r.total_value;
-        });
-        
-        // 2. Provided Revenue Summary
-        const providedSummary = {};
-        providedData.forEach(r => {
-            const deptName = r.main_department?.name_ar || 'غير معروف';
-            providedSummary[deptName] = (providedSummary[deptName] || 0) + r.total_value;
-        });
-        
-        // 3. Cross Services
-        const crossDetails = [];
-        crossData.forEach(r => {
-            crossDetails.push({
-                'الخدمة قدمت بواسطة': r.main_department?.name_ar || 'غير معروف',
-                'تم تحصيلها بواسطة': r.sub_department?.name_ar || 'غير معروف',
-                'القيمة (ج.م)': r.total_value,
-                'التاريخ': r.revenue_date,
-                'المريض': r.patients?.name || '-'
-            });
-        });
-        
-        // 4. Gap Analysis
-        const allDeptsSet = new Set([...Object.keys(providedSummary), ...Object.keys(collectedSummary)]);
-        const gapAnalysis = [];
-        for (const dept of allDeptsSet) {
-            const providedAmt = providedSummary[dept] || 0;
-            const collectedAmt = collectedSummary[dept] || 0;
-            const gap = providedAmt - collectedAmt;
-            gapAnalysis.push({
-                'القسم': dept,
-                'الخدمات المقدمة (ج.م)': providedAmt,
-                'الإيرادات المحصلة (ج.م)': collectedAmt,
-                'الفجوة (ج.م)': gap,
-                'التفسير': gap > 0 ? 'خدمات قدمها القسم وحصلت عليها أقسام أخرى' : gap < 0 ? 'القسم حصل على إيرادات من خدمات قدمتها أقسام أخرى' : 'متوازن'
-            });
-        }
-        
-        // 5. Financial Status
-        const financialSummary = {};
-        currentStatsData.forEach(r => {
-            const status = r.financial_categories?.category_name || 'غير معروف';
-            financialSummary[status] = (financialSummary[status] || 0) + r.total_value;
-        });
-        
-        // 6. Daily Collected Revenue
-        const dailyCollected = {};
-        collectedData.forEach(r => {
-            const date = r.revenue_date;
-            const dept = r.main_department?.name_ar || 'غير معروف';
-            if (!dailyCollected[date]) dailyCollected[date] = {};
-            dailyCollected[date][dept] = (dailyCollected[date][dept] || 0) + r.total_value;
-        });
-        
-        // 7. Daily Provided Revenue
-        const dailyProvided = {};
-        providedData.forEach(r => {
-            const date = r.revenue_date;
-            const dept = r.main_department?.name_ar || 'غير معروف';
-            if (!dailyProvided[date]) dailyProvided[date] = {};
-            dailyProvided[date][dept] = (dailyProvided[date][dept] || 0) + r.total_value;
-        });
-        
-        // 8. Raw Data
-        const rawData = currentStatsData.map(r => ({
-            'التاريخ': r.revenue_date,
-            'رقم القرار': r.decree_number || '-',
-            'المريض': r.patients?.name || '-',
-            'الرقم القومي': r.patients?.national_id || '-',
-            'القسم الرئيسي (الخدمة قدمت بواسطة)': r.main_department?.name_ar || '-',
-            'القسم الفرعي (تم تحصيلها بواسطة)': r.sub_department?.name_ar || '-',
-            'الفئة المالية': r.financial_categories?.category_name || '-',
-            'القيمة (ج.م)': r.total_value,
-            'ملاحظات': r.notes || '-'
-        }));
-        
-        // Create workbook
+
         const wb = XLSX.utils.book_new();
-        
-        // Helper function to add sheet
-        function addSheet(data, sheetName, headers) {
-            const wsData = [headers, ...data];
-            const ws = XLSX.utils.aoa_to_sheet(wsData);
-            ws['!cols'] = headers.map(() => ({ wch: 20 }));
-            XLSX.utils.book_append_sheet(wb, ws, sheetName);
+
+        // ── helper: set col widths ──────────────────────────────
+        function setCols(ws, widths) {
+            ws['!cols'] = widths.map(w => ({ wch: w }));
         }
-        
-        // Sheet 1: Collected Revenue
-        const collectedSheetData = [
-            [`تقرير الإيرادات المحصلة - الفترة من ${startDate} إلى ${endDate}`],
-            [],
-            ['القسم', 'الإيرادات المحصلة (ج.م)', 'النسبة المئوية']
-        ];
-        const totalCollectedVal = Object.values(collectedSummary).reduce((a, b) => a + b, 0);
-        for (const [dept, amount] of Object.entries(collectedSummary).sort()) {
-            const percent = totalCollectedVal > 0 ? ((amount / totalCollectedVal) * 100).toFixed(1) : 0;
-            collectedSheetData.push([dept, amount, `${percent}%`]);
+
+        // ── helper: push blank row ──────────────────────────────
+        function blank(arr) { arr.push([]); }
+
+        // ── dept stats ─────────────────────────────────────────
+        const stats = buildDeptStats(data);
+        const grandProvided = stats.reduce((s, r) => s + r.provided, 0);
+        const grandNet      = stats.reduce((s, r) => s + r.net,      0);
+
+        // ════════════════════════════════════════════════════════
+        // SHEET 1: الملخص التنفيذي
+        // ════════════════════════════════════════════════════════
+        const sh1 = [];
+        sh1.push([`تقرير الإيرادات الموحد — الفترة من ${startDate} إلى ${endDate}`]);
+        sh1.push([`تاريخ الإنشاء: ${new Date().toLocaleDateString('ar-EG')}`]);
+        blank(sh1);
+        sh1.push(['القسم', 'إجمالي الخدمات المقدمة', 'الإيرادات المحصلة الخاصة', 'منحها للأقسام الأخرى', 'حصل عليها من الأقسام الأخرى', 'صافي الإيراد الفعلي', 'الفجوة (منح − حصّل)', '% من الإجمالي', 'تصنيف الفجوة']);
+        stats.forEach(r => {
+            const pct   = grandProvided > 0 ? ((r.provided / grandProvided) * 100).toFixed(1) + '%' : '0.0%';
+            const label = r.gap > 0 ? 'مانح صافي — قدّم أكثر مما حصّل'
+                        : r.gap < 0 ? 'مستقبل صافي — حصّل أكثر مما قدّم'
+                        : 'متوازن';
+            sh1.push([r.dept, r.provided, r.own, r.given, r.received, r.net, r.gap, pct, label]);
+        });
+        sh1.push(['الإجمالي', grandProvided, stats.reduce((s,r)=>s+r.own,0), stats.reduce((s,r)=>s+r.given,0), stats.reduce((s,r)=>s+r.received,0), grandNet, 0, '100%', '']);
+
+        blank(sh1);
+        sh1.push(['ملاحظات:']);
+        sh1.push(['  • إجمالي الخدمات المقدمة: كل الخدمات التي قدمها القسم (بغض النظر عن من يحصّل الإيراد)']);
+        sh1.push(['  • الإيرادات المحصلة الخاصة: قدّم الخدمة وحصّل إيرادها بنفسه (القسم الرئيسي = الفرعي)']);
+        sh1.push(['  • منحها للأقسام الأخرى: قدّم الخدمة لكن قسم آخر يحصّل إيرادها']);
+        sh1.push(['  • حصل عليها من الأقسام الأخرى: الإيرادات المحصّلة من خدمات قدّمتها أقسام أخرى']);
+        sh1.push(['  • صافي الإيراد الفعلي = محصّل خاص + حصّل من الآخرين']);
+        sh1.push(['  • الفجوة = منح للآخرين − حصّل من الآخرين  (موجبة = مانح صافي، سالبة = مستقبل صافي)']);
+
+        const ws1 = XLSX.utils.aoa_to_sheet(sh1);
+        setCols(ws1, [30, 25, 25, 25, 28, 22, 20, 14, 36]);
+        XLSX.utils.book_append_sheet(wb, ws1, 'الملخص التنفيذي');
+
+        // ════════════════════════════════════════════════════════
+        // SHEET 2: مصفوفة التقاطع
+        // ════════════════════════════════════════════════════════
+        const { matrix, mains, subs, total: crossTotal } = buildCrossMatrix(data);
+
+        if (mains.length > 0) {
+            const allDpts = [...new Set([...mains, ...subs])].sort();
+            const sh2 = [];
+            sh2.push([`مصفوفة تدفق الخدمات المتقاطعة — من ${startDate} إلى ${endDate}`]);
+            sh2.push(['الصفوف = القسم مقدّم الخدمة   |   الأعمدة = القسم محصّل الإيراد   |   القيم بالجنيه المصري']);
+            blank(sh2);
+            sh2.push(['مقدّم \\ محصّل', ...allDpts, 'إجمالي منح']);
+            mains.forEach(main => {
+                const rowVals = allDpts.map(sub => matrix[main]?.[sub] || '');
+                const rowTotal = Object.values(matrix[main] || {}).reduce((a, b) => a + b, 0);
+                sh2.push([main, ...rowVals, rowTotal]);
+            });
+            const colTotals = allDpts.map(sub => mains.reduce((s, m) => s + (matrix[m]?.[sub] || 0), 0));
+            sh2.push(['إجمالي حصّل', ...colTotals, crossTotal]);
+            blank(sh2);
+            sh2.push([`إجمالي الخدمات المتقاطعة: ${crossTotal.toLocaleString()} ج.م`]);
+
+            const ws2 = XLSX.utils.aoa_to_sheet(sh2);
+            setCols(ws2, [28, ...allDpts.map(() => 22), 18]);
+            XLSX.utils.book_append_sheet(wb, ws2, 'مصفوفة التقاطع');
         }
-        collectedSheetData.push(['الإجمالي', totalCollectedVal, '100%']);
-        const collectedWs = XLSX.utils.aoa_to_sheet(collectedSheetData);
-        XLSX.utils.book_append_sheet(wb, collectedWs, 'الإيرادات المحصلة');
-        
-        // Sheet 2: Services Provided
-        const providedSheetData = [
-            [`تقرير الخدمات المقدمة - الفترة من ${startDate} إلى ${endDate}`],
-            [],
-            ['القسم', 'قيمة الخدمات المقدمة (ج.م)', 'النسبة المئوية']
-        ];
-        const totalProvidedVal = Object.values(providedSummary).reduce((a, b) => a + b, 0);
-        for (const [dept, amount] of Object.entries(providedSummary).sort()) {
-            const percent = totalProvidedVal > 0 ? ((amount / totalProvidedVal) * 100).toFixed(1) : 0;
-            providedSheetData.push([dept, amount, `${percent}%`]);
-        }
-        providedSheetData.push(['الإجمالي', totalProvidedVal, '100%']);
-        const providedWs = XLSX.utils.aoa_to_sheet(providedSheetData);
-        XLSX.utils.book_append_sheet(wb, providedWs, 'الخدمات المقدمة');
-        
-        // Sheet 3: Cross Services
-        const crossSheetData = [
-            [`تقرير الخدمات المتقاطعة - الفترة من ${startDate} إلى ${endDate}`],
-            [],
-            ['الخدمة قدمت بواسطة', 'تم تحصيلها بواسطة', 'القيمة (ج.م)', 'التاريخ', 'المريض']
-        ];
-        let totalCrossVal = 0;
-        for (const item of crossDetails) {
-            crossSheetData.push([item['الخدمة قدمت بواسطة'], item['تم تحصيلها بواسطة'], item['القيمة (ج.م)'], item['التاريخ'], item['المريض']]);
-            totalCrossVal += item['القيمة (ج.م)'];
-        }
-        crossSheetData.push(['الإجمالي', '', totalCrossVal, '', '']);
-        const crossWs = XLSX.utils.aoa_to_sheet(crossSheetData);
-        XLSX.utils.book_append_sheet(wb, crossWs, 'الخدمات المتقاطعة');
-        
-        // Sheet 4: Gap Analysis
-        const gapSheetData = [
-            [`تحليل الفجوة - الفترة من ${startDate} إلى ${endDate}`],
-            [],
-            ['القسم', 'الخدمات المقدمة (ج.م)', 'الإيرادات المحصلة (ج.م)', 'الفجوة (ج.م)', 'التفسير']
-        ];
-        for (const item of gapAnalysis.sort((a, b) => b['الفجوة (ج.م)'] - a['الفجوة (ج.م)'])) {
-            gapSheetData.push([item['القسم'], item['الخدمات المقدمة (ج.م)'], item['الإيرادات المحصلة (ج.م)'], item['الفجوة (ج.م)'], item['التفسير']]);
-        }
-        const gapWs = XLSX.utils.aoa_to_sheet(gapSheetData);
-        XLSX.utils.book_append_sheet(wb, gapWs, 'تحليل الفجوة');
-        
-        // Sheet 5: Financial Status
-        const financialSheetData = [
-            [`تقرير الإيرادات حسب الفئة المالية - الفترة من ${startDate} إلى ${endDate}`],
-            [],
-            ['الفئة المالية', 'الإيرادات (ج.م)', 'النسبة المئوية']
-        ];
-        const totalFinancialVal = Object.values(financialSummary).reduce((a, b) => a + b, 0);
-        for (const [status, amount] of Object.entries(financialSummary).sort()) {
-            const percent = totalFinancialVal > 0 ? ((amount / totalFinancialVal) * 100).toFixed(1) : 0;
-            financialSheetData.push([status, amount, `${percent}%`]);
-        }
-        financialSheetData.push(['الإجمالي', totalFinancialVal, '100%']);
-        const financialWs = XLSX.utils.aoa_to_sheet(financialSheetData);
-        XLSX.utils.book_append_sheet(wb, financialWs, 'الفئة المالية');
-        
-        // Sheet 6: Daily Collected Revenue
-        const allDeptsCollected = [...new Set(Object.values(dailyCollected).flatMap(d => Object.keys(d)))].sort();
-        const dailyCollectedData = [['التاريخ', ...allDeptsCollected, 'الإجمالي اليومي']];
-        for (const [date, depts] of Object.entries(dailyCollected).sort()) {
-            const row = [date];
-            let dayTotal = 0;
-            for (const dept of allDeptsCollected) {
-                const val = depts[dept] || 0;
-                row.push(val);
-                dayTotal += val;
-            }
-            row.push(dayTotal);
-            dailyCollectedData.push(row);
-        }
-        const dailyCollectedWs = XLSX.utils.aoa_to_sheet(dailyCollectedData);
-        XLSX.utils.book_append_sheet(wb, dailyCollectedWs, 'تفصيل يومي - محصل');
-        
-        // Sheet 7: Daily Provided Revenue
-        const allDeptsProvided = [...new Set(Object.values(dailyProvided).flatMap(d => Object.keys(d)))].sort();
-        const dailyProvidedData = [['التاريخ', ...allDeptsProvided, 'الإجمالي اليومي']];
-        for (const [date, depts] of Object.entries(dailyProvided).sort()) {
-            const row = [date];
-            let dayTotal = 0;
-            for (const dept of allDeptsProvided) {
-                const val = depts[dept] || 0;
-                row.push(val);
-                dayTotal += val;
-            }
-            row.push(dayTotal);
-            dailyProvidedData.push(row);
-        }
-        const dailyProvidedWs = XLSX.utils.aoa_to_sheet(dailyProvidedData);
-        XLSX.utils.book_append_sheet(wb, dailyProvidedWs, 'تفصيل يومي - مقدم');
-        
-        // Sheet 8: Raw Data
-        const rawSheetData = [
-            ['التاريخ', 'رقم القرار', 'المريض', 'الرقم القومي', 'القسم الرئيسي (الخدمة قدمت بواسطة)', 'القسم الفرعي (تم تحصيلها بواسطة)', 'الفئة المالية', 'القيمة (ج.م)', 'ملاحظات']
-        ];
-        for (const item of rawData) {
-            rawSheetData.push([
-                item['التاريخ'],
-                item['رقم القرار'],
-                item['المريض'],
-                item['الرقم القومي'],
-                item['القسم الرئيسي (الخدمة قدمت بواسطة)'],
-                item['القسم الفرعي (تم تحصيلها بواسطة)'],
-                item['الفئة المالية'],
-                item['القيمة (ج.م)'],
-                item['ملاحظات']
+
+        // ════════════════════════════════════════════════════════
+        // SHEET 3: الفئات المالية × الأقسام
+        // ════════════════════════════════════════════════════════
+        const catDeptMap  = {};   // catDeptMap[cat][dept] = value
+        const catTotals   = {};
+        const allDepts2   = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
+        data.forEach(r => {
+            const cat  = r.financial_categories?.category_name || 'غير معروف';
+            const dept = r.main_department?.name_ar || 'غير معروف';
+            if (!catDeptMap[cat]) catDeptMap[cat] = {};
+            catDeptMap[cat][dept] = (catDeptMap[cat][dept] || 0) + r.total_value;
+            catTotals[cat] = (catTotals[cat] || 0) + r.total_value;
+        });
+        const allCats = Object.keys(catTotals).sort();
+        const grandFinancial = Object.values(catTotals).reduce((a, b) => a + b, 0);
+
+        const sh3 = [];
+        sh3.push([`توزيع الإيرادات حسب الفئة المالية — من ${startDate} إلى ${endDate}`]);
+        blank(sh3);
+        sh3.push(['الفئة المالية', ...allDepts2, 'الإجمالي', '% من الكل']);
+        allCats.forEach(cat => {
+            const row = allDepts2.map(d => catDeptMap[cat]?.[d] || '');
+            const pct = grandFinancial > 0 ? ((catTotals[cat] / grandFinancial) * 100).toFixed(1) + '%' : '0%';
+            sh3.push([cat, ...row, catTotals[cat], pct]);
+        });
+        // Dept totals row
+        const deptSums = allDepts2.map(d => allCats.reduce((s, c) => s + (catDeptMap[c]?.[d] || 0), 0));
+        sh3.push(['الإجمالي', ...deptSums, grandFinancial, '100%']);
+
+        const ws3 = XLSX.utils.aoa_to_sheet(sh3);
+        setCols(ws3, [25, ...allDepts2.map(() => 18), 16, 12]);
+        XLSX.utils.book_append_sheet(wb, ws3, 'الفئات المالية');
+
+        // ════════════════════════════════════════════════════════
+        // SHEET 4: التفصيل اليومي
+        // ════════════════════════════════════════════════════════
+        const dailyMap = {};
+        data.forEach(r => {
+            const date = r.revenue_date;
+            const dept = r.main_department?.name_ar || 'غير معروف';
+            if (!dailyMap[date]) dailyMap[date] = {};
+            dailyMap[date][dept] = (dailyMap[date][dept] || 0) + r.total_value;
+        });
+        const allDepts3 = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
+        const allDates  = Object.keys(dailyMap).sort();
+        const deptDayTotals = {};
+        allDepts3.forEach(d => deptDayTotals[d] = 0);
+
+        const sh4 = [];
+        sh4.push([`التفصيل اليومي — الخدمات المقدمة — من ${startDate} إلى ${endDate}`]);
+        blank(sh4);
+        sh4.push(['التاريخ', ...allDepts3, 'الإجمالي اليومي']);
+        allDates.forEach(date => {
+            const dayTotal = allDepts3.reduce((s, d) => s + (dailyMap[date]?.[d] || 0), 0);
+            const row = allDepts3.map(d => { const v = dailyMap[date]?.[d] || 0; deptDayTotals[d] += v; return v || ''; });
+            sh4.push([date, ...row, dayTotal]);
+        });
+        sh4.push(['الإجمالي', ...allDepts3.map(d => deptDayTotals[d]), allDepts3.reduce((s,d)=>s+deptDayTotals[d],0)]);
+
+        const ws4 = XLSX.utils.aoa_to_sheet(sh4);
+        setCols(ws4, [14, ...allDepts3.map(() => 18), 18]);
+        XLSX.utils.book_append_sheet(wb, ws4, 'التفصيل اليومي');
+
+        // ════════════════════════════════════════════════════════
+        // SHEET 5: البيانات التفصيلية
+        // ════════════════════════════════════════════════════════
+        const sh5 = [];
+        sh5.push([`البيانات التفصيلية — من ${startDate} إلى ${endDate}`]);
+        blank(sh5);
+        sh5.push(['التاريخ', 'رقم القرار', 'المريض', 'الرقم القومي', 'القسم المقدّم (Main)', 'القسم المحصّل (Sub)', 'نوع السجل', 'الفئة المالية', 'القيمة (ج.م)', 'ملاحظات']);
+        data.forEach(r => {
+            const isCross = r.sub_department_id && r.department_id !== r.sub_department_id;
+            sh5.push([
+                r.revenue_date,
+                r.decree_number || '—',
+                r.patients?.name || '—',
+                r.patients?.national_id || '—',
+                r.main_department?.name_ar || '—',
+                r.sub_department?.name_ar  || '—',
+                isCross ? 'متقاطع (Main ≠ Sub)' : 'مباشر (Main = Sub)',
+                r.financial_categories?.category_name || '—',
+                r.total_value,
+                r.notes || '—'
             ]);
-        }
-        const rawWs = XLSX.utils.aoa_to_sheet(rawSheetData);
-        XLSX.utils.book_append_sheet(wb, rawWs, 'البيانات الخام');
-        
-        // Save file
-        XLSX.writeFile(wb, `تحليل_الإيرادات_${startDate}_إلى_${endDate}.xlsx`);
-        window.showToast('تم التصدير بنجاح', 'success');
-    }
-    
-    // Export current visible report only
-    function exportCurrentReportToExcel() {
-        const content = document.getElementById('statsResults').innerHTML;
-        const startDate = document.getElementById('statsStartDate').value;
-        const endDate = document.getElementById('statsEndDate').value;
-        
-        if (!content || content.includes('اختر الفترة')) {
-            window.showToast('لا توجد بيانات للتصدير', 'error');
-            return;
-        }
-        
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = content;
-        const tables = tempDiv.querySelectorAll('table');
-        
-        if (tables.length === 0) {
-            window.showToast('لا توجد جداول للتصدير', 'error');
-            return;
-        }
-        
-        const wb = XLSX.utils.book_new();
-        
-        tables.forEach((table, index) => {
-            let title = `تقرير ${index + 1}`;
-            const prevH3 = table.closest('.bg-white')?.querySelector('h3');
-            if (prevH3) {
-                title = prevH3.innerText;
-            }
-            const ws = XLSX.utils.table_to_sheet(table, { raw: true });
-            XLSX.utils.book_append_sheet(wb, ws, title.substring(0, 31));
         });
-        
-        XLSX.writeFile(wb, `تقرير_الإيرادات_${startDate}_إلى_${endDate}.xlsx`);
-        window.showToast('تم تصدير التقرير الحالي بنجاح', 'success');
+
+        const ws5 = XLSX.utils.aoa_to_sheet(sh5);
+        setCols(ws5, [12, 16, 22, 16, 22, 22, 20, 18, 14, 20]);
+        XLSX.utils.book_append_sheet(wb, ws5, 'البيانات التفصيلية');
+
+        XLSX.writeFile(wb, `تحليل_الإيرادات_${startDate}_${endDate}.xlsx`);
+        window.showToast('تم التصدير بنجاح (5 أوراق)', 'success');
     }
-    
+
+    // Export current visible HTML tables (kept as fallback)
+    function exportCurrentReportToExcel() {
+        exportStatsToExcel();
+    }
+
     function printRevenueStats() {
-        const content = document.getElementById('statsResults').innerHTML;
-        const summary = document.getElementById('statsSummaryCards').innerHTML;
+        const content  = document.getElementById('statsResults').innerHTML;
+        const summary  = document.getElementById('statsSummaryCards').innerHTML;
         const startDate = document.getElementById('statsStartDate').value;
-        const endDate = document.getElementById('statsEndDate').value;
-        
+        const endDate   = document.getElementById('statsEndDate').value;
+
         const printWindow = window.open('', '_blank');
         printWindow.document.write(`
             <html dir="rtl">
             <head>
                 <title>تحليل الإيرادات - ${startDate} إلى ${endDate}</title>
                 <style>
-                    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 20px; font-size: 12px; }
-                    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-                    th, td { border: 1px solid #ddd; padding: 6px; text-align: right; }
-                    th { background-color: #f2f2f2; }
-                    .summary { display: flex; gap: 20px; margin-bottom: 20px; flex-wrap: wrap; }
-                    .summary-card { padding: 10px; border: 1px solid #ddd; border-radius: 5px; text-align: center; min-width: 120px; }
-                    @media print {
-                        body { margin: 0; padding: 10px; }
-                        .no-print { display: none; }
-                    }
+                    body { font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; font-size: 11px; }
+                    table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+                    th, td { border: 1px solid #ccc; padding: 5px 8px; text-align: right; }
+                    th { background: #f0f0f0; font-weight: bold; }
+                    h3 { margin: 20px 0 8px; font-size: 14px; }
+                    .summary { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+                    .summary > div { border: 1px solid #ddd; border-radius: 6px; padding: 8px 12px; text-align: center; }
+                    @media print { body { margin: 0; padding: 8px; } }
                 </style>
             </head>
             <body>
-                <h2>📊 تحليل الإيرادات</h2>
-                <p>الفترة: من ${startDate} إلى ${endDate}</p>
+                <h2>📊 تحليل الإيرادات — ${startDate} إلى ${endDate}</h2>
                 <div class="summary">${summary}</div>
                 ${content}
-                <p class="no-print" style="margin-top: 30px; text-align: center; color: gray;">
-                    تم الطباعة بواسطة نظام RCM - ${new Date().toLocaleString('ar-EG')}
-                </p>
             </body>
-            </html>
-        `);
+            </html>`);
         printWindow.document.close();
         printWindow.print();
     }
-    
+
     async function init() {
         console.log('📊 Initializing Revenue Statistics Module...');
-        
+
         try {
             createRevenueStatsSection();
             await loadStatsData();
-            
+
             // Set default dates to current month
             const now = new Date();
             const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
             const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
             document.getElementById('statsStartDate').value = firstDay;
             document.getElementById('statsEndDate').value = lastDay;
-            
+
             // Expose global functions
             window.generateRevenueStats = generateRevenueStats;
             window.toggleReportType = toggleReportType;
             window.exportStatsToExcel = exportStatsToExcel;
             window.exportCurrentReportToExcel = exportCurrentReportToExcel;
             window.printRevenueStats = printRevenueStats;
-            
+
             console.log('✅ Revenue Statistics Module ready');
             window.revenueStatsReady = true;
         } catch(e) {
@@ -1250,7 +958,7 @@
             window.revenueStatsReady = false;
         }
     }
-    
+
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {

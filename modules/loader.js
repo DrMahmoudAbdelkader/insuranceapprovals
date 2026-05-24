@@ -1,11 +1,12 @@
 /**
  * Module Loader - Dynamically loads feature modules with RBAC
+ * OPTIMIZED: Added role caching (5 minutes)
  * UPDATED: Includes Revenue Statistics module
  */
 
 (function() {
     console.log('🔧 Module Loader Initialized');
-    
+
     const loadedModules = {
         enhancedMonitor: false,  // Replaced old monitor
         reports: false,
@@ -14,17 +15,23 @@
         refunds: false,
         claimsReports: false,
         revenue: false,
-        revenueStats: false,  // NEW: Revenue Statistics module
+        revenueStats: false,
         archiveDecrees: false,
         archiveClaims: false,
         permissions: false,
         userManagement: false,
-        passwordChange: false
+        passwordChange: false,
+        physicianPrescription: false
     };
-    
+
     // Store chart instances
     window.chartInstances = window.chartInstances || {};
-    
+
+    // Cache for user role (5 minutes)
+    let cachedUserRole = null;
+    let cachedUserRoleTime = null;
+    const ROLE_CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
+
     // Define sidebar buttons with required roles
     const SIDEBAR_BUTTONS = [
         { id: 'dashboard', title: 'Dashboard', icon: 'ri-dashboard-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] },
@@ -42,12 +49,13 @@
         { id: 'userManagement', title: 'إدارة المستخدمين', icon: 'ri-user-settings-line', allowedRoles: ['admin'] },
         { id: 'archiveDecrees', title: 'أرشيف القرارات المنفذة', icon: 'ri-archive-line', allowedRoles: ['admin', 'manager'] },
         { id: 'archiveClaims', title: 'أرشيف المطالبات المغلقة', icon: 'ri-archive-line', allowedRoles: ['admin', 'manager'] },
-        { id: 'changepassword', title: 'تغيير كلمة المرور', icon: 'ri-lock-password-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] }
+        { id: 'changepassword', title: 'تغيير كلمة المرور', icon: 'ri-lock-password-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] },
+        { id: 'prescription', title: 'وصفة طبية - Prescription', icon: 'ri-medicine-bottle-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] }
     ];
-    
+
     let currentUserRole = null;
     let sidebarRendered = false;
-    
+
     function loadScript(src, moduleName) {
         return new Promise((resolve, reject) => {
             const existingScript = document.querySelector(`script[src="${src}"]`);
@@ -56,37 +64,37 @@
                 resolve();
                 return;
             }
-            
+
             const script = document.createElement('script');
             script.src = src;
             script.async = true;
-            
+
             script.onload = () => {
                 loadedModules[moduleName] = true;
                 resolve();
             };
-            
+
             script.onerror = (error) => {
                 console.error(`Failed to load module ${moduleName}:`, error);
                 loadedModules[moduleName] = false;
                 reject(error);
             };
-            
+
             document.head.appendChild(script);
         });
     }
-    
+
     function loadCSS(href) {
         const existingLink = document.querySelector(`link[href="${href}"]`);
         if (existingLink) return;
-        
+
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.href = href;
         document.head.appendChild(link);
         console.log(`✅ CSS loaded: ${href}`);
     }
-    
+
     function findSidebarContainer() {
         const selectors = [
             '.w-64 .space-y-2',
@@ -94,23 +102,29 @@
             '.p-4.space-y-2',
             '.sidebar-container'
         ];
-        
+
         for (const selector of selectors) {
             const element = document.querySelector(selector);
             if (element && element.children.length > 0) return element;
         }
-        
+
         const existingBtn = document.querySelector('.sidebar-btn');
         if (existingBtn && existingBtn.parentElement) return existingBtn.parentElement;
-        
+
         return null;
     }
-    
-    // Get current user role from profiles table
+
+    // OPTIMIZED: Get current user role from profiles table with caching
     async function getCurrentUserRole() {
+        // Check cache first
+        if (cachedUserRole && cachedUserRoleTime && (Date.now() - cachedUserRoleTime < ROLE_CACHE_DURATION)) {
+            console.log('📦 Using cached user role:', cachedUserRole);
+            return cachedUserRole;
+        }
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        
+
         // First try to get user ID from localStorage token (most reliable)
         let userId = null;
         const accessToken = localStorage.getItem('access_token');
@@ -123,18 +137,20 @@
                 console.warn('Could not decode token:', e);
             }
         }
-        
+
         // Fallback to window.currentUser
         if (!userId && window.currentUser && window.currentUser.user && window.currentUser.user.id) {
             userId = window.currentUser.user.id;
             console.log('User ID from currentUser:', userId);
         }
-        
+
         if (!userId) {
             console.log('No user ID found, using default role: staff');
+            cachedUserRole = 'staff';
+            cachedUserRoleTime = Date.now();
             return 'staff';
         }
-        
+
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`,
@@ -143,17 +159,24 @@
             if (response.data && response.data.length > 0) {
                 const role = response.data[0].role;
                 console.log(`✅ User role detected: ${role}`);
+                // Cache the result
+                cachedUserRole = role;
+                cachedUserRoleTime = Date.now();
                 return role;
             } else {
                 console.log('No profile found for user, using staff');
+                cachedUserRole = 'staff';
+                cachedUserRoleTime = Date.now();
                 return 'staff';
             }
         } catch(e) {
             console.error('Error getting user role:', e);
+            cachedUserRole = 'staff';
+            cachedUserRoleTime = Date.now();
             return 'staff';
         }
     }
-    
+
     // Render sidebar based on user role
     async function renderSidebar() {
         const sidebar = findSidebarContainer();
@@ -162,22 +185,22 @@
             setTimeout(renderSidebar, 500);
             return;
         }
-        
+
         // Clear existing sidebar buttons
         const existingBtns = sidebar.querySelectorAll('.sidebar-btn');
         existingBtns.forEach(btn => btn.remove());
-        
-        // Get current user role
+
+        // Get current user role (uses cache if available)
         currentUserRole = await getCurrentUserRole();
         console.log(`🎨 Rendering sidebar for role: ${currentUserRole}`);
-        
+
         // Filter buttons based on role
         const visibleButtons = SIDEBAR_BUTTONS.filter(btn => 
             btn.allowedRoles.includes(currentUserRole)
         );
-        
+
         console.log(`📋 Showing ${visibleButtons.length} buttons for role ${currentUserRole}`);
-        
+
         // Create buttons
         visibleButtons.forEach(btn => {
             const button = document.createElement('button');
@@ -208,25 +231,28 @@
             };
             sidebar.appendChild(button);
         });
-        
+
         sidebarRendered = true;
         console.log(`✅ Sidebar rendered with ${visibleButtons.length} buttons`);
     }
-    
-    // Expose function to refresh sidebar (call after login)
+
+    // Expose function to refresh sidebar (call after login) - clears cache
     window.refreshSidebar = async function() {
-        console.log('🔄 Refreshing sidebar...');
+        console.log('🔄 Refreshing sidebar and clearing role cache...');
+        // Clear the cache when manually refreshing (e.g., after login)
+        cachedUserRole = null;
+        cachedUserRoleTime = null;
         currentUserRole = null;
         await renderSidebar();
     };
-    
+
     function ensureSectionExists(sectionId, sectionTitle, iconClass) {
         let section = document.getElementById(sectionId);
-        
+
         if (!section) {
             const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
             if (!mainContainer) return false;
-            
+
             section = document.createElement('div');
             section.id = sectionId;
             section.className = 'section hidden';
@@ -240,14 +266,14 @@
             mainContainer.appendChild(section);
             console.log(`Created section: ${sectionId}`);
         }
-        
+
         return true;
     }
-    
+
     function initializeCharts() {
         const canvasElement = document.getElementById('approvalsChart');
         if (!canvasElement) return;
-        
+
         // Destroy existing chart if exists
         if (window.chartInstances.approvalsChart) {
             try {
@@ -255,7 +281,7 @@
             } catch(e) {}
             delete window.chartInstances.approvalsChart;
         }
-        
+
         try {
             const ctx = canvasElement.getContext('2d');
             window.chartInstances.approvalsChart = new Chart(ctx, {
@@ -278,14 +304,14 @@
             console.warn('Chart initialization failed:', e);
         }
     }
-    
+
     async function initializeModules() {
         console.log('🚀 Initializing modules...');
-        
+
         try {
             loadCSS('modules/styles.css');
         } catch(e) {}
-        
+
         // Define modules - Enhanced Monitor replaces old monitor.js
         const modules = [
             { name: 'enhancedMonitor', file: 'modules/enhanced-monitor.js', required: false },
@@ -299,15 +325,16 @@
             { name: 'archiveDecrees', file: 'modules/archive-decrees.js', required: false },
             { name: 'archiveClaims', file: 'modules/archive-claims.js', required: false },
             { name: 'userManagement', file: 'modules/user-management.js', required: false },
-            { name: 'passwordChange', file: 'modules/change-password.js', required: false }
+            { name: 'passwordChange', file: 'modules/change-password.js', required: false },
+            { name: 'physicianPrescription', file: 'modules/physician-prescription.js', required: false }
         ];
-        
+
         const promises = modules.map(module => 
             loadScript(module.file, module.name).catch(error => console.warn(`Module ${module.name} failed`))
         );
-        
+
         await Promise.all(promises);
-        
+
         setTimeout(async () => {
             // Create all sections
             if (typeof window.enhancedMonitorReady !== 'undefined' && window.enhancedMonitorReady) {
@@ -316,7 +343,7 @@
             } else {
                 console.warn('⚠️ Enhanced Monitor module not ready');
             }
-            
+
             if (typeof window.reportsModuleReady !== 'undefined' && window.reportsModuleReady) {
                 ensureSectionExists('completedReportsSection', 'تقارير القرارات المنفذة', 'ri-file-list-line');
             }
@@ -348,37 +375,49 @@
             if (typeof window.passwordChangeReady !== 'undefined' && window.passwordChangeReady) {
                 ensureSectionExists('changepasswordSection', 'تغيير كلمة المرور', 'ri-lock-password-line');
             }
-            
-            // Don't render sidebar immediately - wait for user to login
-            // The sidebar will be rendered by the login function after successful login
-            
+            if (typeof window.physicianPrescriptionReady !== 'undefined' && window.physicianPrescriptionReady) {
+                ensureSectionExists('prescriptionSection', 'وصفة طبية', 'ri-medicine-bottle-line');
+            }
+
+            // Render sidebar (will use cached role if available)
+            await renderSidebar();
+
             if (document.getElementById('approvalsChart')) {
                 initializeCharts();
             }
-            
+
             console.log('🎉 Module initialization complete');
-            
+
             // Log all created sections for debugging
             const sections = document.querySelectorAll('.section');
             console.log(`📋 Total sections in DOM: ${sections.length}`);
             sections.forEach(s => console.log(`   - ${s.id}`));
-            
+
         }, 2000);
     }
-    
+
     window.addEventListener('resize', function() {
         if (window.chartInstances.approvalsChart) {
             window.chartInstances.approvalsChart.resize();
         }
     });
-    
+
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', initializeModules);
     } else {
         initializeModules();
     }
-    
+
     window.getModuleStatus = function() {
         return loadedModules;
+    };
+
+    // Expose cache clear function for debugging/admin purposes
+    window.clearRoleCache = function() {
+        console.log('🗑️ Clearing role cache');
+        cachedUserRole = null;
+        cachedUserRoleTime = null;
+        currentUserRole = null;
+        return 'Role cache cleared';
     };
 })();

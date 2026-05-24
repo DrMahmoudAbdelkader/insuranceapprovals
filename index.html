@@ -350,32 +350,42 @@
         await loadAllServiceItemsForSearch();
     }
 
+    async function fetchAllServiceItemsPaginated() {
+        const PAGE = 900;
+        let all = [], offset = 0;
+        while (true) {
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id&order=id.asc&limit=${PAGE}&offset=${offset}`,
+                { headers: getHeaders() }
+            );
+            const chunk = res.data || [];
+            all = all.concat(chunk);
+            if (chunk.length < PAGE) break;
+            offset += PAGE;
+        }
+        return all;
+    }
+
     async function loadAllServiceItems() {
         try {
-            const res = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id`, { headers: getHeaders() });
-            allServiceItems = res.data || [];
-            const types = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name`, { headers: getHeaders() });
+            allServiceItems = await fetchAllServiceItemsPaginated();
+            const types = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&limit=500`, { headers: getHeaders() });
             serviceTypes = types.data || [];
-            
+
+
             const filterSelect = document.getElementById('reportItemFilter');
             if(filterSelect) filterSelect.innerHTML = '<option value="">جميع الأصناف</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
-            
             const typeSelect = document.getElementById('purchaseType');
             if(typeSelect) typeSelect.innerHTML = '<option value="">اختر النوع</option>' + serviceTypes.map(t => `<option value="${t.id}">${t.type_name}</option>`).join('');
-            
             const monitorServiceSelect = document.getElementById('monitorServiceItem');
             if(monitorServiceSelect) monitorServiceSelect.innerHTML = '<option value="">اختر الخدمة</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
-            
             await loadAllServiceItemsForSearch();
         } catch(e) { console.error(e); }
     }
 
     async function loadAllServiceItemsForSearch() {
         try {
-            const response = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id`, { 
-                headers: getHeaders() 
-            });
-            allServiceItemsForSearch = response.data;
+            allServiceItemsForSearch = await fetchAllServiceItemsPaginated();
         } catch(e) {
             console.error('Failed to load service items:', e);
             allServiceItemsForSearch = [];
@@ -396,7 +406,7 @@
         
         const typeId = document.getElementById('purchaseType').value;
         if (typeId) {
-            filtered = filtered.filter(item => item.type_id == typeId);
+            filtered = filtered.filter(function(item){ return String(item.type_id) === String(typeId); });
         }
         
         if (filtered.length > 0) {

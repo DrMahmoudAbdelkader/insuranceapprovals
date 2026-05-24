@@ -277,9 +277,13 @@
     }
     
     function updateSelectedCount() {
-        const count = selectedApprovalIds.size;
+        const checkboxes = document.querySelectorAll('.approval-checkbox');
+        selectedApprovalIds.clear();
+        checkboxes.forEach(cb => {
+            if (cb.checked) selectedApprovalIds.add(parseInt(cb.dataset.id));
+        });
         const countSpan = document.getElementById('selectedCount');
-        if (countSpan) countSpan.innerText = count;
+        if (countSpan) countSpan.innerText = selectedApprovalIds.size;
     }
     
     async function generateClaimNumber() {

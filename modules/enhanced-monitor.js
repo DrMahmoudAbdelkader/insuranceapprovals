@@ -603,8 +603,20 @@
                                                                       t.type_name === 'consumables' ? 'مستهلكات' : t.type_name}</option>`).join('');
             }
 
-            const itemsRes = await axios.get(`${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id&order=item_name.asc`, { headers });
-            serviceItems = itemsRes.data;
+            // Paginated fetch to bypass Supabase 1000-row cap
+            const PAGE = 900;
+            let allItems = [], offset = 0;
+            while (true) {
+                const chunk = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id&order=id.asc&limit=${PAGE}&offset=${offset}`,
+                    { headers }
+                );
+                const rows = chunk.data || [];
+                allItems = allItems.concat(rows);
+                if (rows.length < PAGE) break;
+                offset += PAGE;
+            }
+            serviceItems = allItems;
 
             console.log(`Loaded ${serviceTypes.length} types and ${serviceItems.length} items`);
         } catch(e) {
@@ -620,7 +632,7 @@
             filteredServiceItems = [];
             return;
         }
-        filteredServiceItems = serviceItems.filter(item => item.type_id == typeId);
+        filteredServiceItems = serviceItems.filter(item => String(item.type_id) === String(typeId));
         showCartServiceItemsDropdown();
     }
 
