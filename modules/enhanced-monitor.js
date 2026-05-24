@@ -1,7 +1,8 @@
 /**
  * Enhanced Monitor Module - Closed Decrees Monitoring with Multi-Item Support
- * OPTIMIZED: Batch user name fetching + batch item fetching
+ * OPTIMIZED: Batch user name fetching + batch item fetching + ROLE CACHING
  * All existing features preserved: search previous submissions, decree warnings, cart, etc.
+ * PERMISSION: All users can view all submissions, edit restricted to admins/managers/owners
  */
 
 (function() {
@@ -19,6 +20,11 @@
 
     // Cache for user names
     const userNameCache = new Map();
+
+    // Cache for user role (5 minutes)
+    let cachedUserRole = null;
+    let cachedUserRoleTime = null;
+    const ROLE_CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
 
     // OPTIMIZED: Fetch multiple user names in a single API call
     async function fetchUserNamesBatch(userIds) {
@@ -326,7 +332,14 @@
         return null;
     }
 
+    // OPTIMIZED: canViewAllData with caching (5 minutes)
     async function canViewAllData() {
+        // Check cache first
+        if (cachedUserRole && cachedUserRoleTime && (Date.now() - cachedUserRoleTime < ROLE_CACHE_DURATION)) {
+            const role = cachedUserRole;
+            return role === 'admin' || role === 'manager';
+        }
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
@@ -334,7 +347,10 @@
 
         try {
             if (window.currentUserProfile && window.currentUserProfile.role) {
-                return window.currentUserProfile.role === 'admin' || window.currentUserProfile.role === 'manager';
+                const role = window.currentUserProfile.role;
+                cachedUserRole = role;
+                cachedUserRoleTime = Date.now();
+                return role === 'admin' || role === 'manager';
             }
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`,
@@ -342,9 +358,13 @@
             );
             if (response.data && response.data.length > 0) {
                 const role = response.data[0].role;
+                cachedUserRole = role;
+                cachedUserRoleTime = Date.now();
                 return role === 'admin' || role === 'manager';
             }
-        } catch(e) {}
+        } catch(e) {
+            console.error('Error checking role:', e);
+        }
         return false;
     }
 
@@ -505,10 +525,8 @@
                 orders = orders.filter(o => o.patients?.name?.toLowerCase().includes(patientName.toLowerCase()));
             }
 
-            // Filter by user if not admin
-            if (!viewAll) {
-                orders = orders.filter(o => o.created_by === userId);
-            }
+            // All users can VIEW all decree submissions for reference
+            // (edit/modify is restricted in the main list below)
 
             const resultsDiv = document.getElementById('searchResults');
             const resultsList = document.getElementById('searchResultsList');
@@ -519,9 +537,9 @@
                 return;
             }
 
-            // Batch fetch user names for search results if viewing all
+            // Always batch-fetch user names so every user can see who made each submission
             let userNames = {};
-            if (viewAll && orders.length > 0) {
+            if (orders.length > 0) {
                 const userIds = orders.map(o => o.created_by).filter(id => id);
                 if (userIds.length > 0) {
                     userNames = await fetchUserNamesBatch(userIds);
@@ -535,7 +553,8 @@
                 const orderTotal = order.items?.reduce((sum, i) => sum + i.total_value, 0) || 0;
                 totalValue += orderTotal;
                 totalItems += order.items?.length || 0;
-                const createdByName = viewAll ? (userNames[order.created_by] || 'غير معروف') : null;
+                const createdByName = userNames[order.created_by] || 'غير معروف';
+                const isOwnOrder = order.created_by === userId;
                 return `
                     <div class="border rounded-lg p-2 mb-2 bg-white">
                         <div class="flex justify-between items-center">
@@ -549,7 +568,7 @@
                             ${order.items?.map(i => `• ${escapeHtml(i.service_item_name)} (${i.quantity} × ${i.unit_price.toLocaleString()}) = ${i.total_value.toLocaleString()} ج.م`).join('<br>') || 'لا توجد خدمات'}
                         </div>
                         <div class="text-xs text-gray-400 mt-1">تاريخ التسجيل: ${new Date(order.created_at).toLocaleDateString('ar-EG')}</div>
-                        ${viewAll && createdByName ? `<div class="text-xs text-gray-400">تم بواسطة: ${escapeHtml(createdByName)}</div>` : ''}
+                        <div class="text-xs text-gray-400">تم بواسطة: ${escapeHtml(createdByName)}</div>
                     </div>
                 `;
             }).join('');
@@ -736,276 +755,275 @@
 
     // ============ SAVE FUNCTION ============
     async function savePendingDecreeEnhanced() {
-    const patientId = document.getElementById('emPatientId').value;
-    const decreeNumber = document.getElementById('emDecreeNumber').value.trim();
-    const notes = document.getElementById('emMonitorNotes').value;
+        const patientId = document.getElementById('emPatientId').value;
+        const decreeNumber = document.getElementById('emDecreeNumber').value.trim();
+        const notes = document.getElementById('emMonitorNotes').value;
 
-    console.log('Saving - Patient ID:', patientId, 'Decree:', decreeNumber);
+        console.log('Saving - Patient ID:', patientId, 'Decree:', decreeNumber);
 
-    if (!patientId) {
-        window.showToast('الرجاء اختيار مريض', 'error');
-        return;
-    }
-    if (!decreeNumber) {
-        window.showToast('الرجاء إدخال رقم القرار', 'error');
-        return;
-    }
-    if (cartItems.length === 0) {
-        window.showToast('الرجاء إضافة خدمة واحدة على الأقل', 'error');
-        return;
-    }
-
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-    const headers = window.getHeaders ? window.getHeaders() : {};
-
-    try {
-        // Check existing orders for this decree
-        const existingCheck = await axios.get(
-            `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id,items:pending_decree_items(*)&decree_number=eq.${decreeNumber}&status=neq.completed`,
-            { headers: headers }
-        );
-
-        let existingTotalValue = 0;
-        for (const order of existingCheck.data) {
-            if (order.items) {
-                for (const item of order.items) {
-                    existingTotalValue += item.total_value;
-                }
-            }
+        if (!patientId) {
+            window.showToast('الرجاء اختيار مريض', 'error');
+            return;
         }
-
-        const newTotalValue = cartItems.reduce((sum, item) => sum + item.total_value, 0);
-        const totalWithExisting = existingTotalValue + newTotalValue;
-
-        if (existingTotalValue > 0) {
-            const confirmMessage = `⚠️ تحذير: يوجد خدمات مسجلة سابقاً على هذا القرار بقيمة ${existingTotalValue.toLocaleString()} ج.م\n\n` +
-                `قيمة الخدمات الجديدة: ${newTotalValue.toLocaleString()} ج.م\n` +
-                `الإجمالي المطلوب: ${totalWithExisting.toLocaleString()} ج.م\n\n` +
-                `يرجى التأكد من أن رصيد القرار في موقع الدولة يغطي هذا المبلغ.\n\n` +
-                `هل تريد المتابعة مع تسجيل هذه الخدمات؟`;
-
-            if (!confirm(confirmMessage)) {
-                window.showToast('تم إلغاء تسجيل الخدمات', 'info');
-                return;
-            }
+        if (!decreeNumber) {
+            window.showToast('الرجاء إدخال رقم القرار', 'error');
+            return;
         }
-
-        const userId = getCurrentUserId();
-
-        if (editingOrderId) {
-            // Update existing order
-            await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${editingOrderId}`, {
-                patient_id: parseInt(patientId),
-                decree_number: decreeNumber,
-                notes: notes || null,
-                updated_at: new Date().toISOString()
-            }, { headers: headers });
-
-            // Delete existing items
-            await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_items?order_id=eq.${editingOrderId}`, { headers: headers });
-
-            // Add new items
-            for (const item of cartItems) {
-                await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
-                    order_id: editingOrderId,
-                    service_item_id: item.service_item_id,
-                    service_item_name: item.service_item_name,
-                    service_type_id: item.service_type_id,
-                    service_type_name: item.service_type_name,
-                    quantity: item.quantity,
-                    unit_price: item.unit_price,
-                    total_value: item.total_value
-                }, { headers: headers });
-            }
-
-            window.showToast('تم تحديث القرار بنجاح', 'success');
-        } else {
-            // Create new order
-            const orderResponse = await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_orders`, {
-                patient_id: parseInt(patientId),
-                decree_number: decreeNumber,
-                notes: notes || null,
-                current_status: 'closed',
-                status: 'pending',
-                created_by: userId
-            }, { 
-                headers: {
-                    ...headers,
-                    'Prefer': 'return=representation'
-                }
-            });
-
-            console.log('Order response:', orderResponse.data);
-
-            // Extract order ID from response
-            let orderId = null;
-
-            if (orderResponse.data) {
-                if (Array.isArray(orderResponse.data) && orderResponse.data.length > 0) {
-                    orderId = orderResponse.data[0].id;
-                } else if (orderResponse.data.id) {
-                    orderId = orderResponse.data.id;
-                } else if (typeof orderResponse.data === 'number') {
-                    orderId = orderResponse.data;
-                }
-            }
-
-            // If still no orderId, fetch it
-            if (!orderId) {
-                console.log('Fetching order ID from database...');
-                const fetchResponse = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id&decree_number=eq.${decreeNumber}&created_by=eq.${userId}&order=created_at.desc&limit=1`,
-                    { headers: headers }
-                );
-                if (fetchResponse.data && fetchResponse.data.length > 0) {
-                    orderId = fetchResponse.data[0].id;
-                }
-            }
-
-            if (!orderId) {
-                throw new Error('Could not retrieve created order ID');
-            }
-
-            console.log('Created order with ID:', orderId);
-
-            // Add items with the correct order_id
-            for (const item of cartItems) {
-                await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
-                    order_id: orderId,
-                    service_item_id: item.service_item_id,
-                    service_item_name: item.service_item_name,
-                    service_type_id: item.service_type_id,
-                    service_type_name: item.service_type_name,
-                    quantity: item.quantity,
-                    unit_price: item.unit_price,
-                    total_value: item.total_value
-                }, { headers: headers });
-            }
-
-            window.showToast(`تم تسجيل ${cartItems.length} خدمة للمتابعة`, 'success');
-        }
-
-        cancelEdit();
-        clearMonitorFormEnhanced();
-        loadPendingDecreesEnhanced();
-
-    } catch(e) {
-        console.error('Save error:', e);
-        window.showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
-    }
-} 
-    // ============ LOAD PENDING DECREES - OPTIMIZED ============
-
-    async function loadPendingDecreesEnhanced() {
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-    const headers = window.getHeaders ? window.getHeaders() : {};
-    const userId = getCurrentUserId();
-    const viewAll = await canViewAllData();
-
-    try {
-        // Get orders
-        let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc`;
-        if (!viewAll && userId) query += `&created_by=eq.${userId}`;
-
-        const ordersResponse = await axios.get(query, { headers: headers });
-        let orders = ordersResponse.data;
-
-        if (orders.length === 0) {
-            document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
+        if (cartItems.length === 0) {
+            window.showToast('الرجاء إضافة خدمة واحدة على الأقل', 'error');
             return;
         }
 
-        // Get ALL items in ONE query (not one per order)
-        const orderIds = orders.map(o => o.id);
-        let itemsMap = {};
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
 
-        if (orderIds.length > 0) {
-            const itemsResponse = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${orderIds.join(',')})`,
+        try {
+            // Check existing orders for this decree
+            const existingCheck = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id,items:pending_decree_items(*)&decree_number=eq.${decreeNumber}&status=neq.completed`,
                 { headers: headers }
             );
-            // Group items by order_id
-            itemsResponse.data.forEach(item => {
-                if (!itemsMap[item.order_id]) itemsMap[item.order_id] = [];
-                itemsMap[item.order_id].push(item);
-            });
-        }
 
-        // Calculate totals and attach items
-        for (let i = 0; i < orders.length; i++) {
-            const items = itemsMap[orders[i].id] || [];
-            orders[i].items = items;
-            orders[i].total_value = items.reduce((sum, item) => sum + item.total_value, 0);
-            orders[i].item_count = items.length;
-        }
+            let existingTotalValue = 0;
+            for (const order of existingCheck.data) {
+                if (order.items) {
+                    for (const item of order.items) {
+                        existingTotalValue += item.total_value;
+                    }
+                }
+            }
 
-        // Batch fetch user names
-        if (viewAll) {
-            const userIds = orders.map(o => o.created_by).filter(id => id);
-            if (userIds.length > 0) {
-                const userNames = await fetchUserNamesBatch(userIds);
+            const newTotalValue = cartItems.reduce((sum, item) => sum + item.total_value, 0);
+            const totalWithExisting = existingTotalValue + newTotalValue;
+
+            if (existingTotalValue > 0) {
+                const confirmMessage = `⚠️ تحذير: يوجد خدمات مسجلة سابقاً على هذا القرار بقيمة ${existingTotalValue.toLocaleString()} ج.م\n\n` +
+                    `قيمة الخدمات الجديدة: ${newTotalValue.toLocaleString()} ج.م\n` +
+                    `الإجمالي المطلوب: ${totalWithExisting.toLocaleString()} ج.م\n\n` +
+                    `يرجى التأكد من أن رصيد القرار يغطي هذا المبلغ.\n\n` +
+                    `هل تريد المتابعة مع تسجيل هذه الخدمات؟`;
+
+                if (!confirm(confirmMessage)) {
+                    window.showToast('تم إلغاء تسجيل الخدمات', 'info');
+                    return;
+                }
+            }
+
+            const userId = getCurrentUserId();
+
+            if (editingOrderId) {
+                // Update existing order
+                await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${editingOrderId}`, {
+                    patient_id: parseInt(patientId),
+                    decree_number: decreeNumber,
+                    notes: notes || null,
+                    updated_at: new Date().toISOString()
+                }, { headers: headers });
+
+                // Delete existing items
+                await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_items?order_id=eq.${editingOrderId}`, { headers: headers });
+
+                // Add new items
+                for (const item of cartItems) {
+                    await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
+                        order_id: editingOrderId,
+                        service_item_id: item.service_item_id,
+                        service_item_name: item.service_item_name,
+                        service_type_id: item.service_type_id,
+                        service_type_name: item.service_type_name,
+                        quantity: item.quantity,
+                        unit_price: item.unit_price,
+                        total_value: item.total_value
+                    }, { headers: headers });
+                }
+
+                window.showToast('تم تحديث القرار بنجاح', 'success');
+            } else {
+                // Create new order
+                const orderResponse = await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_orders`, {
+                    patient_id: parseInt(patientId),
+                    decree_number: decreeNumber,
+                    notes: notes || null,
+                    current_status: 'closed',
+                    status: 'pending',
+                    created_by: userId
+                }, { 
+                    headers: {
+                        ...headers,
+                        'Prefer': 'return=representation'
+                    }
+                });
+
+                console.log('Order response:', orderResponse.data);
+
+                // Extract order ID from response
+                let orderId = null;
+
+                if (orderResponse.data) {
+                    if (Array.isArray(orderResponse.data) && orderResponse.data.length > 0) {
+                        orderId = orderResponse.data[0].id;
+                    } else if (orderResponse.data.id) {
+                        orderId = orderResponse.data.id;
+                    } else if (typeof orderResponse.data === 'number') {
+                        orderId = orderResponse.data;
+                    }
+                }
+
+                // If still no orderId, fetch it
+                if (!orderId) {
+                    console.log('Fetching order ID from database...');
+                    const fetchResponse = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=id&decree_number=eq.${decreeNumber}&created_by=eq.${userId}&order=created_at.desc&limit=1`,
+                        { headers: headers }
+                    );
+                    if (fetchResponse.data && fetchResponse.data.length > 0) {
+                        orderId = fetchResponse.data[0].id;
+                    }
+                }
+
+                if (!orderId) {
+                    throw new Error('Could not retrieve created order ID');
+                }
+
+                console.log('Created order with ID:', orderId);
+
+                // Add items with the correct order_id
+                for (const item of cartItems) {
+                    await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
+                        order_id: orderId,
+                        service_item_id: item.service_item_id,
+                        service_item_name: item.service_item_name,
+                        service_type_id: item.service_type_id,
+                        service_type_name: item.service_type_name,
+                        quantity: item.quantity,
+                        unit_price: item.unit_price,
+                        total_value: item.total_value
+                    }, { headers: headers });
+                }
+
+                window.showToast(`تم تسجيل ${cartItems.length} خدمة للمتابعة`, 'success');
+            }
+
+            cancelEdit();
+            clearMonitorFormEnhanced();
+            loadPendingDecreesEnhanced();
+
+        } catch(e) {
+            console.error('Save error:', e);
+            window.showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // ============ LOAD PENDING DECREES - FULLY OPTIMIZED (PRESERVES YOUR PERMISSIONS) ============
+
+    async function loadPendingDecreesEnhanced() {
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId = getCurrentUserId();
+        const viewAll = await canViewAllData();
+
+        try {
+            // Get ALL orders for every user — edit buttons are restricted per-row by ownership
+            let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc`;
+
+            const ordersResponse = await axios.get(query, { headers: headers });
+            let orders = ordersResponse.data;
+
+            if (orders.length === 0) {
+                document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
+                return;
+            }
+
+            // Get ALL items in ONE query (not one per order)
+            const orderIds = orders.map(o => o.id);
+            let itemsMap = {};
+
+            if (orderIds.length > 0) {
+                const itemsResponse = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${orderIds.join(',')})`,
+                    { headers: headers }
+                );
+                // Group items by order_id
+                itemsResponse.data.forEach(item => {
+                    if (!itemsMap[item.order_id]) itemsMap[item.order_id] = [];
+                    itemsMap[item.order_id].push(item);
+                });
+            }
+
+            // Calculate totals and attach items
+            for (let i = 0; i < orders.length; i++) {
+                const items = itemsMap[orders[i].id] || [];
+                orders[i].items = items;
+                orders[i].total_value = items.reduce((sum, item) => sum + item.total_value, 0);
+                orders[i].item_count = items.length;
+            }
+
+            // Always batch-fetch user names for all rows (preserves your "show all" permission)
+            const allUserIds = orders.map(o => o.created_by).filter(id => id);
+            if (allUserIds.length > 0) {
+                const userNames = await fetchUserNamesBatch(allUserIds);
                 for (let i = 0; i < orders.length; i++) {
                     orders[i].created_by_name = userNames[orders[i].created_by] || 'غير معروف';
                 }
             }
-        }
 
-        // Display table
-        const container = document.getElementById('pendingDecreesListEnhanced');
-        container.innerHTML = `
-            <div class="overflow-x-auto">
-                <table class="w-full text-sm">
-                    <thead class="bg-gray-100">
-                        <tr>
-                            <th class="p-3 text-right">المريض</th>
-                            <th class="p-3 text-right">رقم القرار</th>
-                            <th class="p-3 text-right">الحالة</th>
-                            <th class="p-3 text-right">عدد الخدمات</th>
-                            <th class="p-3 text-right">القيمة الإجمالية</th>
-                            <th class="p-3 text-right">تاريخ التسجيل</th>
-                            ${viewAll ? '<th class="p-3 text-right">تم بواسطة</th>' : ''}
-                            <th class="p-3 text-right">إجراءات</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${orders.map(order => `
-                            <tr class="border-b hover:bg-gray-50">
-                                <td class="p-3">${order.patients?.name || order.patient_id}</td>
-                                <td class="p-3 font-mono">${order.decree_number}</td>
-                                <td class="p-3">
-                                    ${order.current_status === 'open' ? 
-                                        '<span class="status-open">🟢 مفتوح - يحتاج تنفيذ</span>' : 
-                                        '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>'
-                                    }
-                                </td>
-                                <td class="p-3">${order.item_count || 0}</td>
-                                <td class="p-3">${(order.total_value || 0).toLocaleString()} ج.م<\/td>
-                                <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
-                                ${viewAll ? `<td class="p-3">${order.created_by_name || 'غير معروف'}<\/td>` : ''}
-                                <td class="p-3">
-                                    <button onclick="viewOrderDetails(${order.id})" class="text-indigo-500 hover:text-indigo-700 text-sm ml-1">
-                                        <i class="ri-eye-line"></i> عرض
-                                    </button>
-                                    ${order.current_status === 'open' ? 
-                                        `<button onclick="markDecreeCompletedEnhanced(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs">
-                                            تنفيذ
-                                        </button>` :
-                                        `<button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm">
-                                            <i class="ri-edit-line"></i> تعديل
-                                        </button>`
-                                    }
-                                 </td>
-                             </tr>
-                        `).join('')}
-                    </tbody>
-                 </table>
-            </div>
-        `;
-    } catch(e) {
-        console.error('Error loading pending decrees:', e);
-        document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
+            // Display table with YOUR permission logic for edit buttons
+            const container = document.getElementById('pendingDecreesListEnhanced');
+            container.innerHTML = `
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm">
+                        <thead class="bg-gray-100">
+                            <tr>
+                                <th class="p-3 text-right">المريض</th>
+                                <th class="p-3 text-right">رقم القرار</th>
+                                <th class="p-3 text-right">الحالة</th>
+                                <th class="p-3 text-right">عدد الخدمات</th>
+                                <th class="p-3 text-right">القيمة الإجمالية</th>
+                                <th class="p-3 text-right">تاريخ التسجيل</th>
+                                <th class="p-3 text-right">تم بواسطة</th>
+                                <th class="p-3 text-right">إجراءات</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${orders.map(order => `
+                                <tr class="border-b hover:bg-gray-50">
+                                    <td class="p-3">${order.patients?.name || order.patient_id}</td>
+                                    <td class="p-3 font-mono">${order.decree_number}</td>
+                                    <td class="p-3">
+                                        ${order.current_status === 'open' ? 
+                                            '<span class="status-open">🟢 مفتوح - يحتاج تنفيذ</span>' : 
+                                            '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>'
+                                        }
+                                    </td>
+                                    <td class="p-3">${order.item_count || 0}</td>
+                                    <td class="p-3">${(order.total_value || 0).toLocaleString()} ج.م<\/td>
+                                    <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
+                                    <td class="p-3">${order.created_by_name || 'غير معروف'}<\/td>
+                                    <td class="p-3">
+                                        <button onclick="viewOrderDetails(${order.id})" class="text-indigo-500 hover:text-indigo-700 text-sm ml-1">
+                                            <i class="ri-eye-line"></i> عرض
+                                        </button>
+                                        ${(viewAll || order.created_by === userId) ? (
+                                            order.current_status === 'open' ? 
+                                            `<button onclick="markDecreeCompletedEnhanced(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs">
+                                                تنفيذ
+                                            </button>` :
+                                            `<button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm">
+                                                <i class="ri-edit-line"></i> تعديل
+                                            </button>`
+                                        ) : ''}
+                                      </td>
+                                  </td>
+                            `).join('')}
+                        </tbody>
+                     </table>
+                </div>
+            `;
+        } catch(e) {
+            console.error('Error loading pending decrees:', e);
+            document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
+        }
     }
-}
 
     async function viewOrderDetails(orderId) {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
@@ -1075,7 +1093,7 @@
                             <thead class="bg-gray-100">
                                 <tr><th class="p-2 border">الخدمة</th><th class="p-2 border">النوع</th><th class="p-2 border">الكمية</th><th class="p-2 border">سعر الوحدة</th><th class="p-2 border">الإجمالي</th></tr>
                             </thead>
-                            <tbody>${itemsHtml || '<tr><td colspan="5" class="text-center p-2">لا توجد خدمات</td></tr>'}</tbody>
+                            <tbody>${itemsHtml || '<tr><td colspan="5" class="text-center p-2">لا توجد خدمات</td>'}</tbody>
                             <tfoot><tr class="bg-gray-50 font-bold"><td colspan="4" class="p-2 border">الإجمالي</td><td class="p-2 border">${grandTotal.toLocaleString()} ج.م</td></tr></tfoot>
                         </table>
                     </div>
@@ -1089,58 +1107,58 @@
     }
 
     async function editOrder(orderId) {
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-    const headers = window.getHeaders ? window.getHeaders() : {};
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
 
-    try {
-        const orderRes = await axios.get(
-            `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(id,name,national_id)&id=eq.${orderId}`,
-            { headers: headers }
-        );
+        try {
+            const orderRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(id,name,national_id)&id=eq.${orderId}`,
+                { headers: headers }
+            );
 
-        if (!orderRes.data || orderRes.data.length === 0) {
-            window.showToast('لم يتم العثور على القرار', 'error');
-            return;
+            if (!orderRes.data || orderRes.data.length === 0) {
+                window.showToast('لم يتم العثور على القرار', 'error');
+                return;
+            }
+
+            const order = orderRes.data[0];
+
+            const itemsRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=eq.${orderId}`,
+                { headers: headers }
+            );
+
+            editingOrderId = orderId;
+
+            // Use correct element IDs (emPatientId, emPatientSearch, emDecreeNumber, emMonitorNotes)
+            document.getElementById('emPatientId').value = order.patient_id;
+            document.getElementById('emPatientSearch').value = `${order.patients?.name} (${order.patients?.national_id})`;
+            document.getElementById('emDecreeNumber').value = order.decree_number;
+            document.getElementById('emMonitorNotes').value = order.notes || '';
+
+            cartItems = itemsRes.data.map(item => ({
+                service_item_id: item.service_item_id,
+                service_item_name: item.service_item_name,
+                service_type_id: item.service_type_id,
+                service_type_name: item.service_type_name,
+                quantity: item.quantity,
+                unit_price: item.unit_price,
+                total_value: item.total_value
+            }));
+
+            renderCartTable();
+
+            document.getElementById('emEditModeIndicator').classList.remove('hidden');
+            const saveBtn = document.getElementById('saveMonitorBtn');
+            if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> تحديث الخدمات';
+
+            document.getElementById('enhancedMonitorSection').scrollIntoView({ behavior: 'smooth' });
+            window.showToast('يمكنك الآن تعديل الخدمات', 'info');
+        } catch(e) {
+            console.error('Error loading order for edit:', e);
+            window.showToast('خطأ في تحميل البيانات للتعديل', 'error');
         }
-
-        const order = orderRes.data[0];
-
-        const itemsRes = await axios.get(
-            `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=eq.${orderId}`,
-            { headers: headers }
-        );
-
-        editingOrderId = orderId;
-
-        // Use correct element IDs (emPatientId, emPatientSearch, emDecreeNumber, emMonitorNotes)
-        document.getElementById('emPatientId').value = order.patient_id;
-        document.getElementById('emPatientSearch').value = `${order.patients?.name} (${order.patients?.national_id})`;
-        document.getElementById('emDecreeNumber').value = order.decree_number;
-        document.getElementById('emMonitorNotes').value = order.notes || '';
-
-        cartItems = itemsRes.data.map(item => ({
-            service_item_id: item.service_item_id,
-            service_item_name: item.service_item_name,
-            service_type_id: item.service_type_id,
-            service_type_name: item.service_type_name,
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-            total_value: item.total_value
-        }));
-
-        renderCartTable();
-
-        document.getElementById('emEditModeIndicator').classList.remove('hidden');
-        const saveBtn = document.getElementById('saveMonitorBtn');
-        if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> تحديث الخدمات';
-
-        document.getElementById('enhancedMonitorSection').scrollIntoView({ behavior: 'smooth' });
-        window.showToast('يمكنك الآن تعديل الخدمات', 'info');
-    } catch(e) {
-        console.error('Error loading order for edit:', e);
-        window.showToast('خطأ في تحميل البيانات للتعديل', 'error');
     }
-}
 
     async function markDecreeCompletedEnhanced(id) {
         if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
