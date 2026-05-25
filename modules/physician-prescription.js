@@ -12,8 +12,9 @@
     let selectedPatient = null;
     let prescriptionRows = [];
     let rowCounter = 0;
-    let serviceItemsCache = {};   // categoryId -> [{id, name, public_price, cost_percentage}]
+    let serviceItemsCache = {};   // categoryId -> [{id, item_name, public_price, cost_percentage}]
     let categoriesCache = [];
+    let rowItemsMap = {};          // rid -> items[] loaded for that row's category
 
     // ─────────────────────────────────────────────
     // BUILD UI
@@ -78,7 +79,7 @@
                                 <th class="p-3 border">الصنف / Item</th>
                                 <th class="p-3 border w-24">الكمية</th>
                                 <th class="p-3 border w-32">السعر العلني (ج.م)</th>
-                                <th class="p-3 border w-28">% التكلفة</th>
+                                <th class="p-3 border w-28">النسبة %</th>
                                 <th class="p-3 border w-32">الإجمالي (ج.م)</th>
                                 <th class="p-3 border w-16">حذف</th>
                             </tr>
@@ -182,7 +183,7 @@
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
-            const res = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&order=type_name`, { headers });
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&is_active=eq.true&order=display_order,type_name`, { headers });
             categoriesCache = res.data || [];
         } catch(e) {
             console.error('Error loading categories:', e);
@@ -196,19 +197,23 @@
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
-            const PAGE = 900;
-            let all = [], offset = 0;
-            while (true) {
+            // Try full columns first; fall back gracefully if price columns don't exist yet
+            try {
                 const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,public_price,cost_percentage&type_id=eq.${categoryId}&order=item_name&limit=${PAGE}&offset=${offset}`,
+                    `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,public_price,cost_percentage&type_id=eq.${categoryId}&order=item_name&limit=5000`,
                     { headers }
                 );
-                const rows = res.data || [];
-                all = all.concat(rows);
-                if (rows.length < PAGE) break;
-                offset += PAGE;
+                serviceItemsCache[categoryId] = res.data || [];
+            } catch(e) {
+                console.warn('Price columns not found, falling back to id+item_name only:', e.response?.status);
+                const res = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name&type_id=eq.${categoryId}&order=item_name&limit=5000`,
+                    { headers }
+                );
+                serviceItemsCache[categoryId] = (res.data || []).map(i => ({
+                    ...i, public_price: null, cost_percentage: null
+                }));
             }
-            serviceItemsCache[categoryId] = all;
         } catch(e) {
             console.error('Error loading items:', e);
             serviceItemsCache[categoryId] = [];
@@ -233,42 +238,47 @@
         tr.id = `rxRow_${rid}`;
         tr.className = 'border-b';
         tr.innerHTML = `
-            <td class="p-2 border text-center text-gray-500">${rid}</td>
-            <td class="p-2 border">
+            <td class="p-3 border text-center text-gray-500 font-semibold">${rid}</td>
+            <td class="p-2 border" style="min-width:160px;">
                 <select class="w-full p-2 border rounded-lg text-sm" onchange="rxOnCategoryChange(this, ${rid})">
                     <option value="">-- اختر الفئة --</option>
                     ${categoryOptions}
                 </select>
             </td>
-            <td class="p-2 border">
-                <div class="relative">
+            <td class="p-2 border" style="min-width:320px;position:relative;">
+                <div class="flex items-center gap-1">
                     <input type="text" id="rxItemSearch_${rid}"
-                        placeholder="ابحث عن صنف..."
+                        placeholder="اكتب اسم الصنف للبحث..."
                         class="w-full p-2 border rounded-lg text-sm"
                         oninput="rxFilterItems(${rid})"
-                        onfocus="rxShowDropdown(${rid})"
-                        autocomplete="off" disabled>
-                    <div id="rxItemDropdown_${rid}"
-                        class="absolute z-50 bg-white border border-gray-200 rounded-lg shadow-lg max-h-48 overflow-y-auto hidden w-full top-full left-0">
-                    </div>
-                    <input type="hidden" id="rxItemVal_${rid}" data-name="" data-price="0" data-pct="">
+                        onfocus="rxShowItemDropdown(${rid})"
+                        onblur="rxHideDropdown(${rid})"
+                        autocomplete="off"
+                        disabled>
+                    <span id="rxItemLoading_${rid}" class="hidden text-xs text-gray-400 whitespace-nowrap">⏳</span>
                 </div>
+                <input type="hidden" id="rxItemId_${rid}">
+                <div id="rxItemDropdown_${rid}"
+                     class="hidden bg-white border rounded-lg shadow-xl overflow-y-auto"
+                     style="max-height:260px;z-index:9999;min-width:320px;">
+                </div>
+                <div id="rxItemSelected_${rid}" class="text-xs text-indigo-600 mt-1 hidden"></div>
             </td>
-            <td class="p-2 border">
+            <td class="p-2 border" style="min-width:80px;">
                 <input type="number" id="rxQty_${rid}" value="1" min="1"
                     class="w-full p-2 border rounded-lg text-sm text-center"
                     oninput="rxCalcRow(${rid})">
             </td>
-            <td class="p-2 border">
+            <td class="p-2 border" style="min-width:110px;">
                 <input type="number" id="rxPrice_${rid}" value="0" readonly
                     class="w-full p-2 border rounded-lg text-sm text-center bg-gray-50">
             </td>
-            <td class="p-2 border text-center">
+            <td class="p-2 border text-center" style="min-width:70px;">
                 <span id="rxCostPct_${rid}" class="text-xs text-gray-500 font-mono">-</span>
             </td>
-            <td class="p-2 border text-center font-semibold" id="rxRowTotal_${rid}">0.00</td>
+            <td class="p-2 border text-center font-semibold" id="rxRowTotal_${rid}" style="min-width:90px;">0.00</td>
             <td class="p-2 border text-center">
-                <button onclick="rxRemoveRow(${rid})" class="text-red-500 hover:text-red-700">
+                <button onclick="rxRemoveRow(${rid})" class="text-red-500 hover:text-red-700 text-lg">
                     <i class="ri-delete-bin-line"></i>
                 </button>
             </td>
@@ -279,84 +289,129 @@
 
     async function rxOnCategoryChange(select, rid) {
         const categoryId = select.value;
-        const searchEl = document.getElementById(`rxItemSearch_${rid}`);
-        const valEl = document.getElementById(`rxItemVal_${rid}`);
-        const dropEl = document.getElementById(`rxItemDropdown_${rid}`);
+        const searchInput = document.getElementById(`rxItemSearch_${rid}`);
+        const itemIdInput = document.getElementById(`rxItemId_${rid}`);
+        const dropdown = document.getElementById(`rxItemDropdown_${rid}`);
+        const loadingSpan = document.getElementById(`rxItemLoading_${rid}`);
+        const selectedLabel = document.getElementById(`rxItemSelected_${rid}`);
 
-        // Reset
-        if (searchEl) { searchEl.value = ''; searchEl.disabled = true; }
-        if (valEl) { valEl.value = ''; valEl.dataset.name = ''; valEl.dataset.price = '0'; valEl.dataset.pct = ''; }
-        if (dropEl) dropEl.classList.add('hidden');
-        document.getElementById(`rxPrice_${rid}`).value = '0.00';
+        // Reset row item fields
+        if (searchInput) { searchInput.value = ''; searchInput.disabled = true; }
+        if (itemIdInput) { itemIdInput.value = ''; delete itemIdInput.dataset.itemName; }
+        if (dropdown) dropdown.classList.add('hidden');
+        if (selectedLabel) selectedLabel.classList.add('hidden');
+        rowItemsMap[rid] = [];
+
+        document.getElementById(`rxPrice_${rid}`).value = '0';
         document.getElementById(`rxCostPct_${rid}`).textContent = '-';
         rxCalcRow(rid);
 
         if (!categoryId) return;
 
-        if (searchEl) searchEl.placeholder = 'جاري التحميل...';
-        await rxLoadItems(categoryId);
-        if (searchEl) { searchEl.placeholder = 'ابحث عن صنف...'; searchEl.disabled = false; searchEl.focus(); }
+        if (loadingSpan) loadingSpan.classList.remove('hidden');
+
+        const items = await rxLoadItems(categoryId);
+        rowItemsMap[rid] = items;
+
+        if (loadingSpan) loadingSpan.classList.add('hidden');
+        if (searchInput) {
+            searchInput.disabled = false;
+            searchInput.placeholder = `ابحث من ${items.length} صنف...`;
+            searchInput.focus();
+        }
     }
 
+    // ── Typeahead filter — uses position:fixed to escape overflow:auto clipping ──
     function rxFilterItems(rid) {
-        const searchEl = document.getElementById(`rxItemSearch_${rid}`);
-        const dropEl = document.getElementById(`rxItemDropdown_${rid}`);
-        const catSel = document.querySelector(`#rxRow_${rid} select`);
-        if (!catSel || !catSel.value) return;
-        const term = (searchEl?.value || '').trim().toLowerCase();
-        const items = serviceItemsCache[catSel.value] || [];
-        const filtered = term ? items.filter(i => i.item_name.toLowerCase().includes(term)) : items;
-        rxRenderDropdown(rid, filtered.slice(0, 80));
-        dropEl.classList.toggle('hidden', filtered.length === 0);
-    }
+        const searchInput = document.getElementById(`rxItemSearch_${rid}`);
+        const dropdown = document.getElementById(`rxItemDropdown_${rid}`);
+        if (!searchInput || !dropdown) return;
 
-    function rxShowDropdown(rid) {
-        const catSel = document.querySelector(`#rxRow_${rid} select`);
-        if (!catSel || !catSel.value) return;
-        const items = serviceItemsCache[catSel.value] || [];
-        if (items.length === 0) return;
-        const term = (document.getElementById(`rxItemSearch_${rid}`)?.value || '').toLowerCase();
-        const filtered = term ? items.filter(i => i.item_name.toLowerCase().includes(term)) : items;
-        rxRenderDropdown(rid, filtered.slice(0, 80));
-        document.getElementById(`rxItemDropdown_${rid}`)?.classList.remove('hidden');
-    }
+        // Clear previous confirmed selection when user retypes
+        const itemIdInput = document.getElementById(`rxItemId_${rid}`);
+        if (itemIdInput) { itemIdInput.value = ''; delete itemIdInput.dataset.itemName; }
 
-    function rxRenderDropdown(rid, items) {
-        const dropEl = document.getElementById(`rxItemDropdown_${rid}`);
-        if (!dropEl) return;
-        if (items.length === 0) {
-            dropEl.innerHTML = '<div class="p-2 text-gray-400 text-sm text-center">لا توجد نتائج</div>';
+        const query = searchInput.value.trim().toLowerCase();
+        const items = rowItemsMap[rid] || [];
+
+        if (!query) {
+            dropdown.classList.add('hidden');
             return;
         }
-        // Use data-* attributes to avoid quote-escaping issues with Arabic item names
-        dropEl.innerHTML = items.map(i => {
-            const safeName = (i.item_name || '').replace(/&/g,'&amp;').replace(/"/g,'&quot;');
-            const price = parseFloat(i.public_price || 0);
-            const pct = i.cost_percentage || '';
-            return `<div class="px-3 py-2 hover:bg-blue-50 cursor-pointer text-sm border-b last:border-0"
-                data-rid="${rid}" data-id="${i.id}" data-name="${safeName}" data-price="${price}" data-pct="${pct}"
-                onmousedown="rxSelectItem(this)">
-                ${safeName}
-                <span class="float-left text-xs text-gray-400">${price.toFixed(2)} ج.م</span>
-            </div>`;
-        }).join('');
+
+        const filtered = items.filter(i => i.item_name.toLowerCase().includes(query)).slice(0, 80);
+
+        if (filtered.length === 0) {
+            dropdown.innerHTML = '<div class="p-3 text-gray-400 text-sm text-center">لا توجد نتائج مطابقة</div>';
+        } else {
+            dropdown.innerHTML = filtered.map(i => {
+                const priceLabel = i.public_price ? `<span class="text-xs text-gray-400 mr-2">${parseFloat(i.public_price).toLocaleString()} ج.م</span>` : '';
+                return `<div class="px-3 py-2 border-b hover:bg-indigo-50 cursor-pointer text-sm flex justify-between items-center"
+                    onmousedown="event.preventDefault(); rxSelectItem(${rid}, '${i.id}', ${JSON.stringify(i.item_name).replace(/"/g, '&quot;')}, ${i.public_price || 0}, '${i.cost_percentage || ''}')">
+                    <span>${i.item_name}</span>
+                    ${priceLabel}
+                </div>`;
+            }).join('');
+        }
+
+        // Move to <body> so no table overflow/clip can ever contain it
+        if (dropdown.parentElement !== document.body) {
+            document.body.appendChild(dropdown);
+        }
+
+        const rect = searchInput.getBoundingClientRect();
+        dropdown.style.cssText = `
+            position: fixed;
+            top: ${rect.bottom + 2}px;
+            left: ${rect.left}px;
+            width: ${Math.max(rect.width, 320)}px;
+            max-height: 260px;
+            overflow-y: auto;
+            z-index: 99999;
+            background: white;
+            border: 1px solid #c7d2fe;
+            border-radius: 8px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.15);
+            display: block;
+        `;
+        dropdown.classList.remove('hidden');
     }
 
-    function rxSelectItem(el) {
-        const rid = el.dataset.rid;
-        const id = el.dataset.id;
-        const name = el.dataset.name;
-        const price = parseFloat(el.dataset.price) || 0;
-        const pct = el.dataset.pct || '';
-        const searchEl = document.getElementById(`rxItemSearch_${rid}`);
-        const valEl = document.getElementById(`rxItemVal_${rid}`);
-        const dropEl = document.getElementById(`rxItemDropdown_${rid}`);
-        if (searchEl) searchEl.value = name;
-        if (valEl) { valEl.value = id; valEl.dataset.name = name; valEl.dataset.price = price; valEl.dataset.pct = pct; }
-        if (dropEl) dropEl.classList.add('hidden');
-        document.getElementById(`rxPrice_${rid}`).value = price.toFixed(2);
-        document.getElementById(`rxCostPct_${rid}`).textContent = pct ? pct + '%' : '-';
+    function rxSelectItem(rid, itemId, itemName, price, costPct) {
+        const searchInput = document.getElementById(`rxItemSearch_${rid}`);
+        const itemIdInput = document.getElementById(`rxItemId_${rid}`);
+        const dropdown = document.getElementById(`rxItemDropdown_${rid}`);
+        const selectedLabel = document.getElementById(`rxItemSelected_${rid}`);
+
+        if (searchInput) searchInput.value = itemName;
+        if (itemIdInput) {
+            itemIdInput.value = itemId;
+            itemIdInput.dataset.itemName = itemName;
+        }
+        if (dropdown) dropdown.classList.add('hidden');
+        if (selectedLabel) {
+            selectedLabel.textContent = '✓ تم اختيار: ' + itemName;
+            selectedLabel.classList.remove('hidden');
+        }
+
+        const priceVal = parseFloat(price) || 0;
+        document.getElementById(`rxPrice_${rid}`).value = priceVal.toFixed(2);
+        document.getElementById(`rxCostPct_${rid}`).textContent = costPct ? costPct + '%' : '-';
         rxCalcRow(rid);
+    }
+
+    function rxShowItemDropdown(rid) {
+        const searchInput = document.getElementById(`rxItemSearch_${rid}`);
+        if (searchInput && searchInput.value.trim()) {
+            rxFilterItems(rid);
+        }
+    }
+
+    function rxHideDropdown(rid) {
+        setTimeout(() => {
+            const dropdown = document.getElementById(`rxItemDropdown_${rid}`);
+            if (dropdown) dropdown.classList.add('hidden');
+        }, 200);
     }
 
     function rxCalcRow(rid) {
@@ -365,6 +420,7 @@
         const total = qty * price;
         const totalEl = document.getElementById(`rxRowTotal_${rid}`);
         if (totalEl) totalEl.textContent = total.toLocaleString('en-EG', {minimumFractionDigits:2});
+
         rxUpdateGrandTotal();
     }
 
@@ -444,13 +500,15 @@
 
         const items = [];
         for (const rid of prescriptionRows) {
-            const valEl = document.getElementById(`rxItemVal_${rid}`);
+            const itemIdInput = document.getElementById(`rxItemId_${rid}`);
             const qty = parseFloat(document.getElementById(`rxQty_${rid}`)?.value) || 0;
             const price = parseFloat(document.getElementById(`rxPrice_${rid}`)?.value) || 0;
             const pctText = document.getElementById(`rxCostPct_${rid}`)?.textContent || '';
             const costPct = parseFloat(pctText) || null;
+            const itemId = itemIdInput?.value;
+            const itemName = itemIdInput?.dataset.itemName || document.getElementById(`rxItemSearch_${rid}`)?.value.trim() || '';
 
-            if (!valEl?.value) {
+            if (!itemId) {
                 window.showToast(`الرجاء اختيار الصنف في السطر رقم ${rid}`, 'error');
                 return;
             }
@@ -460,8 +518,8 @@
             }
 
             items.push({
-                service_item_id: parseInt(valEl.value),
-                item_name: valEl.dataset.name || '',
+                service_item_id: parseInt(itemId),
+                item_name: itemName,
                 quantity: qty,
                 unit_price: price,
                 cost_percentage: costPct,
@@ -539,13 +597,12 @@
 
         let itemRows = items.map((item, idx) => `
             <tr>
-                <td style="border:1px solid #ddd;padding:5px;text-align:center;">${idx + 1}</td>
-                <td style="border:1px solid #ddd;padding:5px;">${item.item_name}</td>
-                <td style="border:1px solid #ddd;padding:5px;text-align:center;">${item.quantity}</td>
-                <td style="border:1px solid #ddd;padding:5px;text-align:center;">${item.unit_price.toLocaleString()} ج.م
-                    ${item.cost_percentage ? `<br><span style="font-size:7px;color:#888;">(${item.cost_percentage}%)</span>` : ''}
-                </td>
-                <td style="border:1px solid #ddd;padding:5px;text-align:center;font-weight:bold;">${item.total.toLocaleString()} ج.م</td>
+                <td class="col-num">${idx + 1}</td>
+                <td class="col-name">${item.item_name}</td>
+                <td class="col-qty">${item.quantity}</td>
+                <td class="col-price">${item.unit_price.toLocaleString()} ج.م</td>
+                <td class="col-pct">${item.cost_percentage != null ? item.cost_percentage + '%' : '-'}</td>
+                <td class="col-total" style="font-weight:bold;">${item.total.toLocaleString()} ج.م</td>
             </tr>
         `).join('');
 
@@ -558,6 +615,14 @@
     @media print {
         body { margin: 0; padding: 5px; }
         .no-print { display: none; }
+        table { table-layout: fixed; width: 100%; }
+        th, td { font-size: 8px !important; padding: 4px !important; word-break: break-word; }
+        .col-num   { width: 5%; }
+        .col-name  { width: 38%; text-align: right !important; }
+        .col-qty   { width: 10%; }
+        .col-price { width: 17%; }
+        .col-pct   { width: 10%; }
+        .col-total { width: 20%; }
     }
     body {
         font-family: 'Segoe UI', 'Tajawal', Arial, sans-serif;
@@ -567,9 +632,15 @@
         background: white;
         font-size: 10px;
     }
-    table { width: 100%; border-collapse: collapse; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     th, td { border: 1px solid #ddd; padding: 5px; text-align: center; font-size: 9px; }
     th { background-color: #f2f2f2; font-size: 10px; }
+    .col-num   { width: 5%; }
+    .col-name  { width: 38%; text-align: right; }
+    .col-qty   { width: 10%; }
+    .col-price { width: 17%; }
+    .col-pct   { width: 10%; }
+    .col-total { width: 20%; }
     .header-bar { background: #1a3a5c; color: white; text-align: center; padding: 6px; border-radius: 5px 5px 0 0; }
     .info-box { background: #f5f5f5; padding: 8px; margin: 8px 0; border-radius: 4px; font-size: 10px; }
     .signature-line { width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px; font-size: 8px; display: inline-block; margin: 0 20px; }
@@ -614,11 +685,12 @@
     <table style="margin:10px 0;font-size:9px;">
         <thead>
             <tr>
-                <th style="border:1px solid #ddd;padding:5px;">#</th>
-                <th style="border:1px solid #ddd;padding:5px;">اسم الصنف / Item Name</th>
-                <th style="border:1px solid #ddd;padding:5px;">الكمية / Qty</th>
-                <th style="border:1px solid #ddd;padding:5px;">سعر الوحدة / Unit Price</th>
-                <th style="border:1px solid #ddd;padding:5px;">الإجمالي / Total</th>
+                <th class="col-num">#</th>
+                <th class="col-name">اسم الصنف / Item Name</th>
+                <th class="col-qty">الكمية / Qty</th>
+                <th class="col-price">السعر العلني / Unit Price</th>
+                <th class="col-pct">النسبة %</th>
+                <th class="col-total">الإجمالي / Total</th>
             </tr>
         </thead>
         <tbody>
@@ -626,20 +698,19 @@
         </tbody>
         <tfoot>
             <tr class="total-row">
-                <td colspan="4" style="border:1px solid #ddd;padding:6px;text-align:right;font-size:10px;"><strong>إجمالي قيمة الأمر</strong></td>
+                <td colspan="5" style="border:1px solid #ddd;padding:6px;text-align:right;font-size:10px;"><strong>إجمالي قيمة الأمر</strong></td>
+
                 <td style="border:1px solid #ddd;padding:6px;font-size:11px;background:#d4edda;"><strong>${grandTotal.toLocaleString()} ج.م</strong></td>
             </tr>
         </tfoot>
     </table>
-
-    <p style="font-size:8px;color:#888;margin:4px 0;">* السعر الظاهر هو السعر العلني. النسبة المئوية بين قوسين للاطلاع الداخلي فقط ولا تؤثر على الإجمالي.</p>
 
     <!-- Signatures -->
     <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:25px;padding-top:10px;">
         <div class="signature-line">توقيع الطبيب<br>${physicianName}</div>
         <div class="stamp-box">ختم المؤسسة</div>
         <div class="signature-line">توقيع المسؤول المالي</div>
-        <div class="signature-line">توقيع الصيدلي / المصرف</div>
+        <div class="signature-line">امضاء الصيدلي</div>
     </div>
 </div>
 
@@ -659,6 +730,7 @@
         selectedPatient = null;
         prescriptionRows = [];
         rowCounter = 0;
+        rowItemsMap = {};
         document.getElementById('rxPatientSearch').value = '';
         document.getElementById('rxPatientResults').innerHTML = '';
         document.getElementById('rxSelectedPatient').classList.add('hidden');
@@ -692,7 +764,10 @@
             window.rxAddRow = rxAddRow;
             window.rxRemoveRow = rxRemoveRow;
             window.rxOnCategoryChange = rxOnCategoryChange;
-            window.rxOnItemChange = rxOnItemChange;
+            window.rxFilterItems = rxFilterItems;
+            window.rxSelectItem = rxSelectItem;
+            window.rxShowItemDropdown = rxShowItemDropdown;
+            window.rxHideDropdown = rxHideDropdown;
             window.rxCalcRow = rxCalcRow;
             window.rxSubmitPrescription = rxSubmitPrescription;
             window.rxReset = rxReset;

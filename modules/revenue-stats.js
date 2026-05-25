@@ -18,6 +18,22 @@
     let currentStatsData = [];
     let currentReportType = 'full';
 
+    // Paginated fetch — bypasses Supabase default 1000-row cap
+    async function fetchAllPages(baseQuery, headers) {
+        const PAGE_SIZE = 1000;
+        let offset = 0;
+        let allRows = [];
+        while (true) {
+            const url = `${baseQuery}&limit=${PAGE_SIZE}&offset=${offset}`;
+            const response = await axios.get(url, { headers });
+            const rows = response.data || [];
+            allRows = allRows.concat(rows);
+            if (rows.length < PAGE_SIZE) break;
+            offset += PAGE_SIZE;
+        }
+        return allRows;
+    }
+
     // Cache for user names
     const userNameCache = new Map();
 
@@ -264,14 +280,26 @@
         const userId = getCurrentUserId();
 
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&is_refunded=eq.false&order=revenue_date.asc`;
+            if (!viewAll && !userId) {
+                document.getElementById('statsResults').innerHTML = '<div class="text-center text-gray-400 py-8">الرجاء تسجيل الدخول لعرض الإحصائيات</div>';
+                return;
+            }
+
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&order=revenue_date.asc`;
 
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
             }
 
-            const response = await axios.get(query, { headers: headers });
-            const data = response.data;
+            let data = await fetchAllPages(query, headers);
+
+            // Resolve department names client-side from already-loaded departments array
+            data = data.map(r => ({
+                ...r,
+                main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
+                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+            }));
+
             currentStatsData = data;
 
             if (data.length === 0) {

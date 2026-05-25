@@ -60,6 +60,25 @@
         }
     }
 
+    // Paginated fetcher — bypasses Supabase's default 1000-row cap
+    async function fetchAllPages(baseQuery, headers) {
+        const pageSize = 1000;
+        let allData = [];
+        let offset = 0;
+
+        while (true) {
+            const pageUrl = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
+            const response = await axios.get(pageUrl, { headers });
+            const pageData = response.data || [];
+            allData = allData.concat(pageData);
+            if (pageData.length < pageSize) break;
+            offset += pageSize;
+            if (offset > 200000) break; // hard safety ceiling
+        }
+
+        return allData;
+    }
+
     // Get user name by ID (with caching for any remaining individual lookups)
     async function getUserName(userId) {
         if (!userId) return 'غير معروف';
@@ -139,11 +158,27 @@
                     </div>
 
                     <div class="mb-4">
-                        <label class="block text-sm font-medium mb-2">القسم الفرعي</label>
+                        <label class="block text-sm font-medium mb-2">القسم الفرعي *</label>
                         <select id="revenueSubDepartment" class="w-full p-2 border rounded-lg">
-                            <option value="">اختر القسم الفرعي (اختياري)</option>
+                            <option value="">اختر القسم الفرعي</option>
                         </select>
-                        <p class="text-xs text-gray-500 mt-1">يمكن اختيار أي قسم كقسم فرعي، مستقل عن القسم الرئيسي</p>
+                        <div class="mt-2 rounded-lg overflow-hidden border border-blue-200 text-xs">
+                            <div class="bg-blue-600 text-white px-3 py-1 font-bold">دليل اختيار القسم الرئيسي والفرعي</div>
+                            <div class="bg-emerald-50 border-b border-blue-100 px-3 py-2 flex items-start gap-2">
+                                <span class="text-emerald-600 font-bold mt-0.5">●</span>
+                                <div>
+                                    <span class="font-bold text-emerald-700">إيراد مباشر:</span>
+                                    <span class="text-gray-700"> اختر <strong>نفس القسم</strong> في الرئيسي والفرعي — القسم قدّم الخدمة <u>وحصّل</u>  إيرادها بنفسه - قام بتسميح الخدمه - .</span>
+                                </div>
+                            </div>
+                            <div class="bg-orange-50 px-3 py-2 flex items-start gap-2">
+                                <span class="text-orange-500 font-bold mt-0.5">●</span>
+                                <div>
+                                    <span class="font-bold text-orange-700">خدمة متقاطعة:</span>
+                                    <span class="text-gray-700"> اختر <strong>قسمين مختلفين</strong> — <strong>القسم الرئيسي</strong> هو الذي <u>قدّم الخدمة</u> فعلياً، و<strong>القسم الفرعي</strong> هو الذي <u>حصّل الإيراد</u> (قام بتسميح الخدمه).</span>
+                                </div>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="mb-4">
@@ -226,9 +261,12 @@
                     <div class="text-center text-gray-400 py-8">اختر الفترة لعرض التقرير</div>
                 </div>
 
-                <div class="flex gap-3 mt-4">
-                    <button onclick="exportRevenueToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
-                        <i class="ri-file-excel-line"></i> تصدير Excel
+                <div class="flex flex-wrap gap-3 mt-4">
+                    <button onclick="exportDirectToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
+                        <i class="ri-file-excel-line"></i> تصدير الإيرادات المباشرة
+                    </button>
+                    <button onclick="exportCrossToExcel()" class="bg-orange-500 text-white px-4 py-2 rounded-lg text-sm">
+                        <i class="ri-file-excel-line"></i> تصدير الخدمات المتقاطعة
                     </button>
                     <button onclick="printRevenueReport()" class="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm">
                         <i class="ri-printer-line"></i> طباعة
@@ -336,7 +374,7 @@
 
             const subDeptSelect = document.getElementById('revenueSubDepartment');
             if (subDeptSelect) {
-                subDeptSelect.innerHTML = '<option value="">اختر القسم الفرعي (اختياري)</option>' + 
+                subDeptSelect.innerHTML = '<option value="">اختر القسم الفرعي</option>' + 
                     departments.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
 
@@ -382,8 +420,11 @@
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
 
+        // Skip if we cannot identify the user and they're not admin/manager
+        if (!viewAll && !userId) return;
+
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&order=created_at.desc&limit=100`;
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),financial_categories(category_name)&order=created_at.desc&limit=100`;
 
             // If not admin/manager, filter by user
             if (!viewAll) {
@@ -392,6 +433,13 @@
 
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
+
+            // Resolve department names client-side from already-loaded departments array
+            data = data.map(r => ({
+                ...r,
+                main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
+                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+            }));
 
             // OPTIMIZED: Batch fetch ALL user names in ONE API call
             if (viewAll && data.length > 0) {
@@ -411,7 +459,7 @@
                 return;
             }
 
-            const tableHtml = generateRevenueTableWithEdit(data, viewAll);
+            const tableHtml = generateRevenueTableWithEdit(data, viewAll, userId);
             container.innerHTML = tableHtml;
 
         } catch(e) {
@@ -419,7 +467,7 @@
         }
     }
 
-    function generateRevenueTableWithEdit(data, viewAll = false) {
+    function generateRevenueTableWithEdit(data, viewAll = false, userId = null) {
         if (data.length === 0) {
             return '<div class="text-center text-gray-400 py-8">لا توجد إيرادات مسجلة</div>';
         }
@@ -446,7 +494,10 @@
                     </tr>
                 </thead>
                 <tbody>
-                    ${data.map(r => `
+                    ${data.map(r => {
+                        const canDelete = viewAll || (userId && r.created_by === userId);
+                        const canEdit = viewAll || (userId && r.created_by === userId);
+                        return `
                         <tr class="border-b hover:bg-gray-50">
                             <td class="p-2 border">${r.revenue_date}</td>
                             <td class="p-2 border font-mono">${r.decree_number || '-'}</td>
@@ -456,18 +507,17 @@
                             <td class="p-2 border">${r.financial_categories?.category_name || '-'}</td>
                             <td class="p-2 border">${r.total_value.toLocaleString()} ج.م<\/td>
                             ${viewAll ? `<td class="p-2 border">${r.created_by_name || 'غير معروف'}<\/td>` : ''}
-                            <td class="p-2 border">
-                                <button onclick="editRevenueEntry(${r.id})" class="text-blue-500 hover:text-blue-700 text-sm ml-2">
-                                    <i class="ri-edit-line"></i> تعديل
-                                </button>
-                              </td>
-                          </tr>
-                    `).join('')}
+                            <td class="p-2 border whitespace-nowrap">
+                                ${canEdit ? `<button onclick="editRevenueEntry(${r.id})" class="text-blue-500 hover:text-blue-700 text-sm ml-1"><i class="ri-edit-line"></i> تعديل<\/button>` : ''}
+                                ${canDelete ? `<button onclick="deleteRevenueEntry(${r.id})" class="text-red-500 hover:text-red-700 text-sm ml-1"><i class="ri-delete-bin-line"></i> حذف<\/button>` : ''}
+                            <\/td>
+                        <\/tr>`;
+                    }).join('')}
                 </tbody>
                 <tfoot class="bg-gray-100 font-bold">
                     <tr><td colspan="6" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${totalRevenue.toLocaleString()} ج.م<\/td>${viewAll ? '<td class="p-2 border"></td>' : ''}<td class="p-2 border"></td></tr>
                 </tfoot>
-              </table>
+            </table>
         `;
     }
 
@@ -562,6 +612,32 @@
         }
     }
 
+    // Delete revenue entry (own entries for staff; any entry for admin/manager)
+    async function deleteRevenueEntry(id) {
+        if (!confirm('هل أنت متأكد من حذف هذا الإيراد؟ لا يمكن التراجع عن هذه العملية.')) return;
+
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId = getCurrentUserId();
+        const viewAll = await canViewAllData();
+
+        try {
+            let url = `${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${id}`;
+            // Non-admin users can only delete their own entries — add created_by filter as safety
+            if (!viewAll && userId) {
+                url += `&created_by=eq.${userId}`;
+            }
+
+            await axios.delete(url, { headers });
+            window.showToast('تم حذف الإيراد بنجاح', 'success');
+            loadRevenueEntriesList();
+            loadTodayStats();
+        } catch(e) {
+            console.error('Error deleting entry:', e);
+            window.showToast('خطأ في حذف الإيراد', 'error');
+        }
+    }
+
     // Cancel edit
     function cancelEditRevenue() {
         editingRevenueId = null;
@@ -595,6 +671,10 @@
             window.showToast('الرجاء اختيار القسم الرئيسي', 'error');
             return;
         }
+        if (!subDepartmentId) {
+            window.showToast('الرجاء اختيار القسم الفرعي', 'error');
+            return;
+        }
         if (!financialCategoryId) {
             window.showToast('الرجاء اختيار الفئة المالية', 'error');
             return;
@@ -622,9 +702,7 @@
             revenueData.decree_number = decreeNumber;
         }
 
-        if (subDepartmentId) {
-            revenueData.sub_department_id = parseInt(subDepartmentId);
-        }
+        revenueData.sub_department_id = parseInt(subDepartmentId);
 
         try {
             if (editingRevenueId) {
@@ -671,8 +749,13 @@
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
 
+        if (!viewAll && !userId) {
+            document.getElementById('todayStats').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد إيرادات اليوم</div>';
+            return;
+        }
+
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,total_value,decree_number,created_by&revenue_date=eq.${today}&is_refunded=eq.false`;
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,total_value,decree_number,created_by&revenue_date=eq.${today}`;
 
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
@@ -786,8 +869,13 @@
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
 
+        if (!viewAll && !userId) {
+            window.showToast('الرجاء تسجيل الدخول لعرض التقرير', 'error');
+            return;
+        }
+
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),main_department:departments!revenue_entries_department_id_fkey(name_ar),sub_department:departments!revenue_entries_sub_department_id_fkey(name_ar),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&is_refunded=eq.false&order=revenue_date.desc`;
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&order=revenue_date.desc`;
 
             if (departmentId !== 'all') {
                 query += `&department_id=eq.${departmentId}`;
@@ -802,8 +890,15 @@
                 query += `&created_by=eq.${userId}`;
             }
 
-            const response = await axios.get(query, { headers: headers });
-            let data = response.data;
+            // Use paginated fetch to get ALL rows beyond the default 1000-row Supabase cap
+            let data = await fetchAllPages(query, headers);
+
+            // Resolve department names client-side from already-loaded departments array
+            data = data.map(r => ({
+                ...r,
+                main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
+                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+            }));
 
             // OPTIMIZED: Batch fetch ALL user names in ONE API call
             if (viewAll && data.length > 0) {
@@ -854,7 +949,16 @@
                 return;
             }
 
-            document.getElementById('revenueReportResults').innerHTML = `
+            // Split into direct (main=sub) and cross (main≠sub)
+            const directData = currentRevenueData.filter(r => r.department_id === r.sub_department_id);
+            const crossData  = currentRevenueData.filter(r => r.department_id !== r.sub_department_id);
+
+            function buildRevenueTable(rows, color) {
+                if (rows.length === 0) return '<div class="text-center text-gray-400 py-4">لا توجد إدخالات</div>';
+                const subTotal = rows.reduce((s, r) => s + r.total_value, 0);
+                const colSpanBase = viewAll ? 9 : 8;
+                return `
+                <div class="overflow-x-auto">
                 <table class="w-full text-sm border">
                     <thead class="bg-gray-100 sticky top-0">
                         <tr>
@@ -862,8 +966,8 @@
                             <th class="p-2 border">رقم القرار</th>
                             <th class="p-2 border">المريض</th>
                             <th class="p-2 border">الرقم القومي</th>
-                            <th class="p-2 border">القسم الرئيسي</th>
-                            <th class="p-2 border">القسم الفرعي</th>
+                            <th class="p-2 border">القسم المقدم للخدمة</th>
+                            <th class="p-2 border">القسم المحصل للإيراد</th>
                             <th class="p-2 border">الفئة المالية</th>
                             <th class="p-2 border">القيمة (ج.م)</th>
                             ${viewAll ? '<th class="p-2 border">تم بواسطة</th>' : ''}
@@ -872,30 +976,48 @@
                         </tr>
                     </thead>
                     <tbody>
-                        ${currentRevenueData.map(r => `
-                            <tr class="border-b">
-                                <td class="p-2 border">${r.revenue_date}</td>
-                                <td class="p-2 border font-mono">${r.decree_number || '-'}</td>
-                                <td class="p-2 border">${r.patients?.name || '-'}</td>
-                                <td class="p-2 border">${r.patients?.national_id || '-'}</td>
-                                <td class="p-2 border">${r.main_department?.name_ar || '-'}</td>
-                                <td class="p-2 border">${r.sub_department?.name_ar || '-'}</td>
-                                <td class="p-2 border">${r.financial_categories?.category_name || '-'}</td>
+                        ${rows.map(r => `
+                            <tr class="border-b hover:bg-gray-50">
+                                <td class="p-2 border">${r.revenue_date}<\/td>
+                                <td class="p-2 border font-mono">${r.decree_number || '-'}<\/td>
+                                <td class="p-2 border">${r.patients?.name || '-'}<\/td>
+                                <td class="p-2 border">${r.patients?.national_id || '-'}<\/td>
+                                <td class="p-2 border">${r.main_department?.name_ar || '-'}<\/td>
+                                <td class="p-2 border">${r.sub_department?.name_ar || '-'}<\/td>
+                                <td class="p-2 border">${r.financial_categories?.category_name || '-'}<\/td>
                                 <td class="p-2 border font-bold">${r.total_value.toLocaleString()} ج.م<\/td>
                                 ${viewAll ? `<td class="p-2 border">${r.created_by_name}<\/td>` : ''}
-                                <td class="p-2 border">${r.notes || '-'}</td>
+                                <td class="p-2 border">${r.notes || '-'}<\/td>
                                 <td class="p-2 border">
-                                    <button onclick="editRevenueEntry(${r.id})" class="text-blue-500 hover:text-blue-700 text-sm">
-                                        <i class="ri-edit-line"></i> تعديل
-                                    </button>
-                                  </td>
-                            </tr>
+                                    <button onclick="editRevenueEntry(${r.id})" class="text-blue-500 hover:text-blue-700 text-sm"><i class="ri-edit-line"><\/i> تعديل<\/button>
+                                <\/td>
+                            <\/tr>
                         `).join('')}
                     </tbody>
                     <tfoot class="bg-gray-100 font-bold">
-                        <tr><td colspan="7" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${totalRevenue.toLocaleString()} ج.م<\/td>${viewAll ? '<td class="p-2 border"></td>' : ''}<td colspan="2" class="p-2 border"></td></tr>
+                        <tr><td colspan="${colSpanBase}" class="p-2 border text-left">الإجمالي (${rows.length} عملية)<\/td><td class="p-2 border">${subTotal.toLocaleString()} ج.م<\/td><td colspan="2" class="p-2 border"><\/td><\/tr>
                     </tfoot>
                 </table>
+                </div>`;
+            }
+
+            document.getElementById('revenueReportResults').innerHTML = `
+                <div class="mb-6">
+                    <div class="flex items-center gap-2 mb-3">
+                        <span class="inline-block w-3 h-3 rounded-full bg-emerald-500"></span>
+                        <h3 class="font-bold text-emerald-700">الإيرادات المباشرة <span class="text-gray-500 font-normal text-sm">(القسم المقدم = القسم المحصل)</span></h3>
+                        <span class="ml-auto text-sm font-bold text-emerald-700">${directData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
+                    </div>
+                    ${buildRevenueTable(directData, 'emerald')}
+                </div>
+                <div>
+                    <div class="flex items-center gap-2 mb-3">
+                        <span class="inline-block w-3 h-3 rounded-full bg-orange-500"></span>
+                        <h3 class="font-bold text-orange-700">الخدمات المتقاطعة <span class="text-gray-500 font-normal text-sm">(قسم مقدم الخدمة يختلف عن قسم التحصيل)</span></h3>
+                        <span class="ml-auto text-sm font-bold text-orange-700">${crossData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
+                    </div>
+                    ${buildRevenueTable(crossData, 'orange')}
+                </div>
             `;
 
         } catch(e) {
@@ -904,30 +1026,39 @@
         }
     }
 
-    function exportRevenueToExcel() {
-        if (!currentRevenueData.length) {
-            window.showToast('لا توجد بيانات للتصدير', 'error');
-            return;
-        }
-
-        const exportData = currentRevenueData.map(r => ({
+    function buildExportRows(rows) {
+        return rows.map(r => ({
             'التاريخ': r.revenue_date,
             'رقم القرار': r.decree_number || '-',
             'المريض': r.patients?.name || '-',
             'الرقم القومي': r.patients?.national_id || '-',
-            'القسم الرئيسي': r.main_department?.name_ar || '-',
-            'القسم الفرعي': r.sub_department?.name_ar || '-',
+            'القسم المقدم للخدمة': r.main_department?.name_ar || '-',
+            'القسم المحصل للإيراد': r.sub_department?.name_ar || '-',
             'الفئة المالية': r.financial_categories?.category_name || '-',
             'القيمة (ج.م)': r.total_value,
             'تم بواسطة': r.created_by_name || '-',
             'ملاحظات': r.notes || '-'
         }));
+    }
 
-        const ws = XLSX.utils.json_to_sheet(exportData);
+    function exportDirectToExcel() {
+        const rows = currentRevenueData.filter(r => r.department_id === r.sub_department_id);
+        if (!rows.length) { window.showToast('لا توجد إيرادات مباشرة للتصدير', 'error'); return; }
+        const ws = XLSX.utils.json_to_sheet(buildExportRows(rows));
         const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, 'Revenue Report');
-        XLSX.writeFile(wb, `revenue_report_${new Date().toISOString().slice(0,10)}.xlsx`);
-        window.showToast('تم التصدير بنجاح', 'success');
+        XLSX.utils.book_append_sheet(wb, ws, 'الإيرادات المباشرة');
+        XLSX.writeFile(wb, `direct_revenue_${new Date().toISOString().slice(0,10)}.xlsx`);
+        window.showToast('تم تصدير الإيرادات المباشرة بنجاح', 'success');
+    }
+
+    function exportCrossToExcel() {
+        const rows = currentRevenueData.filter(r => r.department_id !== r.sub_department_id);
+        if (!rows.length) { window.showToast('لا توجد خدمات متقاطعة للتصدير', 'error'); return; }
+        const ws = XLSX.utils.json_to_sheet(buildExportRows(rows));
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'الخدمات المتقاطعة');
+        XLSX.writeFile(wb, `cross_revenue_${new Date().toISOString().slice(0,10)}.xlsx`);
+        window.showToast('تم تصدير الخدمات المتقاطعة بنجاح', 'success');
     }
 
     function printRevenueReport() {
@@ -1016,8 +1147,10 @@
             window.saveRevenueEntry = saveRevenueEntry;
             window.editRevenueEntry = editRevenueEntry;
             window.cancelEditRevenue = cancelEditRevenue;
+            window.deleteRevenueEntry = deleteRevenueEntry;
             window.generateRevenueReport = generateRevenueReport;
-            window.exportRevenueToExcel = exportRevenueToExcel;
+            window.exportDirectToExcel = exportDirectToExcel;
+            window.exportCrossToExcel = exportCrossToExcel;
             window.printRevenueReport = printRevenueReport;
 
             console.log('✅ Revenue Management Module ready');
