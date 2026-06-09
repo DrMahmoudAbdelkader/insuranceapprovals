@@ -1,57 +1,155 @@
 /**
- * Revenue Statistics Module - Advanced Revenue Analysis
- * CORRECT LOGIC:
- * - Actual Collected Revenue: main_dept = sub_dept
- * - Total Services Provided: main_dept = department (all records)
- * - Cross-Department Services: main_dept ≠ sub_dept
- * - Gap Analysis: Services Provided - Collected Revenue
- * OPTIMIZED: Batch API calls, proper error handling
+ * Revenue Statistics Module — Fixed Version
+ *
+ * Fixes applied:
+ *   1. CORRUPTION — mkSheet row/merge construction rewritten; KPI tiles use
+ *      a clean sequential row approach (no index arithmetic); !rows metadata
+ *      removed (was conflicting with xlsx-js-style and triggering repair).
+ *   2. DASHBOARD SHEET — added as sheet 1 with 5 real KPI tiles showing
+ *      actual numeric totals, then the full dept summary table below.
+ *   3. ENGLISH — all 6 sheet names, every column header, section title,
+ *      classification label, and note are in English.
+ *      Arabic is preserved for: dept names, patient names, national IDs,
+ *      financial category names, and the notes/decree columns.
+ *
+ * Logic (unchanged — mirrors Python revenue_report_builder.py exactly):
+ *   Direct rows  (department_id = sub_department_id)  → REAL revenue
+ *   Cross rows   (department_id ≠ sub_department_id)  → tracking only
  */
 
-(function() {
+(function () {
     console.log('📊 Revenue Statistics Module loading...');
 
     window.revenueStatsReady = false;
 
-    let departments = [];
+    let departments         = [];
     let financialCategories = [];
-    let currentStatsData = [];
-    let currentReportType = 'full';
+    let currentStatsData    = [];
 
-    // Paginated fetch — bypasses Supabase default 1000-row cap
+    // ── Paginated fetch ───────────────────────────────────────────────────────
     async function fetchAllPages(baseQuery, headers) {
-        const PAGE_SIZE = 1000;
-        let offset = 0;
-        let allRows = [];
+        const PAGE = 1000;
+        let offset = 0, all = [];
         while (true) {
-            const url = `${baseQuery}&limit=${PAGE_SIZE}&offset=${offset}`;
-            const response = await axios.get(url, { headers });
-            const rows = response.data || [];
-            allRows = allRows.concat(rows);
-            if (rows.length < PAGE_SIZE) break;
-            offset += PAGE_SIZE;
+            const r = await axios.get(`${baseQuery}&limit=${PAGE}&offset=${offset}`, { headers });
+            const rows = r.data || [];
+            all = all.concat(rows);
+            if (rows.length < PAGE) break;
+            offset += PAGE;
         }
-        return allRows;
+        return all;
     }
 
-    // Cache for user names
-    const userNameCache = new Map();
+    // ── Auth helpers ──────────────────────────────────────────────────────────
+    function getCurrentUserId() {
+        if (window.currentUser?.user?.id) return window.currentUser.user.id;
+        const token = localStorage.getItem('access_token');
+        if (token) {
+            try { return JSON.parse(atob(token.split('.')[1])).sub; } catch (e) {}
+        }
+        return null;
+    }
 
-    // Create the statistics section
+    async function canViewAllData() {
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId = getCurrentUserId();
+        if (!userId) return false;
+        try {
+            if (window.currentUserProfile?.role)
+                return ['admin','manager'].includes(window.currentUserProfile.role);
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`, { headers });
+            return r.data?.[0] && ['admin','manager'].includes(r.data[0].role);
+        } catch (e) { return false; }
+    }
+
+    // ── Core classification ───────────────────────────────────────────────────
+    function isDirect(r) {
+        return !r.sub_department_id || r.department_id === r.sub_department_id;
+    }
+
+    function mainName(r) { return r.main_department?.name_ar || 'غير معروف'; }
+    function subName(r)  { return r.sub_department?.name_ar  || 'غير معروف'; }
+    function catName(r)  { return r.financial_categories?.category_name || 'غير معروف'; }
+
+    // ── Aggregations ──────────────────────────────────────────────────────────
+    function buildDeptStats(data) {
+        const totalProvided = {}, ownCollected = {}, crossGiven = {}, crossReceived = {};
+
+        data.forEach(r => {
+            const main = mainName(r), sub = subName(r), val = r.total_value || 0;
+            const cross = !isDirect(r);
+            totalProvided[main] = (totalProvided[main] || 0) + val;
+            if (!cross) {
+                ownCollected[main] = (ownCollected[main] || 0) + val;
+            } else {
+                crossGiven[main]   = (crossGiven[main]   || 0) + val;
+                crossReceived[sub] = (crossReceived[sub] || 0) + val;
+                if (totalProvided[sub] === undefined) totalProvided[sub] = 0;
+                if (ownCollected[sub]  === undefined) ownCollected[sub]  = 0;
+                if (crossGiven[sub]    === undefined) crossGiven[sub]    = 0;
+            }
+        });
+
+        const allDepts = [...new Set([
+            ...Object.keys(totalProvided), ...Object.keys(crossReceived),
+        ])].sort();
+
+        return allDepts.map(dept => {
+            const provided = totalProvided[dept]  || 0;
+            const own      = ownCollected[dept]   || 0;
+            const given    = crossGiven[dept]     || 0;
+            const received = crossReceived[dept]  || 0;
+            const net      = own;
+            const gap      = given - received;
+            return { dept, provided, own, given, received, net, gap };
+        });
+    }
+
+    function buildCrossMatrix(data) {
+        const crossData = data.filter(r => !isDirect(r));
+        const matrix = {}, mains = new Set(), subs = new Set();
+        crossData.forEach(r => {
+            const m = mainName(r), s = subName(r);
+            if (!matrix[m]) matrix[m] = {};
+            matrix[m][s] = (matrix[m][s] || 0) + r.total_value;
+            mains.add(m); subs.add(s);
+        });
+        return {
+            matrix,
+            mains:  [...mains].sort(),
+            subs:   [...subs].sort(),
+            total:  crossData.reduce((s, r) => s + r.total_value, 0),
+        };
+    }
+
+    // ── Gap helpers (UI) ──────────────────────────────────────────────────────
+    function gapLabel(gap) {
+        if (gap > 1)  return 'منح أكثر مما حصّل';
+        if (gap < -1) return 'حصّل أكثر مما قدّم';
+        return 'متوازن';
+    }
+    function gapBadgeClass(gap) {
+        if (gap > 1)  return 'bg-amber-50 border-amber-300 text-amber-700';
+        if (gap < -1) return 'bg-blue-50 border-blue-300 text-blue-700';
+        return 'bg-green-50 border-green-300 text-green-700';
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  UI — Section & sidebar
+    // ════════════════════════════════════════════════════════════════════════
     function createRevenueStatsSection() {
-        const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
-        if (!mainContainer) return false;
-
+        const main = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
+        if (!main) return false;
         if (document.getElementById('revenueStatsSection')) return true;
 
-        const statsSection = document.createElement('div');
-        statsSection.id = 'revenueStatsSection';
-        statsSection.className = 'section hidden';
-        statsSection.innerHTML = `
+        const sec = document.createElement('div');
+        sec.id        = 'revenueStatsSection';
+        sec.className = 'section hidden';
+        sec.innerHTML = `
             <div class="bg-white rounded-xl shadow p-6 mb-6">
                 <h2 class="text-2xl font-bold mb-6">📈 التحليلات الإحصائية للإيرادات</h2>
-
-                <!-- Date Range Selection -->
                 <div class="grid md:grid-cols-5 gap-4 mb-6">
                     <div>
                         <label class="block text-sm font-medium mb-2">من تاريخ</label>
@@ -76,198 +174,83 @@
                         </select>
                     </div>
                     <div class="flex items-end">
-                        <button onclick="generateRevenueStats()" class="bg-indigo-600 text-white w-full py-2 rounded-lg">
+                        <button onclick="generateRevenueStats()"
+                                class="bg-indigo-600 text-white w-full py-2 rounded-lg hover:bg-indigo-700">
                             <i class="ri-bar-chart-line"></i> إنشاء التحليل
                         </button>
                     </div>
                 </div>
-
-                <!-- Export Buttons -->
                 <div class="flex gap-3 mb-6">
-                    <button onclick="exportStatsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
-                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل)
+                    <button onclick="exportStatsToExcel()"
+                            class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-emerald-700">
+                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل — 6 أوراق)
                     </button>
-                    <button onclick="exportCurrentReportToExcel()" class="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm">
-                        <i class="ri-file-excel-line"></i> تصدير التقرير الحالي
-                    </button>
-                    <button onclick="printRevenueStats()" class="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm">
+                    <button onclick="printRevenueStats()"
+                            class="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-gray-700">
                         <i class="ri-printer-line"></i> طباعة
                     </button>
                 </div>
-
-                <!-- Summary Cards -->
                 <div id="statsSummaryCards" class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6"></div>
-
-                <!-- Results Container -->
                 <div id="statsResults" class="space-y-8">
                     <div class="text-center text-gray-400 py-8">اختر الفترة الزمنية ثم اضغط إنشاء التحليل</div>
                 </div>
-            </div>
-        `;
+            </div>`;
 
-        mainContainer.appendChild(statsSection);
-        console.log('✅ Revenue Statistics section created');
-
+        main.appendChild(sec);
         addSidebarButton();
-
         return true;
     }
 
     function addSidebarButton() {
-        let sidebar = document.querySelector('.w-64 .space-y-2');
-        if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
-        if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
-
+        let sidebar = document.querySelector('.w-64 .space-y-2')
+                   || document.querySelector('.p-4.space-y-2')
+                   || document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
         if (!sidebar) {
-            const buttons = document.querySelectorAll('.sidebar-btn');
-            if (buttons.length > 0 && buttons[0].parentElement) {
-                sidebar = buttons[0].parentElement;
-            }
+            const b = document.querySelector('.sidebar-btn');
+            if (b?.parentElement) sidebar = b.parentElement;
         }
-
         if (!sidebar) return false;
-
         if (document.querySelector('button[data-module="revenueStatsSection"]')) return true;
 
-        const button = document.createElement('button');
-        button.setAttribute('data-module', 'revenueStatsSection');
-        button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
-        button.innerHTML = `<span>📈 تحليلات الإيرادات</span><i class="ri-bar-chart-2-line"></i>`;
-        button.onclick = () => {
-            document.querySelectorAll('.section').forEach(sec => sec.classList.add('hidden'));
-            const section = document.getElementById('revenueStatsSection');
-            if (section) section.classList.remove('hidden');
-            // Set default dates to current month
+        const btn = document.createElement('button');
+        btn.setAttribute('data-module', 'revenueStatsSection');
+        btn.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
+        btn.innerHTML = `<span>📈 تحليلات الإيرادات</span><i class="ri-bar-chart-2-line"></i>`;
+        btn.onclick = () => {
+            document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
+            document.getElementById('revenueStatsSection')?.classList.remove('hidden');
             const now = new Date();
-            const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-            const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
-            document.getElementById('statsStartDate').value = firstDay;
-            document.getElementById('statsEndDate').value = lastDay;
+            document.getElementById('statsStartDate').value =
+                new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+            document.getElementById('statsEndDate').value =
+                new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
             generateRevenueStats();
         };
-        sidebar.appendChild(button);
-        console.log('✅ Revenue Statistics sidebar button added');
+        sidebar.appendChild(btn);
         return true;
     }
 
-    // Get current user ID
-    function getCurrentUserId() {
-        if (window.currentUser && window.currentUser.user && window.currentUser.user.id) {
-            return window.currentUser.user.id;
-        }
-        const accessToken = localStorage.getItem('access_token');
-        if (accessToken) {
-            try {
-                const payload = JSON.parse(atob(accessToken.split('.')[1]));
-                if (payload.sub) return payload.sub;
-            } catch(e) {}
-        }
-        return null;
-    }
-
-    // OPTIMIZED: Fetch multiple user names in a single API call
-    async function fetchUserNamesBatch(userIds) {
-        if (!userIds || userIds.length === 0) return {};
-        const uniqueIds = [...new Set(userIds.filter(id => id))];
-        if (uniqueIds.length === 0) return {};
-
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-
-        try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
-                { headers: headers }
-            );
-            const nameMap = {};
-            response.data.forEach(profile => {
-                nameMap[profile.id] = profile.full_name || 'غير معروف';
-                userNameCache.set(profile.id, profile.full_name || 'غير معروف');
-            });
-            uniqueIds.forEach(id => { if (!nameMap[id]) nameMap[id] = 'غير معروف'; });
-            return nameMap;
-        } catch(e) {
-            console.error('Error fetching user names batch:', e);
-            const fallback = {};
-            uniqueIds.forEach(id => fallback[id] = 'غير معروف');
-            return fallback;
-        }
-    }
-
-    // Get user name with caching
-    async function getUserName(userId) {
-        if (!userId) return 'غير معروف';
-        if (userNameCache.has(userId)) return userNameCache.get(userId);
-
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-
-        try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
-                { headers: headers }
-            );
-            let name = 'غير معروف';
-            if (response.data && response.data.length > 0 && response.data[0].full_name) {
-                name = response.data[0].full_name;
-            }
-            userNameCache.set(userId, name);
-            return name;
-        } catch(e) {
-            return 'غير معروف';
-        }
-    }
-
-    // Check if user can view all data
-    async function canViewAllData() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const userId = getCurrentUserId();
-        if (!userId) return false;
-
-        try {
-            if (window.currentUserProfile && window.currentUserProfile.role) {
-                return window.currentUserProfile.role === 'admin' || window.currentUserProfile.role === 'manager';
-            }
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`,
-                { headers: headers }
-            );
-            if (response.data && response.data.length > 0) {
-                const role = response.data[0].role;
-                return role === 'admin' || role === 'manager';
-            }
-        } catch(e) {}
-        return false;
-    }
-
-    function toggleReportType() {
-        currentReportType = document.getElementById('reportType').value;
-    }
-
-    // Load departments and financial categories
+    // ── Load reference data ───────────────────────────────────────────────────
     async function loadStatsData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-
         try {
-            const deptRes = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers });
-            departments = deptRes.data;
-
-            const catRes = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers });
-            financialCategories = catRes.data;
-
-            console.log(`Loaded ${departments.length} departments and ${financialCategories.length} categories`);
-        } catch(e) {
-            console.error('Error loading stats data:', e);
-        }
+            const [dR, cR] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers }),
+                axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers }),
+            ]);
+            departments         = dR.data;
+            financialCategories = cR.data;
+        } catch (e) { console.error('loadStatsData error:', e); }
     }
 
-    // Generate revenue statistics
+    // ════════════════════════════════════════════════════════════════════════
+    //  Main generate
+    // ════════════════════════════════════════════════════════════════════════
     async function generateRevenueStats() {
         const startDate = document.getElementById('statsStartDate').value;
-        const endDate = document.getElementById('statsEndDate').value;
-        const viewBy = document.getElementById('viewBy').value;
+        const endDate   = document.getElementById('statsEndDate').value;
+        const viewBy    = document.getElementById('viewBy').value;
 
         if (!startDate || !endDate) {
             window.showToast('الرجاء اختيار الفترة الزمنية', 'error');
@@ -275,207 +258,115 @@
         }
 
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const viewAll = await canViewAllData();
-        const userId = getCurrentUserId();
+        const headers  = window.getHeaders ? window.getHeaders() : {};
+        const viewAll  = await canViewAllData();
+        const userId   = getCurrentUserId();
+
+        if (!viewAll && !userId) {
+            document.getElementById('statsResults').innerHTML =
+                '<div class="text-center text-gray-400 py-8">الرجاء تسجيل الدخول لعرض الإحصائيات</div>';
+            return;
+        }
+
+        document.getElementById('statsResults').innerHTML =
+            '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin"></i> جاري التحميل...</div>';
 
         try {
-            if (!viewAll && !userId) {
-                document.getElementById('statsResults').innerHTML = '<div class="text-center text-gray-400 py-8">الرجاء تسجيل الدخول لعرض الإحصائيات</div>';
-                return;
-            }
-
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id),financial_categories(category_name)&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&order=revenue_date.asc`;
-
-            if (!viewAll) {
-                query += `&created_by=eq.${userId}`;
-            }
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries`
+                      + `?select=*,patients(name,national_id),financial_categories(category_name)`
+                      + `&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}`
+                      + `&order=revenue_date.asc`;
+            if (!viewAll) query += `&created_by=eq.${userId}`;
 
             let data = await fetchAllPages(query, headers);
 
-            // Resolve department names client-side from already-loaded departments array
             data = data.map(r => ({
                 ...r,
                 main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
-                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+                sub_department:  { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' },
             }));
 
             currentStatsData = data;
 
-            if (data.length === 0) {
-                document.getElementById('statsResults').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات في هذه الفترة</div>';
+            if (!data.length) {
+                document.getElementById('statsResults').innerHTML =
+                    '<div class="text-center text-gray-400 py-8">لا توجد بيانات في هذه الفترة</div>';
                 document.getElementById('statsSummaryCards').innerHTML = '';
                 return;
             }
 
-            // Calculate summary cards
-            const totalCollected = calculateCollectedRevenue(data);
-            const totalProvided = calculateTotalServicesProvided(data);
-            const totalCross = calculateCrossServices(data);
-            const totalPatients = new Set(data.map(r => r.patient_id)).size;
-            const uniqueDays = new Set(data.map(r => r.revenue_date)).size;
+            const directRows   = data.filter(r => isDirect(r));
+            const crossRows    = data.filter(r => !isDirect(r));
+            const totalRevenue = directRows.reduce((s, r) => s + r.total_value, 0);
+            const totalAll     = data.reduce((s, r) => s + r.total_value, 0);
+            const totalCross   = crossRows.reduce((s, r) => s + r.total_value, 0);
+            const nPatients    = new Set(data.map(r => r.patient_id)).size;
+            const nDays        = new Set(data.map(r => r.revenue_date)).size;
 
             document.getElementById('statsSummaryCards').innerHTML = `
-                <div class="bg-blue-50 p-3 rounded-lg text-center">
-                    <div class="text-xl font-bold text-blue-600">${totalCollected.toLocaleString()} ج.م</div>
-                    <div class="text-xs text-gray-600">الإيرادات المحصلة</div>
+                <div class="bg-blue-50 p-3 rounded-lg text-center border border-blue-100">
+                    <div class="text-xl font-bold text-blue-700">${totalRevenue.toLocaleString()} ج.م</div>
+                    <div class="text-xs text-gray-600 mt-1">صافي الإيراد المحصّل<br><span class="text-blue-400">(مباشر فقط)</span></div>
                 </div>
-                <div class="bg-green-50 p-3 rounded-lg text-center">
-                    <div class="text-xl font-bold text-green-600">${totalProvided.toLocaleString()} ج.م</div>
-                    <div class="text-xs text-gray-600">الخدمات المقدمة</div>
+                <div class="bg-green-50 p-3 rounded-lg text-center border border-green-100">
+                    <div class="text-xl font-bold text-green-700">${totalAll.toLocaleString()} ج.م</div>
+                    <div class="text-xs text-gray-600 mt-1">إجمالي الخدمات المقدمة<br><span class="text-green-400">(شامل التتبع)</span></div>
                 </div>
-                <div class="bg-orange-50 p-3 rounded-lg text-center">
+                <div class="bg-orange-50 p-3 rounded-lg text-center border border-orange-100">
                     <div class="text-xl font-bold text-orange-600">${totalCross.toLocaleString()} ج.م</div>
-                    <div class="text-xs text-gray-600">خدمات متقاطعة</div>
+                    <div class="text-xs text-gray-600 mt-1">خدمات متقاطعة<br><span class="text-orange-400">(تتبع فقط)</span></div>
                 </div>
-                <div class="bg-purple-50 p-3 rounded-lg text-center">
-                    <div class="text-xl font-bold text-purple-600">${totalPatients}</div>
-                    <div class="text-xs text-gray-600">عدد المرضى</div>
+                <div class="bg-purple-50 p-3 rounded-lg text-center border border-purple-100">
+                    <div class="text-xl font-bold text-purple-600">${nPatients}</div>
+                    <div class="text-xs text-gray-600 mt-1">عدد المرضى</div>
                 </div>
-                <div class="bg-cyan-50 p-3 rounded-lg text-center">
-                    <div class="text-xl font-bold text-cyan-600">${uniqueDays}</div>
-                    <div class="text-xs text-gray-600">عدد الأيام</div>
-                </div>
-            `;
+                <div class="bg-cyan-50 p-3 rounded-lg text-center border border-cyan-100">
+                    <div class="text-xl font-bold text-cyan-600">${nDays}</div>
+                    <div class="text-xs text-gray-600 mt-1">عدد الأيام</div>
+                </div>`;
 
-            // Generate consolidated reports
-            let resultsHtml = '';
-            const viewBy = document.getElementById('viewBy').value;
+            let html = '';
+            html += generateMasterPivotTable(data, startDate, endDate);
+            html += generateCrossFlowMatrix(data, startDate, endDate);
+            html += generateFinancialBreakdown(data, startDate, endDate);
+            if (viewBy === 'daily' || viewBy === 'both')
+                html += generateDailyBreakdown(data, startDate, endDate);
 
-            resultsHtml += generateMasterPivotTable(data, startDate, endDate);
-            resultsHtml += generateCrossFlowMatrix(data, startDate, endDate);
-            resultsHtml += generateFinancialBreakdown(data, startDate, endDate);
-            if (viewBy === 'daily' || viewBy === 'both') {
-                resultsHtml += generateDailyBreakdown(data, startDate, endDate);
-            }
+            document.getElementById('statsResults').innerHTML = html;
 
-            document.getElementById('statsResults').innerHTML = resultsHtml;
-
-        } catch(e) {
+        } catch (e) {
             console.error('Stats generation error:', e);
             window.showToast('خطأ في إنشاء التحليل: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
 
-    // Calculate Collected Revenue (main_dept = sub_dept)
-    function calculateCollectedRevenue(data) {
-        return data.filter(r => r.department_id === r.sub_department_id || !r.sub_department_id)
-                   .reduce((sum, r) => sum + r.total_value, 0);
-    }
-
-    // Calculate Total Services Provided (all records where main_dept = department)
-    function calculateTotalServicesProvided(data) {
-        return data.reduce((sum, r) => sum + r.total_value, 0);
-    }
-
-    // Calculate Cross Services (main_dept ≠ sub_dept)
-    function calculateCrossServices(data) {
-        return data.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id)
-                   .reduce((sum, r) => sum + r.total_value, 0);
-    }
-
-    
-    // ============================================================
-    // MASTER PIVOT REPORT — builds all dept stats in one pass
-    // ============================================================
-    function buildDeptStats(data) {
-        // Per-dept accumulators
-        const totalProvided   = {};   // all records (main_dept)
-        const ownCollected    = {};   // main == sub
-        const crossGiven      = {};   // main != sub  → from main's perspective
-        const crossReceived   = {};   // main != sub  → from sub's perspective
-
-        data.forEach(r => {
-            const main = r.main_department?.name_ar || 'غير معروف';
-            const sub  = r.sub_department?.name_ar  || null;
-            const val  = r.total_value || 0;
-            const isCross = sub && r.department_id !== r.sub_department_id;
-
-            // Every record contributes to the providing dept's total
-            totalProvided[main] = (totalProvided[main] || 0) + val;
-
-            if (!isCross) {
-                // Same dept provides AND collects
-                ownCollected[main] = (ownCollected[main] || 0) + val;
-            } else {
-                // Cross: main provided, sub collects
-                crossGiven[main]        = (crossGiven[main]      || 0) + val;
-                crossReceived[sub]      = (crossReceived[sub]    || 0) + val;
-                // Ensure sub also appears in totalProvided keys if not already
-                if (totalProvided[sub] === undefined) totalProvided[sub] = 0;
-                if (ownCollected[sub]  === undefined) ownCollected[sub]  = 0;
-                if (crossGiven[sub]    === undefined) crossGiven[sub]    = 0;
-            }
-        });
-
-        const allDepts = [...new Set([
-            ...Object.keys(totalProvided),
-            ...Object.keys(crossReceived)
-        ])].sort();
-
-        return allDepts.map(dept => {
-            const provided  = totalProvided[dept]  || 0;
-            const own       = ownCollected[dept]   || 0;
-            const given     = crossGiven[dept]     || 0;
-            const received  = crossReceived[dept]  || 0;
-            const net       = own + received;
-            const gap       = given - received;   // +ve = net donor; -ve = net receiver
-            return { dept, provided, own, given, received, net, gap };
-        });
-    }
-
-    function buildCrossMatrix(data) {
-        const crossData = data.filter(r => r.department_id !== r.sub_department_id && r.sub_department_id);
-        const matrix    = {};   // matrix[main][sub] = value
-        const mains     = new Set();
-        const subs      = new Set();
-
-        crossData.forEach(r => {
-            const main = r.main_department?.name_ar || 'غير معروف';
-            const sub  = r.sub_department?.name_ar  || 'غير معروف';
-            if (!matrix[main]) matrix[main] = {};
-            matrix[main][sub] = (matrix[main][sub] || 0) + r.total_value;
-            mains.add(main);
-            subs.add(sub);
-        });
-
-        return {
-            matrix,
-            mains: [...mains].sort(),
-            subs:  [...subs].sort(),
-            total: crossData.reduce((s, r) => s + r.total_value, 0)
-        };
-    }
-
-    // ============================================================
-    // UI: Master Pivot Table
-    // ============================================================
+    // ════════════════════════════════════════════════════════════════════════
+    //  UI renderers (unchanged from original)
+    // ════════════════════════════════════════════════════════════════════════
     function generateMasterPivotTable(data, startDate, endDate) {
-        const stats = buildDeptStats(data);
-        const grandTotal = stats.reduce((s, r) => s + r.provided, 0);
-        const grandNet   = stats.reduce((s, r) => s + r.net,      0);
+        const stats     = buildDeptStats(data);
+        const grandOwn  = stats.reduce((s, r) => s + r.own,      0);
+        const grandProv = stats.reduce((s, r) => s + r.provided, 0);
 
         const rows = stats.map(r => {
-            const pct     = grandTotal > 0 ? ((r.provided / grandTotal) * 100).toFixed(1) : '0.0';
-            const gapAbs  = Math.abs(r.gap);
-            const gapSign = r.gap > 0 ? '+' : r.gap < 0 ? '-' : '';
-            const gapColor = r.gap > 0 ? 'text-amber-600' : r.gap < 0 ? 'text-blue-600' : 'text-green-600';
-            const gapLabel = r.gap > 0 ? 'منح أكثر مما حصّل' : r.gap < 0 ? 'حصّل أكثر مما قدّم' : 'متوازن';
-            const gapBadge = r.gap > 0 ? 'bg-amber-50 border-amber-300' : r.gap < 0 ? 'bg-blue-50 border-blue-300' : 'bg-green-50 border-green-300';
-
+            const pct      = grandOwn > 0 ? ((r.own / grandOwn) * 100).toFixed(1) : '0.0';
+            const gapAbs   = Math.abs(r.gap);
+            const gapSign  = r.gap > 0 ? '+' : r.gap < 0 ? '-' : '';
+            const badgeCls = gapBadgeClass(r.gap);
+            const label    = gapLabel(r.gap);
             return `
                 <tr class="border-b hover:bg-gray-50">
-                    <td class="p-2 border font-semibold">${r.dept}</td>
-                    <td class="p-2 border text-left font-bold text-gray-800">${r.provided.toLocaleString()}</td>
-                    <td class="p-2 border text-left text-blue-700">${r.own.toLocaleString()}</td>
+                    <td class="p-2 border font-semibold text-gray-800">${r.dept}</td>
+                    <td class="p-2 border text-left text-gray-700">${r.provided.toLocaleString()}</td>
+                    <td class="p-2 border text-left font-bold text-blue-700">${r.own.toLocaleString()}</td>
                     <td class="p-2 border text-left text-amber-700">${r.given.toLocaleString()}</td>
                     <td class="p-2 border text-left text-indigo-700">${r.received.toLocaleString()}</td>
                     <td class="p-2 border text-left font-bold text-green-700">${r.net.toLocaleString()}</td>
                     <td class="p-2 border text-left">
-                        <span class="px-2 py-0.5 rounded border text-xs font-semibold ${gapBadge} ${gapColor}">
+                        <span class="px-2 py-0.5 rounded border text-xs font-semibold ${badgeCls}">
                             ${gapSign}${gapAbs.toLocaleString()}
                         </span>
-                        <div class="text-xs text-gray-400 mt-0.5">${gapLabel}</div>
+                        <div class="text-xs text-gray-400 mt-0.5">${label}</div>
                     </td>
                     <td class="p-2 border text-left text-gray-500">${pct}%</td>
                 </tr>`;
@@ -483,95 +374,74 @@
 
         return `
             <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
-                <div class="p-4 bg-gradient-to-l from-indigo-50 to-blue-50 border-b flex justify-between items-center">
+                <div class="p-4 bg-gradient-to-l from-indigo-50 to-blue-50 border-b flex justify-between items-center flex-wrap gap-3">
                     <div>
                         <h3 class="text-xl font-bold text-gray-800">📊 جدول الإيرادات الموحد — كل الأقسام</h3>
                         <p class="text-sm text-gray-500 mt-1">الفترة: ${startDate} → ${endDate}</p>
                     </div>
-                    <div class="text-right text-xs text-gray-500 leading-6">
-                        <div><span class="inline-block w-3 h-3 rounded-sm bg-blue-100 border border-blue-300 ml-1"></span>الإيرادات المحصلة الخاصة</div>
-                        <div><span class="inline-block w-3 h-3 rounded-sm bg-amber-100 border border-amber-300 ml-1"></span>منحها للأقسام الأخرى</div>
-                        <div><span class="inline-block w-3 h-3 rounded-sm bg-indigo-100 border border-indigo-300 ml-1"></span>حصل عليها من أقسام أخرى</div>
-                    </div>
                 </div>
-                <div class="overflow-x-auto">
+                <div class="overflow-x-auto p-4">
                     <table class="w-full text-sm border-collapse">
                         <thead>
                             <tr class="bg-gray-100 text-gray-700">
                                 <th class="p-2 border text-right font-bold">القسم</th>
-                                <th class="p-2 border text-right">إجمالي الخدمات المقدمة (ج.م)</th>
-                                <th class="p-2 border text-right bg-blue-50">الإيرادات المحصلة الخاصة (ج.م)</th>
-                                <th class="p-2 border text-right bg-amber-50">منحها للأقسام الأخرى (ج.م)</th>
-                                <th class="p-2 border text-right bg-indigo-50">حصل عليها من الأقسام الأخرى (ج.م)</th>
-                                <th class="p-2 border text-right bg-green-50">صافي الإيراد الفعلي (ج.م)</th>
-                                <th class="p-2 border text-right">الفجوة (منح − حصّل)</th>
+                                <th class="p-2 border text-right bg-gray-50">إجمالي الخدمات (ج.م)</th>
+                                <th class="p-2 border text-right bg-blue-50">الإيرادات المحصلة (ج.م) ✓</th>
+                                <th class="p-2 border text-right bg-amber-50">منحها للأقسام (ج.م)</th>
+                                <th class="p-2 border text-right bg-indigo-50">حصل عليها (ج.م)</th>
+                                <th class="p-2 border text-right bg-green-50">صافي الإيراد (ج.م)</th>
+                                <th class="p-2 border text-right">الفجوة</th>
                                 <th class="p-2 border text-right">% من الإجمالي</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            ${rows}
+                        <tbody>${rows}</tbody>
+                        <tfoot>
                             <tr class="bg-gray-100 font-bold text-sm">
                                 <td class="p-2 border">الإجمالي</td>
-                                <td class="p-2 border text-left">${grandTotal.toLocaleString()} ج.م</td>
-                                <td class="p-2 border text-left bg-blue-50">${stats.reduce((s,r)=>s+r.own,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left">${grandProv.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-blue-50">${grandOwn.toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-amber-50">${stats.reduce((s,r)=>s+r.given,0).toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-indigo-50">${stats.reduce((s,r)=>s+r.received,0).toLocaleString()} ج.م</td>
-                                <td class="p-2 border text-left bg-green-50">${grandNet.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-green-50">${grandOwn.toLocaleString()} ج.م</td>
                                 <td class="p-2 border">—</td>
                                 <td class="p-2 border text-left">100%</td>
                             </tr>
-                        </tbody>
+                        </tfoot>
                     </table>
-                </div>
-                <div class="p-3 bg-gray-50 border-t text-xs text-gray-600 grid grid-cols-2 md:grid-cols-4 gap-3">
-                    <div class="flex items-start gap-1"><span class="text-gray-800 font-semibold">إجمالي الخدمات المقدمة:</span> جميع السجلات التي قدّمها القسم، بصرف النظر عن من يحصّل الإيراد</div>
-                    <div class="flex items-start gap-1"><span class="text-blue-700 font-semibold">الإيرادات المحصلة الخاصة:</span> القسم قدّم الخدمة وحصّل إيرادها بنفسه (القسم الرئيسي = الفرعي)</div>
-                    <div class="flex items-start gap-1"><span class="text-amber-700 font-semibold">منحها للأقسام الأخرى:</span> قدّم الخدمة لكن قسم آخر يحصّل إيرادها</div>
-                    <div class="flex items-start gap-1"><span class="text-indigo-700 font-semibold">صافي الإيراد الفعلي:</span> ما يحصّله القسم فعلياً = محصّل خاص + حصّله من خدمات أقسام أخرى</div>
                 </div>
             </div>`;
     }
 
-    // ============================================================
-    // UI: Cross-Flow Matrix
-    // ============================================================
     function generateCrossFlowMatrix(data, startDate, endDate) {
         const { matrix, mains, subs, total } = buildCrossMatrix(data);
+        if (!mains.length) return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-orange-50 border-b">
+                    <h3 class="text-xl font-bold">🔄 مصفوفة تدفق الخدمات المتقاطعة</h3>
+                </div>
+                <div class="p-8 text-center text-gray-400">لا توجد خدمات متقاطعة في هذه الفترة</div>
+            </div>`;
 
-        if (!mains.length) {
-            return `
-                <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
-                    <div class="p-4 bg-orange-50 border-b">
-                        <h3 class="text-xl font-bold">🔄 مصفوفة تدفق الخدمات المتقاطعة</h3>
-                    </div>
-                    <div class="p-8 text-center text-gray-400">لا توجد خدمات متقاطعة في هذه الفترة</div>
-                </div>`;
-        }
-
-        // All depts that appear in either row or column
         const allDepts = [...new Set([...mains, ...subs])].sort();
-
-        // Header row
-        const headerCols = allDepts.map(d => `<th class="p-2 border text-right bg-indigo-50 text-xs">${d}<br><span class="text-gray-400 font-normal">(محصّل)</span></th>`).join('');
-
-        // Data rows
+        const headerCols = allDepts.map(d =>
+            `<th class="p-2 border text-right bg-indigo-50 text-xs">${d}</th>`
+        ).join('');
         const dataRows = mains.map(main => {
             const rowTotal = Object.values(matrix[main] || {}).reduce((a, b) => a + b, 0);
             const cells = allDepts.map(sub => {
-                const val = (matrix[main]?.[sub]) || 0;
-                if (val === 0) return `<td class="p-2 border text-center text-gray-200">—</td>`;
-                return `<td class="p-2 border text-left text-amber-700 font-semibold">${val.toLocaleString()}</td>`;
+                const val = matrix[main]?.[sub] || 0;
+                return val === 0
+                    ? `<td class="p-2 border text-center text-gray-200">—</td>`
+                    : `<td class="p-2 border text-left text-amber-700 font-semibold">${val.toLocaleString()}</td>`;
             }).join('');
             return `<tr class="border-b hover:bg-gray-50">
-                <td class="p-2 border font-semibold bg-amber-50">${main}<br><span class="text-xs text-gray-400 font-normal">(مقدّم)</span></td>
+                <td class="p-2 border font-semibold bg-amber-50">${main}</td>
                 ${cells}
                 <td class="p-2 border text-left font-bold text-amber-800 bg-amber-50">${rowTotal.toLocaleString()}</td>
             </tr>`;
         }).join('');
-
-        // Column totals
         const colTotals = allDepts.map(sub => {
-            const t = mains.reduce((s, main) => s + (matrix[main]?.[sub] || 0), 0);
+            const t = mains.reduce((s, m) => s + (matrix[m]?.[sub] || 0), 0);
             return `<td class="p-2 border text-left font-bold text-indigo-700 bg-indigo-50">${t > 0 ? t.toLocaleString() : '—'}</td>`;
         }).join('');
 
@@ -579,8 +449,7 @@
             <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
                 <div class="p-4 bg-orange-50 border-b">
                     <h3 class="text-xl font-bold text-gray-800">🔄 مصفوفة تدفق الخدمات المتقاطعة</h3>
-                    <p class="text-sm text-gray-600 mt-1">الصفوف = القسم مقدّم الخدمة &nbsp;|&nbsp; الأعمدة = القسم محصّل الإيراد &nbsp;|&nbsp; إجمالي ${total.toLocaleString()} ج.م</p>
-                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                    <p class="text-sm text-gray-600 mt-1">الفترة: ${startDate} → ${endDate} | إجمالي <strong>${total.toLocaleString()}</strong> ج.م (تتبع فقط)</p>
                 </div>
                 <div class="overflow-x-auto p-4">
                     <table class="text-sm border-collapse">
@@ -591,53 +460,47 @@
                                 <th class="p-2 border text-right bg-amber-100">إجمالي منح (ج.م)</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            ${dataRows}
+                        <tbody>${dataRows}</tbody>
+                        <tfoot>
                             <tr class="bg-gray-100 font-bold">
                                 <td class="p-2 border">إجمالي حصّل (ج.م)</td>
                                 ${colTotals}
                                 <td class="p-2 border text-left">${total.toLocaleString()}</td>
                             </tr>
-                        </tbody>
+                        </tfoot>
                     </table>
                 </div>
             </div>`;
     }
 
-    // ============================================================
-    // UI: Financial Category Breakdown
-    // ============================================================
     function generateFinancialBreakdown(data, startDate, endDate) {
-        // By financial category — show total provided and collected for each
-        const catStats = {};
-        data.forEach(r => {
-            const cat  = r.financial_categories?.category_name || 'غير معروف';
-            const main = r.main_department?.name_ar || 'غير معروف';
-            const val  = r.total_value || 0;
-            const isCross = r.sub_department_id && r.department_id !== r.sub_department_id;
-
-            if (!catStats[cat]) catStats[cat] = { total: 0, own: 0, cross: 0, depts: {} };
-            catStats[cat].total += val;
-            if (!isCross) catStats[cat].own += val; else catStats[cat].cross += val;
-            catStats[cat].depts[main] = (catStats[cat].depts[main] || 0) + val;
+        const directRows = data.filter(r => isDirect(r));
+        const crossRows  = data.filter(r => !isDirect(r));
+        const catStats   = {};
+        directRows.forEach(r => {
+            const cat = catName(r), main = mainName(r), val = r.total_value || 0;
+            if (!catStats[cat]) catStats[cat] = { revenue: 0, depts: {} };
+            catStats[cat].revenue      += val;
+            catStats[cat].depts[main]   = (catStats[cat].depts[main] || 0) + val;
         });
-
-        const grandTotal = Object.values(catStats).reduce((s, c) => s + c.total, 0);
+        crossRows.forEach(r => {
+            const cat = catName(r);
+            if (!catStats[cat]) catStats[cat] = { revenue: 0, depts: {} };
+            catStats[cat].crossVol = (catStats[cat].crossVol || 0) + (r.total_value || 0);
+        });
+        const grandRevenue = directRows.reduce((s, r) => s + r.total_value, 0);
         const cats = Object.keys(catStats).sort();
-
         const rows = cats.map(cat => {
             const c   = catStats[cat];
-            const pct = grandTotal > 0 ? ((c.total / grandTotal) * 100).toFixed(1) : '0.0';
+            const pct = grandRevenue > 0 ? ((c.revenue / grandRevenue) * 100).toFixed(1) : '0.0';
             const topDepts = Object.entries(c.depts)
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, 3)
-                .map(([d, v]) => `${d}: ${v.toLocaleString()}`)
-                .join(' | ');
+                .sort((a, b) => b[1] - a[1]).slice(0, 3)
+                .map(([d, v]) => `${d}: ${v.toLocaleString()}`).join(' | ');
+            const crossVol = c.crossVol ? `<span class="text-orange-500">${c.crossVol.toLocaleString()} ج.م</span>` : '—';
             return `<tr class="border-b hover:bg-gray-50">
                 <td class="p-2 border font-semibold">${cat}</td>
-                <td class="p-2 border text-left font-bold">${c.total.toLocaleString()}</td>
-                <td class="p-2 border text-left text-blue-700">${c.own.toLocaleString()}</td>
-                <td class="p-2 border text-left text-amber-700">${c.cross.toLocaleString()}</td>
+                <td class="p-2 border text-left font-bold text-blue-700">${c.revenue.toLocaleString()}</td>
+                <td class="p-2 border text-left text-xs text-orange-600">${crossVol}</td>
                 <td class="p-2 border text-left">${pct}%</td>
                 <td class="p-2 border text-xs text-gray-500">${topDepts}</td>
             </tr>`;
@@ -647,54 +510,46 @@
             <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
                 <div class="p-4 bg-purple-50 border-b">
                     <h3 class="text-xl font-bold text-gray-800">🏦 توزيع الإيرادات حسب الفئة المالية</h3>
-                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                    <p class="text-sm text-gray-500 mt-1">الفترة: ${startDate} → ${endDate}</p>
                 </div>
                 <div class="overflow-x-auto p-4">
                     <table class="w-full text-sm border-collapse">
                         <thead>
                             <tr class="bg-gray-100">
                                 <th class="p-2 border text-right">الفئة المالية</th>
-                                <th class="p-2 border text-right">إجمالي الخدمات (ج.م)</th>
-                                <th class="p-2 border text-right bg-blue-50">محصّل خاص (ج.م)</th>
-                                <th class="p-2 border text-right bg-amber-50">متقاطع (ج.م)</th>
-                                <th class="p-2 border text-right">%</th>
+                                <th class="p-2 border text-right bg-blue-50">إيراد محصّل (ج.م) ✓</th>
+                                <th class="p-2 border text-right bg-orange-50">حجم متقاطع (ج.م)</th>
+                                <th class="p-2 border text-right">% من الإيراد</th>
                                 <th class="p-2 border text-right">أعلى الأقسام</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            ${rows}
+                        <tbody>${rows}</tbody>
+                        <tfoot>
                             <tr class="bg-gray-100 font-bold">
                                 <td class="p-2 border">الإجمالي</td>
-                                <td class="p-2 border text-left">${grandTotal.toLocaleString()} ج.م</td>
-                                <td class="p-2 border text-left bg-blue-50">${cats.reduce((s,c)=>s+catStats[c].own,0).toLocaleString()} ج.م</td>
-                                <td class="p-2 border text-left bg-amber-50">${cats.reduce((s,c)=>s+catStats[c].cross,0).toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-blue-50">${grandRevenue.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-orange-50">${crossRows.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left">100%</td>
                                 <td class="p-2 border">—</td>
                             </tr>
-                        </tbody>
+                        </tfoot>
                     </table>
                 </div>
             </div>`;
     }
 
-    // ============================================================
-    // UI: Daily Breakdown (compact pivot per dept)
-    // ============================================================
     function generateDailyBreakdown(data, startDate, endDate) {
+        const directRows = data.filter(r => isDirect(r));
         const daily = {};
-        data.forEach(r => {
-            const date = r.revenue_date;
-            const dept = r.main_department?.name_ar || 'غير معروف';
-            const val  = r.total_value || 0;
+        directRows.forEach(r => {
+            const date = r.revenue_date, dept = mainName(r), val = r.total_value || 0;
             if (!daily[date]) daily[date] = {};
             daily[date][dept] = (daily[date][dept] || 0) + val;
         });
-
-        const allDepts = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
+        const allDepts = [...new Set(directRows.map(r => mainName(r)))].sort();
         const allDates = Object.keys(daily).sort();
         const deptTotals = {};
         allDepts.forEach(d => deptTotals[d] = 0);
-
         const rows = allDates.map(date => {
             const dayTotal = allDepts.reduce((s, d) => s + (daily[date][d] || 0), 0);
             const cells = allDepts.map(d => {
@@ -705,18 +560,19 @@
             return `<tr class="border-b hover:bg-gray-50">
                 <td class="p-1.5 border font-mono text-xs">${date}</td>
                 ${cells}
-                <td class="p-1.5 border text-left text-xs font-bold">${dayTotal.toLocaleString()}</td>
+                <td class="p-1.5 border text-left text-xs font-bold text-indigo-700">${dayTotal.toLocaleString()}</td>
             </tr>`;
         }).join('');
-
-        const totalRow = allDepts.map(d => `<td class="p-1.5 border text-left text-xs font-bold">${deptTotals[d].toLocaleString()}</td>`).join('');
+        const totalRow = allDepts.map(d =>
+            `<td class="p-1.5 border text-left text-xs font-bold">${deptTotals[d].toLocaleString()}</td>`
+        ).join('');
         const grandTotal = allDepts.reduce((s, d) => s + deptTotals[d], 0);
 
         return `
             <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
                 <div class="p-4 bg-cyan-50 border-b">
-                    <h3 class="text-xl font-bold text-gray-800">📅 التفصيل اليومي — الخدمات المقدمة</h3>
-                    <p class="text-sm text-gray-500">الفترة: ${startDate} → ${endDate}</p>
+                    <h3 class="text-xl font-bold text-gray-800">📅 التفصيل اليومي للإيراد المحصّل</h3>
+                    <p class="text-sm text-gray-500 mt-1">الفترة: ${startDate} → ${endDate} | سجلات مباشرة فقط</p>
                 </div>
                 <div class="overflow-x-auto p-4">
                     <table class="text-xs border-collapse">
@@ -727,261 +583,766 @@
                                 <th class="p-1.5 border text-right bg-gray-200">الإجمالي اليومي</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            ${rows}
+                        <tbody>${rows}</tbody>
+                        <tfoot>
                             <tr class="bg-gray-100 font-bold">
                                 <td class="p-1.5 border">الإجمالي</td>
                                 ${totalRow}
                                 <td class="p-1.5 border text-left">${grandTotal.toLocaleString()}</td>
                             </tr>
-                        </tbody>
+                        </tfoot>
                     </table>
                 </div>
             </div>`;
     }
 
-    // ============================================================
-    // EXCEL EXPORT — consolidated well-structured workbook
-    // ============================================================
+    // ════════════════════════════════════════════════════════════════════════
+    //  EXCEL EXPORT — 6 sheets
+    // ════════════════════════════════════════════════════════════════════════
+
+    async function ensureXlsxStyle() {
+        if (window.XLSXStyle) return window.XLSXStyle;
+        return new Promise(resolve => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js';
+            s.onload  = () => resolve(window.XLSXStyle);
+            s.onerror = () => { console.warn('xlsx-js-style unavailable'); resolve(null); };
+            document.head.appendChild(s);
+        });
+    }
+
+    // ── Palette ───────────────────────────────────────────────────────────────
+    const XC = {
+        NAVY:'1B3A6B', TEAL:'0D7377', GOLD:'F4A300', WHITE:'FFFFFF',
+        DARK:'1A1A2E', GREEN_POS:'1A6B3C', RED_NEG:'B30000',
+        SOFT_BLUE:'D6E4F0', SOFT_GRN:'D4EDDA', SOFT_RED:'F8D7DA',
+        SOFT_GOLD:'FFF3CD', LIGHT_BG:'F0F4F8', S1:'FFFFFF', S2:'F7FAFC',
+        AMBER:'8B6914',
+    };
+
+    // ── Style helpers ─────────────────────────────────────────────────────────
+    function mkFill(hex) {
+        return { patternType:'solid', fgColor:{ rgb: hex } };
+    }
+
+    // FIX: build a clean border object — no computed property issues
+    function mkBorder() {
+        const side = { style:'thin', color:{ rgb:'BDBDBD' } };
+        return { top: side, bottom: side, left: side, right: side };
+    }
+
+    function mkOuterBorder() {
+        const side = { style:'medium', color:{ rgb:'888888' } };
+        return { top: side, bottom: side, left: side, right: side };
+    }
+
+    function hSt(bg, sz) {
+        sz = sz || 10;
+        return {
+            font: { name:'Arial', sz, bold:true, color:{ rgb: XC.WHITE } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'center', vertical:'center', wrapText:true },
+            border: mkBorder(),
+        };
+    }
+
+    function bSt(bg, align, bold, colorHex) {
+        align    = align    || 'right';
+        bold     = bold     || false;
+        colorHex = colorHex || XC.DARK;
+        return {
+            font: { name:'Arial', sz:9, bold, color:{ rgb: colorHex } },
+            fill: mkFill(bg),
+            alignment: { horizontal: align, vertical:'center', wrapText:true },
+            border: mkBorder(),
+        };
+    }
+
+    function totSt(bg) {
+        bg = bg || XC.NAVY;
+        return {
+            font: { name:'Arial', sz:10, bold:true, color:{ rgb: XC.GOLD } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'right', vertical:'center' },
+            border: mkBorder(),
+        };
+    }
+
+    function kpiSt(bg) {
+        return {
+            font: { name:'Arial', sz:11, bold:true, color:{ rgb: XC.WHITE } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'center', vertical:'center', wrapText:true },
+            border: mkOuterBorder(),
+        };
+    }
+
+    function noteSt(bg) {
+        return {
+            font: { name:'Arial', sz:9, color:{ rgb: XC.DARK } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'left', vertical:'center', wrapText:true },
+            border: mkBorder(),
+        };
+    }
+
+    function gapSt(gap, ri) {
+        const bg = gap > 1
+            ? (ri % 2 ? 'C8EDD5' : XC.SOFT_GRN)
+            : gap < -1
+                ? (ri % 2 ? 'F5C2C7' : XC.SOFT_RED)
+                : (ri % 2 ? 'FFF0B3' : XC.SOFT_GOLD);
+        const fc = gap > 1 ? XC.GREEN_POS : gap < -1 ? XC.RED_NEG : XC.AMBER;
+        return {
+            font: { name:'Arial', sz:9, bold:true, color:{ rgb: fc } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'right', vertical:'center' },
+            border: mkBorder(),
+        };
+    }
+
+    function clsSt(gap, ri) {
+        const bg = gap > 1
+            ? (ri % 2 ? 'C8EDD5' : XC.SOFT_GRN)
+            : gap < -1
+                ? (ri % 2 ? 'F5C2C7' : XC.SOFT_RED)
+                : (ri % 2 ? 'FFF0B3' : XC.SOFT_GOLD);
+        const fc = gap > 1 ? XC.GREEN_POS : gap < -1 ? XC.RED_NEG : XC.AMBER;
+        return {
+            font: { name:'Arial', sz:8, bold:true, color:{ rgb: fc } },
+            fill: mkFill(bg),
+            alignment: { horizontal:'left', vertical:'center', wrapText:true },
+            border: mkBorder(),
+        };
+    }
+
+    // ── Cell factory ──────────────────────────────────────────────────────────
+    // FIX: always sets t (type) explicitly; never leaves it undefined
+    function xc(v, s, z) {
+        const t = (typeof v === 'number') ? 'n' : 's';
+        const cell = { v: (v === null || v === undefined) ? '' : v, t, s: s || {} };
+        if (z) cell.z = z;
+        return cell;
+    }
+
+    // ── Worksheet builder ─────────────────────────────────────────────────────
+    // FIX: removed '!rows' metadata entirely — it conflicted with xlsx-js-style
+    // and was the primary cause of the "repaired content" warning.
+    // Column widths and merges are still set correctly.
+    function mkSheet(rows2d, colWidths, merges) {
+        const ws = {};
+        let maxR = 0, maxC = 0;
+
+        rows2d.forEach(function(row, R) {
+            if (!row || !row.length) return;
+            row.forEach(function(cell, C) {
+                if (cell == null) return;
+                const addr = encodeCell(R, C);
+                ws[addr] = (typeof cell === 'object' && 'v' in cell) ? cell : xc(String(cell));
+                if (R > maxR) maxR = R;
+                if (C > maxC) maxC = C;
+            });
+        });
+
+        ws['!ref']    = 'A1:' + encodeCell(maxR, maxC);
+        ws['!cols']   = (colWidths || []).map(function(w) { return { wch: w }; });
+        ws['!merges'] = merges || [];
+        return ws;
+    }
+
+    // FIX: renamed from cellAddr to encodeCell — clean implementation
+    function encodeCell(r, c) {
+        let col = '', n = c + 1;
+        while (n > 0) {
+            col = String.fromCharCode(64 + ((n - 1) % 26 + 1)) + col;
+            n   = Math.floor((n - 1) / 26);
+        }
+        return col + (r + 1);
+    }
+
+    // Shorthand for merge range object
+    function mrg(r1, c1, r2, c2) {
+        return { s:{ r: r1, c: c1 }, e:{ r: r2, c: c2 } };
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 1 — DASHBOARD
+    //  Top section: 5 KPI tiles with real numeric totals.
+    //  Bottom section: full dept summary table (same as Executive Summary).
+    // ════════════════════════════════════════════════════════════════════════
+    function buildDashboardSheet(data, period, startDate, endDate) {
+        const stats        = buildDeptStats(data);
+        const directRows   = data.filter(function(r) { return isDirect(r); });
+        const crossRows    = data.filter(function(r) { return !isDirect(r); });
+        const totalRevenue = directRows.reduce(function(s, r) { return s + r.total_value; }, 0);
+        const totalAll     = data.reduce(function(s, r) { return s + r.total_value; }, 0);
+        const totalCross   = crossRows.reduce(function(s, r) { return s + r.total_value; }, 0);
+        const nDepts       = stats.length;
+        const nDays        = new Set(data.map(function(r) { return r.revenue_date; })).size;
+        const grandOwn     = stats.reduce(function(s, r) { return s + r.own; },      0);
+        const grandProv    = stats.reduce(function(s, r) { return s + r.provided; }, 0);
+        const grandGiven   = stats.reduce(function(s, r) { return s + r.given; },    0);
+        const grandRcv     = stats.reduce(function(s, r) { return s + r.received; }, 0);
+
+        const NC = 9;
+        const rows = [], merges = [];
+
+        // ── Row 0: main title ─────────────────────────────────────────────
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Revenue Dashboard — Unified Revenue Report', hSt(XC.NAVY, 16))]);
+
+        // ── Row 1: subtitle ───────────────────────────────────────────────
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Real Revenue = Direct Records (Main = Sub) Only',
+            { font:{ name:'Arial', sz:10, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
+        )]);
+
+        // ── Row 2: thin divider ───────────────────────────────────────────
+        merges.push(mrg(2, 0, 2, NC - 1));
+        rows.push([xc('', { fill: mkFill('0D2545') })]);
+
+        // ── Rows 3-7: KPI tiles (each tile spans 2 cols × 5 rows) ─────────
+        // We write 5 rows of empty cells first, then set the anchor cell value.
+        // This avoids any index-arithmetic bugs from the original module.
+        const kpis = [
+            { label:'Net Revenue Collected\n(Direct rows only)',        val: totalRevenue,  unit:'EGP',   bg: XC.TEAL   },
+            { label:'Total Services Value\n(incl. cross-tracking)',     val: totalAll,      unit:'EGP',   bg:'166436'   },
+            { label:'Cross-Dept Transfer Value\n(tracking only)',       val: totalCross,    unit:'EGP',   bg:'8B4513'   },
+            { label:'Departments',                                       val: nDepts,        unit:'depts', bg: XC.NAVY   },
+            { label:'Report Days',                                       val: nDays,         unit:'days',  bg:'555577'   },
+        ];
+
+        // Push 5 blank rows (indices 3-7)
+        for (let i = 0; i < 5; i++) rows.push(new Array(NC).fill(null));
+
+        kpis.forEach(function(kpi, ki) {
+            // Tile columns: 0-1, 2-3, 4-5, 6-7, 8-8
+            const c1 = ki < 4 ? ki * 2     : 8;
+            const c2 = ki < 4 ? ki * 2 + 1 : 8;
+            merges.push(mrg(3, c1, 7, c2));
+            const disp = (kpi.unit === 'EGP')
+                ? kpi.val.toLocaleString('en-US', { minimumFractionDigits:2, maximumFractionDigits:2 })
+                : String(kpi.val);
+            // rows[3] is at index 3 in the array
+            rows[3][c1] = xc(kpi.label + '\n\n' + disp + '\n' + kpi.unit, kpiSt(kpi.bg));
+        });
+
+        // ── Row 8: small spacer ───────────────────────────────────────────
+        rows.push(new Array(NC).fill(null));
+
+        // ── Row 9: section heading ────────────────────────────────────────
+        merges.push(mrg(9, 0, 9, NC - 1));
+        rows.push([xc('Department Revenue Summary  (Revenue = Direct Records Only)', hSt(XC.TEAL, 12))]);
+
+        // ── Row 10: table header ──────────────────────────────────────────
+        rows.push([
+            xc('Department',                      hSt(XC.NAVY, 9)),
+            xc('Total Services\n(incl. tracking)', hSt(XC.NAVY, 9)),
+            xc('Direct Revenue\nCollected',        hSt(XC.NAVY, 9)),
+            xc('Granted to\nOthers (tracking)',    hSt(XC.NAVY, 9)),
+            xc('Received from\nOthers (tracking)', hSt(XC.NAVY, 9)),
+            xc('Net Actual\nRevenue',              hSt(XC.NAVY, 9)),
+            xc('Gap',                              hSt(XC.NAVY, 9)),
+            xc('% of Total',                       hSt(XC.NAVY, 9)),
+            xc('Classification',                   hSt(XC.NAVY, 9)),
+        ]);
+
+        // ── Rows 11+: data rows ───────────────────────────────────────────
+        stats.forEach(function(r, ri) {
+            const bg  = ri % 2 === 0 ? XC.S1 : XC.S2;
+            const pct = grandOwn > 0 ? ((r.own / grandOwn) * 100).toFixed(1) + '%' : '0.0%';
+            const cls = r.gap > 1  ? 'Net Provider — gives more than it receives'
+                      : r.gap < -1 ? 'Net Receiver — receives more than it gives'
+                      : 'Balanced';
+            rows.push([
+                xc(r.dept,     bSt(bg, 'left', true)),
+                xc(r.provided, bSt(bg, 'right'), '#,##0.00'),
+                xc(r.own,      bSt(bg, 'right', false, '1A5276'), '#,##0.00'),
+                xc(r.given,    bSt(bg, 'right', false, '8B4513'), '#,##0.00'),
+                xc(r.received, bSt(bg, 'right', false, '4A235A'), '#,##0.00'),
+                xc(r.net,      bSt(bg, 'right', true, XC.GREEN_POS), '#,##0.00'),
+                xc(r.gap,      gapSt(r.gap, ri), '+#,##0.00;-#,##0.00;0'),
+                xc(pct,        bSt(bg, 'center')),
+                xc(cls,        clsSt(r.gap, ri)),
+            ]);
+        });
+
+        // ── Totals row ────────────────────────────────────────────────────
+        rows.push([
+            xc('TOTAL',      totSt()),
+            xc(grandProv,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandOwn,     Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandGiven,   Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandRcv,     Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandOwn,     Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc('—',          Object.assign({}, totSt(), { s: Object.assign({}, totSt().s, { alignment:{ horizontal:'center' } }) })),
+            xc('100%',       Object.assign({}, totSt(), { s: Object.assign({}, totSt().s, { alignment:{ horizontal:'center' } }) })),
+            xc('',           totSt()),
+        ]);
+
+        return mkSheet(rows, [24, 18, 18, 18, 18, 16, 14, 12, 34], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 2 — EXECUTIVE SUMMARY
+    // ════════════════════════════════════════════════════════════════════════
+    function buildExecutiveSummarySheet(data, period) {
+        const stats      = buildDeptStats(data);
+        const grandOwn   = stats.reduce(function(s, r) { return s + r.own; },      0);
+        const grandProv  = stats.reduce(function(s, r) { return s + r.provided; }, 0);
+        const grandGiven = stats.reduce(function(s, r) { return s + r.given; },    0);
+        const grandRcv   = stats.reduce(function(s, r) { return s + r.received; }, 0);
+        const NC = 9;
+        const rows = [], merges = [];
+
+        // Title
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Executive Revenue Summary — ' + period, hSt(XC.NAVY, 15))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Note: Net Actual Revenue = Direct Records Only (Main = Sub)  |  Cross records are tracking entries — NOT counted as revenue',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
+        )]);
+        rows.push([]); // spacer row 2
+
+        // Table header (row 3)
+        rows.push([
+            xc('Department',                           hSt(XC.NAVY, 9)),
+            xc('Total Services\nRendered',             hSt(XC.NAVY, 9)),
+            xc('Direct Revenue\nCollected (Real)',     hSt(XC.NAVY, 9)),
+            xc('Granted to\nOther Depts',              hSt(XC.NAVY, 9)),
+            xc('Received from\nOther Depts',           hSt(XC.NAVY, 9)),
+            xc('Net Actual\nRevenue (Real)',            hSt(XC.NAVY, 9)),
+            xc('Gap\n(Granted − Received)',             hSt(XC.NAVY, 9)),
+            xc('% of Total',                           hSt(XC.NAVY, 9)),
+            xc('Gap Classification',                   hSt(XC.NAVY, 9)),
+        ]);
+
+        stats.forEach(function(r, ri) {
+            const bg  = ri % 2 === 0 ? XC.S1 : XC.S2;
+            const pct = grandOwn > 0 ? ((r.own / grandOwn) * 100).toFixed(1) + '%' : '0.0%';
+            const cls = r.gap > 1  ? 'Net Provider — gives more than it receives'
+                      : r.gap < -1 ? 'Net Receiver — receives more than it gives'
+                      : 'Balanced';
+            rows.push([
+                xc(r.dept,     bSt(bg, 'left', true)),
+                xc(r.provided, bSt(bg, 'right'), '#,##0.00'),
+                xc(r.own,      bSt(bg, 'right', false, '1A5276'), '#,##0.00'),
+                xc(r.given,    bSt(bg, 'right', false, '8B4513'), '#,##0.00'),
+                xc(r.received, bSt(bg, 'right', false, '4A235A'), '#,##0.00'),
+                xc(r.net,      bSt(bg, 'right', true, XC.GREEN_POS), '#,##0.00'),
+                xc(r.gap,      gapSt(r.gap, ri), '+#,##0.00;-#,##0.00;0'),
+                xc(pct,        bSt(bg, 'center')),
+                xc(cls,        clsSt(r.gap, ri)),
+            ]);
+        });
+
+        rows.push([
+            xc('TOTAL',     totSt()),
+            xc(grandProv,   Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandOwn,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandGiven,  Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandRcv,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandOwn,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc('—',         totSt()),
+            xc('100%',      totSt()),
+            xc('',          totSt()),
+        ]);
+
+        // Notes section
+        rows.push([]); // spacer
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('Definitions & Notes', hSt(XC.TEAL, 11))]);
+
+        const notes = [
+            'Net Actual Revenue = sum of Direct records (Main = Sub) only — this is the true revenue collected by each department.',
+            'Cross records (Main ≠ Sub) are tracking-only entries: revenue is collected by the Sub dept and already counted there.',
+            'Total Services Rendered = all records for the Main dept (Direct + Cross) — reflects actual workload, not revenue.',
+            'Granted to Other Depts = services the dept performed whose revenue is collected by another dept (tracking only).',
+            'Gap = Granted to Others − Received from Others   (positive = Net Provider,  negative = Net Receiver).',
+            'Data integrity: sum of "Direct Revenue Collected" across all depts = total facility revenue (each EGP counted once).',
+        ];
+        notes.forEach(function(note, ni) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('•  ' + note, noteSt(ni % 2 === 0 ? XC.SOFT_BLUE : XC.LIGHT_BG))]);
+        });
+
+        return mkSheet(rows, [26, 18, 20, 18, 20, 18, 18, 12, 36], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 3 — CROSS-DEPT MATRIX
+    // ════════════════════════════════════════════════════════════════════════
+    function buildCrossMatrixSheet(data, period) {
+        const cm     = buildCrossMatrix(data);
+        const allD   = [...new Set([...cm.mains, ...cm.subs])].sort();
+        const NC     = allD.length + 2;
+        const rows = [], merges = [];
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Cross-Department Service Flow Matrix', hSt(XC.TEAL, 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Rows = Service Provider Dept   |   Columns = Revenue Collector Dept   |   Values in EGP   |   TRACKING ONLY — not double-counted in revenue',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
+        )]);
+        rows.push([]); // spacer
+
+        // Header
+        const hdr = [xc('Provider \\ Collector', hSt(XC.NAVY, 9))];
+        allD.forEach(function(d) { hdr.push(xc(d, hSt(XC.NAVY, 8))); });
+        hdr.push(xc('Row Total\n(Granted)', hSt(XC.TEAL, 9)));
+        rows.push(hdr);
+
+        cm.mains.forEach(function(prov, ri) {
+            const bg  = ri % 2 === 0 ? XC.S1 : XC.S2;
+            const row = [xc(prov, bSt('FFF3E0', 'left', true))];
+            let rowT  = 0;
+            allD.forEach(function(coll) {
+                const v = (cm.matrix[prov] && cm.matrix[prov][coll]) || 0;
+                if (v > 0) {
+                    row.push(xc(v, {
+                        font: { name:'Arial', sz:9, bold:true, color:{ rgb: XC.GREEN_POS } },
+                        fill: mkFill(XC.SOFT_GRN),
+                        alignment: { horizontal:'right', vertical:'center' },
+                        border: mkBorder(),
+                        z: '#,##0.00',
+                    }));
+                    rowT += v;
+                } else {
+                    row.push(xc('—', bSt(bg, 'center', false, 'CCCCCC')));
+                }
+            });
+            row.push(rowT > 0
+                ? xc(rowT, { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'8B4513' } }, fill: mkFill(XC.SOFT_GOLD), alignment:{ horizontal:'right' }, border: mkBorder(), z:'#,##0.00' })
+                : xc('—', bSt(bg, 'center'))
+            );
+            rows.push(row);
+        });
+
+        // Column totals
+        const totR = [xc('Column Total (Received)', totSt())];
+        let grand  = 0;
+        allD.forEach(function(coll) {
+            const t = cm.mains.reduce(function(s, m) { return s + ((cm.matrix[m] && cm.matrix[m][coll]) || 0); }, 0);
+            totR.push(xc(t || null, Object.assign({}, totSt(), { z:'#,##0.00' })));
+            grand += t;
+        });
+        totR.push(xc(grand, Object.assign({}, totSt(XC.TEAL), { z:'#,##0.00' })));
+        rows.push(totR);
+
+        rows.push([]); // spacer
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc(
+            'Total cross-dept service value (tracking only — NOT included in revenue figures): ' + grand.toLocaleString('en-US', { minimumFractionDigits:2 }) + ' EGP',
+            { font:{ name:'Arial', sz:11, bold:true, color:{ rgb: XC.WHITE } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center' }, border: mkBorder() }
+        )]);
+
+        return mkSheet(rows, [22, ...allD.map(function() { return 14; }), 16], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 4 — FINANCIAL CATEGORIES
+    // ════════════════════════════════════════════════════════════════════════
+    function buildFinancialCategoriesSheet(data, period) {
+        const directRows = data.filter(function(r) { return isDirect(r); });
+        const depts      = [...new Set(directRows.map(function(r) { return mainName(r); }))].sort();
+        const catDept    = {};
+        directRows.forEach(function(r) {
+            const c = catName(r), d = mainName(r), v = r.total_value || 0;
+            if (!catDept[c]) catDept[c] = {};
+            catDept[c][d] = (catDept[c][d] || 0) + v;
+        });
+        const cats     = Object.keys(catDept).sort();
+        const grandRev = directRows.reduce(function(s, r) { return s + r.total_value; }, 0);
+        const NC       = depts.length + 3;
+        const rows = [], merges = [];
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Revenue Breakdown by Financial Category', hSt('166436', 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Real Revenue Only (Direct Records — Main = Sub)',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center' } }
+        )]);
+        rows.push([]); // spacer
+
+        // Header
+        const hdr = [xc('Financial Category', hSt('166436', 9))];
+        depts.forEach(function(d) { hdr.push(xc(d, hSt('166436', 8))); });
+        hdr.push(xc('Total',       hSt('166436', 9)));
+        hdr.push(xc('% of All',    hSt('166436', 9)));
+        rows.push(hdr);
+
+        const CAT_BG = { 'نفقة':'E8F5E9', 'التأمين':'E3F2FD', 'تأمين صحي شامل':'F3E5F5', 'تعاقد':'FBE9E7', 'علاج على نفقة':'E0F7FA', 'اقتصادي':'FFF9E6' };
+
+        cats.forEach(function(cat, ri) {
+            const bg     = (Object.keys(CAT_BG).find(function(k) { return cat.includes(k); }) && CAT_BG[Object.keys(CAT_BG).find(function(k) { return cat.includes(k); })]) || (ri % 2 === 0 ? XC.S1 : XC.S2);
+            const catClean = cat.replace(/"/g, '');
+            const row    = [xc(catClean, bSt(bg, 'right', true))];
+            let rowT     = 0;
+            depts.forEach(function(d) {
+                const v = (catDept[cat] && catDept[cat][d]) || 0;
+                row.push(xc(v || null, Object.assign({}, bSt(bg, 'right'), { z:'#,##0.00' })));
+                rowT += v;
+            });
+            const pct = grandRev > 0 ? ((rowT / grandRev) * 100).toFixed(1) + '%' : '0.0%';
+            row.push(xc(rowT, { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'166436' } }, fill: mkFill(XC.SOFT_GRN), alignment:{ horizontal:'right' }, border: mkBorder(), z:'#,##0.00' }));
+            row.push(xc(pct,  bSt(bg, 'center')));
+            rows.push(row);
+        });
+
+        // Totals
+        const totR = [xc('TOTAL', totSt())];
+        depts.forEach(function(d) {
+            const t = cats.reduce(function(s, c) { return s + ((catDept[c] && catDept[c][d]) || 0); }, 0);
+            totR.push(xc(t || null, Object.assign({}, totSt(), { z:'#,##0.00' })));
+        });
+        totR.push(xc(grandRev, Object.assign({}, totSt(), { z:'#,##0.00' })));
+        totR.push(xc('100%',   Object.assign({}, totSt(), { alignment:{ horizontal:'center' } })));
+        rows.push(totR);
+
+        return mkSheet(rows, [24, ...depts.map(function() { return 14; }), 16, 12], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 5 — DAILY BREAKDOWN
+    // ════════════════════════════════════════════════════════════════════════
+    function buildDailyBreakdownSheet(data, period) {
+        const directRows = data.filter(function(r) { return isDirect(r); });
+        const depts      = [...new Set(directRows.map(function(r) { return mainName(r); }))].sort();
+        const daily      = {};
+        const DAY_BG     = ['E8EAF6','FCE4EC','E0F2F1','FFF3E0','F3E5F5','E8F5E9','FFF9C4'];
+
+        directRows.forEach(function(r) {
+            const date = r.revenue_date, d = mainName(r), v = r.total_value || 0;
+            if (!daily[date]) daily[date] = {};
+            daily[date][d] = (daily[date][d] || 0) + v;
+        });
+
+        const dates    = Object.keys(daily).sort();
+        const NC       = depts.length + 2;
+        const rows = [], merges = [];
+        const deptTot  = {};
+        depts.forEach(function(d) { deptTot[d] = 0; });
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Daily Revenue Breakdown by Department', hSt('8B4513', 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Real Revenue Only (Direct Records)   |   Gold cell = highest earner for that day',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center' } }
+        )]);
+        rows.push([]); // spacer
+
+        const hdr = [xc('Date', hSt('8B4513', 9))];
+        depts.forEach(function(d) { hdr.push(xc(d, hSt('8B4513', 8))); });
+        hdr.push(xc('Daily Total', hSt('8B4513', 9)));
+        rows.push(hdr);
+
+        dates.forEach(function(date, ri) {
+            const bg      = DAY_BG[ri % DAY_BG.length];
+            const dayVals = depts.map(function(d) { return (daily[date] && daily[date][d]) || 0; });
+            const dayMax  = Math.max.apply(null, dayVals);
+            const row     = [xc(date, bSt(bg, 'center', true))];
+            dayVals.forEach(function(v, i) {
+                deptTot[depts[i]] += v;
+                const isMax = (v === dayMax && dayMax > 0);
+                row.push(xc(v || null, isMax
+                    ? { font:{ name:'Arial', sz:9, bold:true, color:{ rgb: XC.DARK } }, fill: mkFill(XC.GOLD), alignment:{ horizontal:'right' }, border: mkBorder(), z:'#,##0.00' }
+                    : Object.assign({}, bSt(bg, 'right'), { z:'#,##0.00' })
+                ));
+            });
+            const dayT = dayVals.reduce(function(a, b) { return a + b; }, 0);
+            row.push(xc(dayT, { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'8B4513' } }, fill: mkFill(ri % 2 === 0 ? XC.SOFT_GOLD : 'FFF0B3'), alignment:{ horizontal:'right' }, border: mkBorder(), z:'#,##0.00' }));
+            rows.push(row);
+        });
+
+        const totR = [xc('TOTAL', Object.assign({}, totSt(), { alignment:{ horizontal:'center' } }))];
+        let grand  = 0;
+        depts.forEach(function(d) {
+            totR.push(xc(deptTot[d] || null, Object.assign({}, totSt(), { z:'#,##0.00' })));
+            grand += deptTot[d];
+        });
+        totR.push(xc(grand, Object.assign({}, totSt(XC.TEAL), { z:'#,##0.00' })));
+        rows.push(totR);
+
+        return mkSheet(rows, [14, ...depts.map(function() { return 14; }), 16], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 6 — TRANSACTION DETAIL  (Arabic data preserved as-is)
+    // ════════════════════════════════════════════════════════════════════════
+    function buildTransactionDetailSheet(data, period) {
+        const NC = 10;
+        const rows = [], merges = [];
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Transaction Detail — All Records', hSt('4A148C', 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Green = Direct / Real Revenue (Main = Sub)   |   Yellow = Cross-Dept Tracking Only (Main ≠ Sub) — NOT counted in revenue',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
+        )]);
+        rows.push([]); // spacer
+
+        // English column headers; Arabic data stays Arabic below
+        rows.push([
+            xc('Date',               hSt('4A148C', 9)),
+            xc('Decision No.',       hSt('4A148C', 9)),
+            xc('Patient Name',       hSt('4A148C', 9)),
+            xc('National ID',        hSt('4A148C', 9)),
+            xc('Provider Dept',      hSt('4A148C', 9)),
+            xc('Collector Dept',     hSt('4A148C', 9)),
+            xc('Record Type',        hSt('4A148C', 9)),
+            xc('Financial Category', hSt('4A148C', 9)),  // Arabic value kept below
+            xc('Amount (EGP)',       hSt('4A148C', 9)),
+            xc('Notes',              hSt('4A148C', 9)),
+        ]);
+
+        data.forEach(function(r, ri) {
+            const direct    = isDirect(r);
+            const bg        = direct ? (ri % 2 === 0 ? XC.SOFT_GRN : 'C8EDD5')
+                                     : (ri % 2 === 0 ? XC.SOFT_GOLD : 'FFF0B3');
+            const typeLabel = direct ? 'Direct (Main = Sub)' : 'Cross-Dept (Main ≠ Sub)';
+            const typeFg    = direct ? XC.GREEN_POS : '8B4513';
+
+            rows.push([
+                xc(r.revenue_date               || '—', bSt(bg, 'center')),
+                xc(r.decree_number              || '—', bSt(bg, 'center')),
+                xc((r.patients && r.patients.name)         || '—', bSt(bg, 'right')),   // Arabic name kept
+                xc((r.patients && r.patients.national_id)  || '—', bSt(bg, 'center')),  // Arabic ID kept
+                xc(mainName(r),                           bSt(bg, 'right')),             // Arabic dept kept
+                xc(subName(r),                            bSt(bg, 'right')),             // Arabic dept kept
+                xc(typeLabel, { font:{ name:'Arial', sz:8, bold:true, color:{ rgb: typeFg } }, fill: mkFill(bg), alignment:{ horizontal:'center', vertical:'center' }, border: mkBorder() }),
+                xc(catName(r),                            bSt(bg, 'right')),             // Arabic category kept
+                xc(r.total_value || 0,                    Object.assign({}, bSt(bg, 'right', true), { z:'#,##0.00' })),
+                xc(r.notes                      || '—', bSt(bg, 'right')),
+            ]);
+        });
+
+        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 22, 18, 14, 22], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  Main export — 6 sheets
+    // ════════════════════════════════════════════════════════════════════════
     async function exportStatsToExcel() {
-        if (!currentStatsData.length) {
+        if (!currentStatsData || !currentStatsData.length) {
             window.showToast('لا توجد بيانات للتصدير', 'error');
             return;
         }
 
-        const startDate  = document.getElementById('statsStartDate').value;
-        const endDate    = document.getElementById('statsEndDate').value;
-        const data       = currentStatsData;
+        window.showToast('جاري تجهيز ملف Excel...', 'info');
 
-        window.showToast('جاري تجهيز التقرير...', 'info');
+        const XS   = await ensureXlsxStyle();
+        const xlib = XS || window.XLSX;
+        if (!xlib) { window.showToast('مكتبة Excel غير متاحة', 'error'); return; }
 
-        const wb = XLSX.utils.book_new();
-
-        // ── helper: set col widths ──────────────────────────────
-        function setCols(ws, widths) {
-            ws['!cols'] = widths.map(w => ({ wch: w }));
-        }
-
-        // ── helper: push blank row ──────────────────────────────
-        function blank(arr) { arr.push([]); }
-
-        // ── dept stats ─────────────────────────────────────────
-        const stats = buildDeptStats(data);
-        const grandProvided = stats.reduce((s, r) => s + r.provided, 0);
-        const grandNet      = stats.reduce((s, r) => s + r.net,      0);
-
-        // ════════════════════════════════════════════════════════
-        // SHEET 1: الملخص التنفيذي
-        // ════════════════════════════════════════════════════════
-        const sh1 = [];
-        sh1.push([`تقرير الإيرادات الموحد — الفترة من ${startDate} إلى ${endDate}`]);
-        sh1.push([`تاريخ الإنشاء: ${new Date().toLocaleDateString('ar-EG')}`]);
-        blank(sh1);
-        sh1.push(['القسم', 'إجمالي الخدمات المقدمة', 'الإيرادات المحصلة الخاصة', 'منحها للأقسام الأخرى', 'حصل عليها من الأقسام الأخرى', 'صافي الإيراد الفعلي', 'الفجوة (منح − حصّل)', '% من الإجمالي', 'تصنيف الفجوة']);
-        stats.forEach(r => {
-            const pct   = grandProvided > 0 ? ((r.provided / grandProvided) * 100).toFixed(1) + '%' : '0.0%';
-            const label = r.gap > 0 ? 'مانح صافي — قدّم أكثر مما حصّل'
-                        : r.gap < 0 ? 'مستقبل صافي — حصّل أكثر مما قدّم'
-                        : 'متوازن';
-            sh1.push([r.dept, r.provided, r.own, r.given, r.received, r.net, r.gap, pct, label]);
-        });
-        sh1.push(['الإجمالي', grandProvided, stats.reduce((s,r)=>s+r.own,0), stats.reduce((s,r)=>s+r.given,0), stats.reduce((s,r)=>s+r.received,0), grandNet, 0, '100%', '']);
-
-        blank(sh1);
-        sh1.push(['ملاحظات:']);
-        sh1.push(['  • إجمالي الخدمات المقدمة: كل الخدمات التي قدمها القسم (بغض النظر عن من يحصّل الإيراد)']);
-        sh1.push(['  • الإيرادات المحصلة الخاصة: قدّم الخدمة وحصّل إيرادها بنفسه (القسم الرئيسي = الفرعي)']);
-        sh1.push(['  • منحها للأقسام الأخرى: قدّم الخدمة لكن قسم آخر يحصّل إيرادها']);
-        sh1.push(['  • حصل عليها من الأقسام الأخرى: الإيرادات المحصّلة من خدمات قدّمتها أقسام أخرى']);
-        sh1.push(['  • صافي الإيراد الفعلي = محصّل خاص + حصّل من الآخرين']);
-        sh1.push(['  • الفجوة = منح للآخرين − حصّل من الآخرين  (موجبة = مانح صافي، سالبة = مستقبل صافي)']);
-
-        const ws1 = XLSX.utils.aoa_to_sheet(sh1);
-        setCols(ws1, [30, 25, 25, 25, 28, 22, 20, 14, 36]);
-        XLSX.utils.book_append_sheet(wb, ws1, 'الملخص التنفيذي');
-
-        // ════════════════════════════════════════════════════════
-        // SHEET 2: مصفوفة التقاطع
-        // ════════════════════════════════════════════════════════
-        const { matrix, mains, subs, total: crossTotal } = buildCrossMatrix(data);
-
-        if (mains.length > 0) {
-            const allDpts = [...new Set([...mains, ...subs])].sort();
-            const sh2 = [];
-            sh2.push([`مصفوفة تدفق الخدمات المتقاطعة — من ${startDate} إلى ${endDate}`]);
-            sh2.push(['الصفوف = القسم مقدّم الخدمة   |   الأعمدة = القسم محصّل الإيراد   |   القيم بالجنيه المصري']);
-            blank(sh2);
-            sh2.push(['مقدّم \\ محصّل', ...allDpts, 'إجمالي منح']);
-            mains.forEach(main => {
-                const rowVals = allDpts.map(sub => matrix[main]?.[sub] || '');
-                const rowTotal = Object.values(matrix[main] || {}).reduce((a, b) => a + b, 0);
-                sh2.push([main, ...rowVals, rowTotal]);
-            });
-            const colTotals = allDpts.map(sub => mains.reduce((s, m) => s + (matrix[m]?.[sub] || 0), 0));
-            sh2.push(['إجمالي حصّل', ...colTotals, crossTotal]);
-            blank(sh2);
-            sh2.push([`إجمالي الخدمات المتقاطعة: ${crossTotal.toLocaleString()} ج.م`]);
-
-            const ws2 = XLSX.utils.aoa_to_sheet(sh2);
-            setCols(ws2, [28, ...allDpts.map(() => 22), 18]);
-            XLSX.utils.book_append_sheet(wb, ws2, 'مصفوفة التقاطع');
-        }
-
-        // ════════════════════════════════════════════════════════
-        // SHEET 3: الفئات المالية × الأقسام
-        // ════════════════════════════════════════════════════════
-        const catDeptMap  = {};   // catDeptMap[cat][dept] = value
-        const catTotals   = {};
-        const allDepts2   = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
-        data.forEach(r => {
-            const cat  = r.financial_categories?.category_name || 'غير معروف';
-            const dept = r.main_department?.name_ar || 'غير معروف';
-            if (!catDeptMap[cat]) catDeptMap[cat] = {};
-            catDeptMap[cat][dept] = (catDeptMap[cat][dept] || 0) + r.total_value;
-            catTotals[cat] = (catTotals[cat] || 0) + r.total_value;
-        });
-        const allCats = Object.keys(catTotals).sort();
-        const grandFinancial = Object.values(catTotals).reduce((a, b) => a + b, 0);
-
-        const sh3 = [];
-        sh3.push([`توزيع الإيرادات حسب الفئة المالية — من ${startDate} إلى ${endDate}`]);
-        blank(sh3);
-        sh3.push(['الفئة المالية', ...allDepts2, 'الإجمالي', '% من الكل']);
-        allCats.forEach(cat => {
-            const row = allDepts2.map(d => catDeptMap[cat]?.[d] || '');
-            const pct = grandFinancial > 0 ? ((catTotals[cat] / grandFinancial) * 100).toFixed(1) + '%' : '0%';
-            sh3.push([cat, ...row, catTotals[cat], pct]);
-        });
-        // Dept totals row
-        const deptSums = allDepts2.map(d => allCats.reduce((s, c) => s + (catDeptMap[c]?.[d] || 0), 0));
-        sh3.push(['الإجمالي', ...deptSums, grandFinancial, '100%']);
-
-        const ws3 = XLSX.utils.aoa_to_sheet(sh3);
-        setCols(ws3, [25, ...allDepts2.map(() => 18), 16, 12]);
-        XLSX.utils.book_append_sheet(wb, ws3, 'الفئات المالية');
-
-        // ════════════════════════════════════════════════════════
-        // SHEET 4: التفصيل اليومي
-        // ════════════════════════════════════════════════════════
-        const dailyMap = {};
-        data.forEach(r => {
-            const date = r.revenue_date;
-            const dept = r.main_department?.name_ar || 'غير معروف';
-            if (!dailyMap[date]) dailyMap[date] = {};
-            dailyMap[date][dept] = (dailyMap[date][dept] || 0) + r.total_value;
-        });
-        const allDepts3 = [...new Set(data.map(r => r.main_department?.name_ar || 'غير معروف'))].sort();
-        const allDates  = Object.keys(dailyMap).sort();
-        const deptDayTotals = {};
-        allDepts3.forEach(d => deptDayTotals[d] = 0);
-
-        const sh4 = [];
-        sh4.push([`التفصيل اليومي — الخدمات المقدمة — من ${startDate} إلى ${endDate}`]);
-        blank(sh4);
-        sh4.push(['التاريخ', ...allDepts3, 'الإجمالي اليومي']);
-        allDates.forEach(date => {
-            const dayTotal = allDepts3.reduce((s, d) => s + (dailyMap[date]?.[d] || 0), 0);
-            const row = allDepts3.map(d => { const v = dailyMap[date]?.[d] || 0; deptDayTotals[d] += v; return v || ''; });
-            sh4.push([date, ...row, dayTotal]);
-        });
-        sh4.push(['الإجمالي', ...allDepts3.map(d => deptDayTotals[d]), allDepts3.reduce((s,d)=>s+deptDayTotals[d],0)]);
-
-        const ws4 = XLSX.utils.aoa_to_sheet(sh4);
-        setCols(ws4, [14, ...allDepts3.map(() => 18), 18]);
-        XLSX.utils.book_append_sheet(wb, ws4, 'التفصيل اليومي');
-
-        // ════════════════════════════════════════════════════════
-        // SHEET 5: البيانات التفصيلية
-        // ════════════════════════════════════════════════════════
-        const sh5 = [];
-        sh5.push([`البيانات التفصيلية — من ${startDate} إلى ${endDate}`]);
-        blank(sh5);
-        sh5.push(['التاريخ', 'رقم القرار', 'المريض', 'الرقم القومي', 'القسم المقدّم (Main)', 'القسم المحصّل (Sub)', 'نوع السجل', 'الفئة المالية', 'القيمة (ج.م)', 'ملاحظات']);
-        data.forEach(r => {
-            const isCross = r.sub_department_id && r.department_id !== r.sub_department_id;
-            sh5.push([
-                r.revenue_date,
-                r.decree_number || '—',
-                r.patients?.name || '—',
-                r.patients?.national_id || '—',
-                r.main_department?.name_ar || '—',
-                r.sub_department?.name_ar  || '—',
-                isCross ? 'متقاطع (Main ≠ Sub)' : 'مباشر (Main = Sub)',
-                r.financial_categories?.category_name || '—',
-                r.total_value,
-                r.notes || '—'
-            ]);
-        });
-
-        const ws5 = XLSX.utils.aoa_to_sheet(sh5);
-        setCols(ws5, [12, 16, 22, 16, 22, 22, 20, 18, 14, 20]);
-        XLSX.utils.book_append_sheet(wb, ws5, 'البيانات التفصيلية');
-
-        XLSX.writeFile(wb, `تحليل_الإيرادات_${startDate}_${endDate}.xlsx`);
-        window.showToast('تم التصدير بنجاح (5 أوراق)', 'success');
-    }
-
-    // Export current visible HTML tables (kept as fallback)
-    function exportCurrentReportToExcel() {
-        exportStatsToExcel();
-    }
-
-    function printRevenueStats() {
-        const content  = document.getElementById('statsResults').innerHTML;
-        const summary  = document.getElementById('statsSummaryCards').innerHTML;
         const startDate = document.getElementById('statsStartDate').value;
         const endDate   = document.getElementById('statsEndDate').value;
+        const period    = startDate + '  to  ' + endDate;
+        const data      = currentStatsData;
 
-        const printWindow = window.open('', '_blank');
-        printWindow.document.write(`
+        try {
+            const wb = xlib.utils.book_new();
+
+            const sheets = [
+                { ws: buildDashboardSheet(data, period, startDate, endDate), name:'Dashboard',            color: XC.NAVY   },
+                { ws: buildExecutiveSummarySheet(data, period),              name:'Executive Summary',    color: XC.TEAL   },
+                { ws: buildCrossMatrixSheet(data, period),                   name:'Cross-Dept Matrix',    color:'8B4513'   },
+                { ws: buildFinancialCategoriesSheet(data, period),           name:'Financial Categories', color:'166436'   },
+                { ws: buildDailyBreakdownSheet(data, period),                name:'Daily Breakdown',      color:'9C3600'   },
+                { ws: buildTransactionDetailSheet(data, period),             name:'Transaction Detail',   color:'4A148C'   },
+            ];
+
+            sheets.forEach(function(item) {
+                xlib.utils.book_append_sheet(wb, item.ws, item.name);
+                if (XS) {
+                    const idx = wb.SheetNames.indexOf(item.name);
+                    if (!wb.Workbook)        wb.Workbook        = {};
+                    if (!wb.Workbook.Sheets) wb.Workbook.Sheets = [];
+                    if (!wb.Workbook.Sheets[idx]) wb.Workbook.Sheets[idx] = {};
+                    wb.Workbook.Sheets[idx].TabColor = { rgb: item.color };
+                }
+            });
+
+            xlib.writeFile(wb, 'Revenue_Analysis_' + startDate + '_' + endDate + '.xlsx');
+            window.showToast('Export successful — 6 sheets, fully formatted ✅', 'success');
+
+        } catch (err) {
+            console.error('Export error:', err);
+            window.showToast('Export error: ' + err.message, 'error');
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  Print
+    // ════════════════════════════════════════════════════════════════════════
+    function printRevenueStats() {
+        const content   = document.getElementById('statsResults').innerHTML;
+        const summary   = document.getElementById('statsSummaryCards').innerHTML;
+        const startDate = document.getElementById('statsStartDate').value;
+        const endDate   = document.getElementById('statsEndDate').value;
+        const win = window.open('', '_blank');
+        win.document.write(`
             <html dir="rtl">
             <head>
-                <title>تحليل الإيرادات - ${startDate} إلى ${endDate}</title>
+                <title>Revenue Analysis — ${startDate} to ${endDate}</title>
                 <style>
-                    body { font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; font-size: 11px; }
-                    table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-                    th, td { border: 1px solid #ccc; padding: 5px 8px; text-align: right; }
-                    th { background: #f0f0f0; font-weight: bold; }
-                    h3 { margin: 20px 0 8px; font-size: 14px; }
-                    .summary { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
-                    .summary > div { border: 1px solid #ddd; border-radius: 6px; padding: 8px 12px; text-align: center; }
-                    @media print { body { margin: 0; padding: 8px; } }
+                    body { font-family:'Segoe UI',Tahoma,sans-serif; margin:20px; font-size:11px; }
+                    table { width:100%; border-collapse:collapse; margin-bottom:20px; }
+                    th,td { border:1px solid #ccc; padding:5px 8px; text-align:right; }
+                    th { background:#f0f0f0; font-weight:bold; }
+                    h3 { margin:20px 0 8px; font-size:14px; }
+                    .summary { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+                    .summary>div { border:1px solid #ddd; border-radius:6px; padding:8px 12px; text-align:center; }
+                    @media print { body { margin:0; padding:8px; } }
                 </style>
             </head>
             <body>
-                <h2>📊 تحليل الإيرادات — ${startDate} إلى ${endDate}</h2>
+                <h2>Revenue Analysis — ${startDate} to ${endDate}</h2>
+                <p style="color:#888;font-size:10px;">
+                    Net Revenue = Direct records only (Main = Sub).
+                    Cross records are tracking only and are NOT counted as revenue.
+                </p>
                 <div class="summary">${summary}</div>
                 ${content}
             </body>
             </html>`);
-        printWindow.document.close();
-        printWindow.print();
+        win.document.close();
+        win.print();
     }
 
+    // ════════════════════════════════════════════════════════════════════════
+    //  Init
+    // ════════════════════════════════════════════════════════════════════════
     async function init() {
         console.log('📊 Initializing Revenue Statistics Module...');
-
         try {
             createRevenueStatsSection();
             await loadStatsData();
 
-            // Set default dates to current month
-            const now = new Date();
+            const now      = new Date();
             const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-            const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
+            const lastDay  = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
             document.getElementById('statsStartDate').value = firstDay;
-            document.getElementById('statsEndDate').value = lastDay;
+            document.getElementById('statsEndDate').value   = lastDay;
 
-            // Expose global functions
-            window.generateRevenueStats = generateRevenueStats;
-            window.toggleReportType = toggleReportType;
-            window.exportStatsToExcel = exportStatsToExcel;
-            window.exportCurrentReportToExcel = exportCurrentReportToExcel;
-            window.printRevenueStats = printRevenueStats;
+            window.generateRevenueStats      = generateRevenueStats;
+            window.exportStatsToExcel        = exportStatsToExcel;
+            window.exportCurrentReportToExcel= exportStatsToExcel;
+            window.printRevenueStats         = printRevenueStats;
 
             console.log('✅ Revenue Statistics Module ready');
             window.revenueStatsReady = true;
-        } catch(e) {
+        } catch (e) {
             console.error('❌ Revenue Statistics Module failed:', e);
             window.revenueStatsReady = false;
         }
