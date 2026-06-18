@@ -85,13 +85,13 @@
                 <!-- Dashboard Section -->
                 <div id="dashboardSection" class="section">
                     <div class="mb-6 flex justify-between items-center">
-                        <h2 class="text-2xl font-bold">Dashboard </h2>
+                        <h2 class="text-2xl font-bold">Dashboard — الإيرادات</h2>
                         <button onclick="refreshDashboard()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition">تحديث البيانات</button>
                     </div>
                     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-6" id="statsCards"></div>
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">الموافقات الشهرية</h3><canvas id="approvalsChart" height="200"></canvas></div>
-                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">حجم الصرف الشهري</h3><canvas id="purchasesChart" height="200"></canvas></div>
+                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">إيرادات الأقسام (الشهر الحالي)</h3><canvas id="revenueByDeptChart" height="200"></canvas></div>
+                        <div class="dashboard-chart"><h3 class="font-bold text-lg mb-4">توزيع المرضى على الأقسام</h3><canvas id="topDeptsChart" height="200"></canvas></div>
                     </div>
                 </div>
 
@@ -211,11 +211,29 @@
                     </div>
                     
                     <div class="bg-white rounded-xl shadow overflow-hidden">
-                        <div class="p-4 border-b bg-gray-50 flex justify-between items-center">
-                            <h3 class="font-bold text-lg">القرارات المغلقة قيد المتابعة</h3>
-                            <button onclick="loadPendingDecrees()" class="text-indigo-600 hover:text-indigo-800">
-                                <i class="ri-refresh-line"></i> تحديث
-                            </button>
+                        <div class="p-4 border-b bg-gray-50">
+                            <div class="flex flex-wrap justify-between items-center gap-3">
+                                <h3 class="font-bold text-lg">القرارات المغلقة قيد المتابعة</h3>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <div class="flex items-center gap-1">
+                                        <label class="text-xs text-gray-500 whitespace-nowrap">من:</label>
+                                        <input type="date" id="decreeFilterFrom" class="p-1.5 border rounded-lg text-sm">
+                                    </div>
+                                    <div class="flex items-center gap-1">
+                                        <label class="text-xs text-gray-500 whitespace-nowrap">إلى:</label>
+                                        <input type="date" id="decreeFilterTo" class="p-1.5 border rounded-lg text-sm">
+                                    </div>
+                                    <button onclick="loadPendingDecrees()" class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-indigo-700 flex items-center gap-1">
+                                        <i class="ri-search-line"></i> تصفية
+                                    </button>
+                                    <button onclick="exportDecreesToExcel()" class="bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-emerald-700 flex items-center gap-1">
+                                        <i class="ri-file-excel-line"></i> تصدير Excel
+                                    </button>
+                                    <button onclick="loadPendingDecrees(true)" class="text-gray-500 hover:text-gray-700 px-2 py-1.5 rounded-lg text-sm border hover:bg-gray-100 flex items-center gap-1">
+                                        <i class="ri-refresh-line"></i> الكل
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                         <div id="pendingDecreesList" class="p-4">
                             <div class="text-center text-gray-400 py-8">جاري التحميل...</div>
@@ -291,7 +309,7 @@
     let currentUser = null, currentUserProfile = null, allPatients = [], allServiceItems = [], serviceTypes = [], cartItems = [], currentReportData = [], currentReportType = 'approvals';
     let predefinedDescriptions = [], selectedPatientForPurchase = null;
     let allServiceItemsForSearch = [];
-    let approvalsChart, purchasesChart;
+    let revenueByDeptChart, topDeptsChart;
     let currentPatientPage = 1;
     let totalPatientPages = 1;
 
@@ -444,69 +462,87 @@
 
     async function loadDashboard() {
         try {
-            await updateExpiredApprovals();
-            const [patientsRes, approvalsRes, purchasesRes] = await Promise.all([
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id`, { headers: getHeaders() }),
-                axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,status,issue_date`, { headers: getHeaders() }),
-                axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date`, { headers: getHeaders() })
+            const now = new Date();
+            const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+            const lastDay  = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
+            const today    = now.toISOString().split('T')[0];
+
+            const [revenueMonthRes, revenueTodayRes] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,total_value,patient_id&revenue_date=gte.${firstDay}&revenue_date=lte.${lastDay}`, { headers: getHeaders() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value&revenue_date=eq.${today}`, { headers: getHeaders() })
             ]);
-            const patients = patientsRes.data.length;
-            const activeApprovals = approvalsRes.data.filter(a => a.status === 'active').length;
-            const expiredApprovals = approvalsRes.data.filter(a => a.status === 'expired').length;
-            const totalPurchases = purchasesRes.data.length;
-            const totalSpent = purchasesRes.data.reduce((sum, p) => sum + (p.quantity * p.unit_price), 0);
-            
-            document.getElementById('statsCards').innerHTML = `
-                <div class="stats-card bg-gradient-to-br from-blue-500 to-blue-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${patients}</div><div class="text-sm opacity-90">إجمالي المرضى</div></div></div>
-                <div class="stats-card bg-gradient-to-br from-emerald-500 to-emerald-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${activeApprovals}</div><div class="text-sm opacity-90">موافقات سارية</div></div></div>
-                <div class="stats-card bg-gradient-to-br from-rose-500 to-rose-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${expiredApprovals}</div><div class="text-sm opacity-90">موافقات منتهية</div></div></div>
-                <div class="stats-card bg-gradient-to-br from-purple-500 to-purple-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">${totalPurchases}</div><div class="text-sm opacity-90">عمليات الصرف</div><div class="text-xs">${totalSpent.toLocaleString()} ج.م</div></div></div>
-            `;
-            
-            updateCharts(approvalsRes.data, purchasesRes.data);
+
+            const monthData = revenueMonthRes.data;
+            const todayData = revenueTodayRes.data;
+
+            const totalMonthRevenue = monthData.reduce((sum, r) => sum + (r.total_value || 0), 0);
+            const todayRevenue      = todayData.reduce((sum, r) => sum + (r.total_value || 0), 0);
+            const uniquePatients    = new Set(monthData.map(r => r.patient_id).filter(Boolean)).size;
+
+            const deptRevenue  = {};
+            const deptPatients = {};
+            monthData.forEach(r => {
+                const key = r.sub_department_id || r.department_id;
+                deptRevenue[key]  = (deptRevenue[key]  || 0) + (r.total_value || 0);
+                if (!deptPatients[key]) deptPatients[key] = new Set();
+                if (r.patient_id) deptPatients[key].add(r.patient_id);
+            });
+            const activeDepts = Object.keys(deptRevenue).length;
+
+            document.getElementById('statsCards').innerHTML =
+                '<div class="stats-card bg-gradient-to-br from-blue-500 to-blue-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">' + totalMonthRevenue.toLocaleString() + '</div><div class="text-sm opacity-90">إيرادات الشهر (ج.م)</div></div></div>' +
+                '<div class="stats-card bg-gradient-to-br from-emerald-500 to-emerald-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">' + uniquePatients + '</div><div class="text-sm opacity-90">مرضى الشهر</div></div></div>' +
+                '<div class="stats-card bg-gradient-to-br from-indigo-500 to-indigo-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">' + activeDepts + '</div><div class="text-sm opacity-90">الأقسام النشطة</div></div></div>' +
+                '<div class="stats-card bg-gradient-to-br from-amber-500 to-amber-600 text-white rounded-xl p-6 shadow-lg"><div><div class="stat-number">' + todayRevenue.toLocaleString() + '</div><div class="text-sm opacity-90">إيرادات اليوم (ج.م)</div></div></div>';
+
+            updateRevenueCharts(deptRevenue, deptPatients);
         } catch(e) { console.error(e); }
     }
-
     function initializeCharts() {
-    // Destroy local chart variables
-    if (approvalsChart) { try { approvalsChart.destroy(); } catch(e) {} approvalsChart = null; }
-    if (purchasesChart) { try { purchasesChart.destroy(); } catch(e) {} purchasesChart = null; }
-    // Destroy loader module chart instances
+    if (revenueByDeptChart) { try { revenueByDeptChart.destroy(); } catch(e) {} revenueByDeptChart = null; }
+    if (topDeptsChart)      { try { topDeptsChart.destroy(); }      catch(e) {} topDeptsChart = null; }
     if (window.chartInstances) {
-        if (window.chartInstances.approvalsChart) { try { window.chartInstances.approvalsChart.destroy(); } catch(e) {} delete window.chartInstances.approvalsChart; }
-        if (window.chartInstances.purchasesChart) { try { window.chartInstances.purchasesChart.destroy(); } catch(e) {} delete window.chartInstances.purchasesChart; }
+        if (window.chartInstances.revenueByDeptChart) { try { window.chartInstances.revenueByDeptChart.destroy(); } catch(e) {} delete window.chartInstances.revenueByDeptChart; }
+        if (window.chartInstances.topDeptsChart)      { try { window.chartInstances.topDeptsChart.destroy(); }      catch(e) {} delete window.chartInstances.topDeptsChart; }
     }
-    // Final safety: destroy any chart still registered on these canvases by Chart.js
     try {
-        const _c1 = document.getElementById('approvalsChart');
-        const _c2 = document.getElementById('purchasesChart');
+        const _c1 = document.getElementById('revenueByDeptChart');
+        const _c2 = document.getElementById('topDeptsChart');
         if (_c1) { const _ex = Chart.getChart(_c1); if (_ex) _ex.destroy(); }
         if (_c2) { const _ex = Chart.getChart(_c2); if (_ex) _ex.destroy(); }
     } catch(e) {}
-    
-    // Get canvas elements and ensure they exist
-    const canvas1 = document.getElementById('approvalsChart');
-    const canvas2 = document.getElementById('purchasesChart');
-    
-    if (!canvas1 || !canvas2) {
-        console.warn('Canvas elements not found');
-        return;
-    }
-    
+    const canvas1 = document.getElementById('revenueByDeptChart');
+    const canvas2 = document.getElementById('topDeptsChart');
+    if (!canvas1 || !canvas2) { console.warn('Dashboard canvas elements not found'); return; }
     const ctx1 = canvas1.getContext('2d');
     const ctx2 = canvas2.getContext('2d');
-    
-    approvalsChart = new Chart(ctx1, { 
-        type: 'bar', 
-        data: { labels: [], datasets: [{ label: 'عدد الموافقات', data: [], backgroundColor: '#4f46e5' }] }, 
-        options: { responsive: true, maintainAspectRatio: true } 
+    revenueByDeptChart = new Chart(ctx1, {
+        type: 'bar',
+        data: { labels: [], datasets: [{ label: 'الإيرادات (ج.م)', data: [], backgroundColor: '#4f46e5' }] },
+        options: { responsive: true, maintainAspectRatio: true, plugins: { legend: { display: false } } }
     });
-    
-    purchasesChart = new Chart(ctx2, { 
-        type: 'line', 
-        data: { labels: [], datasets: [{ label: 'قيمة الصرف (ج.م)', data: [], borderColor: '#22c55e', tension: 0.4 }] }, 
-        options: { responsive: true, maintainAspectRatio: true } 
+    topDeptsChart = new Chart(ctx2, {
+        type: 'doughnut',
+        data: { labels: [], datasets: [{ label: 'عدد المرضى', data: [], backgroundColor: ['#4f46e5','#22c55e','#f59e0b','#ef4444','#8b5cf6','#06b6d4','#ec4899','#14b8a6'] }] },
+        options: { responsive: true, maintainAspectRatio: true }
     });
+}
+
+    function updateRevenueCharts(deptRevenue, deptPatients) {
+    const depts = window._dashboardDepts || [];
+    function deptName(id) {
+        const d = depts.find(d => d.id === parseInt(id));
+        return d ? d.name_ar : ('قسم ' + id);
+    }
+    const sorted = Object.entries(deptRevenue)
+        .map(([id, rev]) => ({ id, name: deptName(id), revenue: rev, patients: (deptPatients[id] ? deptPatients[id].size : 0) }))
+        .sort((a, b) => b.revenue - a.revenue)
+        .slice(0, 10);
+    const labels   = sorted.map(d => d.name);
+    const revenues = sorted.map(d => d.revenue);
+    const patients = sorted.map(d => d.patients);
+    if (revenueByDeptChart) { revenueByDeptChart.data.labels = labels; revenueByDeptChart.data.datasets[0].data = revenues; revenueByDeptChart.update(); }
+    if (topDeptsChart)      { topDeptsChart.data.labels = labels;      topDeptsChart.data.datasets[0].data = patients; topDeptsChart.update(); }
 }
 
     async function loadFinancialCategories() {
@@ -535,37 +571,6 @@
         } catch(e) { showToast('خطأ في الإضافة', 'error'); }
     }
     
-    function updateCharts(approvals, purchases) {
-    const months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
-    const monthlyApprovals = new Array(12).fill(0);
-    const monthlyPurchases = new Array(12).fill(0);
-    
-    approvals.forEach(a => {
-        if(a.issue_date) {
-            const month = new Date(a.issue_date).getMonth();
-            monthlyApprovals[month]++;
-        }
-    });
-    
-    purchases.forEach(p => {
-        if(p.service_date) {
-            const month = new Date(p.service_date).getMonth();
-            monthlyPurchases[month] += (p.quantity * p.unit_price);
-        }
-    });
-    
-    if(approvalsChart) {
-        approvalsChart.data.labels = months;
-        approvalsChart.data.datasets[0].data = monthlyApprovals;
-        approvalsChart.update();
-    }
-    
-    if(purchasesChart) {
-        purchasesChart.data.labels = months;
-        purchasesChart.data.datasets[0].data = monthlyPurchases;
-        purchasesChart.update();
-    }
-}
 
     async function deletePredefinedDescription(id) {
         if(!confirm('تأكيد الحذف؟')) return;
@@ -1113,17 +1118,28 @@
         }
     }
     
-    async function loadPendingDecrees() {
+    let _lastDecreeData = [];
+
+    async function loadPendingDecrees(clearFilters = false) {
+        if (clearFilters) {
+            const fromEl = document.getElementById('decreeFilterFrom');
+            const toEl   = document.getElementById('decreeFilterTo');
+            if (fromEl) fromEl.value = '';
+            if (toEl)   toEl.value   = '';
+        }
+        const fromDate = document.getElementById('decreeFilterFrom')?.value || '';
+        const toDate   = document.getElementById('decreeFilterTo')?.value   || '';
         try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id)&status=neq.completed&order=created_at.desc`,
-                { headers: getHeaders() }
-            );
+            let url = `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id)&status=neq.completed&order=created_at.desc`;
+            if (fromDate) url += `&created_at=gte.${fromDate}T00:00:00`;
+            if (toDate)   url += `&created_at=lte.${toDate}T23:59:59`;
+            const response = await axios.get(url, { headers: getHeaders() });
+            _lastDecreeData = response.data || [];
             
             const container = document.getElementById('pendingDecreesList');
             
             if (!response.data.length) {
-                container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد قرارات قيد المتابعة</div>';
+                container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد قرارات في هذه الفترة</div>';
                 return;
             }
             
@@ -1205,6 +1221,30 @@
         }
     }
     
+    function exportDecreesToExcel() {
+        if (!_lastDecreeData || !_lastDecreeData.length) {
+            showToast('لا توجد بيانات للتصدير — قم بالتصفية أولاً', 'error');
+            return;
+        }
+        const rows = _lastDecreeData.map(r => ({
+            'المريض':         r.patients?.name || r.patient_id,
+            'الرقم القومي':   r.patients?.national_id || '-',
+            'رقم القرار':     r.decree_number,
+            'الحالة':         r.current_status === 'open' ? 'مفتوح' : r.current_status === 'closed' ? 'مغلق' : 'لم يتم الفحص',
+            'الإجراء المطلوب': r.action_needed,
+            'تاريخ التسجيل':  r.created_at ? new Date(r.created_at).toLocaleDateString('ar-EG') : '-',
+            'ملاحظات':        r.notes || '-'
+        }));
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'PendingDecrees');
+        const fromDate = document.getElementById('decreeFilterFrom')?.value || '';
+        const toDate   = document.getElementById('decreeFilterTo')?.value   || '';
+        const label = (fromDate && toDate) ? `${fromDate}_to_${toDate}` : new Date().toISOString().slice(0,10);
+        XLSX.writeFile(wb, `pending_decrees_${label}.xlsx`);
+        showToast(`تم تصدير ${rows.length} قرار بنجاح`, 'success');
+    }
+
     function clearMonitorForm() {
         document.getElementById('monitorPatientSearch').value = '';
         document.getElementById('monitorPatientId').value = '';
