@@ -9,6 +9,7 @@
     window.archiveDecreesReady = false;
     
     let currentArchiveData = [];
+    let _archiveNidFilter = '';
     
     function createArchiveSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
@@ -83,12 +84,17 @@
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
+        // Reset NID filter when a new server search is triggered
+        _archiveNidFilter = '';
+        const nidInput = document.getElementById('archiveNidSearch');
+        if (nidInput) nidInput.value = '';
+
         try {
             // Query without profiles join
             let query = `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id,patient_file_number)&status=eq.completed&order=completed_at.desc`;
             
-            if (dateFrom) query += `&completed_at=gte.${dateFrom}`;
-            if (dateTo) query += `&completed_at=lte.${dateTo}`;
+            if (dateFrom) query += `&completed_at=gte.${dateFrom}T00:00:00`;
+            if (dateTo)   query += `&completed_at=lte.${dateTo}T23:59:59`;
             
             const response = await axios.get(query, { headers: headers });
             let data = response.data;
@@ -141,9 +147,19 @@
         const totalValue = data.reduce((sum, d) => sum + (d.service_value || 0), 0);
         
         container.innerHTML = `
-            <div class="mb-4 p-3 bg-blue-50 rounded-lg">
-                <strong>📊 إجمالي القرارات المنفذة:</strong> ${data.length} | 
-                <strong>💰 إجمالي القيمة:</strong> ${totalValue.toLocaleString()} ج.م
+            <!-- NID quick-filter bar -->
+            <div class="mb-3 flex flex-wrap gap-2 items-center">
+                <div class="flex-1 min-w-[200px] relative">
+                    <input type="text" id="archiveNidSearch"
+                           placeholder="🔍  بحث سريع بالرقم القومي داخل النتائج..."
+                           class="w-full p-2 border rounded-lg text-sm focus:ring-2 focus:ring-indigo-300"
+                           oninput="filterArchiveDecrees()">
+                </div>
+                <div id="archiveSummaryStrip"
+                     class="text-sm bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 whitespace-nowrap">
+                    <strong>📊 إجمالي القرارات المنفذة:</strong> ${data.length} &nbsp;|&nbsp;
+                    <strong>💰 إجمالي القيمة:</strong> ${totalValue.toLocaleString()} ج.م
+                </div>
             </div>
             <div class="overflow-x-auto">
                 <table class="w-full text-sm border">
@@ -160,11 +176,13 @@
                             <th class="p-2 border">ملاحظات</th>
                         </tr>
                     </thead>
-                    <tbody>
-                        ${data.map(record => `
-                            <tr class="border-b">
+                    <tbody id="archiveDecreeTbody">
+                        ${data.map(record => {
+                            const nid = (record.patients?.national_id || '').toLowerCase();
+                            return `
+                            <tr class="border-b archive-row" data-nid="${nid}">
                                 <td class="p-2 border">${record.patients?.name || record.patient_id}</td>
-                                <td class="p-2 border">${record.patients?.national_id || '-'}</td>
+                                <td class="p-2 border font-mono text-xs">${record.patients?.national_id || '-'}</td>
                                 <td class="p-2 border font-mono">${record.decree_number}</td>
                                 <td class="p-2 border">${record.action_needed}</td>
                                 <td class="p-2 border">${(record.service_value || 0).toLocaleString()} ج.م</td>
@@ -172,8 +190,8 @@
                                 <td class="p-2 border">${record.completed_at ? new Date(record.completed_at).toLocaleDateString('ar-EG') : '-'}</td>
                                 <td class="p-2 border">${record.created_by_name || '-'}</td>
                                 <td class="p-2 border">${record.notes || '-'}</td>
-                            </tr>
-                        `).join('')}
+                            </tr>`;
+                        }).join('')}
                     </tbody>
                     <tfoot class="bg-gray-100 font-bold">
                         <tr><td colspan="4" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${totalValue.toLocaleString()} ج.م</td><td colspan="4" class="p-2 border"></td></tr>
@@ -182,30 +200,87 @@
             </div>
         `;
     }
+
+    // Client-side filter: hides/shows rows by national ID without re-fetching data
+    function filterArchiveDecrees() {
+        const term = (document.getElementById('archiveNidSearch')?.value || '').trim().toLowerCase();
+        _archiveNidFilter = term;
+
+        const rows = Array.from(document.querySelectorAll('#archiveDecreeTbody tr.archive-row'));
+        let visibleCount = 0;
+        let visibleValue = 0;
+
+        rows.forEach(row => {
+            const nid = row.getAttribute('data-nid') || '';
+            const matches = !term || nid.includes(term);
+            row.style.display = matches ? '' : 'none';
+            if (matches) {
+                visibleCount++;
+                // Sum value from the 5th cell (index 4)
+                const valCell = row.cells[4];
+                if (valCell) {
+                    const num = parseFloat((valCell.textContent || '').replace(/[^0-9.]/g, '')) || 0;
+                    visibleValue += num;
+                }
+            }
+        });
+
+        const strip = document.getElementById('archiveSummaryStrip');
+        if (strip) {
+            if (term) {
+                strip.innerHTML = `<strong>نتائج البحث (${term}):</strong> ${visibleCount} قرار &nbsp;|&nbsp; <strong>إجمالي:</strong> ${Math.round(visibleValue).toLocaleString()} ج.م`;
+            } else {
+                const totalValue = currentArchiveData.reduce((s, d) => s + (d.service_value || 0), 0);
+                strip.innerHTML = `<strong>📊 إجمالي القرارات المنفذة:</strong> ${currentArchiveData.length} &nbsp;|&nbsp; <strong>💰 إجمالي القيمة:</strong> ${totalValue.toLocaleString()} ج.م`;
+            }
+        }
+    }
     
     function exportArchiveDecreesToExcel() {
         if (!currentArchiveData.length) {
-            if (window.showToast) window.showToast('لا توجد بيانات للتصدير', 'error');
+            if (window.showToast) window.showToast('لا توجد بيانات للتصدير — قم بالبحث أولاً', 'error');
             return;
         }
-        
-        const exportData = currentArchiveData.map(r => ({
-            'المريض': r.patients?.name || '-',
-            'الرقم القومي': r.patients?.national_id || '-',
-            'رقم القرار': r.decree_number,
-            'الإجراء المطلوب': r.action_needed,
-            'القيمة': r.service_value || 0,
-            'تاريخ التسجيل': new Date(r.created_at).toLocaleDateString('ar-EG'),
-            'تاريخ التنفيذ': r.completed_at ? new Date(r.completed_at).toLocaleDateString('ar-EG') : '-',
-            'نفذ بواسطة': r.created_by_name || '-',
-            'ملاحظات': r.notes || '-'
+
+        if (typeof XLSX === 'undefined') {
+            if (window.showToast) window.showToast('مكتبة Excel غير محملة — تأكد من تضمين XLSX في الصفحة', 'error');
+            return;
+        }
+
+        // Export the currently visible (filtered) rows if a NID filter is active,
+        // otherwise export the full loaded dataset.
+        let dataToExport = currentArchiveData;
+        if (_archiveNidFilter) {
+            const nid = _archiveNidFilter;
+            dataToExport = currentArchiveData.filter(r =>
+                (r.patients?.national_id || '').toLowerCase().includes(nid)
+            );
+        }
+
+        const exportData = dataToExport.map(r => ({
+            'المريض':           r.patients?.name || '-',
+            'الرقم القومي':     r.patients?.national_id || '-',
+            'رقم القرار':       r.decree_number,
+            'الإجراء المطلوب':  r.action_needed,
+            'القيمة':           r.service_value || 0,
+            'تاريخ التسجيل':   new Date(r.created_at).toLocaleDateString('ar-EG'),
+            'تاريخ التنفيذ':   r.completed_at ? new Date(r.completed_at).toLocaleDateString('ar-EG') : '-',
+            'نفذ بواسطة':      r.created_by_name || '-',
+            'ملاحظات':          r.notes || '-'
         }));
         
         const ws = XLSX.utils.json_to_sheet(exportData);
+
+        // Auto-fit column widths based on content
+        const colWidths = Object.keys(exportData[0] || {}).map(key => ({
+            wch: Math.max(key.length + 4, ...exportData.map(row => String(row[key] || '').length + 2))
+        }));
+        ws['!cols'] = colWidths;
+
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Completed Decrees');
         XLSX.writeFile(wb, `completed_decrees_${new Date().toISOString().slice(0,10)}.xlsx`);
-        if (window.showToast) window.showToast('تم التصدير بنجاح', 'success');
+        if (window.showToast) window.showToast(`✅ تم تصدير ${exportData.length} سجل بنجاح`, 'success');
     }
     
     function printArchiveDecrees() {
@@ -219,6 +294,7 @@
                 table { width: 100%; border-collapse: collapse; margin-top: 20px; }
                 th, td { border: 1px solid #ddd; padding: 8px; text-align: right; }
                 th { background-color: #f2f2f2; }
+                input { display: none; }
             </style>
             </head>
             <body>
@@ -249,6 +325,7 @@
             window.loadArchiveDecrees = loadArchiveDecrees;
             window.exportArchiveDecreesToExcel = exportArchiveDecreesToExcel;
             window.printArchiveDecrees = printArchiveDecrees;
+            window.filterArchiveDecrees = filterArchiveDecrees;
             
             console.log('✅ Archive Decrees Module ready');
             window.archiveDecreesReady = true;

@@ -388,7 +388,11 @@
             itemIdInput.value = itemId;
             itemIdInput.dataset.itemName = itemName;
         }
-        if (dropdown) dropdown.classList.add('hidden');
+        // Close dropdown: both class AND inline style to override the fixed positioning
+        if (dropdown) {
+            dropdown.classList.add('hidden');
+            dropdown.style.display = 'none';
+        }
         if (selectedLabel) {
             selectedLabel.textContent = '✓ تم اختيار: ' + itemName;
             selectedLabel.classList.remove('hidden');
@@ -410,7 +414,10 @@
     function rxHideDropdown(rid) {
         setTimeout(() => {
             const dropdown = document.getElementById(`rxItemDropdown_${rid}`);
-            if (dropdown) dropdown.classList.add('hidden');
+            if (dropdown) {
+                dropdown.classList.add('hidden');
+                dropdown.style.display = 'none';
+            }
         }, 200);
     }
 

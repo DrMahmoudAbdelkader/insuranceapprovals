@@ -1,14 +1,21 @@
 /**
  * Module Loader - Dynamically loads feature modules with RBAC
- * OPTIMIZED: Added role caching (5 minutes)
- * UPDATED: Includes Revenue Statistics module
+ * v3 — Full RBAC restructure:
+ *   admin        = everything
+ *   manager      = all pages except user-management
+ *   supervisor   = dashboard + revenue + enhanced-monitor + patients + prescription + change-password
+ *   staff        = revenue + enhanced-monitor + patients + purchases + refunds + approvals + admin-descriptions
+ *   rcm_authorizer = all staff pages + rcm-authorization
+ *   viewer       = revenue-stats + dashboard (dept-restricted if allowed_department_ids set)
  */
 
 (function() {
     console.log('🔧 Module Loader Initialized');
 
     const loadedModules = {
-        enhancedMonitor: false,  // Replaced old monitor
+        enhancedMonitor: false,
+        dashboard: false,
+        monitor: false,
         reports: false,
         purchasesEnhanced: false,
         financialClaims: false,
@@ -21,36 +28,149 @@
         permissions: false,
         userManagement: false,
         passwordChange: false,
-        physicianPrescription: false
+        physicianPrescription: false,
+        rcmAuthorization: false,
+        patientBilling: false
     };
 
-    // Store chart instances
     window.chartInstances = window.chartInstances || {};
 
     // Cache for user role (5 minutes)
     let cachedUserRole = null;
     let cachedUserRoleTime = null;
-    const ROLE_CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
+    const ROLE_CACHE_DURATION = 5 * 60 * 1000;
 
-    // Define sidebar buttons with required roles
+    // ─── Sidebar button definitions ────────────────────────────────────────────
+    // allowedRoles uses the actual DB role values.
+    // supervisor: dashboard, patients, enhancedmonitor, revenue, prescription, changepassword
+    // staff:      dashboard, patients, approvals, purchases, enhancedmonitor, refunds, revenue, admin, changepassword
+    // rcm_authorizer: same as staff + rcmauthorization
+    // manager:    everything except userManagement
+    // admin:      everything
     const SIDEBAR_BUTTONS = [
-        { id: 'dashboard', title: 'Dashboard', icon: 'ri-dashboard-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] },
-        { id: 'patients', title: 'المرضى', icon: 'ri-user-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] },
-        { id: 'approvals', title: 'اضافة موافقه جديده', icon: 'ri-file-copy-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] },
-        { id: 'purchases', title: 'صرف جديد', icon: 'ri-shopping-cart-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] },
-        { id: 'enhancedmonitor', title: 'متابعة القرارات المغلقة', icon: 'ri-eye-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] },
-        { id: 'refunds', title: 'مرتجع صرف', icon: 'ri-refund-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'user'] },
-        { id: 'claims', title: 'المطالبات المالية', icon: 'ri-file-copy-line', allowedRoles: ['admin', 'manager', 'supervisor'] },
-        { id: 'claimsreports', title: 'تقارير المطالبات', icon: 'ri-bar-chart-2-line', allowedRoles: ['admin', 'manager', 'supervisor'] },
-        { id: 'revenue', title: 'الإيرادات اليومية', icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] },
-        { id: 'revenuestats', title: '📈 تحليلات الإيرادات', icon: 'ri-bar-chart-2-line', allowedRoles: ['admin', 'manager', 'supervisor'] },
-        { id: 'reports', title: 'تقارير الموافقات والصرف', icon: 'ri-bar-chart-line', allowedRoles: ['admin', 'manager', 'supervisor'] },
-        { id: 'admin', title: 'اضافة وصف موافقه جديد', icon: 'ri-settings-line', allowedRoles: ['admin'] },
-        { id: 'userManagement', title: 'إدارة المستخدمين', icon: 'ri-user-settings-line', allowedRoles: ['admin'] },
-        { id: 'archiveDecrees', title: 'أرشيف القرارات المنفذة', icon: 'ri-archive-line', allowedRoles: ['admin', 'manager'] },
-        { id: 'archiveClaims', title: 'أرشيف المطالبات المغلقة', icon: 'ri-archive-line', allowedRoles: ['admin', 'manager'] },
-        { id: 'changepassword', title: 'تغيير كلمة المرور', icon: 'ri-lock-password-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer'] },
-        { id: 'prescription', title: 'وصفة طبية - Prescription', icon: 'ri-medicine-bottle-line', allowedRoles: ['admin', 'manager', 'supervisor', 'staff'] }
+        {
+            id: 'dashboard',
+            title: 'Dashboard',
+            icon: 'ri-dashboard-line',
+            allowedRoles: ['admin', 'manager', 'supervisor']
+        },
+        {
+            id: 'patients',
+            title: 'المرضى',
+            icon: 'ri-user-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer', 'rcm_authorizer']
+        },
+        {
+            id: 'approvals',
+            title: 'اضافة موافقه جديده',
+            icon: 'ri-file-copy-line',
+            allowedRoles: ['admin', 'manager', 'staff', 'rcm_authorizer']
+            // supervisor removed — supervisor has no approvals
+        },
+        {
+            id: 'purchases',
+            title: 'صرف جديد',
+            icon: 'ri-shopping-cart-line',
+            allowedRoles: ['admin', 'manager', 'staff', 'rcm_authorizer']
+            // supervisor removed
+        },
+        {
+            id: 'enhancedmonitor',
+            title: 'متابعة القرارات المغلقة',
+            icon: 'ri-eye-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'rcm_authorizer']
+        },
+        {
+            id: 'refunds',
+            title: 'مرتجع صرف',
+            icon: 'ri-refund-line',
+            allowedRoles: ['admin', 'manager', 'staff', 'user', 'rcm_authorizer']
+            // supervisor removed
+        },
+        {
+            id: 'claims',
+            title: 'المطالبات المالية',
+            icon: 'ri-file-copy-line',
+            allowedRoles: ['admin', 'manager']
+            // supervisor removed
+        },
+        {
+            id: 'claimsreports',
+            title: 'تقارير المطالبات',
+            icon: 'ri-bar-chart-2-line',
+            allowedRoles: ['admin', 'manager']
+            // supervisor removed
+        },
+        {
+            id: 'revenue',
+            title: 'الإيرادات اليومية',
+            icon: 'ri-money-dollar-circle-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer', 'rcm_authorizer']
+        },
+        {
+            id: 'revenuestats',
+            title: '📈 تحليلات الإيرادات',
+            icon: 'ri-bar-chart-2-line',
+            allowedRoles: ['admin', 'manager', 'viewer', 'dept_viewer']
+            // supervisor removed — supervisor has no revenue stats
+        },
+        {
+            id: 'reports',
+            title: 'تقارير الموافقات والصرف',
+            icon: 'ri-bar-chart-line',
+            allowedRoles: ['admin', 'manager']
+            // supervisor removed
+        },
+        {
+            id: 'admin',
+            title: 'اضافة وصف موافقه جديد',
+            icon: 'ri-settings-line',
+            allowedRoles: ['admin', 'manager', 'staff', 'rcm_authorizer']
+            // staff and rcm_authorizer added — they can manage approval descriptions
+        },
+        {
+            id: 'userManagement',
+            title: 'إدارة المستخدمين',
+            icon: 'ri-user-settings-line',
+            allowedRoles: ['admin']
+            // admin-only
+        },
+        {
+            id: 'archiveDecrees',
+            title: 'أرشيف القرارات المنفذة',
+            icon: 'ri-archive-line',
+            allowedRoles: ['admin', 'manager']
+        },
+        {
+            id: 'archiveClaims',
+            title: 'أرشيف المطالبات المغلقة',
+            icon: 'ri-archive-line',
+            allowedRoles: ['admin', 'manager']
+        },
+        {
+            id: 'changepassword',
+            title: 'تغيير كلمة المرور',
+            icon: 'ri-lock-password-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer', 'rcm_authorizer']
+        },
+        {
+            id: 'prescription',
+            title: 'وصفة طبية - Prescription',
+            icon: 'ri-medicine-bottle-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'staff']
+        },
+        {
+            id: 'rcmauthorization',
+            title: '💳 التفويض المالي للوصفات',
+            icon: 'ri-shield-check-line',
+            allowedRoles: ['admin', 'manager', 'supervisor', 'rcm_authorizer']
+        },
+        {
+            id: 'patientbilling',
+            title: '🧾 فاتورة المريض النهائية',
+            icon: 'ri-bill-line',
+            allowedRoles: ['admin', 'manager', 'supervisor']
+        }
     ];
 
     let currentUserRole = null;
@@ -114,9 +234,8 @@
         return null;
     }
 
-    // OPTIMIZED: Get current user role from profiles table with caching
+    // Get current user role from profiles table with 5-min cache
     async function getCurrentUserRole() {
-        // Check cache first
         if (cachedUserRole && cachedUserRoleTime && (Date.now() - cachedUserRoleTime < ROLE_CACHE_DURATION)) {
             console.log('📦 Using cached user role:', cachedUserRole);
             return cachedUserRole;
@@ -125,7 +244,6 @@
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
-        // First try to get user ID from localStorage token (most reliable)
         let userId = null;
         const accessToken = localStorage.getItem('access_token');
         if (accessToken) {
@@ -138,7 +256,6 @@
             }
         }
 
-        // Fallback to window.currentUser
         if (!userId && window.currentUser && window.currentUser.user && window.currentUser.user.id) {
             userId = window.currentUser.user.id;
             console.log('User ID from currentUser:', userId);
@@ -159,7 +276,6 @@
             if (response.data && response.data.length > 0) {
                 const role = response.data[0].role;
                 console.log(`✅ User role detected: ${role}`);
-                // Cache the result
                 cachedUserRole = role;
                 cachedUserRoleTime = Date.now();
                 return role;
@@ -177,7 +293,6 @@
         }
     }
 
-    // Render sidebar based on user role
     async function renderSidebar() {
         const sidebar = findSidebarContainer();
         if (!sidebar) {
@@ -186,22 +301,19 @@
             return;
         }
 
-        // Clear existing sidebar buttons
         const existingBtns = sidebar.querySelectorAll('.sidebar-btn');
         existingBtns.forEach(btn => btn.remove());
 
-        // Get current user role (uses cache if available)
         currentUserRole = await getCurrentUserRole();
+        window.currentUserRole = currentUserRole;
         console.log(`🎨 Rendering sidebar for role: ${currentUserRole}`);
 
-        // Filter buttons based on role
-        const visibleButtons = SIDEBAR_BUTTONS.filter(btn => 
+        const visibleButtons = SIDEBAR_BUTTONS.filter(btn =>
             btn.allowedRoles.includes(currentUserRole)
         );
 
         console.log(`📋 Showing ${visibleButtons.length} buttons for role ${currentUserRole}`);
 
-        // Create buttons
         visibleButtons.forEach(btn => {
             const button = document.createElement('button');
             button.setAttribute('data-section', btn.id);
@@ -216,6 +328,10 @@
                     sectionId = 'revenueStatsSection';
                 } else if (btn.id === 'claimsreports') {
                     sectionId = 'claimsreportsSection';
+                } else if (btn.id === 'rcmauthorization') {
+                    sectionId = 'rcmAuthSection';
+                } else if (btn.id === 'patientbilling') {
+                    sectionId = 'patientBillingSection';
                 } else {
                     sectionId = `${btn.id}Section`;
                 }
@@ -223,6 +339,12 @@
                 if (section) {
                     section.classList.remove('hidden');
                     console.log(`Showing section: ${sectionId}`);
+                    if (btn.id === 'rcmauthorization' && window.rcmLoadOrders) {
+                        window.rcmLoadOrders();
+                    }
+                    if (btn.id === 'dashboard' && window.loadDashboard) {
+                        window.loadDashboard();
+                    }
                 } else {
                     console.warn(`Section ${sectionId} not found`);
                 }
@@ -236,10 +358,8 @@
         console.log(`✅ Sidebar rendered with ${visibleButtons.length} buttons`);
     }
 
-    // Expose function to refresh sidebar (call after login) - clears cache
     window.refreshSidebar = async function() {
         console.log('🔄 Refreshing sidebar and clearing role cache...');
-        // Clear the cache when manually refreshing (e.g., after login)
         cachedUserRole = null;
         cachedUserRoleTime = null;
         currentUserRole = null;
@@ -271,38 +391,17 @@
     }
 
     function initializeCharts() {
-        const canvasElement = document.getElementById('approvalsChart');
-        if (!canvasElement) return;
-
-        // Destroy existing chart if exists
-        if (window.chartInstances.approvalsChart) {
+        ['revenueByDeptChart', 'topDeptsChart'].forEach(id => {
+            if (window.chartInstances[id]) {
+                try { window.chartInstances[id].destroy(); } catch(e) {}
+                delete window.chartInstances[id];
+            }
             try {
-                window.chartInstances.approvalsChart.destroy();
+                const el = document.getElementById(id);
+                if (el) { const ex = Chart.getChart(el); if (ex) ex.destroy(); }
             } catch(e) {}
-            delete window.chartInstances.approvalsChart;
-        }
-
-        try {
-            const ctx = canvasElement.getContext('2d');
-            window.chartInstances.approvalsChart = new Chart(ctx, {
-                type: 'line',
-                data: {
-                    labels: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو'],
-                    datasets: [{
-                        label: 'عدد الموافقات',
-                        data: [12, 19, 3, 5, 2, 3],
-                        borderColor: 'rgb(99, 102, 241)',
-                        backgroundColor: 'rgba(99, 102, 241, 0.1)',
-                        tension: 0.4,
-                        fill: true
-                    }]
-                },
-                options: { responsive: true, maintainAspectRatio: true }
-            });
-            console.log('✅ Chart initialized');
-        } catch(e) {
-            console.warn('Chart initialization failed:', e);
-        }
+        });
+        console.log('✅ Loader chart cleanup done — main script will init revenue charts');
     }
 
     async function initializeModules() {
@@ -312,31 +411,33 @@
             loadCSS('modules/styles.css');
         } catch(e) {}
 
-        // Define modules - Enhanced Monitor replaces old monitor.js
         const modules = [
-            { name: 'enhancedMonitor', file: 'modules/enhanced-monitor.js', required: false },
-            { name: 'reports', file: 'modules/reports.js', required: false },
-            { name: 'purchasesEnhanced', file: 'modules/purchases-enhanced.js', required: false },
-            { name: 'financialClaims', file: 'modules/financial-claims.js', required: false },
-            { name: 'refunds', file: 'modules/refunds.js', required: false },
-            { name: 'claimsReports', file: 'modules/claims-reports.js', required: false },
-            { name: 'revenue', file: 'modules/revenue.js', required: false },
-            { name: 'revenueStats', file: 'modules/revenue-stats.js', required: false },  // NEW
-            { name: 'archiveDecrees', file: 'modules/archive-decrees.js', required: false },
-            { name: 'archiveClaims', file: 'modules/archive-claims.js', required: false },
-            { name: 'userManagement', file: 'modules/user-management.js', required: false },
-            { name: 'passwordChange', file: 'modules/change-password.js', required: false },
-            { name: 'physicianPrescription', file: 'modules/physician-prescription.js', required: false }
+            { name: 'dashboard',             file: 'modules/dashboard.js',              required: false },
+            { name: 'enhancedMonitor',        file: 'modules/enhanced-monitor.js',       required: false },
+            { name: 'monitor',               file: 'modules/monitor.js',                required: false },
+            { name: 'reports',               file: 'modules/reports.js',                required: false },
+            { name: 'purchasesEnhanced',     file: 'modules/purchases-enhanced.js',     required: false },
+            { name: 'financialClaims',       file: 'modules/financial-claims.js',       required: false },
+            { name: 'refunds',               file: 'modules/refunds.js',                required: false },
+            { name: 'claimsReports',         file: 'modules/claims-reports.js',         required: false },
+            { name: 'revenue',               file: 'modules/revenue.js',                required: false },
+            { name: 'revenueStats',          file: 'modules/revenue-stats.js',          required: false },
+            { name: 'archiveDecrees',        file: 'modules/archive-decrees.js',        required: false },
+            { name: 'archiveClaims',         file: 'modules/archive-claims.js',         required: false },
+            { name: 'userManagement',        file: 'modules/user-management.js',        required: false },
+            { name: 'passwordChange',        file: 'modules/change-password.js',        required: false },
+            { name: 'physicianPrescription', file: 'modules/physician-prescription.js', required: false },
+            { name: 'rcmAuthorization',      file: 'modules/rcm-authorization.js',      required: false },
+            { name: 'patientBilling',        file: 'modules/patient-billing.js',        required: false }
         ];
 
-        const promises = modules.map(module => 
+        const promises = modules.map(module =>
             loadScript(module.file, module.name).catch(error => console.warn(`Module ${module.name} failed`))
         );
 
         await Promise.all(promises);
 
         setTimeout(async () => {
-            // Create all sections
             if (typeof window.enhancedMonitorReady !== 'undefined' && window.enhancedMonitorReady) {
                 console.log('✅ Enhanced Monitor module is ready');
                 ensureSectionExists('enhancedMonitorSection', 'متابعة القرارات المغلقة', 'ri-eye-line');
@@ -369,7 +470,7 @@
             if (typeof window.archiveClaimsReady !== 'undefined' && window.archiveClaimsReady) {
                 ensureSectionExists('archiveClaimsSection', 'أرشيف المطالبات المغلقة', 'ri-archive-line');
             }
-            if (typeof window.userManagementReady !== 'undefined' && window.userManagementReady) {
+            if (typeof window.userManagementReady !== 'undefined' && window.userManagementReady && currentUserRole === 'admin') {
                 ensureSectionExists('userManagementSection', 'إدارة المستخدمين', 'ri-user-settings-line');
             }
             if (typeof window.passwordChangeReady !== 'undefined' && window.passwordChangeReady) {
@@ -378,17 +479,23 @@
             if (typeof window.physicianPrescriptionReady !== 'undefined' && window.physicianPrescriptionReady) {
                 ensureSectionExists('prescriptionSection', 'وصفة طبية', 'ri-medicine-bottle-line');
             }
+            if (typeof window.rcmAuthReady !== 'undefined' && window.rcmAuthReady) {
+                console.log('✅ RCM Authorization module is ready');
+                ensureSectionExists('rcmAuthSection', 'التفويض المالي للوصفات', 'ri-shield-check-line');
+            }
+            if (typeof window.patientBillingReady !== 'undefined' && window.patientBillingReady) {
+                console.log('✅ Patient Billing module is ready');
+                ensureSectionExists('patientBillingSection', 'فاتورة المريض النهائية', 'ri-bill-line');
+            }
 
-            // Render sidebar (will use cached role if available)
             await renderSidebar();
 
-            if (document.getElementById('approvalsChart')) {
+            if (document.getElementById('revenueByDeptChart')) {
                 initializeCharts();
             }
 
             console.log('🎉 Module initialization complete');
 
-            // Log all created sections for debugging
             const sections = document.querySelectorAll('.section');
             console.log(`📋 Total sections in DOM: ${sections.length}`);
             sections.forEach(s => console.log(`   - ${s.id}`));
@@ -397,9 +504,9 @@
     }
 
     window.addEventListener('resize', function() {
-        if (window.chartInstances.approvalsChart) {
-            window.chartInstances.approvalsChart.resize();
-        }
+        ['revenueByDeptChart', 'topDeptsChart'].forEach(id => {
+            if (window.chartInstances[id]) window.chartInstances[id].resize();
+        });
     });
 
     if (document.readyState === 'loading') {
@@ -412,7 +519,6 @@
         return loadedModules;
     };
 
-    // Expose cache clear function for debugging/admin purposes
     window.clearRoleCache = function() {
         console.log('🗑️ Clearing role cache');
         cachedUserRole = null;

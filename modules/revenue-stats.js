@@ -26,13 +26,63 @@
     let financialCategories = [];
     let currentStatsData    = [];
 
-    // ── Paginated fetch ───────────────────────────────────────────────────────
+    // ── Role cache: one profile API call per session ──────────────────────────
+    let _roleCache = null;
+
+    async function _loadRole() {
+        if (_roleCache) return _roleCache;
+        const preloaded = window.currentUserRole || localStorage.getItem('_cachedUserRole');
+        /* viewer and supervisor need allowed_department_ids; skip early-return until we have it */
+        const needsDeptIds = ['viewer', 'supervisor'].includes(preloaded);
+        if (preloaded && (!needsDeptIds || window.currentUserAllowedDeptIds !== undefined)) {
+            /* role known and dept IDs already loaded (or not needed for this role) */
+            const viewAll = ['admin','manager','supervisor','viewer'].includes(preloaded);
+            _roleCache = { role: preloaded, viewAll };
+            return _roleCache;
+        }
+        /* Must hit DB: role unknown OR viewer/supervisor with dept IDs not yet loaded */
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId  = getCurrentUserId();
+        if (!userId) { _roleCache = { role: preloaded || '', viewAll: false }; return _roleCache; }
+        try {
+            const { data } = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=role,allowed_department_ids&id=eq.${userId}`, { headers });
+            if (data?.[0]) {
+                const role    = data[0].role;
+                const allowed = data[0].allowed_department_ids || [];
+                /* Set dept restriction for BOTH viewer AND supervisor */
+                if (role === 'viewer' || role === 'supervisor') {
+                    window.currentUserAllowedDeptIds = allowed;
+                    window.currentUserIsDeptViewer   = allowed.length > 0;
+                    window.currentUserRole           = role;
+                }
+                _roleCache = { role, viewAll: ['admin','manager','supervisor','viewer'].includes(role) };
+            } else {
+                _roleCache = { role: preloaded || '', viewAll: false };
+            }
+        } catch(e) { _roleCache = { role: preloaded || '', viewAll: false }; }
+        return _roleCache;
+    }
+
+    // ── Paginated fetch with retry (handles QUIC/connection resets) ───────────
     async function fetchAllPages(baseQuery, headers) {
-        const PAGE = 1000;
+        const PAGE      = 1000;
+        const MAX_RETRY = 3;
         let offset = 0, all = [];
         while (true) {
-            const r = await axios.get(`${baseQuery}&limit=${PAGE}&offset=${offset}`, { headers });
-            const rows = r.data || [];
+            const url = `${baseQuery}&limit=${PAGE}&offset=${offset}`;
+            let rows = null;
+            for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
+                try {
+                    const r = await axios.get(url, { headers });
+                    rows = r.data || [];
+                    break;
+                } catch(e) {
+                    if (attempt === MAX_RETRY - 1) throw e;
+                    await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
+                }
+            }
             all = all.concat(rows);
             if (rows.length < PAGE) break;
             offset += PAGE;
@@ -50,28 +100,39 @@
         return null;
     }
 
-    async function canViewAllData() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const userId = getCurrentUserId();
-        if (!userId) return false;
-        try {
-            if (window.currentUserProfile?.role)
-                return ['admin','manager'].includes(window.currentUserProfile.role);
-            const r = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`, { headers });
-            return r.data?.[0] && ['admin','manager'].includes(r.data[0].role);
-        } catch (e) { return false; }
-    }
+    async function canViewAllData() { return (await _loadRole()).viewAll; }
 
     // ── Core classification ───────────────────────────────────────────────────
     function isDirect(r) {
         return !r.sub_department_id || r.department_id === r.sub_department_id;
     }
 
+    /* ── Category name aliases: merge duplicate financial categories ──────────
+     *
+     *  Two consolidations (matching the DB migration):
+     *
+     *  MERGE 1 — ID 26 (علاج على نفقة الدولة) → ID 4 (نفقة الدوله)
+     *  MERGE 2 — ID 24 (التأمين الصحي)         → ID 1 (التأمين الصحي الحكومي)
+     * ─────────────────────────────────────────────────────────────────────── */
+    const CAT_ALIASES = {
+        /* Merge 1: former category 26 variants → نفقة الدوله */
+        'علاج على نفقة الدولة':   'نفقة الدوله',
+        'علاج علي نفقة الدولة':   'نفقة الدوله',
+        'علاج على نفقة الدوله':   'نفقة الدوله',
+        'علاج علي نفقة الدوله':   'نفقة الدوله',
+        /* Merge 2: former category 24 → التأمين الصحي الحكومي */
+        'التأمين الصحي':           'التأمين الصحي الحكومي',
+    };
+
     function mainName(r) { return r.main_department?.name_ar || 'غير معروف'; }
     function subName(r)  { return r.sub_department?.name_ar  || 'غير معروف'; }
-    function catName(r)  { return r.financial_categories?.category_name || 'غير معروف'; }
+    function catName(r)  {
+        /* Strip any surrounding straight/curly quote chars, then apply alias map */
+        const raw = (r.financial_categories?.category_name || 'غير معروف')
+            .replace(/^[\u0022\u0027\u201C\u201D\s]+|[\u0022\u0027\u201C\u201D\s]+$/g, '')
+            .trim();
+        return CAT_ALIASES[raw] || raw;
+    }
 
     // ── Aggregations ──────────────────────────────────────────────────────────
     function buildDeptStats(data) {
@@ -122,6 +183,30 @@
             subs:   [...subs].sort(),
             total:  crossData.reduce((s, r) => s + r.total_value, 0),
         };
+    }
+
+    // ── Contributing dept stats (Pathology pattern) ───────────────────────────
+    // Identifies departments whose cross-entries have value = 0 (pure tracking)
+    // plus any dept with substantial cross-given but minimal own-collected.
+    function buildContribStats(data) {
+        // Zero-value cross entries = deliberate contribution tracking entries
+        const zeroContrib = data.filter(r => !isDirect(r) && r.total_value === 0);
+        const nonZeroCross = data.filter(r => !isDirect(r) && r.total_value > 0);
+
+        // Count cases by contributing dept (zero-value tracking)
+        const zeroCounts  = {};  // dept -> { count, linkedTo: {collectorDept: count} }
+        zeroContrib.forEach(r => {
+            const m = mainName(r), s = subName(r);
+            if (!zeroCounts[m]) zeroCounts[m] = { count: 0, linkedTo: {} };
+            zeroCounts[m].count++;
+            zeroCounts[m].linkedTo[s] = (zeroCounts[m].linkedTo[s] || 0) + 1;
+        });
+
+        // Also build a picture of cross-given departments from non-zero entries
+        const deptStats = buildDeptStats(data);
+        const giverDepts = deptStats.filter(d => d.given > 0 && d.own < d.given * 0.2);
+
+        return { zeroCounts, giverDepts, zeroContrib, nonZeroCross };
     }
 
     // ── Gap helpers (UI) ──────────────────────────────────────────────────────
@@ -183,7 +268,7 @@
                 <div class="flex gap-3 mb-6">
                     <button onclick="exportStatsToExcel()"
                             class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-emerald-700">
-                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل — 6 أوراق)
+                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل — 7 أوراق)
                     </button>
                     <button onclick="printRevenueStats()"
                             class="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-gray-700">
@@ -278,6 +363,13 @@
                       + `&order=revenue_date.asc`;
             if (!viewAll) query += `&created_by=eq.${userId}`;
 
+            /* dept restriction: viewer + supervisor with assigned depts
+               use OR so entries are caught whether they appear as direct dept or sub-dept */
+            const allowedDepts = window.currentUserAllowedDeptIds || [];
+            if (allowedDepts.length > 0) {
+                query += `&or=(department_id.in.(${allowedDepts.join(',')}),sub_department_id.in.(${allowedDepts.join(',')}))`;
+            }
+
             let data = await fetchAllPages(query, headers);
 
             data = data.map(r => ({
@@ -329,6 +421,7 @@
             html += generateMasterPivotTable(data, startDate, endDate);
             html += generateCrossFlowMatrix(data, startDate, endDate);
             html += generateFinancialBreakdown(data, startDate, endDate);
+            html += generateContribDeptSection(data, startDate, endDate);
             if (viewBy === 'daily' || viewBy === 'both')
                 html += generateDailyBreakdown(data, startDate, endDate);
 
@@ -534,6 +627,109 @@
                             </tr>
                         </tfoot>
                     </table>
+                </div>
+            </div>`;
+    }
+
+    // ── Contributing / Pathology Department Activity Section ──────────────────
+    function generateContribDeptSection(data, startDate, endDate) {
+        const { zeroCounts, giverDepts } = buildContribStats(data);
+
+        const hasZeroEntries  = Object.keys(zeroCounts).length > 0;
+        const hasGiverDepts   = giverDepts.length > 0;
+
+        if (!hasZeroEntries && !hasGiverDepts) return ''; // nothing to show
+
+        // Zero-value tracking section (Pathology pattern)
+        const zeroRows = Object.entries(zeroCounts).map(([dept, info]) => {
+            const linkedBreakdown = Object.entries(info.linkedTo)
+                .map(([collector, cnt]) => `${collector}: ${cnt} حالة`).join(' | ');
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-2 border font-semibold text-purple-700">${dept}</td>
+                <td class="p-2 border text-center font-bold text-purple-700">${info.count}</td>
+                <td class="p-2 border text-xs text-gray-600">${linkedBreakdown}</td>
+                <td class="p-2 border text-center text-xs text-gray-400">صفر (تتبع فقط)</td>
+            </tr>`;
+        }).join('');
+
+        // Giver dept summary (depts that provide services but collect little)
+        const giverRows = giverDepts.map(d => {
+            const coverage = d.given > 0 ? ((d.own / (d.own + d.given)) * 100).toFixed(0) : '0';
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-2 border font-semibold text-amber-700">${d.dept}</td>
+                <td class="p-2 border text-left">${d.provided.toLocaleString()}</td>
+                <td class="p-2 border text-left text-green-700">${d.own.toLocaleString()}</td>
+                <td class="p-2 border text-left text-amber-700">${d.given.toLocaleString()}</td>
+                <td class="p-2 border text-center">
+                    <span class="px-2 py-0.5 rounded-full text-xs font-bold ${parseInt(coverage) < 30 ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'}">
+                        ${coverage}% محصّل
+                    </span>
+                </td>
+            </tr>`;
+        }).join('');
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-purple-50 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">🔬 نشاط الأقسام المساهِمة</h3>
+                    <p class="text-sm text-gray-500 mt-1">
+                        الأقسام التي تقدّم خدمات لكنها لا تحصّل إيرادها مباشرةً — الفترة: ${startDate} → ${endDate}
+                    </p>
+                    <p class="text-xs text-purple-600 mt-1">
+                        هذا القسم يُظهر قيمة عمل كل قسم بصرف النظر عن جهة التحصيل — لتقييم الطاقة الإنتاجية الفعلية
+                    </p>
+                </div>
+                <div class="p-4 space-y-6">
+
+                    ${hasZeroEntries ? `
+                    <div>
+                        <h4 class="font-bold text-purple-700 mb-2 text-sm">
+                            📋 سجلات التتبع الصفرية (وضع مساهمة الأقسام)
+                        </h4>
+                        <p class="text-xs text-gray-500 mb-3">
+                            هذه إدخالات قيمتها صفر تُسجَّل لتتبع عدد الحالات التي شارك فيها القسم دون تحصيل إيرادها.
+                        </p>
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-sm border-collapse">
+                                <thead>
+                                    <tr class="bg-purple-50">
+                                        <th class="p-2 border text-right">القسم المساهِم</th>
+                                        <th class="p-2 border text-right">عدد الحالات</th>
+                                        <th class="p-2 border text-right">موزّعة على</th>
+                                        <th class="p-2 border text-right">القيمة المسجّلة</th>
+                                    </tr>
+                                </thead>
+                                <tbody>${zeroRows}</tbody>
+                            </table>
+                        </div>
+                    </div>
+                    ` : ''}
+
+                    ${hasGiverDepts ? `
+                    <div>
+                        <h4 class="font-bold text-amber-700 mb-2 text-sm">
+                            📤 الأقسام التي تمنح إيرادها لأقسام أخرى (خدمات متقاطعة)
+                        </h4>
+                        <p class="text-xs text-gray-500 mb-3">
+                            هذه الأقسام قدّمت خدمات بقيمة عالية لكنها حصّلت أقل من 20% منها — تُحصّل إيرادها أقسام أخرى.
+                        </p>
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-sm border-collapse">
+                                <thead>
+                                    <tr class="bg-amber-50">
+                                        <th class="p-2 border text-right">القسم</th>
+                                        <th class="p-2 border text-right">إجمالي الخدمات (ج.م)</th>
+                                        <th class="p-2 border text-right bg-green-50">ما حصّله بنفسه (ج.م)</th>
+                                        <th class="p-2 border text-right bg-amber-50">منحه لأقسام أخرى (ج.م)</th>
+                                        <th class="p-2 border text-right">نسبة التحصيل الذاتي</th>
+                                    </tr>
+                                </thead>
+                                <tbody>${giverRows}</tbody>
+                            </table>
+                        </div>
+                    </div>
+                    ` : ''}
+
                 </div>
             </div>`;
     }
@@ -1231,7 +1427,113 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  Main export — 6 sheets
+    //  SHEET 7 — CONTRIBUTING DEPARTMENT ACTIVITY (Pathology pattern)
+    // ════════════════════════════════════════════════════════════════════════
+    function buildContribDeptSheet(data, period) {
+        const { zeroCounts, giverDepts, zeroContrib } = buildContribStats(data);
+        const NC = 6;
+        const rows = [], merges = [];
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Contributing Department Activity Report', hSt('6A0DAD', 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Departments that provide services without collecting their revenue directly',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
+        )]);
+        rows.push([]);
+
+        // Section A: Zero-value tracking entries
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('SECTION A — Zero-Value Tracking Entries (Pathology Pattern)', hSt('6A0DAD', 10))]);
+
+        rows.push([
+            xc('Contributing Dept',  hSt('6A0DAD', 9)),
+            xc('Case Count',         hSt('6A0DAD', 9)),
+            xc('Linked To (Collector)', hSt('6A0DAD', 9)),
+            xc('Cases to Collector', hSt('6A0DAD', 9)),
+            xc('Recorded Value',     hSt('6A0DAD', 9)),
+            xc('Note',               hSt('6A0DAD', 9)),
+        ]);
+
+        const PBGS = ['F3E5F5','EDE7F6'];
+        let ri = 0;
+        Object.entries(zeroCounts).forEach(function([dept, info]) {
+            const bg = PBGS[ri % 2];
+            // First row for dept: show total count
+            const collectorList = Object.entries(info.linkedTo)
+                .map(function([c, cnt]) { return c + ' (' + cnt + ')'; }).join(', ');
+            rows.push([
+                xc(dept,          bSt(bg, 'right', true, '6A0DAD')),
+                xc(info.count,    bSt(bg, 'center', true)),
+                xc(collectorList, bSt(bg, 'right')),
+                xc('',            bSt(bg, 'center')),
+                xc(0,             Object.assign({}, bSt(bg, 'right'), { z:'#,##0.00' })),
+                xc('Tracking only — zero-value contribution entry', bSt(bg, 'right')),
+            ]);
+            ri++;
+        });
+
+        if (Object.keys(zeroCounts).length === 0) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('No zero-value contribution entries in this period.', bSt('FFFDE7', 'center'))]);
+        }
+
+        // Section B: High-giver depts
+        rows.push([]);
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('SECTION B — Departments Granting Revenue to Other Depts (< 20% Self-Collected)', hSt('8B4513', 10))]);
+
+        rows.push([
+            xc('Department',           hSt('8B4513', 9)),
+            xc('Total Services (EGP)', hSt('8B4513', 9)),
+            xc('Own Collected (EGP)',  hSt('8B4513', 9)),
+            xc('Granted Out (EGP)',    hSt('8B4513', 9)),
+            xc('Self-Collect %',       hSt('8B4513', 9)),
+            xc('Classification',       hSt('8B4513', 9)),
+        ]);
+
+        giverDepts.forEach(function(d, ri) {
+            const bg = ri % 2 === 0 ? XC.SOFT_GOLD : 'FFF0B3';
+            const pct = d.given > 0 ? ((d.own / (d.own + d.given)) * 100).toFixed(1) + '%' : '0.0%';
+            const cls = parseFloat(pct) < 20 ? 'Low self-collection — primarily a service provider dept'
+                                              : 'Moderate self-collection';
+            rows.push([
+                xc(d.dept,      bSt(bg, 'right', true, '8B4513')),
+                xc(d.provided,  Object.assign({}, bSt(bg, 'right'), { z:'#,##0.00' })),
+                xc(d.own,       Object.assign({}, bSt(XC.SOFT_GRN, 'right', true, XC.GREEN_POS), { z:'#,##0.00' })),
+                xc(d.given,     Object.assign({}, bSt(XC.SOFT_GOLD, 'right', true, '8B4513'), { z:'#,##0.00' })),
+                xc(pct,         bSt(bg, 'center', true)),
+                xc(cls,         bSt(bg, 'right')),
+            ]);
+        });
+
+        if (giverDepts.length === 0) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('No high-giver departments identified in this period.', bSt('FFFDE7', 'center'))]);
+        }
+
+        // Methodology note
+        rows.push([]);
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('Methodology Notes', hSt(XC.TEAL, 10))]);
+        const notes2 = [
+            'Section A shows departments that submitted zero-value tracking entries — used for departments like Pathology that participate in services without directly collecting revenue.',
+            'Section B shows departments where granted-out value exceeds own-collected by 5× or more — indicates service providers whose revenue flows to collecting depts.',
+            'These figures do NOT affect the real revenue totals in the Dashboard sheet — they are informational only.',
+            'Use Section A case counts to evaluate a contributing department\'s actual workload vs its direct revenue figure.',
+        ];
+        notes2.forEach(function(note, ni) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('•  ' + note, noteSt(ni % 2 === 0 ? XC.SOFT_BLUE : XC.LIGHT_BG))]);
+        });
+
+        return mkSheet(rows, [26, 14, 32, 16, 16, 40], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  Main export — 7 sheets
     // ════════════════════════════════════════════════════════════════════════
     async function exportStatsToExcel() {
         if (!currentStatsData || !currentStatsData.length) {
@@ -1260,6 +1562,7 @@
                 { ws: buildFinancialCategoriesSheet(data, period),           name:'Financial Categories', color:'166436'   },
                 { ws: buildDailyBreakdownSheet(data, period),                name:'Daily Breakdown',      color:'9C3600'   },
                 { ws: buildTransactionDetailSheet(data, period),             name:'Transaction Detail',   color:'4A148C'   },
+                { ws: buildContribDeptSheet(data, period),                   name:'Contributing Depts',   color:'6A0DAD'   },
             ];
 
             sheets.forEach(function(item) {
@@ -1274,7 +1577,7 @@
             });
 
             xlib.writeFile(wb, 'Revenue_Analysis_' + startDate + '_' + endDate + '.xlsx');
-            window.showToast('Export successful — 6 sheets, fully formatted ✅', 'success');
+            window.showToast('Export successful — 7 sheets, fully formatted ✅', 'success');
 
         } catch (err) {
             console.error('Export error:', err);

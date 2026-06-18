@@ -253,11 +253,29 @@
 
             <!-- Pending Decrees List -->
             <div class="bg-white rounded-xl shadow overflow-hidden">
-                <div class="p-4 border-b bg-gray-50 flex justify-between items-center">
-                    <h3 class="font-bold text-lg">الخدمات المسجلة لقرارات مغلقة</h3>
-                    <button onclick="loadPendingDecreesEnhanced()" class="text-indigo-600 hover:text-indigo-800">
-                        <i class="ri-refresh-line"></i> تحديث
-                    </button>
+                <div class="p-4 border-b bg-gray-50">
+                    <div class="flex flex-wrap justify-between items-center gap-3">
+                        <h3 class="font-bold text-lg">الخدمات المسجلة لقرارات مغلقة</h3>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <div class="flex items-center gap-1">
+                                <label class="text-xs text-gray-500 whitespace-nowrap">من:</label>
+                                <input type="date" id="enhancedDecreeFilterFrom" class="p-1.5 border rounded-lg text-sm">
+                            </div>
+                            <div class="flex items-center gap-1">
+                                <label class="text-xs text-gray-500 whitespace-nowrap">إلى:</label>
+                                <input type="date" id="enhancedDecreeFilterTo" class="p-1.5 border rounded-lg text-sm">
+                            </div>
+                            <button onclick="loadPendingDecreesEnhanced()" class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-indigo-700 flex items-center gap-1">
+                                <i class="ri-search-line"></i> تصفية
+                            </button>
+                            <button onclick="exportEnhancedDecreesToExcel()" class="bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-emerald-700 flex items-center gap-1">
+                                <i class="ri-file-excel-line"></i> تصدير Excel
+                            </button>
+                            <button onclick="loadPendingDecreesEnhanced(true)" class="text-gray-500 hover:text-gray-700 px-2 py-1.5 rounded-lg text-sm border hover:bg-gray-100 flex items-center gap-1">
+                                <i class="ri-refresh-line"></i> الكل
+                            </button>
+                        </div>
+                    </div>
                 </div>
                 <div id="pendingDecreesListEnhanced" class="p-4">
                     <div class="text-center text-gray-400 py-8">جاري التحميل...</div>
@@ -928,38 +946,125 @@
 
     // ============ LOAD PENDING DECREES - FULLY OPTIMIZED (PRESERVES YOUR PERMISSIONS) ============
 
-    async function loadPendingDecreesEnhanced() {
+    let _lastEnhancedDecreeData = [];
+
+    function exportEnhancedDecreesToExcel() {
+        if (!_lastEnhancedDecreeData || !_lastEnhancedDecreeData.length) {
+            if (window.showToast) window.showToast('لا توجد بيانات للتصدير — قم بالتصفية أولاً', 'error');
+            else alert('لا توجد بيانات للتصدير');
+            return;
+        }
+        const rows = [];
+        _lastEnhancedDecreeData.forEach(order => {
+            const items = order.items || [];
+            if (items.length === 0) {
+                rows.push({
+                    'المريض':           order.patients?.name || order.patient_id,
+                    'الرقم القومي':     order.patients?.national_id || '-',
+                    'رقم القرار':       order.decree_number,
+                    'الحالة':           order.current_status === 'open' ? 'مفتوح' : 'مغلق',
+                    'الخدمة':           '-',
+                    'نوع الخدمة':       '-',
+                    'الكمية':           '-',
+                    'سعر الوحدة':       '-',
+                    'إجمالي الخدمة':    '-',
+                    'إجمالي القرار':    (order.total_value || 0).toLocaleString() + ' ج.م',
+                    'تاريخ التسجيل':    order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-',
+                    'تم بواسطة':        order.created_by_name || '-',
+                    'ملاحظات':          order.notes || '-'
+                });
+            } else {
+                items.forEach((item, idx) => {
+                    rows.push({
+                        'المريض':           idx === 0 ? (order.patients?.name || order.patient_id) : '',
+                        'الرقم القومي':     idx === 0 ? (order.patients?.national_id || '-') : '',
+                        'رقم القرار':       idx === 0 ? order.decree_number : '',
+                        'الحالة':           idx === 0 ? (order.current_status === 'open' ? 'مفتوح' : 'مغلق') : '',
+                        'الخدمة':           item.service_item_name || '-',
+                        'نوع الخدمة':       item.service_type_name || '-',
+                        'الكمية':           item.quantity,
+                        'سعر الوحدة':       (item.unit_price || 0).toLocaleString() + ' ج.م',
+                        'إجمالي الخدمة':    (item.total_value || 0).toLocaleString() + ' ج.م',
+                        'إجمالي القرار':    idx === 0 ? (order.total_value || 0).toLocaleString() + ' ج.م' : '',
+                        'تاريخ التسجيل':    idx === 0 ? (order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-') : '',
+                        'تم بواسطة':        idx === 0 ? (order.created_by_name || '-') : '',
+                        'ملاحظات':          idx === 0 ? (order.notes || '-') : ''
+                    });
+                });
+            }
+        });
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'ClosedDecrees');
+        const fromDate = document.getElementById('enhancedDecreeFilterFrom')?.value || '';
+        const toDate   = document.getElementById('enhancedDecreeFilterTo')?.value   || '';
+        const label = (fromDate && toDate) ? `${fromDate}_to_${toDate}` : new Date().toISOString().slice(0, 10);
+        XLSX.writeFile(wb, `closed_decrees_${label}.xlsx`);
+        if (window.showToast) window.showToast(`تم تصدير ${_lastEnhancedDecreeData.length} قرار (${rows.length} سطر) بنجاح`, 'success');
+    }
+
+    async function loadPendingDecreesEnhanced(clearFilters = false) {
+        if (clearFilters) {
+            const fromEl = document.getElementById('enhancedDecreeFilterFrom');
+            const toEl   = document.getElementById('enhancedDecreeFilterTo');
+            if (fromEl) fromEl.value = '';
+            if (toEl)   toEl.value   = '';
+        }
+        const fromDate = document.getElementById('enhancedDecreeFilterFrom')?.value || '';
+        const toDate   = document.getElementById('enhancedDecreeFilterTo')?.value   || '';
+
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
 
         try {
-            // Get ALL orders for every user — edit buttons are restricted per-row by ownership
-            let query = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc`;
-
-            const ordersResponse = await axios.get(query, { headers: headers });
-            let orders = ordersResponse.data;
+            // ── Paginated orders fetch (bypasses Supabase 1000-row default cap) ──
+            const PAGE = 1000;
+            let orders = [];
+            let ordersOffset = 0;
+            while (true) {
+                let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
+                if (fromDate) q += `&created_at=gte.${fromDate}T00:00:00`;
+                if (toDate)   q += `&created_at=lte.${toDate}T23:59:59`;
+                const chunk = await axios.get(q, { headers });
+                const rows = chunk.data || [];
+                orders = orders.concat(rows);
+                if (rows.length < PAGE) break;
+                ordersOffset += PAGE;
+            }
 
             if (orders.length === 0) {
                 document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
                 return;
             }
 
-            // Get ALL items in ONE query (not one per order)
+            // ── Paginated items fetch — split order IDs into safe batches then page ──
+            // Supabase caps un-limited queries at 1000 rows, which silently drops items
+            // for non-Medication service types that happen to be stored later.
             const orderIds = orders.map(o => o.id);
             let itemsMap = {};
 
             if (orderIds.length > 0) {
-                const itemsResponse = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${orderIds.join(',')})`,
-                    { headers: headers }
-                );
-                // Group items by order_id
-                itemsResponse.data.forEach(item => {
-                    if (!itemsMap[item.order_id]) itemsMap[item.order_id] = [];
-                    itemsMap[item.order_id].push(item);
-                });
+                const BATCH = 200;   // keep URL length safe
+                const ITEM_PAGE = 1000;
+                for (let b = 0; b < orderIds.length; b += BATCH) {
+                    const batchIds = orderIds.slice(b, b + BATCH).join(',');
+                    let itemOffset = 0;
+                    while (true) {
+                        const chunk = await axios.get(
+                            `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${batchIds})&limit=${ITEM_PAGE}&offset=${itemOffset}`,
+                            { headers }
+                        );
+                        const rows = chunk.data || [];
+                        rows.forEach(item => {
+                            if (!itemsMap[item.order_id]) itemsMap[item.order_id] = [];
+                            itemsMap[item.order_id].push(item);
+                        });
+                        if (rows.length < ITEM_PAGE) break;
+                        itemOffset += ITEM_PAGE;
+                    }
+                }
             }
 
             // Calculate totals and attach items
@@ -978,6 +1083,9 @@
                     orders[i].created_by_name = userNames[orders[i].created_by] || 'غير معروف';
                 }
             }
+
+            // Store for Excel export
+            _lastEnhancedDecreeData = orders;
 
             // Display table with YOUR permission logic for edit buttons
             const container = document.getElementById('pendingDecreesListEnhanced');
@@ -1024,8 +1132,7 @@
                                                 <i class="ri-edit-line"></i> تعديل
                                             </button>`
                                         ) : ''}
-                                      </td>
-                                  </td>
+                                    </td>
                             `).join('')}
                         </tbody>
                      </table>
@@ -1259,6 +1366,7 @@
             window.emClearCart = emClearCart;
             window.savePendingDecreeEnhanced = savePendingDecreeEnhanced;
             window.loadPendingDecreesEnhanced = loadPendingDecreesEnhanced;
+            window.exportEnhancedDecreesToExcel = exportEnhancedDecreesToExcel;
             window.viewOrderDetails = viewOrderDetails;
             window.editOrder = editOrder;
             window.markDecreeCompletedEnhanced = markDecreeCompletedEnhanced;
