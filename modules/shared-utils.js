@@ -1,0 +1,209 @@
+/**
+ * shared-utils.js
+ * Load this FIRST (before all other modules) by adding it to index.html
+ * before any other module <script> tag.
+ *
+ * Provides:
+ *  - window.searchPatients(query, limit)        — single OR query, de-duped
+ *  - window.fetchUserNamesBatch(ids)             — one API call for N user names
+ *  - window.getSharedRole()                      — cached profile+role (one call per session)
+ *  - window.fetchAllPages(baseQuery, headers)    — paginated fetcher with retry
+ *  - window.batchFetch(ids, table, idCol, select)— batch IN() lookup
+ */
+
+(function () {
+    'use strict';
+
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    function getHeaders() {
+        return window.getHeaders ? window.getHeaders() : {};
+    }
+
+    // ── 1. Unified patient search — ONE query with OR filter ─────────────────
+    // Replaces the 3-parallel-call pattern used in purchases, monitor, refunds,
+    // physician-prescription, and revenue modules.
+    //
+    // PostgREST OR syntax:
+    //   ?or=(name.ilike.*term*,national_id.ilike.*term*,patient_file_number.ilike.*term*)
+    //
+    window.searchPatients = async function searchPatients(query, limit = 20) {
+        const q = query.trim();
+        if (q.length < 2) return [];
+
+        const enc = encodeURIComponent(q);
+        const url =
+            `${SUPABASE_URL}/rest/v1/patients` +
+            `?select=id,name,national_id,patient_file_number,financial_state` +
+            `&or=(name.ilike.*${enc}*,national_id.ilike.*${enc}*,patient_file_number.ilike.*${enc}*)` +
+            `&limit=${limit}`;
+
+        try {
+            const res = await axios.get(url, { headers: getHeaders() });
+            return res.data || [];
+        } catch (e) {
+            console.error('[searchPatients] error', e);
+            return [];
+        }
+    };
+
+    // ── 2. Batch user-name lookup — ONE query for N IDs ──────────────────────
+    // Replaces per-row profile lookups inside render loops.
+    const _userNameCache = new Map();
+
+    window.fetchUserNamesBatch = async function fetchUserNamesBatch(userIds) {
+        if (!userIds || userIds.length === 0) return {};
+        const unique = [...new Set(userIds.filter(Boolean))];
+        if (unique.length === 0) return {};
+
+        const uncached = unique.filter(id => !_userNameCache.has(id));
+        if (uncached.length > 0) {
+            try {
+                const res = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uncached.join(',')})`,
+                    { headers: getHeaders() }
+                );
+                (res.data || []).forEach(p => {
+                    _userNameCache.set(p.id, p.full_name || 'غير معروف');
+                });
+                uncached.forEach(id => {
+                    if (!_userNameCache.has(id)) _userNameCache.set(id, 'غير معروف');
+                });
+            } catch (e) {
+                console.error('[fetchUserNamesBatch] error', e);
+                uncached.forEach(id => _userNameCache.set(id, 'غير معروف'));
+            }
+        }
+
+        const result = {};
+        unique.forEach(id => { result[id] = _userNameCache.get(id) || 'غير معروف'; });
+        return result;
+    };
+
+    // ── 3. Shared role cache — one profile API call per session ──────────────
+    let _roleCache = null;
+    let _roleCachePromise = null;
+
+    window.getSharedRole = async function getSharedRole() {
+        if (_roleCache) return _roleCache;
+        if (_roleCachePromise) return _roleCachePromise;
+
+        _roleCachePromise = (async () => {
+            // Prefer already-resolved globals (set by permissions.js or loader.js)
+            const preloaded =
+                window.currentUserRole ||
+                localStorage.getItem('_cachedUserRole');
+
+            let allowedDepts =
+                window.currentUserAllowedDeptIds ||
+                null;
+
+            if (preloaded && allowedDepts !== null) {
+                const viewAll = ['admin', 'manager', 'supervisor', 'viewer'].includes(preloaded);
+                _roleCache = {
+                    role: preloaded,
+                    viewAll,
+                    isAdmin: preloaded === 'admin',
+                    allowedDepts: allowedDepts || [],
+                };
+                return _roleCache;
+            }
+
+            // Fetch from DB — single call covers role + dept ids
+            const userId = _getCurrentUserId();
+            if (!userId) {
+                _roleCache = { role: '', viewAll: false, isAdmin: false, allowedDepts: [] };
+                return _roleCache;
+            }
+
+            try {
+                const { data } = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/profiles?select=role,allowed_department_ids&id=eq.${userId}`,
+                    { headers: getHeaders() }
+                );
+                const row = data && data[0];
+                if (row) {
+                    const role = row.role || '';
+                    const depts = row.allowed_department_ids || [];
+                    window.currentUserRole = role;
+                    window.currentUserAllowedDeptIds = depts;
+                    localStorage.setItem('_cachedUserRole', role);
+                    const viewAll = ['admin', 'manager', 'supervisor', 'viewer'].includes(role);
+                    _roleCache = { role, viewAll, isAdmin: role === 'admin', allowedDepts: depts };
+                } else {
+                    _roleCache = { role: '', viewAll: false, isAdmin: false, allowedDepts: [] };
+                }
+            } catch (e) {
+                console.error('[getSharedRole] error', e);
+                _roleCache = { role: preloaded || '', viewAll: false, isAdmin: false, allowedDepts: [] };
+            }
+            return _roleCache;
+        })();
+
+        return _roleCachePromise;
+    };
+
+    function _getCurrentUserId() {
+        if (window.currentUser?.user?.id) return window.currentUser.user.id;
+        const token = localStorage.getItem('access_token');
+        if (token) {
+            try { return JSON.parse(atob(token.split('.')[1])).sub; } catch (_) {}
+        }
+        return null;
+    }
+
+    // ── 4. Paginated fetcher with retry ──────────────────────────────────────
+    window.fetchAllPages = async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        const MAX_RETRY = 3;
+        let offset = 0;
+        let all = [];
+
+        while (true) {
+            const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
+            let rows = null;
+
+            for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
+                try {
+                    const r = await axios.get(url, { headers });
+                    rows = r.data || [];
+                    break;
+                } catch (e) {
+                    if (attempt === MAX_RETRY - 1) throw e;
+                    await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
+                }
+            }
+
+            all = all.concat(rows);
+            if (rows.length < pageSize) break;
+            offset += pageSize;
+            if (offset > 500000) break;
+        }
+
+        return all;
+    };
+
+    // ── 5. Batch IN() lookup ──────────────────────────────────────────────────
+    // Usage: batchFetch([1,2,3], 'patients', 'id', 'id,name,national_id')
+    window.batchFetch = async function batchFetch(ids, table, idCol, selectCols) {
+        if (!ids || ids.length === 0) return [];
+        const unique = [...new Set(ids.filter(Boolean))];
+        if (unique.length === 0) return [];
+
+        const url =
+            `${SUPABASE_URL}/rest/v1/${table}` +
+            `?select=${selectCols}` +
+            `&${idCol}=in.(${unique.join(',')})`;
+
+        try {
+            const res = await axios.get(url, { headers: getHeaders() });
+            return res.data || [];
+        } catch (e) {
+            console.error(`[batchFetch] ${table} error`, e);
+            return [];
+        }
+    };
+
+    console.log('✅ shared-utils.js loaded');
+})();

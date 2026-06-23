@@ -1,5 +1,6 @@
 /**
  * Monitor Module — Pending Decree Monitoring
+ * FIX: Patient search now uses a single OR query (was 3 parallel calls)
  * Extracted from index.html inline script.
  */
 
@@ -8,6 +9,7 @@
 
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
 
+    // FIX: replaced 3 parallel axios.get calls with window.searchPatients()
     async function searchPatientsForMonitoring() {
         const searchTerm = document.getElementById('monitorPatientSearch').value.trim();
         const resultsDiv = document.getElementById('monitorPatientDropdown');
@@ -18,42 +20,27 @@
         }
 
         try {
-            let allResults = [];
-
-            const nameRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...nameRes.data);
-
-            const nationalIdRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...nationalIdRes.data);
-
-            const fileNumberRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...fileNumberRes.data);
-
-            const seenIds = new Set();
-            const uniqueResults = [];
-            for (const item of allResults) {
-                if (!seenIds.has(item.id)) {
-                    seenIds.add(item.id);
-                    uniqueResults.push(item);
-                }
+            // Use the global searchPatients function (single optimized query)
+            let patients = [];
+            if (typeof window.searchPatients === 'function') {
+                patients = await window.searchPatients(searchTerm, 50);
+            } else {
+                // Fallback: use the optimized OR query directly
+                const response = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50`,
+                    { headers: window.getHeaders() }
+                );
+                patients = response.data || [];
             }
 
-            const filtered = uniqueResults.slice(0, 50);
-
-            if (filtered.length > 0) {
-                resultsDiv.innerHTML = filtered.map(p => `
-                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForMonitoring(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id}')">
+            if (patients.length > 0) {
+                resultsDiv.innerHTML = patients.map(p => `
+                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForMonitoring(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id || ''}')">
                         <div class="font-semibold">${p.name}</div>
-                        <div class="text-sm text-gray-600">الرقم القومي: ${p.national_id} ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}</div>
+                        <div class="text-sm text-gray-600">
+                            الرقم القومي: ${p.national_id || '-'}
+                            ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}
+                        </div>
                     </div>`).join('');
                 resultsDiv.classList.remove('hidden');
             } else {
@@ -242,6 +229,7 @@
         document.getElementById('monitorServiceItem').value    = '';
     }
 
+    // Expose functions globally
     window.searchPatientsForMonitoring = searchPatientsForMonitoring;
     window.selectPatientForMonitoring  = selectPatientForMonitoring;
     window.toggleActionDetails         = toggleActionDetails;
@@ -251,5 +239,5 @@
     window.deletePendingDecree         = deletePendingDecree;
     window.clearMonitorForm            = clearMonitorForm;
 
-    console.log('✅ Monitor module loaded');
+    console.log('✅ Monitor module loaded (performance optimized)');
 })();

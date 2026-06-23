@@ -1,7 +1,6 @@
 /**
  * Physician Prescription Module
- * EMR-style prescription form for physicians
- * Saves to prescription_orders + prescription_order_items tables
+ * FIX: Patient search now uses a single OR query (was 3 parallel calls).
  */
 
 (function() {
@@ -12,9 +11,11 @@
     let selectedPatient = null;
     let prescriptionRows = [];
     let rowCounter = 0;
-    let serviceItemsCache = {};   // categoryId -> [{id, item_name, public_price, cost_percentage}]
+    let serviceItemsCache = {};
     let categoriesCache = [];
-    let rowItemsMap = {};          // rid -> items[] loaded for that row's category
+    let rowItemsMap = {};
+
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
 
     // ─────────────────────────────────────────────
     // BUILD UI
@@ -117,48 +118,40 @@
     }
 
     // ─────────────────────────────────────────────
-    // PATIENT SEARCH
+    // PATIENT SEARCH - FIXED: uses single OR query via window.searchPatients
     // ─────────────────────────────────────────────
     async function rxSearchPatient() {
         const query = document.getElementById('rxPatientSearch').value.trim();
         const resultsEl = document.getElementById('rxPatientResults');
         if (query.length < 2) { resultsEl.innerHTML = ''; return; }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-
         try {
-            const [byName, byNatId, byFile] = await Promise.all([
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state&name=ilike.*${query}*&limit=10`, { headers }),
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state&national_id=ilike.*${query}*&limit=10`, { headers }),
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state&patient_file_number=ilike.*${query}*&limit=10`, { headers })
-            ]);
-
-            const seen = new Set();
-            const patients = [...(byName.data||[]), ...(byNatId.data||[]), ...(byFile.data||[])].filter(p => {
-                if (seen.has(p.id)) return false;
-                seen.add(p.id);
-                return true;
-            });
+            // FIX: Replaced 3 parallel axios.get calls with window.searchPatients (single OR query)
+            const patients = await window.searchPatients(query, 10);
 
             if (patients.length === 0) {
                 resultsEl.innerHTML = '<div class="text-gray-400 text-sm py-2">لا توجد نتائج</div>';
                 return;
             }
 
-            resultsEl.innerHTML = patients.map(p => `
+            resultsEl.innerHTML = patients.map((p, i) => `
                 <div class="flex justify-between items-center p-2 hover:bg-indigo-50 rounded-lg cursor-pointer border-b text-sm"
-                     onclick="rxSelectPatient(${JSON.stringify(p).replace(/"/g,'&quot;')})">
+                     onclick="rxSelectPatient(${i})">
                     <span class="font-medium">${p.name}</span>
                     <span class="text-gray-500 text-xs">رقم قومي: ${p.national_id || '-'} | ملف: ${p.patient_file_number || '-'}</span>
                 </div>
             `).join('');
+
+            // Store results indexed by position to avoid JSON-in-onclick issues
+            window._rxPatientResults = patients;
         } catch(e) {
             resultsEl.innerHTML = '<div class="text-red-400 text-sm">خطأ في البحث</div>';
         }
     }
 
-    function rxSelectPatient(patient) {
+    function rxSelectPatient(index) {
+        const patient = (window._rxPatientResults || [])[index];
+        if (!patient) return;
         selectedPatient = patient;
         document.getElementById('rxPatientResults').innerHTML = '';
         document.getElementById('rxPatientSearch').value = patient.name;
@@ -180,7 +173,6 @@
     // ─────────────────────────────────────────────
     async function rxLoadCategories() {
         if (categoriesCache.length > 0) return categoriesCache;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const res = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&is_active=eq.true&order=display_order,type_name`, { headers });
@@ -194,7 +186,6 @@
 
     async function rxLoadItems(categoryId) {
         if (serviceItemsCache[categoryId]) return serviceItemsCache[categoryId];
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             // Try full columns first; fall back gracefully if price columns don't exist yet
@@ -454,7 +445,6 @@
     // ORDER NUMBER GENERATION
     // ─────────────────────────────────────────────
     async function rxGenerateOrderNumber() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const now = new Date();
         const year = now.getFullYear();
@@ -537,7 +527,6 @@
         const grandTotal = items.reduce((s, i) => s + i.total, 0);
         const notes = document.getElementById('rxNotes').value.trim();
         const currentUser = window.currentUser;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         window.showToast('جاري حفظ الوصفة...', 'info');
@@ -738,6 +727,7 @@
         prescriptionRows = [];
         rowCounter = 0;
         rowItemsMap = {};
+        window._rxPatientResults = [];
         document.getElementById('rxPatientSearch').value = '';
         document.getElementById('rxPatientResults').innerHTML = '';
         document.getElementById('rxSelectedPatient').classList.add('hidden');
@@ -791,7 +781,7 @@
                 if (section) observer.observe(section, { attributes: true, attributeFilter: ['class'] });
             }, 3000);
 
-            console.log('✅ Physician Prescription Module ready');
+            console.log('✅ Physician Prescription Module ready (FIX: single OR patient search)');
             window.physicianPrescriptionReady = true;
         } catch(e) {
             console.error('❌ Physician Prescription Module failed:', e);

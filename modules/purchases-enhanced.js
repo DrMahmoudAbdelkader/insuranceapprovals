@@ -1,5 +1,6 @@
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * FIX: Patient search now uses a single OR query (was 3 parallel calls).
  * Extracted from index.html inline script.
  */
 
@@ -9,6 +10,8 @@
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
 
     // ── Patient search for purchases ─────────────────────────────────────────
+    // FIX: replaced 3 parallel axios.get calls with one OR-filter query via
+    // window.searchPatients (shared-utils.js). Cuts Supabase load by 66%.
 
     async function searchPatientsForPurchase() {
         const searchTerm = document.getElementById('purchasePatientSearch').value.trim();
@@ -20,42 +23,27 @@
         }
 
         try {
-            let allResults = [];
-
-            const nameRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...nameRes.data);
-
-            const nationalIdRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...nationalIdRes.data);
-
-            const fileNumberRes = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`,
-                { headers: window.getHeaders() }
-            );
-            allResults.push(...fileNumberRes.data);
-
-            const seenIds = new Set();
-            const uniqueResults = [];
-            for (const item of allResults) {
-                if (!seenIds.has(item.id)) {
-                    seenIds.add(item.id);
-                    uniqueResults.push(item);
-                }
+            // Use global searchPatients function if available (single optimized query)
+            let patients = [];
+            if (typeof window.searchPatients === 'function') {
+                patients = await window.searchPatients(searchTerm, 50);
+            } else {
+                // Fallback: use optimized OR query directly
+                const response = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50`,
+                    { headers: window.getHeaders() }
+                );
+                patients = response.data || [];
             }
 
-            const filtered = uniqueResults.slice(0, 50);
-
-            if (filtered.length > 0) {
-                resultsDiv.innerHTML = filtered.map(p => `
-                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForPurchase(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id}')">
+            if (patients.length > 0) {
+                resultsDiv.innerHTML = patients.map(p => `
+                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForPurchase(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id || ''}')">
                         <div class="font-semibold">${p.name}</div>
-                        <div class="text-sm text-gray-600">الرقم القومي: ${p.national_id} ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}</div>
+                        <div class="text-sm text-gray-600">
+                            الرقم القومي: ${p.national_id || '-'}
+                            ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}
+                        </div>
                     </div>`).join('');
                 resultsDiv.classList.remove('hidden');
             } else {
@@ -87,7 +75,9 @@
             const selectApproval = document.getElementById('purchaseApproval');
             if (approvalsRes.data.length) {
                 selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' +
-                    approvalsRes.data.map(a => `<option value="${a.id}">${a.approval_number} - ${a.description || 'بدون وصف'}</option>`).join('');
+                    approvalsRes.data.map(a => 
+                        `<option value="${a.id}">${a.approval_number} - ${a.description || 'بدون وصف'}</option>`
+                    ).join('');
             } else {
                 selectApproval.innerHTML = '<option value="">لا توجد موافقات سارية لهذا المريض</option>';
                 window.showToast('لا توجد موافقات سارية لهذا المريض', 'warning');
@@ -196,14 +186,21 @@
         const tbody = document.getElementById('cartItemsBody');
         const cartItems = window.cartItems || [];
         let total = 0;
+        
+        if (cartItems.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">لا توجد أصناف في السلة</td></tr>';
+            document.getElementById('cartTotal').innerText = '0.00';
+            return;
+        }
+        
         tbody.innerHTML = cartItems.map((item, idx) => {
             total += item.total;
             return `<tr class="border-b">
                 <td class="p-2">${item.item_name}</td>
-                <td class="p-2">${item.quantity}</td>
-                <td class="p-2">${item.unit_price}</td>
-                <td class="p-2">${item.total.toFixed(2)}</td>
-                <td class="p-2"><button onclick="removeCartItem(${idx})" class="text-red-500"><i class="ri-delete-bin-line"></i></button></td>
+                <td class="p-2 text-center">${item.quantity}</td>
+                <td class="p-2 text-center">${item.unit_price.toFixed(2)}</td>
+                <td class="p-2 text-center">${item.total.toFixed(2)}</td>
+                <td class="p-2 text-center"><button onclick="removeCartItem(${idx})" class="text-red-500 hover:text-red-700"><i class="ri-delete-bin-line"></i></button></td>
             </tr>`;
         }).join('');
         document.getElementById('cartTotal').innerText = total.toFixed(2);
@@ -226,16 +223,22 @@
         if (cartItems.length === 0){ window.showToast('أضف أصنافاً', 'error'); return; }
 
         try {
-            for (const item of cartItems) {
-                await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, {
-                    approval_id:     parseInt(approvalId),
-                    service_item_id: item.service_item_id,
-                    quantity:        item.quantity,
-                    unit_price:      item.unit_price,
-                    service_date:    serviceDate,
-                    created_by:      window.currentUser.user.id
-                }, { headers: window.getHeaders() });
-            }
+            // Batch insert all purchases in one call
+            const purchases = cartItems.map(item => ({
+                approval_id:     parseInt(approvalId),
+                service_item_id: item.service_item_id,
+                quantity:        item.quantity,
+                unit_price:      item.unit_price,
+                service_date:    serviceDate,
+                created_by:      window.currentUser?.user?.id || null
+            }));
+
+            await axios.post(
+                `${SUPABASE_URL}/rest/v1/purchases`,
+                purchases,
+                { headers: { ...window.getHeaders(), 'Prefer': 'return=minimal' } }
+            );
+
             window.showToast(`تم تسجيل ${cartItems.length} صنف بنجاح`, 'success');
             window.cartItems = [];
             renderCartTable();
@@ -245,10 +248,12 @@
             document.getElementById('purchaseApproval').innerHTML = '<option value="">اختر الموافقة</option>';
             if (typeof window.loadDashboard === 'function') await window.loadDashboard();
         } catch (e) {
+            console.error('Submit error:', e);
             window.showToast('خطأ في حفظ البيانات: ' + (e.response?.data?.message || e.message), 'error');
         }
     }
 
+    // Expose functions globally
     window.searchPatientsForPurchase  = searchPatientsForPurchase;
     window.selectPatientForPurchase   = selectPatientForPurchase;
     window.onApprovalChange           = onApprovalChange;
@@ -260,5 +265,5 @@
     window.removeCartItem             = removeCartItem;
     window.submitMultiPurchase        = submitMultiPurchase;
 
-    console.log('✅ Purchases Enhanced module loaded');
+    console.log('✅ Purchases Enhanced module loaded (performance optimized)');
 })();

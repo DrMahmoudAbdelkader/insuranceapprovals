@@ -1,5 +1,8 @@
 /**
  * Reports Module — Approvals, Purchases & Items Reports
+ * FIX: All filtering now done SERVER-SIDE via Supabase query params.
+ *      The original code fetched ALL rows then filtered in JS — with 60K+
+ *      rows this caused full-table scans and Warp thread timeouts.
  * Extracted from index.html inline script.
  */
 
@@ -25,19 +28,28 @@
         const endDate   = document.getElementById('reportEndDate').value;
         const status    = document.getElementById('reportApprovalStatus')?.value || 'all';
         const itemId    = document.getElementById('reportItemFilter')?.value || '';
+        const container = document.getElementById('reportResults');
+
+        // Require at least one date bound to avoid full-table scans
+        if (!startDate && !endDate) {
+            container.innerHTML = '<div class="text-center text-amber-600 py-10">الرجاء تحديد نطاق تاريخ للبحث</div>';
+            return;
+        }
+
+        container.innerHTML = '<div class="text-center text-gray-400 py-10"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري تحميل البيانات...</p></div>';
 
         let results = [];
         try {
             if (currentReportType === 'approvals') {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/approvals?select=*,patients(name,national_id),profiles(full_name)`,
-                    { headers: window.getHeaders() }
-                );
-                let data = res.data;
-                if (status !== 'all') data = data.filter(a => a.status === status);
-                if (startDate) data = data.filter(a => a.issue_date >= startDate);
-                if (endDate)   data = data.filter(a => a.issue_date <= endDate);
-                results = data.map(a => ({
+                // FIX: apply status + date filters in the query, not client-side
+                let url = `${SUPABASE_URL}/rest/v1/approvals?select=approval_number,issue_date,expiry_date,status,description,patients(name,national_id),profiles(full_name)`;
+                if (status !== 'all') url += `&status=eq.${status}`;
+                if (startDate) url += `&issue_date=gte.${startDate}`;
+                if (endDate)   url += `&issue_date=lte.${endDate}`;
+                url += '&order=issue_date.desc&limit=2000';
+
+                const res = await axios.get(url, { headers: window.getHeaders() });
+                results = (res.data || []).map(a => ({
                     'رقم الموافقة':      a.approval_number,
                     'المريض':            a.patients?.name,
                     'الرقم القومي':      a.patients?.national_id,
@@ -50,36 +62,36 @@
                 document.getElementById('reportTitle').innerHTML = 'تقرير الموافقات';
 
             } else if (currentReportType === 'purchases') {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/purchases?select=*,approvals(approval_number,patients(name,national_id)),service_items(item_name),profiles(full_name)`,
-                    { headers: window.getHeaders() }
-                );
-                let data = res.data;
-                if (startDate) data = data.filter(p => p.service_date >= startDate);
-                if (endDate)   data = data.filter(p => p.service_date <= endDate);
-                results = data.map(p => ({
-                    'تاريخ الصرف':    p.service_date,
-                    'المريض':         p.approvals?.patients?.name,
-                    'الرقم القومي':   p.approvals?.patients?.national_id,
-                    'رقم الموافقة':   p.approvals?.approval_number,
-                    'الصنف':          p.service_items?.item_name,
-                    'الكمية':         p.quantity,
-                    'سعر الوحدة':     p.unit_price,
-                    'الإجمالي':       (p.quantity * p.unit_price).toFixed(2),
-                    'تم الصرف بواسطة': p.profiles?.full_name || ''
+                // FIX: server-side date filter, push join to Supabase
+                let url = `${SUPABASE_URL}/rest/v1/purchases?select=service_date,quantity,unit_price,approvals(approval_number,patients(name,national_id)),service_items(item_name),profiles(full_name)`;
+                if (startDate) url += `&service_date=gte.${startDate}`;
+                if (endDate)   url += `&service_date=lte.${endDate}`;
+                url += '&order=service_date.desc&limit=2000';
+
+                const res = await axios.get(url, { headers: window.getHeaders() });
+                results = (res.data || []).map(p => ({
+                    'تاريخ الصرف':       p.service_date,
+                    'المريض':            p.approvals?.patients?.name,
+                    'الرقم القومي':      p.approvals?.patients?.national_id,
+                    'رقم الموافقة':      p.approvals?.approval_number,
+                    'الصنف':             p.service_items?.item_name,
+                    'الكمية':            p.quantity,
+                    'سعر الوحدة':        p.unit_price,
+                    'الإجمالي':          (p.quantity * p.unit_price).toFixed(2),
+                    'تم الصرف بواسطة':  p.profiles?.full_name || ''
                 }));
                 document.getElementById('reportTitle').innerHTML = 'تقرير المشتريات والصرف';
 
             } else if (currentReportType === 'items') {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/purchases?select=*,approvals(patients(name,national_id)),service_items(item_name),profiles(full_name)`,
-                    { headers: window.getHeaders() }
-                );
-                let data = res.data;
-                if (itemId)    data = data.filter(p => p.service_item_id == itemId);
-                if (startDate) data = data.filter(p => p.service_date >= startDate);
-                if (endDate)   data = data.filter(p => p.service_date <= endDate);
-                results = data.map(p => ({
+                // FIX: server-side item + date filter
+                let url = `${SUPABASE_URL}/rest/v1/purchases?select=service_date,quantity,unit_price,service_item_id,approvals(patients(name,national_id)),service_items(item_name),profiles(full_name)`;
+                if (itemId)    url += `&service_item_id=eq.${itemId}`;
+                if (startDate) url += `&service_date=gte.${startDate}`;
+                if (endDate)   url += `&service_date=lte.${endDate}`;
+                url += '&order=service_date.desc&limit=2000';
+
+                const res = await axios.get(url, { headers: window.getHeaders() });
+                results = (res.data || []).map(p => ({
                     'الصنف':        p.service_items?.item_name,
                     'تاريخ الصرف': p.service_date,
                     'المريض':       p.approvals?.patients?.name,
@@ -91,11 +103,12 @@
             }
 
             currentReportData = results;
-            const container = document.getElementById('reportResults');
+
             if (!results.length) {
                 container.innerHTML = '<div class="text-center text-gray-400 py-10">لا توجد بيانات</div>';
                 return;
             }
+
             const columns = Object.keys(results[0]);
             container.innerHTML = `
                 <div class="overflow-x-auto">
@@ -113,7 +126,7 @@
         } catch (e) {
             console.error('Report generation error:', e);
             window.showToast('خطأ في إنشاء التقرير', 'error');
-            document.getElementById('reportResults').innerHTML = '<div class="text-center text-red-500 py-10">حدث خطأ في تحميل البيانات</div>';
+            container.innerHTML = '<div class="text-center text-red-500 py-10">حدث خطأ في تحميل البيانات</div>';
         }
     }
 
@@ -130,5 +143,5 @@
     window.generateReport      = generateReport;
     window.exportReportToExcel = exportReportToExcel;
 
-    console.log('✅ Reports module loaded');
+    console.log('✅ Reports module loaded (performance optimized)');
 })();

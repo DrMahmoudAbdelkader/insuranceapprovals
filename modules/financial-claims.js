@@ -1,5 +1,6 @@
 /**
  * Financial Claims Module - Complete claim generation system
+ * FIX: Eliminated N+1 query loops with batch fetching
  * Modified: Summary final invoice, full-width logo banner, smaller fonts
  */
 
@@ -7,6 +8,8 @@
     console.log('💰 Financial Claims Module loading...');
     
     window.financialClaimsReady = false;
+    
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     
     // Store current claim data
     let currentApprovals = [];
@@ -17,7 +20,7 @@
     const DISCOUNT_SERVICE_TYPES = ['labs', 'scans', 'radiology', 'ultrasound', 'xray', 'ct', 'mri', 'lab', 'scan', 'تحاليل', 'أشعة'];
     
     function isDiscountedService(serviceTypeName) {
-        const typeNameLower = serviceTypeName.toLowerCase();
+        const typeNameLower = (serviceTypeName || '').toLowerCase();
         return DISCOUNT_SERVICE_TYPES.some(discountType => typeNameLower.includes(discountType));
     }
     
@@ -92,21 +95,25 @@
     async function searchApprovalsForClaim() {
         const dateFrom = document.getElementById('claimDateFrom').value;
         const dateTo = document.getElementById('claimDateTo').value;
+        const resultsEl = document.getElementById('approvalsForClaimResults');
         
         if (!dateFrom || !dateTo) {
             window.showToast('الرجاء اختيار الفترة الزمنية', 'error');
             return;
         }
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
+        resultsEl.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري البحث...</p></div>';
         
         try {
-            window.showToast('جاري البحث...', 'info');
+            const headers = window.getHeaders ? window.getHeaders() : {};
             
             // Step 1: Find all non-refunded purchases in the service_date range
             const purchasesResponse = await axios.get(
-                `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,service_items(item_name,type_id,service_types(type_name)),is_refunded&service_date=gte.${dateFrom}&service_date=lte.${dateTo}&is_refunded=neq.true&order=approval_id.asc`,
+                `${SUPABASE_URL}/rest/v1/purchases` +
+                `?select=id,quantity,unit_price,service_date,approval_id,is_refunded,` +
+                `service_items(item_name,type_id,service_types(type_name))` +
+                `&service_date=gte.${dateFrom}&service_date=lte.${dateTo}` +
+                `&is_refunded=neq.true&order=approval_id.asc`,
                 { headers: headers }
             );
             
@@ -128,37 +135,47 @@
             }
             
             const uniqueApprovalIds = Object.keys(purchasesByApproval);
+            
+            // FIX: Step 3: Fetch ALL approvals in ONE batch IN() call (was: loop)
+            let approvalMap = {};
+            if (uniqueApprovalIds.length > 0) {
+                const approvalsRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/approvals` +
+                    `?select=id,approval_number,issue_date,expiry_date,patient_id` +
+                    `&id=in.(${uniqueApprovalIds.join(',')})`,
+                    { headers: headers }
+                );
+                (approvalsRes.data || []).forEach(a => { approvalMap[a.id] = a; });
+            }
+            
+            // FIX: Step 4: Fetch ALL patients in ONE batch IN() call (was: loop)
+            const patientIds = [...new Set(Object.values(approvalMap).map(a => a.patient_id).filter(Boolean))];
+            let patientMap = {};
+            
+            if (patientIds.length > 0) {
+                // Use window.batchFetch if available, otherwise fallback to direct query
+                if (window.batchFetch) {
+                    const patients = await window.batchFetch(patientIds, 'patients', 'id', 'id,name,national_id');
+                    patients.forEach(p => { patientMap[p.id] = p; });
+                } else {
+                    const patientsRes = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/patients` +
+                        `?select=id,name,national_id&id=in.(${patientIds.join(',')})`,
+                        { headers: headers }
+                    );
+                    (patientsRes.data || []).forEach(p => { patientMap[p.id] = p; });
+                }
+            }
+            
             const today = new Date().toISOString().split('T')[0];
             const results = [];
             
-            // Step 3: Fetch approval + patient details for each unique approval
+            // Step 5: Build results with batched data (no more individual queries!)
             for (const approvalId of uniqueApprovalIds) {
-                let approvalData = null;
-                let patientName = 'غير معروف';
-                let patientNationalId = '-';
-                
-                try {
-                    const approvalRes = await axios.get(
-                        `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,patient_id&id=eq.${approvalId}`,
-                        { headers: headers }
-                    );
-                    if (approvalRes.data && approvalRes.data.length > 0) {
-                        approvalData = approvalRes.data[0];
-                        
-                        const patientRes = await axios.get(
-                            `${SUPABASE_URL}/rest/v1/patients?select=name,national_id&id=eq.${approvalData.patient_id}`,
-                            { headers: headers }
-                        );
-                        if (patientRes.data && patientRes.data.length > 0) {
-                            patientName = patientRes.data[0].name;
-                            patientNationalId = patientRes.data[0].national_id;
-                        }
-                    }
-                } catch(e) {
-                    console.warn('Could not fetch approval/patient:', e);
-                }
-                
+                const approval = approvalMap[approvalId];
+                const patient = approval ? patientMap[approval.patient_id] : null;
                 const purchases = purchasesByApproval[approvalId];
+                
                 let totalValue = 0;
                 const purchasesByType = {};
                 
@@ -169,7 +186,12 @@
                     totalValue += itemTotal;
                     
                     if (!purchasesByType[typeId]) {
-                        purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0 };
+                        purchasesByType[typeId] = { 
+                            type_name: typeName, 
+                            items: [], 
+                            subtotal: 0,
+                            isDiscounted: isDiscountedService(typeName)
+                        };
                     }
                     purchasesByType[typeId].items.push({
                         item_name: p.service_items?.item_name || 'غير معروف',
@@ -181,24 +203,26 @@
                     purchasesByType[typeId].subtotal += itemTotal;
                 }
                 
-                const isExpired = approvalData ? approvalData.expiry_date < today : false;
+                const isExpired = approval?.expiry_date && approval.expiry_date < today;
                 
                 results.push({
                     id: parseInt(approvalId),
-                    approval_number: approvalData?.approval_number || `#${approvalId}`,
-                    issue_date: approvalData?.issue_date || '-',
-                    expiry_date: approvalData?.expiry_date || '-',
+                    approval_number: approval?.approval_number || `#${approvalId}`,
+                    issue_date: approval?.issue_date || '-',
+                    expiry_date: approval?.expiry_date || '-',
                     status: isExpired ? 'منتهي' : 'نشط',
                     status_class: isExpired ? 'text-red-600' : 'text-green-600',
-                    patient_name: patientName,
-                    patient_national_id: patientNationalId,
+                    patient_name: patient?.name || 'غير معروف',
+                    patient_national_id: patient?.national_id || '-',
                     total_value: totalValue,
                     purchases_by_type: purchasesByType,
-                    purchases_count: purchases.length
+                    purchases_count: purchases.length,
+                    isExpired: isExpired
                 });
             }
             
             currentApprovals = results;
+            selectedApprovalIds = new Set();
             displayApprovalsForClaim();
             
             if (results.length > 0) {
@@ -212,16 +236,21 @@
         } catch(e) {
             console.error('Search error:', e);
             window.showToast('خطأ في البحث: ' + (e.response?.data?.message || e.message), 'error');
+            resultsEl.innerHTML = '<div class="text-center text-red-500 py-8">حدث خطأ في تحميل البيانات</div>';
         }
     }
     
     function displayApprovalsForClaim() {
         const container = document.getElementById('approvalsForClaimResults');
+        const actionsPanel = document.getElementById('claimActionsPanel');
         
         if (currentApprovals.length === 0) {
             container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد موافقات مع مشتريات في هذه الفترة</div>';
+            actionsPanel.classList.add('hidden');
             return;
         }
+        
+        actionsPanel.classList.remove('hidden');
         
         const totalApprovals = currentApprovals.length;
         const totalValue = currentApprovals.reduce((sum, a) => sum + a.total_value, 0);
@@ -233,8 +262,33 @@
                 <div><strong>المحدد:</strong> <span id="selectedCount">0</span> / ${totalApprovals}</div>
             </div>
             <table class="w-full text-sm border">
-                <thead class="bg-gray-100"><tr><th class="p-3 border"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll()"></th><th class="p-3 border">المريض</th><th class="p-3 border">رقم الموافقة</th><th class="p-3 border">تاريخ الإصدار</th><th class="p-3 border">تاريخ الانتهاء</th><th class="p-3 border">الحالة</th><th class="p-3 border">عدد المشتريات</th><th class="p-3 border">القيمة الإجمالية</th></thead><tbody>
-                ${currentApprovals.map(approval => `<tr class="border-b"><td class="p-3 border"><input type="checkbox" class="approval-checkbox" data-id="${approval.id}" onchange="updateSelectedCount()"></td><td class="p-3 border">${approval.patient_name}</td><td class="p-3 border font-mono">${approval.approval_number}</td><td class="p-3 border">${approval.issue_date}</td><td class="p-3 border">${approval.expiry_date}<td><td class="p-3 border"><span class="${approval.status_class}">${approval.status}</span></td><td class="p-3 border">${approval.purchases_count}</td><td class="p-3 border">${approval.total_value.toLocaleString()} ج.م</tr>`).join('')}
+                <thead class="bg-gray-100">
+                    <tr>
+                        <th class="p-3 border w-10"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll()"></th>
+                        <th class="p-3 border text-right">المريض</th>
+                        <th class="p-3 border text-right">رقم الموافقة</th>
+                        <th class="p-3 border text-right">تاريخ الإصدار</th>
+                        <th class="p-3 border text-right">تاريخ الانتهاء</th>
+                        <th class="p-3 border text-right">الحالة</th>
+                        <th class="p-3 border text-right">عدد المشتريات</th>
+                        <th class="p-3 border text-right">القيمة الإجمالية</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${currentApprovals.map(approval => `
+                        <tr class="border-b ${approval.isExpired ? 'bg-red-50' : ''}">
+                            <td class="p-3 border text-center">
+                                <input type="checkbox" class="approval-checkbox" data-id="${approval.id}" onchange="updateSelectedCount()">
+                            </td>
+                            <td class="p-3 border">${approval.patient_name}</td>
+                            <td class="p-3 border font-mono">${approval.approval_number}</td>
+                            <td class="p-3 border">${approval.issue_date}</td>
+                            <td class="p-3 border ${approval.isExpired ? 'text-red-600 font-bold' : ''}">${approval.expiry_date}</td>
+                            <td class="p-3 border"><span class="${approval.status_class}">${approval.status}</span></td>
+                            <td class="p-3 border text-center">${approval.purchases_count}</td>
+                            <td class="p-3 border text-center">${approval.total_value.toLocaleString()} ج.م</td>
+                        </tr>
+                    `).join('')}
                 </tbody>
             </table>
         `;
@@ -287,7 +341,6 @@
     }
     
     async function generateClaimNumber() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const now = new Date();
         const year = now.getFullYear();
@@ -318,6 +371,7 @@
             const seqNum = String(sequence).padStart(3, '0');
             return `CL-${year}-${month}-${seqNum}`;
         } catch(e) {
+            console.warn('Could not generate sequence number, using fallback:', e);
             return `CL-${year}-${month}-${Date.now()}`;
         }
     }
@@ -336,7 +390,6 @@
         window.showToast('جاري إنشاء المطالبة...', 'info');
         
         try {
-            const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
             const headers = window.getHeaders ? window.getHeaders() : {};
             const currentUser = window.currentUser;
             
@@ -359,13 +412,16 @@
             const claimResponse = await axios.post(
                 `${SUPABASE_URL}/rest/v1/financial_claims`,
                 claimData,
-                { headers: headers }
+                { headers: { ...headers, 'Prefer': 'return=representation' } }
             );
             
             let claimId = null;
             if (claimResponse.data) {
-                if (Array.isArray(claimResponse.data) && claimResponse.data.length > 0) claimId = claimResponse.data[0].id;
-                else if (claimResponse.data.id) claimId = claimResponse.data.id;
+                if (Array.isArray(claimResponse.data) && claimResponse.data.length > 0) {
+                    claimId = claimResponse.data[0].id;
+                } else if (claimResponse.data.id) {
+                    claimId = claimResponse.data.id;
+                }
             }
             
             if (!claimId) {
@@ -373,29 +429,46 @@
                     `${SUPABASE_URL}/rest/v1/financial_claims?select=id&claim_number=eq.${claimNumber}`,
                     { headers: headers }
                 );
-                if (fetchResponse.data && fetchResponse.data.length > 0) claimId = fetchResponse.data[0].id;
+                if (fetchResponse.data && fetchResponse.data.length > 0) {
+                    claimId = fetchResponse.data[0].id;
+                }
             }
             
             if (!claimId) throw new Error('Could not get claim ID');
             
             currentClaimId = claimId;
             
+            // Save claim_approvals links in batch
+            const claimApprovals = selectedApprovals.map(a => ({
+                claim_id: currentClaimId,
+                approval_id: a.id,
+                approval_status_at_claim: a.isExpired ? 'expired' : 'active',
+                total_value: a.total_value
+            }));
+            
+            await axios.post(
+                `${SUPABASE_URL}/rest/v1/claim_approvals`,
+                claimApprovals,
+                { headers: { ...headers, 'Prefer': 'return=minimal' } }
+            );
+            
+            // Update purchases in batch
+            const allPurchaseIds = [];
             for (const approval of selectedApprovals) {
-                await axios.post(
-                    `${SUPABASE_URL}/rest/v1/claim_approvals`,
-                    {
-                        claim_id: currentClaimId,
-                        approval_id: approval.id,
-                        approval_status_at_claim: approval.status === 'نشط' ? 'active' : 'expired',
-                        total_value: approval.total_value
-                    },
+                // We need to get purchase IDs for this approval
+                const purchasesRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/purchases?select=id&approval_id=eq.${approval.id}&is_refunded=eq.false`,
                     { headers: headers }
                 );
-                
+                const purchaseIds = (purchasesRes.data || []).map(p => p.id);
+                allPurchaseIds.push(...purchaseIds);
+            }
+            
+            if (allPurchaseIds.length > 0) {
                 await axios.patch(
-                    `${SUPABASE_URL}/rest/v1/purchases?approval_id=eq.${approval.id}&is_refunded=eq.false`,
+                    `${SUPABASE_URL}/rest/v1/purchases?id=in.(${allPurchaseIds.join(',')})`,
                     { claim_id: currentClaimId, claim_status: 'claimed' },
-                    { headers: headers }
+                    { headers: { ...headers, 'Prefer': 'return=minimal' } }
                 );
             }
             
@@ -572,6 +645,11 @@
     
     async function printClaim(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType) {
         const printWindow = window.open('', '_blank');
+        if (!printWindow) {
+            window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error');
+            return;
+        }
+        
         const logoUrl = 'https://gssqbqefjyxkegsfdnfd.supabase.co/storage/v1/object/public/logos/logo.png';
         const currentUser = window.currentUser;
         const supervisorName = currentUser?.user?.email?.split('@')[0] || currentUser?.user?.id || 'المشرف';
@@ -613,6 +691,18 @@
                 padding-top: 3px;
                 font-size: 8px;
             }
+            .logo-container {
+                width: 100%;
+                background: #f8f9fa;
+                text-align: center;
+                padding: 5px 0;
+                margin-bottom: 10px;
+            }
+            .logo-container img {
+                height: 50px;
+                width: auto;
+                object-fit: contain;
+            }
         </style></head><body>`;
         
         if (claimType === 'detailed' || claimType === 'both') {
@@ -629,8 +719,8 @@
         
         // Cover Letter
         printContent += `<div class="page-break" style="border: 2px solid #2c3e50; padding: 15px; margin-top: 15px; text-align: center;">
-            <div style="width: 100%; text-align: center; margin-bottom: 10px;">
-                <img src="${logoUrl}" style="height: 40px; width: auto; object-fit: contain;">
+            <div class="logo-container">
+                <img src="${logoUrl}" alt="Logo">
             </div>
             <h3 style="font-size: 14px; margin: 10px 0;">غطاء مطالبة مالية - Claim Cover Letter</h3>
             <p style="font-size: 10px;"><strong>رقم المطالبة:</strong> ${claimNumber}</p>
@@ -659,7 +749,7 @@
             window.toggleSelectAll = toggleSelectAll;
             window.updateSelectedCount = updateSelectedCount;
             window.generateClaim = generateClaim;
-            console.log('✅ Financial Claims Module ready');
+            console.log('✅ Financial Claims Module ready (performance optimized)');
             window.financialClaimsReady = true;
         } catch(e) {
             console.error('❌ Financial Claims Module failed:', e);

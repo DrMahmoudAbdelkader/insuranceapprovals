@@ -1,11 +1,13 @@
 /**
- * Claims Reports Module - Simplified version without complex joins
+ * Claims Reports Module - Performance Optimized Version
+ * Fixed: Batch fetching instead of N+1 queries
  */
 
 (function() {
     console.log('📊 Claims Reports Module loading...');
     
     window.claimsReportsReady = false;
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     
     function createReportsSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
@@ -79,104 +81,73 @@
         const dateTo = document.getElementById('reportClaimDateTo').value;
         const status = document.getElementById('reportClaimStatus').value;
         const patientName = document.getElementById('reportClaimPatient').value.trim();
+        const container = document.getElementById('claimsReportResults');
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
+        container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري تحميل البيانات...</p></div>';
         
         try {
-            let results = [];
-            
             if (status === 'not_claimed') {
-                // Get purchases not claimed
-                let query = `${SUPABASE_URL}/rest/v1/purchases?select=*,approvals!inner(approval_number,issue_date,expiry_date,patient_id),service_items(item_name)&claim_status=eq.not_claimed&is_refunded=eq.false&order=service_date.desc`;
-                
-                if (dateFrom) query += `&service_date=gte.${dateFrom}`;
-                if (dateTo) query += `&service_date=lte.${dateTo}`;
-                
-                const response = await axios.get(query, { headers: headers });
-                
-                // Get patient names for each purchase
-                const purchasesWithPatients = [];
-                for (const p of response.data) {
-                    let patientNameText = 'غير معروف';
-                    try {
-                        const patientRes = await axios.get(
-                            `${SUPABASE_URL}/rest/v1/patients?select=name&id=eq.${p.approvals.patient_id}`,
-                            { headers: headers }
-                        );
-                        if (patientRes.data && patientRes.data.length > 0) {
-                            patientNameText = patientRes.data[0].name;
-                        }
-                    } catch(e) {
-                        console.warn('Could not fetch patient:', e);
-                    }
-                    
-                    purchasesWithPatients.push({
-                        ...p,
-                        patient_name: patientNameText
-                    });
-                }
-                
-                displayNotClaimedReport(purchasesWithPatients);
-                
+                await _reportNotClaimed(dateFrom, dateTo, patientName, container);
             } else {
-                // Get claims
-                let query = `${SUPABASE_URL}/rest/v1/financial_claims?order=generated_at.desc`;
-                
-                if (dateFrom) query += `&generated_at=gte.${dateFrom}`;
-                if (dateTo) query += `&generated_at=lte.${dateTo}`;
-                if (status !== 'all') query += `&status=eq.${status}`;
-                
-                const response = await axios.get(query, { headers: headers });
-                let claims = response.data;
-                
-                // Get claim approvals for each claim
-                const claimsWithDetails = [];
-                for (const claim of claims) {
-                    // Get claim approvals
-                    const approvalsRes = await axios.get(
-                        `${SUPABASE_URL}/rest/v1/claim_approvals?select=*,approvals(*)&claim_id=eq.${claim.id}`,
-                        { headers: headers }
-                    );
-                    
-                    // Get user who generated the claim
-                    let generatedByName = 'غير معروف';
-                    if (claim.generated_by) {
-                        try {
-                            const userRes = await axios.get(
-                                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${claim.generated_by}`,
-                                { headers: headers }
-                            );
-                            if (userRes.data && userRes.data.length > 0) {
-                                generatedByName = userRes.data[0].full_name;
-                            }
-                        } catch(e) {
-                            console.warn('Could not fetch user:', e);
-                        }
-                    }
-                    
-                    claimsWithDetails.push({
-                        ...claim,
-                        claim_approvals: approvalsRes.data,
-                        generated_by_name: generatedByName
-                    });
-                }
-                
-                displayClaimsReport(claimsWithDetails);
+                await _reportClaims(dateFrom, dateTo, status, patientName, container);
             }
-            
         } catch(e) {
             console.error('Report error:', e);
-            window.showToast('خطأ في إنشاء التقرير: ' + (e.response?.data?.message || e.message), 'error');
-            document.getElementById('claimsReportResults').innerHTML = '<div class="text-center text-red-500 py-8">حدث خطأ في تحميل البيانات</div>';
+            container.innerHTML = '<div class="text-center text-red-500 py-10">حدث خطأ في تحميل البيانات</div>';
+            window.showToast('خطأ في إنشاء التقرير', 'error');
         }
     }
     
-    function displayNotClaimedReport(purchases) {
-        const container = document.getElementById('claimsReportResults');
+    // ── Not-claimed report (FIXED: batch fetch patients) ──────────────────
+    async function _reportNotClaimed(dateFrom, dateTo, patientNameFilter, container) {
+        let url = `${SUPABASE_URL}/rest/v1/purchases` +
+            `?select=id,quantity,unit_price,service_date,approval_id,` +
+            `approvals!inner(approval_number,issue_date,expiry_date,patient_id),` +
+            `service_items(item_name)` +
+            `&claim_status=eq.not_claimed&is_refunded=eq.false` +
+            `&order=service_date.desc&limit=1000`;
+        
+        if (dateFrom) url += `&service_date=gte.${dateFrom}`;
+        if (dateTo) url += `&service_date=lte.${dateTo}`;
+        
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const response = await axios.get(url, { headers: headers });
+        const purchases = response.data || [];
         
         if (purchases.length === 0) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد مشتريات غير مطالب بها</div>';
+            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            return;
+        }
+        
+        // FIX: batch-fetch all patients in ONE call instead of N individual calls
+        const patientIds = [...new Set(purchases.map(p => p.approvals?.patient_id).filter(Boolean))];
+        let patientMap = {};
+        
+        if (patientIds.length > 0) {
+            const patientRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id&id=in.(${patientIds.join(',')})`,
+                { headers: headers }
+            );
+            patientRes.data.forEach(p => { patientMap[p.id] = p; });
+        }
+        
+        let enriched = purchases.map(p => ({
+            ...p,
+            patient: patientMap[p.approvals?.patient_id] || null
+        }));
+        
+        // Client-side name filter (low cardinality)
+        if (patientNameFilter) {
+            const lc = patientNameFilter.toLowerCase();
+            enriched = enriched.filter(p => (p.patient?.name || '').toLowerCase().includes(lc));
+        }
+        
+        displayNotClaimedReport(enriched, container);
+    }
+    
+    function displayNotClaimedReport(purchases, container) {
+        if (!purchases.length) {
+            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
             return;
         }
         
@@ -187,10 +158,12 @@
                 <strong>إجمالي المشتريات غير المطالب بها:</strong> ${purchases.length} عملية | 
                 <strong>القيمة الإجمالية:</strong> ${totalValue.toLocaleString()} ج.م
             </div>
+            <div class="overflow-x-auto">
             <table class="w-full text-sm border">
                 <thead class="bg-gray-100">
                     <tr>
                         <th class="p-3 border text-right">المريض</th>
+                        <th class="p-3 border text-right">الرقم القومي</th>
                         <th class="p-3 border text-right">رقم الموافقة</th>
                         <th class="p-3 border text-right">الصنف</th>
                         <th class="p-3 border text-right">الكمية</th>
@@ -202,41 +175,110 @@
                 <tbody>
                     ${purchases.map(p => `
                         <tr class="border-b">
-                            <td class="p-3">${p.patient_name || '-'}</td>
+                            <td class="p-3">${p.patient?.name || 'غير معروف'}</td>
+                            <td class="p-3 font-mono">${p.patient?.national_id || '-'}</td>
                             <td class="p-3 font-mono">${p.approvals?.approval_number || '-'}</td>
                             <td class="p-3">${p.service_items?.item_name || '-'}</td>
-                            <td class="p-3">${p.quantity}</td>
-                            <td class="p-3">${p.unit_price.toLocaleString()}</td>
-                            <td class="p-3">${(p.quantity * p.unit_price).toLocaleString()} ج.م</td>
+                            <td class="p-3 text-center">${p.quantity}</td>
+                            <td class="p-3 text-center">${p.unit_price.toLocaleString()}</td>
+                            <td class="p-3 text-center">${(p.quantity * p.unit_price).toLocaleString()} ج.م</td>
                             <td class="p-3">${p.service_date}</td>
                         </tr>
                     `).join('')}
                 </tbody>
             </table>
+            </div>
         `;
     }
     
-    function displayClaimsReport(claims) {
-        const container = document.getElementById('claimsReportResults');
+    // ── Claims report (FIXED: batch fetch approvals & users) ──────────────
+    async function _reportClaims(dateFrom, dateTo, status, patientNameFilter, container) {
+        let url = `${SUPABASE_URL}/rest/v1/financial_claims?order=generated_at.desc&limit=500`;
+        if (dateFrom) url += `&generated_at=gte.${dateFrom}`;
+        if (dateTo) url += `&generated_at=lte.${dateTo}`;
+        if (status !== 'all') url += `&status=eq.${status}`;
+        
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const response = await axios.get(url, { headers: headers });
+        const claims = response.data || [];
         
         if (claims.length === 0) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد مطالبات في هذه الفترة</div>';
+            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
             return;
         }
         
-        const totalClaimsValue = claims.reduce((sum, c) => sum + (c.total_value || 0), 0);
+        const claimIds = claims.map(c => c.id);
+        
+        // FIX: batch-fetch claim_approvals in ONE call instead of N loops
+        let caByClaimId = {};
+        if (claimIds.length > 0) {
+            const claimApprovalsRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/claim_approvals` +
+                `?select=claim_id,approvals(approval_number,patients(name,national_id))` +
+                `&claim_id=in.(${claimIds.join(',')})`,
+                { headers: headers }
+            );
+            
+            (claimApprovalsRes.data || []).forEach(ca => {
+                if (!caByClaimId[ca.claim_id]) caByClaimId[ca.claim_id] = [];
+                caByClaimId[ca.claim_id].push(ca);
+            });
+        }
+        
+        // FIX: batch-fetch user names in ONE call instead of N loops
+        const userIds = [...new Set(claims.map(c => c.generated_by).filter(Boolean))];
+        let userNameMap = {};
+        
+        if (userIds.length > 0) {
+            const userRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${userIds.join(',')})`,
+                { headers: headers }
+            );
+            userRes.data.forEach(u => { userNameMap[u.id] = u.full_name; });
+        }
+        
+        const enriched = claims.map(claim => ({
+            ...claim,
+            claim_approvals: caByClaimId[claim.id] || [],
+            generated_by_name: userNameMap[claim.generated_by] || 'غير معروف'
+        }));
+        
+        displayClaimsReport(enriched, patientNameFilter, container);
+    }
+    
+    function displayClaimsReport(claims, patientNameFilter, container) {
+        // Client-side patient name filter
+        let filtered = claims;
+        if (patientNameFilter) {
+            const lc = patientNameFilter.toLowerCase();
+            filtered = claims.filter(claim =>
+                (claim.claim_approvals || []).some(ca =>
+                    (ca.approvals?.patients?.name || '').toLowerCase().includes(lc)
+                )
+            );
+        }
+        
+        if (!filtered.length) {
+            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            return;
+        }
+        
+        const statusLabel = { claimed: 'قيد الانتظار', closed: 'مغلقة - معتمدة', rejected: 'مرفوضة' };
+        const statusColor = { claimed: 'text-amber-700 bg-amber-50', closed: 'text-green-700 bg-green-50', rejected: 'text-red-700 bg-red-50' };
+        
+        const totalClaimsValue = filtered.reduce((sum, c) => sum + (c.total_value || 0), 0);
         
         container.innerHTML = `
             <div class="mb-4 p-3 bg-blue-50 rounded-lg">
-                <strong>إجمالي المطالبات:</strong> ${claims.length} | 
+                <strong>إجمالي المطالبات:</strong> ${filtered.length} | 
                 <strong>القيمة الإجمالية:</strong> ${totalClaimsValue.toLocaleString()} ج.م
             </div>
+            <div class="overflow-x-auto">
             <table class="w-full text-sm border">
                 <thead class="bg-gray-100">
                     <tr>
                         <th class="p-3 border text-right">رقم المطالبة</th>
                         <th class="p-3 border text-right">تاريخ الإنشاء</th>
-                        <th class="p-3 border text-right">الفترة</th>
                         <th class="p-3 border text-right">عدد الموافقات</th>
                         <th class="p-3 border text-right">القيمة الإجمالية</th>
                         <th class="p-3 border text-right">الحالة</th>
@@ -245,34 +287,33 @@
                     </tr>
                 </thead>
                 <tbody>
-                    ${claims.map(claim => `
+                    ${filtered.map(claim => `
                         <tr class="border-b">
-                            <td class="p-3 font-mono">${claim.claim_number}</td>
+                            <td class="p-3 font-mono">${claim.claim_number || claim.id}</td>
                             <td class="p-3">${new Date(claim.generated_at).toLocaleDateString('ar-EG')}</td>
-                            <td class="p-3">${claim.date_from} إلى ${claim.date_to}</td>
-                            <td class="p-3">${claim.total_approvals || 0}</td>
-                            <td class="p-3">${(claim.total_value || 0).toLocaleString()} ج.م</td>
-                            <td class="p-3">
-                                ${claim.status === 'claimed' ? '<span class="status-pending">قيد الانتظار</span>' : 
-                                  claim.status === 'closed' ? '<span class="status-open">مغلقة - معتمدة</span>' :
-                                  '<span class="status-closed">مرفوضة</span>'}
+                            <td class="p-3 text-center">${(claim.claim_approvals || []).length}</td>
+                            <td class="p-3 text-center">${(claim.total_value || 0).toLocaleString()} ج.م</td>
+                            <td class="p-3 text-center">
+                                <span class="px-2 py-0.5 rounded text-xs ${statusColor[claim.status] || ''}">
+                                    ${statusLabel[claim.status] || claim.status}
+                                </span>
                             </td>
-                            <td class="p-3">${claim.generated_by_name || '-'}</td>
+                            <td class="p-3">${claim.generated_by_name}</td>
                             <td class="p-3">
                                 ${claim.status === 'claimed' ? 
-                                    `<button onclick="closeClaim(${claim.id}, '${claim.claim_number}')" class="bg-emerald-600 text-white px-2 py-1 rounded text-xs">إغلاق</button>` : '-'}
+                                    `<button onclick="closeClaim('${claim.id}', '${claim.claim_number || claim.id}')" class="bg-emerald-600 text-white px-2 py-1 rounded text-xs">إغلاق</button>` : '-'}
                             </td>
                         </tr>
                     `).join('')}
                 </tbody>
             </table>
+            </div>
         `;
     }
     
     async function closeClaim(claimId, claimNumber) {
         if (!confirm(`تأكيد إغلاق المطالبة ${claimNumber} بعد اعتمادها من التأمين؟`)) return;
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const currentUser = window.currentUser;
         
@@ -318,7 +359,7 @@
             window.generateClaimsReport = generateClaimsReport;
             window.closeClaim = closeClaim;
             
-            console.log('✅ Claims Reports Module ready');
+            console.log('✅ Claims Reports Module ready (performance optimized)');
             window.claimsReportsReady = true;
             
         } catch(e) {
