@@ -29,11 +29,40 @@
         .status-open { background-color: #dcfce7; color: #166534; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
         .status-closed { background-color: #fee2e2; color: #991b1b; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
         .status-pending { background-color: #fef3c7; color: #92400e; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.8rem; display: inline-block; }
+        /* ── Connecting Overlay ─────────────────────────────────────────────── */
+        .connecting-overlay {
+            position: fixed; inset: 0; z-index: 9999;
+            background: rgba(255,255,255,0.92);
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            gap: 16px; backdrop-filter: blur(4px);
+        }
+        .connecting-overlay .spinner {
+            width: 48px; height: 48px;
+            border: 5px solid #e5e7eb;
+            border-top-color: #4f46e5;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .connecting-overlay .status-text {
+            font-size: 1.1rem; color: #374151; font-weight: 600;
+        }
+        .connecting-overlay .sub-text {
+            font-size: 0.85rem; color: #9ca3af;
+        }
     </style>
 </head>
 <body class="bg-gray-50">
 
 <div id="app">
+    <!-- Connecting Overlay -->
+    <div id="connectingOverlay" class="connecting-overlay" style="display:none">
+        <div class="spinner"></div>
+        <div class="status-text" id="connectingStatus">جاري الاتصال…</div>
+        <div class="sub-text">يُرجى الانتظار، يتم تحميل النظام</div>
+    </div>
+
     <!-- Login Screen -->
     <div id="loginScreen" class="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-700 to-slate-900">
         <div class="bg-white rounded-2xl shadow-2xl p-8 w-96">
@@ -98,7 +127,7 @@
                 <!-- Patients Section -->
                 <div id="patientsSection" class="section hidden">
                     <div class="flex justify-between items-center mb-6"><h2 class="text-2xl font-bold">المرضى</h2><button onclick="showAddPatientModal()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">+ إضافة مريض</button></div>
-                    <input type="text" id="patientSearch" placeholder="بحث بالاسم أو الرقم القومي أو رقم الملف..." class="w-full p-3 border rounded-xl mb-4" onkeyup="searchPatients()">
+                    <input type="text" id="patientSearch" placeholder="بحث بالاسم أو الرقم القومي أو رقم الملف..." class="w-full p-3 border rounded-xl mb-4" onkeyup="doPatientSearch()">
                     <div id="patientsList" class="bg-white rounded-xl shadow overflow-hidden"></div>
                 </div>
 
@@ -137,7 +166,7 @@
                                 </div>
                                 <div class="grid grid-cols-3 gap-4 mb-4"><input type="number" id="cartQuantity" placeholder="الكمية" class="p-3 border rounded-xl" value="1"><input type="number" id="cartPrice" placeholder="السعر" class="p-3 border rounded-xl" step="0.01"><button onclick="addItemToCart()" class="bg-indigo-600 text-white px-4 py-2 rounded-xl">➕ إضافة</button></div>
                             </div>
-                            <div class="mt-4"><h3 class="font-semibold">سلة الأصناف</h3><table class="w-full text-sm"><thead class="bg-gray-100"><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody id="cartItemsBody"></tbody><tfoot> hilab<td colspan="3" class="font-bold">الإجمالي</td><td id="cartTotal" class="font-bold">0</td><td></td></tr></tfoot>}</table></div>
+                            <div class="mt-4"><h3 class="font-semibold">سلة الأصناف</h3><table class="w-full text-sm"><thead class="bg-gray-100"><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody id="cartItemsBody"></tbody><tfoot> <td colspan="3" class="font-bold">الإجمالي</td><td id="cartTotal" class="font-bold">0</td><td></td></tr></tfoot></table></div>
                             <div class="mt-4"><label class="block text-sm font-medium mb-2">تاريخ الخدمة</label><input type="date" id="purchaseDate" class="w-full p-3 border rounded-xl"><p class="text-xs text-gray-500 mt-1">يمكن إدخال تاريخ قديم للصرف</p></div>
                             <button onclick="submitMultiPurchase()" class="bg-emerald-600 text-white px-6 py-3 rounded-xl mt-4 w-full">حفظ الفاتورة</button>
                         </div>
@@ -316,56 +345,174 @@
     function showToast(msg, type='info'){ const t=document.createElement('div'); t.className=`toast toast-${type}`; t.innerHTML=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),4000); }
     function getHeaders(){ return {apikey:SUPABASE_ANON_KEY, 'Content-Type':'application/json', Authorization:localStorage.getItem('access_token')?`Bearer ${localStorage.getItem('access_token')}`:''}; }
 
-    async function login() {
-    const email = document.getElementById('loginEmail').value;
-    const password = document.getElementById('loginPassword').value;
-    try {
-        const resp = await axios.post(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, { email, password }, { headers: { apikey: SUPABASE_ANON_KEY } });
-        localStorage.setItem('access_token', resp.data.access_token);
-        currentUser = resp.data;
-        window.currentUser = currentUser;  // IMPORTANT: Set global reference
-        
-        const profileRes = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=eq.${currentUser.user.id}`, { headers: getHeaders() });
-        if (profileRes.data?.length) currentUserProfile = profileRes.data[0];
-        else { 
-            await axios.post(`${SUPABASE_URL}/rest/v1/profiles`, { 
-                id: currentUser.user.id, 
-                username: email.split('@')[0], 
-                full_name: email.split('@')[0], 
-                role: 'staff', 
-                can_view_reports: true 
-            }, { headers: getHeaders() }); 
-            currentUserProfile = { role: 'staff', full_name: email.split('@')[0] }; 
-        }
-        
-        document.getElementById('loginScreen').classList.add('hidden');
-        document.getElementById('mainApp').classList.remove('hidden');
-        document.getElementById('userDisplay').innerHTML = `${currentUserProfile.full_name} (${currentUserProfile.role === 'admin' ? 'مدير' : 'موظف'})`;
-        if (currentUserProfile.role === 'admin' || currentUserProfile.can_view_reports) document.getElementById('reportsBtn').classList.remove('hidden');
-        if (currentUserProfile.role === 'admin') document.getElementById('adminBtn').classList.remove('hidden');
-        
-        // Refresh sidebar after login
-        if (typeof window.refreshSidebar === 'function') {
-            setTimeout(() => window.refreshSidebar(), 500);
-        }
-        
-        await loadAllData();
-        showToast('تم الدخول بنجاح', 'success');
-    } catch(e) { 
-        console.error('Login error:', e);
-        showToast('خطأ في الدخول: ' + (e.response?.data?.message || e.message), 'error'); 
+    // ── Overlay helpers ───────────────────────────────────────────────────────
+    function _showConnecting(msg) {
+        const el = document.getElementById('connectingOverlay');
+        if (!el) return;
+        el.style.display = 'flex';
+        const s = document.getElementById('connectingStatus');
+        if (s) s.textContent = msg || 'جاري الاتصال…';
     }
-}
+    function _updateConnecting(msg) {
+        const s = document.getElementById('connectingStatus');
+        if (s) s.textContent = msg;
+    }
+    function _hideConnecting() {
+        const el = document.getElementById('connectingOverlay');
+        if (el) el.style.display = 'none';
+    }
+
+    async function login() {
+        const email    = document.getElementById('loginEmail').value.trim();
+        const password = document.getElementById('loginPassword').value;
+
+        if (!email || !password) {
+            showToast('يرجى إدخال البريد الإلكتروني وكلمة المرور', 'error');
+            return;
+        }
+
+        _showConnecting('جاري التحقق من بيانات الدخول…');
+
+        try {
+            // ── Step 1: authenticate ─────────────────────────────────────────────
+            const resp = await axios.post(
+                `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
+                { email, password },
+                { headers: { apikey: SUPABASE_ANON_KEY } }
+            );
+            localStorage.setItem('access_token', resp.data.access_token);
+            currentUser        = resp.data;
+            window.currentUser = currentUser;
+
+            _updateConnecting('جاري تحميل ملف المستخدم…');
+
+            // ── Step 2: profile — ONE fetch, shared with all modules ─────────────
+            const profileRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=*&id=eq.${currentUser.user.id}`,
+                { headers: getHeaders() }
+            );
+
+            if (profileRes.data?.length) {
+                currentUserProfile = profileRes.data[0];
+            } else {
+                await axios.post(
+                    `${SUPABASE_URL}/rest/v1/profiles`,
+                    {
+                        id:               currentUser.user.id,
+                        username:         email.split('@')[0],
+                        full_name:        email.split('@')[0],
+                        role:             'staff',
+                        can_view_reports: true
+                    },
+                    { headers: getHeaders() }
+                );
+                currentUserProfile = { role: 'staff', full_name: email.split('@')[0] };
+            }
+
+            // ── CRITICAL: publish role globals so ALL modules skip their own fetch ─
+            window.currentUserRole           = currentUserProfile.role || 'staff';
+            window.currentUserAllowedDeptIds = currentUserProfile.allowed_department_ids || [];
+            window.currentUserIsDeptViewer   = currentUserProfile.role === 'viewer';
+            localStorage.setItem('_cachedUserRole', window.currentUserRole);
+
+            // ── Step 3: show app shell ───────────────────────────────────────────
+            document.getElementById('loginScreen').classList.add('hidden');
+            document.getElementById('mainApp').classList.remove('hidden');
+
+            const roleLabel = { admin: 'مدير', manager: 'مدير قسم', supervisor: 'مشرف', viewer: 'مشاهد' }[currentUserProfile.role] || 'موظف';
+            document.getElementById('userDisplay').innerHTML =
+                `${currentUserProfile.full_name} (${roleLabel})`;
+
+            if (currentUserProfile.role === 'admin' || currentUserProfile.can_view_reports)
+                document.getElementById('reportsBtn')?.classList.remove('hidden');
+            if (currentUserProfile.role === 'admin')
+                document.getElementById('adminBtn')?.classList.remove('hidden');
+
+            // ── Step 4: load all app data in PARALLEL ────────────────────────────
+            _updateConnecting('جاري تحميل البيانات…');
+            await loadAllData();
+
+            // ── Step 5: load modules NOW (token is set, role is known) ────────────
+            _updateConnecting('جاري تحميل الوحدات…');
+            if (typeof window.initializeModules === 'function') {
+                await window.initializeModules();
+            } else if (typeof window.refreshSidebar === 'function') {
+                setTimeout(() => window.refreshSidebar(), 200);
+            }
+
+            // ── Step 6: session keepalive ────────────────────────────────────────
+            if (typeof window.SessionManager !== 'undefined') {
+                window.SessionManager.start && window.SessionManager.start();
+            }
+            if (typeof window.startKeepAlive === 'function') {
+                window.startKeepAlive();
+            }
+
+            // ── Step 7: cache warm-up (if app_cache.js is loaded) ────────────────
+            if (typeof window.AppCache !== 'undefined') {
+                window.AppCache.preloadAll().catch(() => {});
+            }
+
+            _hideConnecting();
+            showToast('تم الدخول بنجاح', 'success');
+
+        } catch(e) {
+            _hideConnecting();
+            console.error('Login error:', e);
+            const msg = e.response?.data?.error_description ||
+                        e.response?.data?.message ||
+                        e.message ||
+                        'خطأ في الاتصال';
+            showToast('خطأ في الدخول: ' + msg, 'error');
+        }
+    }
     async function loadAllData() {
-        await loadAllServiceItems();
-        await loadDashboard();
-        await loadFinancialCategories();
-        await loadPredefinedDescriptions();
-        await loadPatients(1);
-        await loadApprovals();
-        await updateExpiredApprovals();
-        initializeCharts();
-        await loadAllServiceItemsForSearch();
+        try {
+            // Fetch service items ONCE, reuse for all consumers
+            const serviceItemsPromise = fetchAllServiceItemsPaginated();
+
+            // Run all independent operations in PARALLEL
+            const [serviceItemsData] = await Promise.all([
+                serviceItemsPromise,
+                loadDashboard(),
+                loadFinancialCategories(),
+                loadPredefinedDescriptions(),
+                loadPatients(1),
+                loadApprovals(),
+                updateExpiredApprovals(),
+            ]);
+
+            // Populate service items (single fetch result reused for both consumers)
+            allServiceItems          = serviceItemsData;
+            allServiceItemsForSearch = serviceItemsData;   // same reference — no 2nd fetch
+
+            // Fetch service types then populate dropdowns
+            const types = await axios.get(
+                `${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&limit=500`,
+                { headers: getHeaders() }
+            );
+            serviceTypes = types.data || [];
+
+            const filterSelect     = document.getElementById('reportItemFilter');
+            const typeSelect       = document.getElementById('purchaseType');
+            const monitorSvcSelect = document.getElementById('monitorServiceItem');
+
+            if (filterSelect)
+                filterSelect.innerHTML = '<option value="">جميع الأصناف</option>' +
+                    allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
+            if (typeSelect)
+                typeSelect.innerHTML = '<option value="">اختر النوع</option>' +
+                    serviceTypes.map(t => `<option value="${t.id}">${t.type_name}</option>`).join('');
+            if (monitorSvcSelect)
+                monitorSvcSelect.innerHTML = '<option value="">اختر الخدمة</option>' +
+                    allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
+
+            initializeCharts();
+
+        } catch(e) {
+            console.error('loadAllData error:', e);
+            showToast('خطأ في تحميل البيانات: ' + (e.message || ''), 'error');
+        }
     }
 
     async function fetchAllServiceItemsPaginated() {
@@ -382,32 +529,6 @@
             offset += PAGE;
         }
         return all;
-    }
-
-    async function loadAllServiceItems() {
-        try {
-            allServiceItems = await fetchAllServiceItemsPaginated();
-            const types = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&limit=500`, { headers: getHeaders() });
-            serviceTypes = types.data || [];
-
-
-            const filterSelect = document.getElementById('reportItemFilter');
-            if(filterSelect) filterSelect.innerHTML = '<option value="">جميع الأصناف</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
-            const typeSelect = document.getElementById('purchaseType');
-            if(typeSelect) typeSelect.innerHTML = '<option value="">اختر النوع</option>' + serviceTypes.map(t => `<option value="${t.id}">${t.type_name}</option>`).join('');
-            const monitorServiceSelect = document.getElementById('monitorServiceItem');
-            if(monitorServiceSelect) monitorServiceSelect.innerHTML = '<option value="">اختر الخدمة</option>' + allServiceItems.map(i => `<option value="${i.id}">${i.item_name}</option>`).join('');
-            await loadAllServiceItemsForSearch();
-        } catch(e) { console.error(e); }
-    }
-
-    async function loadAllServiceItemsForSearch() {
-        try {
-            allServiceItemsForSearch = await fetchAllServiceItemsPaginated();
-        } catch(e) {
-            console.error('Failed to load service items:', e);
-            allServiceItemsForSearch = [];
-        }
     }
 
     function showServiceItemsDropdown() {
@@ -615,7 +736,7 @@
                 <tbody>
                     ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td></tr>`).join('')}
                 </tbody>
-              </div>
+              </table>
             <div class="flex justify-between items-center mt-4 p-3">
                 <button onclick="changePatientPage(${currentPage - 1})" ${currentPage === 1 ? 'disabled' : ''} class="px-4 py-2 bg-gray-200 rounded ${currentPage === 1 ? 'opacity-50' : 'hover:bg-gray-300'}">السابق</button>
                 <span>الصفحة ${currentPage} من ${totalPages}</span>
@@ -631,40 +752,24 @@
         }
     }
     
-    async function searchPatients() {
+    async function doPatientSearch() {
         const term = document.getElementById('patientSearch').value.trim();
         
-        if(!term) {
+        if (!term) {
             loadPatients(1);
             return;
         }
         
         try {
-            let allResults = [];
-            
-            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&name=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
-            const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
-            allResults.push(...nameRes.data);
-            
-            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&national_id=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
-            const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
-            allResults.push(...nationalIdRes.data);
-            
-            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(term)}%25&limit=100`;
-            const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
-            allResults.push(...fileNumberRes.data);
-            
-            const uniqueResults = [];
-            const seenIds = new Set();
-            
-            for (const item of allResults) {
-                if (!seenIds.has(item.id)) {
-                    seenIds.add(item.id);
-                    uniqueResults.push(item);
-                }
-            }
-            
-            displayPatientsWithPagination(uniqueResults, 1, 1);
+            const enc = encodeURIComponent(term);
+            // Single OR query replaces the old 3-parallel-call pattern
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/patients` +
+                `?select=*&order=name.asc&limit=100` +
+                `&or=(name.ilike.*${enc}*,national_id.ilike.*${enc}*,patient_file_number.ilike.*${enc}*)`,
+                { headers: getHeaders() }
+            );
+            displayPatientsWithPagination(res.data || [], 1, 1);
         } catch(e) {
             console.error('Search error:', e);
             showToast('خطأ في البحث', 'error');
@@ -1184,7 +1289,7 @@
                                 </tr>
                             `).join('')}
                         </tbody>
-                      </div>
+                      </table>
                 </div>
             `;
         } catch(e) {
@@ -1373,7 +1478,11 @@
         modal.classList.remove('flex');
     }
     
-    function logout() { localStorage.clear(); location.reload(); }
+    function logout() {
+        if (typeof window.stopKeepAlive === 'function') window.stopKeepAlive();
+        localStorage.clear();
+        location.reload();
+    }
 
     // Close dropdowns when clicking outside
     document.addEventListener('click', (e) => { 
@@ -1389,6 +1498,11 @@
         }
     });
 </script>
+<!-- SHARED UTILITIES - Must be loaded before all other module scripts -->
+<script src="modules/shared-utils.js"></script>
+<script src="modules/session_manager.js"></script>
+<script src="modules/app_cache.js"></script>
+<script src="modules/keepalive.js"></script>
 <script src="modules/loader.js"></script>
 </body>
 </html>
