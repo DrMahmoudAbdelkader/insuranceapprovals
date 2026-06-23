@@ -23,164 +23,82 @@
     let bundleRows = [];      // [{id, deptId, deptName, value}]
     let bundleRowCounter = 0;
 
-    // Cache for user names
-    const userNameCache = new Map();
-
-    // ── Role cache: one profile API call per session ──────────────────────────
-    let _roleCache = null;
-
+    // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
-        // Always re-validate against window.currentUserRole — the loader may have
-        // set it after this module first cached an empty/guest role (race condition).
-        const preloaded = window.currentUserRole || localStorage.getItem('_cachedUserRole');
-        if (preloaded) {
-            // Only rebuild cache when the stored role has changed (or cache is absent)
-            if (!_roleCache || _roleCache.role !== preloaded) {
-                const isAdmin = preloaded === 'admin';
-                const viewAll = isAdmin || preloaded === 'manager' || preloaded === 'supervisor' || preloaded === 'viewer';
-                _roleCache = { role: preloaded, viewAll, isAdmin };
-            }
-            return _roleCache;
+        if (typeof window.getSharedRole === 'function') {
+            return window.getSharedRole();   // already cached after login
         }
+        // Fallback for edge case where shared-utils.js isn't loaded yet
+        const role = window.currentUserRole || localStorage.getItem('_cachedUserRole') || 'staff';
+        return {
+            role,
+            viewAll:     ['admin', 'manager', 'supervisor', 'viewer'].includes(role),
+            isAdmin:     role === 'admin',
+            allowedDepts: window.currentUserAllowedDeptIds || [],
+        };
+    }
 
-        if (_roleCache) return _roleCache;
-
+    // ── PATCH B: User-name lookup — delegate to shared-utils.js (global cache) ──
+    async function fetchUserNamesBatch(userIds) {
+        if (typeof window.fetchUserNamesBatch === 'function') {
+            return window.fetchUserNamesBatch(userIds);
+        }
+        // Fallback — inline single-call implementation if shared-utils isn't present
+        if (!userIds || userIds.length === 0) return {};
+        const unique = [...new Set(userIds.filter(Boolean))];
+        if (unique.length === 0) return {};
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        const userId  = getCurrentUserId();
-        if (!userId) { _roleCache = { role: '', viewAll: false, isAdmin: false }; return _roleCache; }
-
         try {
-            const { data } = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=role,allowed_department_ids&id=eq.${userId}`,
+            const response = await axios.get(
+                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${unique.join(',')})`,
                 { headers }
             );
-            if (data && data.length > 0) {
-                const role = data[0].role;
-                if (role === 'viewer') {
-                    if (!window.currentUserAllowedDeptIds)
-                        window.currentUserAllowedDeptIds = data[0].allowed_department_ids || [];
-                    window.currentUserIsDeptViewer = true;
-                    window.currentUserRole = 'viewer';
-                }
-                _roleCache = {
-                    role,
-                    viewAll: role === 'admin' || role === 'manager' || role === 'supervisor' || role === 'viewer',
-                    isAdmin: role === 'admin'
-                };
-            } else {
-                _roleCache = { role: '', viewAll: false, isAdmin: false };
-            }
+            const map = {};
+            response.data.forEach(p => { map[p.id] = p.full_name || 'غير معروف'; });
+            unique.forEach(id => { if (!map[id]) map[id] = 'غير معروف'; });
+            return map;
         } catch(e) {
-            console.error('Error loading role:', e);
-            _roleCache = { role: '', viewAll: false, isAdmin: false };
-        }
-        return _roleCache;
-    }
-
-    // OPTIMIZED: Fetch multiple user names in a single API call
-    async function fetchUserNamesBatch(userIds) {
-        if (!userIds || userIds.length === 0) return {};
-
-        // Remove duplicates
-        const uniqueIds = [...new Set(userIds.filter(id => id))];
-        if (uniqueIds.length === 0) return {};
-
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-
-        try {
-            // Single API call for ALL users
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
-                { headers: headers }
-            );
-
-            const nameMap = {};
-            response.data.forEach(profile => {
-                nameMap[profile.id] = profile.full_name || 'غير معروف';
-                // Also update cache
-                userNameCache.set(profile.id, profile.full_name || 'غير معروف');
-            });
-
-            // Fill in missing ones
-            uniqueIds.forEach(id => {
-                if (!nameMap[id]) {
-                    nameMap[id] = 'غير معروف';
-                    if (!userNameCache.has(id)) userNameCache.set(id, 'غير معروف');
-                }
-            });
-
-            return nameMap;
-        } catch(e) {
-            console.error('Error fetching user names batch:', e);
-            const fallback = {};
-            uniqueIds.forEach(id => fallback[id] = 'غير معروف');
-            return fallback;
+            const map = {};
+            unique.forEach(id => { map[id] = 'غير معروف'; });
+            return map;
         }
     }
 
-    // Paginated fetcher — bypasses Supabase's default 1000-row cap.
-    // Retries up to 3× on transient network errors (QUIC resets, connection drops).
-    async function fetchAllPages(baseQuery, headers) {
-        const pageSize  = 1000;
+    // ── PATCH C: Paginated fetcher — delegate to shared-utils.js (same retry logic, no duplication) ──
+    async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        if (typeof window.fetchAllPages === 'function') {
+            return window.fetchAllPages(baseQuery, headers, pageSize);
+        }
+        // Fallback with retry if shared-utils.js isn't loaded
         const MAX_RETRY = 3;
-        let allData = [];
-        let offset  = 0;
-
+        let allData = [], offset = 0;
         while (true) {
             const pageUrl = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
-            let pageData  = null;
-
+            let pageData = null;
             for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
                 try {
                     const response = await axios.get(pageUrl, { headers });
                     pageData = response.data || [];
                     break;
-                } catch (e) {
+                } catch(e) {
                     if (attempt === MAX_RETRY - 1) throw e;
-                    // Exponential back-off: 800 ms, 1600 ms
                     await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
                 }
             }
-
             allData = allData.concat(pageData);
             if (pageData.length < pageSize) break;
             offset += pageSize;
-            if (offset > 200000) break; // hard safety ceiling
+            if (offset > 200000) break;
         }
-
         return allData;
     }
 
-    // Get user name by ID (with caching for any remaining individual lookups)
+    // Get user name by ID — delegates to fetchUserNamesBatch (shared-utils cache)
     async function getUserName(userId) {
         if (!userId) return 'غير معروف';
-
-        // Check cache first
-        if (userNameCache.has(userId)) {
-            return userNameCache.get(userId);
-        }
-
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-
-        try {
-            const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=full_name&id=eq.${userId}`,
-                { headers: headers }
-            );
-            let name = 'غير معروف';
-            if (response.data && response.data.length > 0 && response.data[0].full_name) {
-                name = response.data[0].full_name;
-            }
-            // Cache the result
-            userNameCache.set(userId, name);
-            return name;
-        } catch(e) {
-            console.warn('Could not get user name:', e);
-            return 'غير معروف';
-        }
+        const nameMap = await fetchUserNamesBatch([userId]);
+        return nameMap[userId] || 'غير معروف';
     }
 
     // Create Revenue section

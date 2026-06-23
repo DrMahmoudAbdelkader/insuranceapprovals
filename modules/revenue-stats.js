@@ -26,52 +26,30 @@
     let financialCategories = [];
     let currentStatsData    = [];
 
-    // ── Role cache: one profile API call per session ──────────────────────────
-    let _roleCache = null;
-
+    // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
-        if (_roleCache) return _roleCache;
-        const preloaded = window.currentUserRole || localStorage.getItem('_cachedUserRole');
-        /* viewer and supervisor need allowed_department_ids; skip early-return until we have it */
-        const needsDeptIds = ['viewer', 'supervisor'].includes(preloaded);
-        if (preloaded && (!needsDeptIds || window.currentUserAllowedDeptIds !== undefined)) {
-            /* role known and dept IDs already loaded (or not needed for this role) */
-            const viewAll = ['admin','manager','supervisor','viewer'].includes(preloaded);
-            _roleCache = { role: preloaded, viewAll };
-            return _roleCache;
+        if (typeof window.getSharedRole === 'function') {
+            return window.getSharedRole();   // already cached after login
         }
-        /* Must hit DB: role unknown OR viewer/supervisor with dept IDs not yet loaded */
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const userId  = getCurrentUserId();
-        if (!userId) { _roleCache = { role: preloaded || '', viewAll: false }; return _roleCache; }
-        try {
-            const { data } = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=role,allowed_department_ids&id=eq.${userId}`, { headers });
-            if (data?.[0]) {
-                const role    = data[0].role;
-                const allowed = data[0].allowed_department_ids || [];
-                /* Set dept restriction for BOTH viewer AND supervisor */
-                if (role === 'viewer' || role === 'supervisor') {
-                    window.currentUserAllowedDeptIds = allowed;
-                    window.currentUserIsDeptViewer   = allowed.length > 0;
-                    window.currentUserRole           = role;
-                }
-                _roleCache = { role, viewAll: ['admin','manager','supervisor','viewer'].includes(role) };
-            } else {
-                _roleCache = { role: preloaded || '', viewAll: false };
-            }
-        } catch(e) { _roleCache = { role: preloaded || '', viewAll: false }; }
-        return _roleCache;
+        // Fallback for edge case where shared-utils.js isn't loaded yet
+        const role = window.currentUserRole || localStorage.getItem('_cachedUserRole') || 'staff';
+        return {
+            role,
+            viewAll:      ['admin', 'manager', 'supervisor', 'viewer'].includes(role),
+            allowedDepts: window.currentUserAllowedDeptIds || [],
+        };
     }
 
-    // ── Paginated fetch with retry (handles QUIC/connection resets) ───────────
-    async function fetchAllPages(baseQuery, headers) {
-        const PAGE      = 1000;
+    // ── PATCH C: Paginated fetcher — delegate to shared-utils.js (same retry logic, no duplication) ──
+    async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        if (typeof window.fetchAllPages === 'function') {
+            return window.fetchAllPages(baseQuery, headers, pageSize);
+        }
+        // Fallback with retry if shared-utils.js isn't loaded
         const MAX_RETRY = 3;
         let offset = 0, all = [];
         while (true) {
-            const url = `${baseQuery}&limit=${PAGE}&offset=${offset}`;
+            const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
             let rows = null;
             for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
                 try {
@@ -84,8 +62,8 @@
                 }
             }
             all = all.concat(rows);
-            if (rows.length < PAGE) break;
-            offset += PAGE;
+            if (rows.length < pageSize) break;
+            offset += pageSize;
         }
         return all;
     }

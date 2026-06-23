@@ -103,27 +103,30 @@
         }
     }
 
-    /* ── Paginated fetch with retry ── */
-    async function fetchAllPages(baseQuery, headers) {
-        const PAGE      = 1000;
+    /* ── PATCH C: Paginated fetcher — delegate to shared-utils.js (same retry logic, no duplication) ── */
+    async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        if (typeof window.fetchAllPages === 'function') {
+            return window.fetchAllPages(baseQuery, headers, pageSize);
+        }
+        // Fallback with retry if shared-utils.js isn't loaded
         const MAX_RETRY = 3;
         let offset = 0, all = [];
         while (true) {
-            const url = `${baseQuery}&limit=${PAGE}&offset=${offset}`;
+            const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
             let rows = null;
             for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
                 try {
                     const r = await axios.get(url, { headers });
                     rows = r.data || [];
                     break;
-                } catch (e) {
+                } catch(e) {
                     if (attempt === MAX_RETRY - 1) throw e;
                     await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
                 }
             }
             all = all.concat(rows);
-            if (rows.length < PAGE) break;
-            offset += PAGE;
+            if (rows.length < pageSize) break;
+            offset += pageSize;
         }
         return all;
     }

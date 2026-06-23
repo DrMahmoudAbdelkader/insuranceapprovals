@@ -115,26 +115,35 @@
                 }
             }
             
-            // Get claim approvals for each claim
+            // Get ALL claim approvals in ONE batch query (replaces N+1 loop)
             const claimsWithDetails = [];
-            for (const claim of data) {
+            if (data.length > 0) {
+                const claimIds = data.map(c => c.id).join(',');
+                let allClaimApprovals = [];
                 try {
                     const approvalsRes = await axios.get(
-                        `${SUPABASE_URL}/rest/v1/claim_approvals?select=*,approvals(approval_number,patients(name,national_id))&claim_id=eq.${claim.id}`,
+                        `${SUPABASE_URL}/rest/v1/claim_approvals?select=*,approvals(approval_number,patients(name,national_id))&claim_id=in.(${claimIds})`,
                         { headers: headers }
                     );
-                    claimsWithDetails.push({
-                        ...claim,
-                        claim_approvals: approvalsRes.data,
-                        generated_by_name: userMap[claim.generated_by] || claim.generated_by || 'غير معروف'
-                    });
+                    allClaimApprovals = approvalsRes.data || [];
                 } catch(e) {
+                    console.warn('Could not fetch claim approvals:', e);
+                }
+
+                // Group approvals by claim_id
+                const approvalsByClaimId = {};
+                allClaimApprovals.forEach(ca => {
+                    if (!approvalsByClaimId[ca.claim_id]) approvalsByClaimId[ca.claim_id] = [];
+                    approvalsByClaimId[ca.claim_id].push(ca);
+                });
+
+                data.forEach(claim => {
                     claimsWithDetails.push({
                         ...claim,
-                        claim_approvals: [],
+                        claim_approvals: approvalsByClaimId[claim.id] || [],
                         generated_by_name: userMap[claim.generated_by] || claim.generated_by || 'غير معروف'
                     });
-                }
+                });
             }
             
             currentArchiveData = claimsWithDetails;

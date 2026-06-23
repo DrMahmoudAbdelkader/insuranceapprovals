@@ -234,13 +234,34 @@
         return null;
     }
 
-    // Get current user role from profiles table with 5-min cache
+    // Get current user role — reads from window.currentUserRole set at login (zero extra API calls).
+    // Falls back to localStorage cache, then to a single DB fetch only if both are absent.
     async function getCurrentUserRole() {
+        // 1. Role already published by login() — fastest path, no API call
+        if (window.currentUserRole) {
+            console.log('📦 Role from window.currentUserRole:', window.currentUserRole);
+            cachedUserRole     = window.currentUserRole;
+            cachedUserRoleTime = Date.now();
+            return window.currentUserRole;
+        }
+
+        // 2. In-memory cache (still valid within this page session)
         if (cachedUserRole && cachedUserRoleTime && (Date.now() - cachedUserRoleTime < ROLE_CACHE_DURATION)) {
             console.log('📦 Using cached user role:', cachedUserRole);
             return cachedUserRole;
         }
 
+        // 3. localStorage fallback (survives page reload before login() runs again)
+        const stored = localStorage.getItem('_cachedUserRole');
+        if (stored) {
+            console.log('📦 Role from localStorage:', stored);
+            cachedUserRole     = stored;
+            cachedUserRoleTime = Date.now();
+            window.currentUserRole = stored;
+            return stored;
+        }
+
+        // 4. Last resort: single DB fetch (only happens if page was reloaded mid-session)
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
@@ -250,45 +271,31 @@
             try {
                 const payload = JSON.parse(atob(accessToken.split('.')[1]));
                 userId = payload.sub || payload.user_id;
-                console.log('User ID from token:', userId);
-            } catch(e) {
-                console.warn('Could not decode token:', e);
-            }
+            } catch(e) { console.warn('Could not decode token:', e); }
         }
-
-        if (!userId && window.currentUser && window.currentUser.user && window.currentUser.user.id) {
-            userId = window.currentUser.user.id;
-            console.log('User ID from currentUser:', userId);
-        }
+        if (!userId && window.currentUser?.user?.id) userId = window.currentUser.user.id;
 
         if (!userId) {
-            console.log('No user ID found, using default role: staff');
-            cachedUserRole = 'staff';
-            cachedUserRoleTime = Date.now();
+            console.log('No user ID found, defaulting to staff');
+            cachedUserRole = 'staff'; cachedUserRoleTime = Date.now();
             return 'staff';
         }
 
         try {
             const response = await axios.get(
                 `${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${userId}`,
-                { headers: headers }
+                { headers }
             );
-            if (response.data && response.data.length > 0) {
-                const role = response.data[0].role;
-                console.log(`✅ User role detected: ${role}`);
-                cachedUserRole = role;
-                cachedUserRoleTime = Date.now();
-                return role;
-            } else {
-                console.log('No profile found for user, using staff');
-                cachedUserRole = 'staff';
-                cachedUserRoleTime = Date.now();
-                return 'staff';
-            }
+            const role = response.data?.[0]?.role || 'staff';
+            console.log(`✅ User role from DB: ${role}`);
+            cachedUserRole     = role;
+            cachedUserRoleTime = Date.now();
+            window.currentUserRole = role;
+            localStorage.setItem('_cachedUserRole', role);
+            return role;
         } catch(e) {
             console.error('Error getting user role:', e);
-            cachedUserRole = 'staff';
-            cachedUserRoleTime = Date.now();
+            cachedUserRole = 'staff'; cachedUserRoleTime = Date.now();
             return 'staff';
         }
     }
@@ -509,11 +516,10 @@
         });
     });
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initializeModules);
-    } else {
-        initializeModules();
-    }
+    // ── Boot: expose for login() to call AFTER authentication ─────────────────
+    // Do NOT auto-run on DOMContentLoaded — modules must wait for a valid token.
+    window.initializeModules = initializeModules;
+    console.log('✅ Loader ready — modules will load after login');
 
     window.getModuleStatus = function() {
         return loadedModules;
