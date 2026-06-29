@@ -287,7 +287,8 @@
                 new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
             document.getElementById('statsEndDate').value =
                 new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
-            generateRevenueStats();
+            // Do NOT auto-generate here — heavy computation freezes the UI.
+            // User presses "إنشاء التحليل" to trigger generateRevenueStats() manually.
         };
         sidebar.appendChild(btn);
         return true;

@@ -22,6 +22,7 @@
     const COLLECTING_DEPT_KEYWORDS = ['غرفة عمليات', 'عمليات', 'رعاية مركزة', 'زراعة نخاع', 'O.R', 'ICU', 'BMT'];
     let bundleRows = [];      // [{id, deptId, deptName, value}]
     let bundleRowCounter = 0;
+    let _lastReceiptData = null;  // stores last saved receipt so the print button can re-use it
 
     // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
@@ -1119,7 +1120,8 @@
 
                 window.showToast(`✅ تم حفظ القرار المجمّع — ${bundleRows.length + 1} إدخالات تلقائية`, 'success');
                 cancelEditRevenue();
-                printRevenueReceipt(receiptData);
+                _lastReceiptData = receiptData;
+                _showPrintReceiptBtn();
 
             } else {
                 // ── Standard single entry (direct or cross or pathology tracking) ──
@@ -1166,7 +1168,8 @@
                     submittedBy:       window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
                     printedAt:         new Date().toLocaleString('ar-EG'),
                 };
-                printRevenueReceipt(receiptData);
+                _lastReceiptData = receiptData;
+                _showPrintReceiptBtn();
             }
 
             loadTodayStats();
@@ -1405,6 +1408,38 @@
         win.document.close();
         setTimeout(() => win.print(), 600);
     }
+
+    // ── Print receipt helpers ─────────────────────────────────────────────────
+    function _showPrintReceiptBtn() {
+        let btn = document.getElementById('printLastReceiptBtn');
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.id = 'printLastReceiptBtn';
+            btn.type = 'button';
+            btn.className = 'flex items-center gap-2 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-sm font-semibold transition shadow';
+            btn.innerHTML = '<i class="ri-printer-line"></i> طباعة الإيصال';
+            btn.onclick = () => { if (_lastReceiptData) printRevenueReceipt(_lastReceiptData); };
+            // Insert next to the save button
+            const saveBtn = document.getElementById('saveRevenueBtn');
+            if (saveBtn && saveBtn.parentElement) {
+                saveBtn.parentElement.insertBefore(btn, saveBtn.nextSibling);
+            } else {
+                // Fallback: prepend to the revenue section
+                const sec = document.getElementById('revenueSection');
+                if (sec) sec.prepend(btn);
+            }
+        }
+        btn.classList.remove('hidden');
+        // Hide again after 5 minutes to avoid clutter
+        clearTimeout(btn._hideTimer);
+        btn._hideTimer = setTimeout(() => { btn.classList.add('hidden'); }, 5 * 60 * 1000);
+    }
+
+    // Expose globally so other scripts can print the last receipt if needed
+    window.printLastRevenueReceipt = function () {
+        if (_lastReceiptData) { printRevenueReceipt(_lastReceiptData); }
+        else window.showToast('لا يوجد إيصال محفوظ — سجّل إيراداً أولاً', 'error');
+    };
 
     function clearRevenueForm() {
         document.getElementById('revenuePatientSearch').value = '';
