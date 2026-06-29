@@ -65,8 +65,8 @@
         { id: 's13',   name: 'رسم فيزيائي',                       type: 'free'     },
         { id: 's14',   name: 'أفلام تخطيط',                       type: 'free'     },
         { id: 's15',   name: 'تخطيط سيميليتور',                   type: 'free'     },
-        { id: 's16',   name: 'رسوم استخدام جهاز تنفس صناعي',      type: 'per_day',  rate: 360  },
-        { id: 's17',   name: 'رسوم استخدام أكسجين تنفس صناعي',   type: 'per_day',  rate: 160  },
+        { id: 's16',   name: 'رسوم استخدام جهاز تنفس صناعي',      type: 'per_day',  rate: 360, customDays: true },
+        { id: 's17',   name: 'رسوم استخدام أكسجين تنفس صناعي',   type: 'per_day',  rate: 160, customDays: true },
         { id: 's18',   name: 'رسوم استخدام جهاز المونيتور',       type: 'per_day',  rate: 60   },
         { id: 's19',   name: 'رسوم استخدام مضخة محاليل',          type: 'per_day',  rate: 60   },
         { id: 's20',   name: 'مسح ذري',                           type: 'free'     },
@@ -82,6 +82,7 @@
         { id: 's30',   name: 'أدوية كيميائية',                    type: 'free'     },
         { id: 's31',   name: 'تخدير',                             type: 'free'     },
         { id: 's32',   name: 'مقابل خدمة 10%',                   type: 'free'     },
+        { id: 's33',   name: 'رسوم تركيب Center Line C.V.C',     type: 'fixed',    rate: 50 },
     ];
 
     let customServices = [];
@@ -322,10 +323,28 @@
         return SERVICES.map(svc => {
             if (svc.type === 'stay') return '';
             let inputHTML = '';
-            if (svc.type === 'free') {
+            if (svc.type === 'fixed') {
+                // One-time fixed charge — no input needed, always adds exactly `rate` EGP
+                inputHTML = `<span class="text-sm font-semibold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200">
+                        ${svc.rate.toLocaleString()} ج.م
+                    </span>
+                    <input type="hidden" id="val_${svc.id}" value="${svc.rate}">`;
+            } else if (svc.type === 'free') {
                 inputHTML = `<input type="number" id="val_${svc.id}" min="0" step="0.01" placeholder="القيمة (ج.م)"
                                class="w-28 p-1.5 border rounded-lg text-sm text-left"
                                oninput="icuUpdateTotals()">`;
+            } else if (svc.type === 'per_day' && svc.customDays) {
+                // s16 / s17: user enters their own number of days (patient may use
+                // ventilator/O₂ for fewer days than their total ICU stay)
+                inputHTML = `<div class="flex items-center gap-1">
+                        <input type="number" id="days_${svc.id}" min="0" step="1"
+                               placeholder="أيام"
+                               class="w-16 p-1.5 border border-indigo-300 rounded-lg text-sm text-left bg-indigo-50 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                               oninput="icuCalcCustomDays('${svc.id}', ${svc.rate})">
+                        <span class="text-xs text-gray-400 whitespace-nowrap">يوم × ${svc.rate} =</span>
+                        <span id="val_${svc.id}_calc" class="text-xs text-blue-700 font-semibold w-20 text-left">0 ج.م</span>
+                        <input type="hidden" id="val_${svc.id}" value="0">
+                    </div>`;
             } else if (svc.type === 'per_day') {
                 inputHTML = `<div class="flex items-center gap-1">
                         <span id="val_${svc.id}_calc" class="text-xs text-blue-700 font-semibold w-24 text-left">0 ج.م</span>
@@ -434,11 +453,17 @@
         const to   = document.getElementById('icuStayTo').value;
         const display = document.getElementById('icuDaysDisplay');
         if (!from || !to) { display.classList.add('hidden'); return; }
-        const days = Math.max(0, Math.round((new Date(to) - new Date(from)) / 86400000));
+
+        // Same-day admission+discharge = 1 day (never 0 when both dates are set)
+        const rawDays = Math.round((new Date(to) - new Date(from)) / 86400000);
+        const days    = rawDays <= 0 ? 1 : rawDays;
+
         document.getElementById('icuDaysCount').textContent = days;
         document.getElementById('icuStayValue').textContent = (days * 390).toLocaleString();
         display.classList.remove('hidden');
-        SERVICES.filter(s => s.type === 'per_day').forEach(s => {
+
+        // Auto-update per_day services — EXCEPT s16/s17 which use their own day input
+        SERVICES.filter(s => s.type === 'per_day' && !s.customDays).forEach(s => {
             const valEl  = document.getElementById(`val_${s.id}`);
             const calcEl = document.getElementById(`val_${s.id}_calc`);
             const chkEl  = document.getElementById(`chk_${s.id}`);
@@ -451,6 +476,17 @@
                 if (inpEl) inpEl.classList.remove('hidden');
             }
         });
+        icuUpdateTotals(); icuRenderPreview();
+    };
+
+    /* ─── Custom-days services (s16 / s17) ─────────────────────────────────── */
+    window.icuCalcCustomDays = function (id, rate) {
+        const d     = parseInt(document.getElementById(`days_${id}`)?.value) || 0;
+        const total = d * rate;
+        const valEl  = document.getElementById(`val_${id}`);
+        const calcEl = document.getElementById(`val_${id}_calc`);
+        if (valEl)  valEl.value = total;
+        if (calcEl) calcEl.textContent = total.toLocaleString() + ' ج.م';
         icuUpdateTotals(); icuRenderPreview();
     };
 
@@ -477,6 +513,8 @@
             if (valEl) valEl.value = '';
             const sessEl = document.getElementById(`sess_${id}`);
             if (sessEl) sessEl.value = '';
+            const daysEl = document.getElementById(`days_${id}`);   // s16/s17 custom days
+            if (daysEl) daysEl.value = '';
             const calcEl = document.getElementById(`val_${id}_calc`);
             if (calcEl) calcEl.textContent = '0 ج.م';
         }
@@ -524,10 +562,21 @@
         SERVICES.filter(s => s.type !== 'stay').forEach(s => {
             const chk = document.getElementById(`chk_${s.id}`);
             if (!chk || !chk.checked) return;
+            // Fixed-rate services always contribute exactly their rate — no input to read
+            if (s.type === 'fixed') {
+                lines.push({ name: s.name, value: s.rate });
+                return;
+            }
             const val = parseFloat(document.getElementById(`val_${s.id}`)?.value) || 0;
             if (val > 0) {
                 let label = s.name;
-                if (s.type === 'per_day')  label += ` (${days} يوم × ${s.rate} ج.م)`;
+                if (s.type === 'per_day' && s.customDays) {
+                    // s16/s17: show the custom day count the user entered, not stay days
+                    const cd = parseInt(document.getElementById(`days_${s.id}`)?.value) || 0;
+                    label += ` (${cd} يوم × ${s.rate} ج.م)`;
+                } else if (s.type === 'per_day') {
+                    label += ` (${days} يوم × ${s.rate} ج.م)`;
+                }
                 if (s.type === 'per_sess') {
                     const sess = parseInt(document.getElementById(`sess_${s.id}`)?.value) || 0;
                     label += ` (${sess} جلسة × ${s.rate} ج.م)`;
@@ -589,14 +638,10 @@
                      onerror="this.style.display='none'">
             </div>
 
-            <!-- TITLE BAR - FIXED: Use proper Arabic text with correct styling -->
+            <!-- TITLE BAR -->
             <div style="background:linear-gradient(135deg,#1e3a5f,#2d6a9f);color:#fff;text-align:center;padding:5mm 0;border-radius:4mm;margin-bottom:5mm;">
-                <div style="font-size:16pt;font-weight:bold;letter-spacing:0px;font-family:'Tajawal','Segoe UI',Arial,sans-serif;display:block;unicode-bidi:embed;">
-                    فاتورة حساب مريض
-                </div>
-                <div style="font-size:9pt;opacity:.85;margin-top:2mm;font-family:'Tajawal','Segoe UI',Arial,sans-serif;letter-spacing:0px;">
-                    I.C.U Final Bill
-                </div>
+                <div style="font-size:16pt;font-weight:bold;letter-spacing:0;">فاتورة حساب مريض رعايه مركزه</div>
+                <div style="font-size:9pt;opacity:.85;margin-top:2mm;">ICU Final Bill</div>
             </div>
 
             <!-- PATIENT + META -->
@@ -653,7 +698,7 @@
 
             <!-- SIGNATURES
                  RTL order (right→left on paper):
-                   col0 (rightmost) = stamp   = يعتمد مدير المستشفى
+                   col0 (rightmost) = stamp/sig4   = يعتمد مدير المستشفى
                    col1             = sig2          = موظف حسابات المرضى     ← SWAPPED
                    col2             = sig1          = رئيس حسابات المرضى
                    col3 (leftmost)  = sig3          = مدير الشئون المالية والإدارية  ← SWAPPED
@@ -770,7 +815,7 @@
             }
 
             /* 2 ── Load libraries (with reliable global-check polling) ── */
-            if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري تحميل التوقيعات...';
+            if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري تحميل المكتبات...';
             await Promise.all([
                 _ensureLib(
                     'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
@@ -789,28 +834,38 @@
             /* 3 ── Make sure the bill preview is rendered ── */
             if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري إنشاء الفاتورة...';
 
-            // Render a fresh full-size (forPrint=true) clone off-screen
+            // Render a fresh full-size (forPrint=true) clone off-screen for capture.
+            // NOTE: do NOT use opacity:0 here — html2canvas renders opacity:0 elements
+            // as a fully transparent (blank white) canvas.  The original off-screen
+            // approach is the correct one.
             const clone = document.createElement('div');
             clone.style.cssText = 'position:fixed;left:-9999px;top:0;width:794px;background:#fff;z-index:-1;';
             clone.innerHTML = buildBillHTML(true);   // forPrint — no scale transform
             document.body.appendChild(clone);
 
-            // Wait for logo
+            // Wait for all images (logo, etc.)
             const imgs = clone.querySelectorAll('img');
             await Promise.all(Array.from(imgs).map(img =>
                 img.complete ? Promise.resolve() :
                 new Promise(r => { img.onload = r; img.onerror = r; })
             ));
 
+            // Wait for web fonts (Tajawal / Segoe UI) to finish loading —
+            // this is critical for correct Arabic glyph shaping in the capture.
+            try { await document.fonts.ready; } catch (_) {}
+            // Extra breathing room so any late-loading glyphs settle
+            await new Promise(r => setTimeout(r, 350));
+
             // Capture with html2canvas
             let canvas;
             try {
                 canvas = await window.html2canvas(clone, {
-                    scale:       2,
-                    useCORS:     true,
-                    allowTaint:  false,
-                    logging:     false,
+                    scale:           2,
+                    useCORS:         true,
+                    allowTaint:      false,
+                    logging:         false,
                     backgroundColor: '#ffffff',
+                    windowWidth:     794,
                 });
             } finally {
                 document.body.removeChild(clone);
@@ -871,9 +926,8 @@
         const SIG_W          = 125;
         const SIG_H          = 52;
         const STAMP_SIZE     = 105;
-        // FIX 2: Lowered Y positions for stamp and signatures
-        const SIG_BOTTOM_Y   = 55;   // lowered from 65 - moved down 10pt
-        const STAMP_BOTTOM_Y = 45;   // lowered from 55 - moved down 10pt
+        const SIG_BOTTOM_Y   = 85;   // bottom edge of signature images from page bottom
+        const STAMP_BOTTOM_Y = 75;   // stamp a bit lower (taller)
 
         // X centres — matching the NEW HTML column order
         const COL = {
@@ -896,6 +950,7 @@
         }
 
         // Draw order: sig4 behind stamp, then stamp on top, then the three person sigs
+        await drawSig(_sigStore.sig4,  COL.stamp, SIG_BOTTOM_Y,   SIG_W,      SIG_H);
         await drawSig(_sigStore.stamp, COL.stamp, STAMP_BOTTOM_Y, STAMP_SIZE, STAMP_SIZE, 1.0);
         await drawSig(_sigStore.sig2,  COL.sig2,  SIG_BOTTOM_Y,   SIG_W,      SIG_H);
         await drawSig(_sigStore.sig1,  COL.sig1,  SIG_BOTTOM_Y,   SIG_W,      SIG_H);
@@ -1214,6 +1269,13 @@
             if (inp) inp.classList.remove('hidden');
             if (svc && svc.type==='free' && val) val.value = data.value||'';
             if (svc && svc.type==='per_sess' && sess) { sess.value = data.sessions||''; icuCalcSessions(sid, svc.rate); }
+            // s16/s17: restore their custom day count (back-calculate from stored total value)
+            if (svc && svc.customDays) {
+                const daysEl = document.getElementById('days_'+sid);
+                const storedVal = parseFloat(data.value) || 0;
+                const restoredDays = svc.rate > 0 ? Math.round(storedVal / svc.rate) : 0;
+                if (daysEl) daysEl.value = restoredDays || '';
+            }
         });
         customServices = [];
         const ctr = document.getElementById('icuCustomServices');
