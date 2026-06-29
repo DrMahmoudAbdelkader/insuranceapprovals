@@ -82,7 +82,8 @@
         { id: 's30',   name: 'أدوية كيميائية',                    type: 'free'     },
         { id: 's31',   name: 'تخدير',                             type: 'free'     },
         { id: 's32',   name: 'مقابل خدمة 10%',                   type: 'free'     },
-        { id: 's33',   name: 'رسوم تركيب Center Line C.V.C',     type: 'fixed',    rate: 50 },
+        { id: 's33',   name: 'رسوم تركيب Center Line -C.V.C',                   type: 'per_day',  rate: 50   },
+
     ];
 
     let customServices = [];
@@ -159,11 +160,8 @@
                             <option value="التأمين الصحي الحكومي">التأمين الصحي الحكومي</option>
                             <option value="تأمين صحي خاص">تأمين صحي خاص</option>
                             <option value="نقابة">نقابة</option>
-                            <option value="سياحي">سياحي</option>
-                            <option value="خاص">خاص</option>
-                            <option value="طبي بالجيش">طبي بالجيش</option>
-                            <option value="مدني مجاني">مدني مجاني</option>
-                            <option value="علاج بالأجر">علاج بالأجر</option>
+                            <option value="اقتصادي">اقتصادي</option>
+                            <option value="تعاقد خاص">تعاقد خاص</option>
                         </select>
                     </div>
                 </div>
@@ -323,13 +321,7 @@
         return SERVICES.map(svc => {
             if (svc.type === 'stay') return '';
             let inputHTML = '';
-            if (svc.type === 'fixed') {
-                // One-time fixed charge — no input needed, always adds exactly `rate` EGP
-                inputHTML = `<span class="text-sm font-semibold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200">
-                        ${svc.rate.toLocaleString()} ج.م
-                    </span>
-                    <input type="hidden" id="val_${svc.id}" value="${svc.rate}">`;
-            } else if (svc.type === 'free') {
+            if (svc.type === 'free') {
                 inputHTML = `<input type="number" id="val_${svc.id}" min="0" step="0.01" placeholder="القيمة (ج.م)"
                                class="w-28 p-1.5 border rounded-lg text-sm text-left"
                                oninput="icuUpdateTotals()">`;
@@ -502,58 +494,37 @@
     };
 
     /* ─── Toggle service ────────────────────────────────────────────────────── */
-    window.icuToggleService = function (id) {
-        const chk = document.getElementById(`chk_${id}`);
-        const inp = document.getElementById(`inp_${id}`);
-        if (!inp) return;
-        if (chk.checked) { inp.classList.remove('hidden'); }
-        else {
-            inp.classList.add('hidden');
-            const valEl  = document.getElementById(`val_${id}`);
-            if (valEl) valEl.value = '';
-            const sessEl = document.getElementById(`sess_${id}`);
-            if (sessEl) sessEl.value = '';
-            const daysEl = document.getElementById(`days_${id}`);   // s16/s17 custom days
-            if (daysEl) daysEl.value = '';
-            const calcEl = document.getElementById(`val_${id}_calc`);
-            if (calcEl) calcEl.textContent = '0 ج.م';
+window.icuToggleService = function (id) {
+    const chk = document.getElementById(`chk_${id}`);
+    const inp = document.getElementById(`inp_${id}`);
+    if (!inp) return;
+    if (chk.checked) {
+        inp.classList.remove('hidden');
+        // 🔧 Recalculate the value when checked
+        const service = SERVICES.find(s => s.id === id);
+        if (service && service.type === 'per_day' && !service.customDays) {
+            const days = parseInt(document.getElementById('icuDaysCount')?.textContent) || 0;
+            if (days > 0) {
+                const valEl  = document.getElementById(`val_${id}`);
+                const calcEl = document.getElementById(`val_${id}_calc`);
+                const total  = days * service.rate;
+                if (valEl) valEl.value = total;
+                if (calcEl) calcEl.textContent = total.toLocaleString() + ' ج.م';
+            }
         }
-        icuUpdateTotals(); icuRenderPreview();
-    };
-
-    /* ─── Custom services ───────────────────────────────────────────────────── */
-    window.icuAddCustomService = function () {
-        const idx = customServices.length;
-        customServices.push({ name: '', value: 0 });
-        const container = document.getElementById('icuCustomServices');
-        const row       = document.createElement('div');
-        row.id          = `customRow_${idx}`;
-        row.className   = 'flex gap-2 items-center';
-        row.innerHTML   = `
-            <input type="text" placeholder="اسم الخدمة"
-                   class="flex-1 p-2 border rounded-lg text-sm"
-                   oninput="icuUpdateCustom(${idx},'name',this.value)">
-            <input type="number" min="0" step="0.01" placeholder="القيمة (ج.م)"
-                   class="w-28 p-2 border rounded-lg text-sm"
-                   oninput="icuUpdateCustom(${idx},'value',this.value)">
-            <button onclick="icuRemoveCustom(${idx})"
-                    class="text-red-400 hover:text-red-600 text-lg leading-none">✕</button>`;
-        container.appendChild(row);
-    };
-
-    window.icuUpdateCustom = function (idx, field, val) {
-        if (!customServices[idx]) return;
-        customServices[idx][field] = field === 'value' ? (parseFloat(val) || 0) : val;
-        icuUpdateTotals(); icuRenderPreview();
-    };
-
-    window.icuRemoveCustom = function (idx) {
-        customServices[idx] = null;
-        const row = document.getElementById(`customRow_${idx}`);
-        if (row) row.remove();
-        icuUpdateTotals(); icuRenderPreview();
-    };
-
+    } else {
+        inp.classList.add('hidden');
+        const valEl  = document.getElementById(`val_${id}`);
+        const sessEl = document.getElementById(`sess_${id}`);
+        const daysEl = document.getElementById(`days_${id}`);
+        const calcEl = document.getElementById(`val_${id}_calc`);
+        if (valEl) valEl.value = '';
+        if (sessEl) sessEl.value = '';
+        if (daysEl) daysEl.value = '';
+        if (calcEl) calcEl.textContent = '0 ج.م';
+    }
+    icuUpdateTotals(); icuRenderPreview();
+};
     /* ─── Service lines ─────────────────────────────────────────────────────── */
     function getServiceLines() {
         const days  = parseInt(document.getElementById('icuDaysCount')?.textContent) || 0;
@@ -562,11 +533,6 @@
         SERVICES.filter(s => s.type !== 'stay').forEach(s => {
             const chk = document.getElementById(`chk_${s.id}`);
             if (!chk || !chk.checked) return;
-            // Fixed-rate services always contribute exactly their rate — no input to read
-            if (s.type === 'fixed') {
-                lines.push({ name: s.name, value: s.rate });
-                return;
-            }
             const val = parseFloat(document.getElementById(`val_${s.id}`)?.value) || 0;
             if (val > 0) {
                 let label = s.name;
@@ -640,7 +606,7 @@
 
             <!-- TITLE BAR -->
             <div style="background:linear-gradient(135deg,#1e3a5f,#2d6a9f);color:#fff;text-align:center;padding:5mm 0;border-radius:4mm;margin-bottom:5mm;">
-                <div style="font-size:16pt;font-weight:bold;letter-spacing:0;">فاتورة حساب مريض رعايه مركزه</div>
+                <div style="font-size:16pt;font-weight:bold;letter-spacing:1px;">فاتورة حساب مريض رعايه مركزه</div>
                 <div style="font-size:9pt;opacity:.85;margin-top:2mm;">ICU Final Bill</div>
             </div>
 
@@ -834,12 +800,23 @@
             /* 3 ── Make sure the bill preview is rendered ── */
             if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري إنشاء الفاتورة...';
 
-            // Render a fresh full-size (forPrint=true) clone off-screen for capture.
-            // NOTE: do NOT use opacity:0 here — html2canvas renders opacity:0 elements
-            // as a fully transparent (blank white) canvas.  The original off-screen
-            // approach is the correct one.
+            // Render a fresh full-size (forPrint=true) clone — kept IN VIEWPORT
+            // (opacity:0) so that web fonts are guaranteed to load and render
+            // correctly. Placing it at left:-9999px caused Arabic text in the
+            // header to render as disconnected isolated letters because the browser
+            // skips font shaping for elements that are both off-screen AND behind
+            // other layers (z-index:-1).
             const clone = document.createElement('div');
-            clone.style.cssText = 'position:fixed;left:-9999px;top:0;width:794px;background:#fff;z-index:-1;';
+            clone.style.cssText = [
+                'position:fixed',
+                'top:0',
+                'left:0',
+                'width:794px',
+                'background:#fff',
+                'z-index:99999',
+                'opacity:0',
+                'pointer-events:none',
+            ].join(';');
             clone.innerHTML = buildBillHTML(true);   // forPrint — no scale transform
             document.body.appendChild(clone);
 
