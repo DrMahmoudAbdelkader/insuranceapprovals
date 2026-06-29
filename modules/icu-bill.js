@@ -525,6 +525,47 @@ window.icuToggleService = function (id) {
     }
     icuUpdateTotals(); icuRenderPreview();
 };
+    /* ─── Custom services (add / update / remove) ──────────────────────────── */
+    window.icuAddCustomService = function () {
+        const idx = customServices.length;
+        customServices.push({ name: '', value: 0 });
+        const ctr = document.getElementById('icuCustomServices');
+        if (!ctr) return;
+        const rowEl = document.createElement('div');
+        rowEl.id        = 'customRow_' + idx;
+        rowEl.className = 'flex gap-2 items-center';
+        rowEl.innerHTML =
+            `<input type="text" placeholder="اسم الخدمة" class="flex-1 p-2 border rounded-lg text-sm"
+                    oninput="icuUpdateCustom(${idx},'name',this.value)">
+             <input type="number" min="0" step="0.01" placeholder="القيمة (ج.م)" value="0"
+                    class="w-28 p-2 border rounded-lg text-sm"
+                    oninput="icuUpdateCustom(${idx},'value',this.value)">
+             <button onclick="icuRemoveCustom(${idx})"
+                     class="text-red-400 hover:text-red-600 text-lg leading-none">✕</button>`;
+        ctr.appendChild(rowEl);
+        icuUpdateTotals();
+        icuRenderPreview();
+    };
+
+    window.icuUpdateCustom = function (idx, field, val) {
+        if (!customServices[idx]) return;
+        if (field === 'value') {
+            customServices[idx].value = parseFloat(val) || 0;
+        } else {
+            customServices[idx][field] = val;
+        }
+        icuUpdateTotals();
+        icuRenderPreview();
+    };
+
+    window.icuRemoveCustom = function (idx) {
+        customServices[idx] = null;           // null-out so other indices stay valid
+        const rowEl = document.getElementById('customRow_' + idx);
+        if (rowEl) rowEl.remove();
+        icuUpdateTotals();
+        icuRenderPreview();
+    };
+
     /* ─── Service lines ─────────────────────────────────────────────────────── */
     function getServiceLines() {
         const days  = parseInt(document.getElementById('icuDaysCount')?.textContent) || 0;
