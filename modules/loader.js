@@ -24,6 +24,7 @@
         userManagement: false, passwordChange: false, physicianPrescription: false,
         rcmAuthorization: false, patientBilling: false, icuBill: false,
         icuRevenueCycle: false,
+        orBill: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -325,6 +326,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer'] },
         { id: 'patientbilling',   title: 'فاتورة المريض النهائية',           icon: 'ri-bill-line',                allowedRoles: ['admin','manager','supervisor'] },
         { id: 'icubill',          title: 'فاتورة العناية المركزة',           icon: 'ri-file-paper-2-line',        allowedRoles: ['admin','manager','supervisor','staff'] },
+        { id: 'orbill',           title: 'فاتورة غرفة العمليات',             icon: 'ri-surgical-mask-line',       allowedRoles: ['admin','manager','supervisor','staff'] },
     ];
 
     /* ─── Navigation groups ─────────────────────────────────────────────────── */
@@ -333,7 +335,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'patients_care',
             label: 'المرضى والرعاية',
             icon: 'ri-heart-pulse-line',
-            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','patientbilling'],
+            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling'],
         },
         {
             id: 'revenue_group',
@@ -370,6 +372,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             rcmauthorization: 'rcmAuthSection',
             patientbilling:   'patientBillingSection',
             icubill:          'icuBillSection',
+            orbill:           'orBillSection',
             icurevenuecycle:  'icuRevenueCycleSection',
         };
         return MAP[id] || `${id}Section`;
@@ -600,6 +603,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['rcmAuthorization',      'modules/rcm-authorization.js'],
             ['patientBilling',        'modules/patient-billing.js'],
             ['icuBill',               'modules/icu-bill.js'],
+            ['orBill',                'modules/or-bill.js'],
             ['icuRevenueCycle',       'modules/icu-revenue-cycle.js'],
         ];
 
@@ -620,6 +624,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.rcmAuthReady)               ensureSection('rcmAuthSection',           'التفويض المالي');
             if (window.patientBillingReady)        ensureSection('patientBillingSection',    'فاتورة المريض');
             if (window.icuBillReady)               ensureSection('icuBillSection',           'فاتورة العناية المركزة');
+            if (window.orBillReady)                ensureSection('orBillSection',            'فاتورة غرفة العمليات');
             if (window.icuRevenueCycleReady)       ensureSection('icuRevenueCycleSection',   'دورة إيرادات العناية');
 
             await renderSidebar();

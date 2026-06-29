@@ -82,7 +82,11 @@
         { id: 's30',   name: 'أدوية كيميائية',                    type: 'free'     },
         { id: 's31',   name: 'تخدير',                             type: 'free'     },
         { id: 's32',   name: 'مقابل خدمة 10%',                   type: 'free'     },
-        { id: 's33',   name: 'رسوم تركيب Center Line -C.V.C',                   type: 'per_day',  rate: 50   },
+        { id: 's33',   name: 'رسوم تركيب Center Line -C.V.C',      type: 'per_day',  rate: 50, customDays: true },
+        { id: 's34',   name: 'رسوم أكسجين',      type: 'per_day',  rate: 60, customDays: true },
+        { id: 's35',   name: 'رسوم تركيب قسطره وريديه شريانيه - C.V.P ',      type: 'per_day',  rate: 50, customDays: true },
+
+
 
     ];
 
