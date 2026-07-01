@@ -102,6 +102,48 @@
         'التأمين الصحي':           'التأمين الصحي الحكومي',
     };
 
+    // ── Service-type tracking (medication / procedure tagging) ────────────────
+    // Mirrors the revenue.js "نوع الخدمة" field, mandatory for these 8 depts.
+    const SERVICE_TYPE_DEPTS = [
+        'العناية المركزة', 'زرع النخاع', 'الطوارئ', 'الاقتصادي',
+        'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
+    ];
+    const MED_SERVICE_TYPE  = 'دواء';
+    const PHARMACY_KEYWORDS = ['صيدلية الخارجي', 'صيدلية الداخلي', 'داي كير'];
+    function svcType(r)      { return (r.service_type || '').trim(); }
+    function isPharmacyDept(name) { return PHARMACY_KEYWORDS.some(k => (name || '').includes(k)); }
+
+    // Aggregates direct-revenue rows by department × service_type, and computes
+    // the combined medication total (pharmacy depts + "دواء"-tagged entries
+    // from the 8 designated departments) so it can be reused by both the UI
+    // section and the Excel export sheet.
+    function buildServiceTypeStats(data) {
+        const directRows = data.filter(r => isDirect(r));
+        const tagged      = directRows.filter(r => svcType(r));
+
+        const byDept = {}, byType = {};
+        let taggedTotal = 0;
+        tagged.forEach(r => {
+            const d = mainName(r), t = svcType(r), v = r.total_value || 0;
+            if (!byDept[d]) byDept[d] = {};
+            byDept[d][t] = (byDept[d][t] || 0) + v;
+            byType[t]    = (byType[t]    || 0) + v;
+            taggedTotal += v;
+        });
+
+        const pharmRows      = directRows.filter(r => isPharmacyDept(mainName(r)));
+        const pharmTotal     = pharmRows.reduce((s, r) => s + (r.total_value || 0), 0);
+        const medFromTagging = byType[MED_SERVICE_TYPE] || 0;
+        const medGrandTotal  = pharmTotal + medFromTagging;
+
+        return {
+            byDept, byType, taggedTotal,
+            pharmTotal, medFromTagging, medGrandTotal,
+            depts: Object.keys(byDept).sort(),
+            types: Object.keys(byType).sort(),
+        };
+    }
+
     function mainName(r) { return r.main_department?.name_ar || 'غير معروف'; }
     function subName(r)  { return r.sub_department?.name_ar  || 'غير معروف'; }
     function catName(r)  {
@@ -246,7 +288,7 @@
                 <div class="flex gap-3 mb-6">
                     <button onclick="exportStatsToExcel()"
                             class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-emerald-700">
-                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل — 7 أوراق)
+                        <i class="ri-file-excel-line"></i> تصدير Excel (كامل — 8 أوراق)
                     </button>
                     <button onclick="printRevenueStats()"
                             class="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-gray-700">
@@ -400,6 +442,7 @@
             html += generateMasterPivotTable(data, startDate, endDate);
             html += generateCrossFlowMatrix(data, startDate, endDate);
             html += generateFinancialBreakdown(data, startDate, endDate);
+            html += generateServiceTypeSection(data, startDate, endDate);
             html += generateContribDeptSection(data, startDate, endDate);
             if (viewBy === 'daily' || viewBy === 'both')
                 html += generateDailyBreakdown(data, startDate, endDate);
@@ -603,6 +646,82 @@
                                 <td class="p-2 border text-left bg-orange-50">${crossRows.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left">100%</td>
                                 <td class="p-2 border">—</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>`;
+    }
+
+    // ── Service-Type / Medication Breakdown Section ────────────────────────────
+    function generateServiceTypeSection(data, startDate, endDate) {
+        const st = buildServiceTypeStats(data);
+        if (!st.types.length) return ''; // nothing tagged yet in this period
+
+        const types = st.types;
+        const depts = st.depts;
+
+        const headerCells = types.map(t =>
+            `<th class="p-2 border text-right ${t === MED_SERVICE_TYPE ? 'bg-blue-100' : 'bg-teal-50'}">${t}</th>`
+        ).join('');
+
+        const rows = depts.map(d => {
+            const rowTotal = types.reduce((s, t) => s + ((st.byDept[d] && st.byDept[d][t]) || 0), 0);
+            const cells = types.map(t => {
+                const v = (st.byDept[d] && st.byDept[d][t]) || 0;
+                const medCls = t === MED_SERVICE_TYPE ? 'font-bold text-blue-700' : 'text-gray-700';
+                return `<td class="p-2 border text-left ${medCls}">${v ? v.toLocaleString() : '—'}</td>`;
+            }).join('');
+            return `<tr class="border-b hover:bg-gray-50">
+                <td class="p-2 border font-semibold">${d}</td>
+                ${cells}
+                <td class="p-2 border text-left font-bold text-green-700">${rowTotal.toLocaleString()}</td>
+            </tr>`;
+        }).join('');
+
+        const colTotals     = types.map(t => st.byType[t] || 0);
+        const colTotalCells = types.map((t, i) =>
+            `<td class="p-2 border text-left ${t === MED_SERVICE_TYPE ? 'text-blue-700' : ''}">${colTotals[i].toLocaleString()}</td>`
+        ).join('');
+        const grand = colTotals.reduce((a, b) => a + b, 0);
+
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-teal-50 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">💊 توزيع الإيرادات حسب نوع الخدمة</h3>
+                    <p class="text-sm text-gray-500 mt-1">
+                        الفترة: ${startDate} → ${endDate} — مطبّق فقط على: ${SERVICE_TYPE_DEPTS.join('، ')}
+                    </p>
+                </div>
+                <div class="grid md:grid-cols-3 gap-4 p-4 border-b bg-gray-50">
+                    <div class="bg-blue-50 p-3 rounded-lg text-center border border-blue-100">
+                        <div class="text-lg font-bold text-blue-700">${st.pharmTotal.toLocaleString()} ج.م</div>
+                        <div class="text-xs text-gray-600 mt-1">إيراد أقسام الصيدلية<br><span class="text-blue-400">(مباشر)</span></div>
+                    </div>
+                    <div class="bg-indigo-50 p-3 rounded-lg text-center border border-indigo-100">
+                        <div class="text-lg font-bold text-indigo-700">${st.medFromTagging.toLocaleString()} ج.م</div>
+                        <div class="text-xs text-gray-600 mt-1">دواء موسوم<br><span class="text-indigo-400">(الأقسام الثمانية)</span></div>
+                    </div>
+                    <div class="bg-green-50 p-3 rounded-lg text-center border border-green-100">
+                        <div class="text-lg font-bold text-green-700">${st.medGrandTotal.toLocaleString()} ج.م</div>
+                        <div class="text-xs text-gray-600 mt-1">إجمالي قيمة الأدوية المصروفة<br><span class="text-green-400">(الكل)</span></div>
+                    </div>
+                </div>
+                <div class="overflow-x-auto p-4">
+                    <table class="w-full text-sm border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="p-2 border text-right">القسم</th>
+                                ${headerCells}
+                                <th class="p-2 border text-right">الإجمالي</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows}</tbody>
+                        <tfoot>
+                            <tr class="bg-gray-100 font-bold">
+                                <td class="p-2 border">الإجمالي</td>
+                                ${colTotalCells}
+                                <td class="p-2 border text-left">${grand.toLocaleString()} ج.م</td>
                             </tr>
                         </tfoot>
                     </table>
@@ -1285,7 +1404,99 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  SHEET 5 — DAILY BREAKDOWN
+    //  SHEET 5 — SERVICE TYPE / MEDICATION BREAKDOWN
+    //  Dept × service_type matrix for the 8 designated depts, plus a combined
+    //  medication total (pharmacy depts + "دواء"-tagged entries).
+    // ════════════════════════════════════════════════════════════════════════
+    function buildServiceTypeSheet(data, period) {
+        const st    = buildServiceTypeStats(data);
+        const types = st.types.length ? st.types : [MED_SERVICE_TYPE];
+        const depts = st.depts;
+        const NC    = types.length + 2;
+        const rows = [], merges = [];
+
+        merges.push(mrg(0, 0, 0, NC - 1));
+        rows.push([xc('Revenue Breakdown by Service Type (Medication Tracking)', hSt('0D7377', 14))]);
+
+        merges.push(mrg(1, 0, 1, NC - 1));
+        rows.push([xc(
+            'Period: ' + period + '   |   Applies to the 8 designated departments only   |   Direct records only',
+            { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center' } }
+        )]);
+        rows.push([]); // spacer
+
+        const hdr = [xc('Department', hSt('0D7377', 9))];
+        types.forEach(function(t) { hdr.push(xc(t, hSt('0D7377', 8))); });
+        hdr.push(xc('Total', hSt('0D7377', 9)));
+        rows.push(hdr);
+
+        if (!depts.length) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('No service-type-tagged entries in this period.', bSt('FFFDE7', 'center'))]);
+        }
+
+        depts.forEach(function(d, ri) {
+            const bg  = ri % 2 === 0 ? XC.S1 : XC.S2;
+            const row = [xc(d, bSt(bg, 'right', true))];
+            let rowT  = 0;
+            types.forEach(function(t) {
+                const v     = (st.byDept[d] && st.byDept[d][t]) || 0;
+                const isMed = t === MED_SERVICE_TYPE;
+                row.push(xc(v || null, Object.assign({}, bSt(isMed ? XC.SOFT_BLUE : bg, 'right', isMed), { z:'#,##0.00' })));
+                rowT += v;
+            });
+            row.push(xc(rowT, Object.assign({}, bSt(XC.SOFT_GRN, 'right', true, XC.GREEN_POS), { z:'#,##0.00' })));
+            rows.push(row);
+        });
+
+        if (depts.length) {
+            const totR = [xc('TOTAL', totSt())];
+            types.forEach(function(t) { totR.push(xc(st.byType[t] || null, Object.assign({}, totSt(), { z:'#,##0.00' }))); });
+            totR.push(xc(st.taggedTotal, Object.assign({}, totSt(), { z:'#,##0.00' })));
+            rows.push(totR);
+        }
+
+        // Combined medication total block
+        rows.push([]);
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('Combined Medication Value (All Sources)', hSt(XC.NAVY, 10))]);
+
+        merges.push(mrg(rows.length, 1, rows.length, NC - 1));
+        rows.push([
+            xc('Pharmacy Departments (direct — outpatient/inpatient/daycare)', bSt(XC.LIGHT_BG, 'right', true)),
+            xc(st.pharmTotal, Object.assign({}, bSt(XC.SOFT_BLUE, 'right', true), { z:'#,##0.00' })),
+        ]);
+        merges.push(mrg(rows.length, 1, rows.length, NC - 1));
+        rows.push([
+            xc('Tagged "دواء" — 8 designated departments', bSt(XC.LIGHT_BG, 'right', true)),
+            xc(st.medFromTagging, Object.assign({}, bSt(XC.SOFT_BLUE, 'right', true), { z:'#,##0.00' })),
+        ]);
+        merges.push(mrg(rows.length, 1, rows.length, NC - 1));
+        rows.push([
+            xc('Grand Total — Medication Dispensed', totSt(XC.NAVY)),
+            xc(st.medGrandTotal, Object.assign({}, totSt(XC.NAVY), { z:'#,##0.00' })),
+        ]);
+
+        // Methodology note
+        rows.push([]);
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc('Methodology Notes', hSt(XC.TEAL, 10))]);
+        const notes = [
+            'Applies only to: ' + SERVICE_TYPE_DEPTS.join(', ') + '.',
+            'Each bill from these departments represents a single service type — the field is mandatory when submitting.',
+            'Pharmacy, Scan, Lab, Blood Bank, and Intervention departments are excluded — they already dispense a single, known service type.',
+            'Grand Total = pharmacy-department direct revenue + "دواء"-tagged entries from the 8 designated departments.',
+        ];
+        notes.forEach(function(note, ni) {
+            merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+            rows.push([xc('•  ' + note, noteSt(ni % 2 === 0 ? XC.SOFT_BLUE : XC.LIGHT_BG))]);
+        });
+
+        return mkSheet(rows, [30, ...types.map(function() { return 14; }), 16], merges);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  SHEET 6 — DAILY BREAKDOWN
     // ════════════════════════════════════════════════════════════════════════
     function buildDailyBreakdownSheet(data, period) {
         const directRows = data.filter(function(r) { return isDirect(r); });
@@ -1351,10 +1562,10 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  SHEET 6 — TRANSACTION DETAIL  (Arabic data preserved as-is)
+    //  SHEET 7 — TRANSACTION DETAIL  (Arabic data preserved as-is)
     // ════════════════════════════════════════════════════════════════════════
     function buildTransactionDetailSheet(data, period) {
-        const NC = 10;
+        const NC = 11;
         const rows = [], merges = [];
 
         merges.push(mrg(0, 0, 0, NC - 1));
@@ -1377,6 +1588,7 @@
             xc('Collector Dept',     hSt('4A148C', 9)),
             xc('Record Type',        hSt('4A148C', 9)),
             xc('Financial Category', hSt('4A148C', 9)),  // Arabic value kept below
+            xc('Service Type',       hSt('4A148C', 9)),  // Arabic value kept below (8 depts only)
             xc('Amount (EGP)',       hSt('4A148C', 9)),
             xc('Notes',              hSt('4A148C', 9)),
         ]);
@@ -1397,16 +1609,17 @@
                 xc(subName(r),                            bSt(bg, 'right')),             // Arabic dept kept
                 xc(typeLabel, { font:{ name:'Arial', sz:8, bold:true, color:{ rgb: typeFg } }, fill: mkFill(bg), alignment:{ horizontal:'center', vertical:'center' }, border: mkBorder() }),
                 xc(catName(r),                            bSt(bg, 'right')),             // Arabic category kept
+                xc(svcType(r)                    || '—', Object.assign({}, bSt(bg, 'right'), svcType(r) === MED_SERVICE_TYPE ? { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'1B3A6B' } } } : {})), // Arabic service type kept
                 xc(r.total_value || 0,                    Object.assign({}, bSt(bg, 'right', true), { z:'#,##0.00' })),
                 xc(r.notes                      || '—', bSt(bg, 'right')),
             ]);
         });
 
-        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 22, 18, 14, 22], merges);
+        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 22, 18, 16, 14, 22], merges);
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  SHEET 7 — CONTRIBUTING DEPARTMENT ACTIVITY (Pathology pattern)
+    //  SHEET 8 — CONTRIBUTING DEPARTMENT ACTIVITY (Pathology pattern)
     // ════════════════════════════════════════════════════════════════════════
     function buildContribDeptSheet(data, period) {
         const { zeroCounts, giverDepts, zeroContrib } = buildContribStats(data);
@@ -1512,7 +1725,7 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  Main export — 7 sheets
+    //  Main export — 8 sheets
     // ════════════════════════════════════════════════════════════════════════
     async function exportStatsToExcel() {
         if (!currentStatsData || !currentStatsData.length) {
@@ -1539,6 +1752,7 @@
                 { ws: buildExecutiveSummarySheet(data, period),              name:'Executive Summary',    color: XC.TEAL   },
                 { ws: buildCrossMatrixSheet(data, period),                   name:'Cross-Dept Matrix',    color:'8B4513'   },
                 { ws: buildFinancialCategoriesSheet(data, period),           name:'Financial Categories', color:'166436'   },
+                { ws: buildServiceTypeSheet(data, period),                   name:'Service Type',         color:'0D7377'   },
                 { ws: buildDailyBreakdownSheet(data, period),                name:'Daily Breakdown',      color:'9C3600'   },
                 { ws: buildTransactionDetailSheet(data, period),             name:'Transaction Detail',   color:'4A148C'   },
                 { ws: buildContribDeptSheet(data, period),                   name:'Contributing Depts',   color:'6A0DAD'   },
@@ -1556,7 +1770,7 @@
             });
 
             xlib.writeFile(wb, 'Revenue_Analysis_' + startDate + '_' + endDate + '.xlsx');
-            window.showToast('Export successful — 7 sheets, fully formatted ✅', 'success');
+            window.showToast('Export successful — 8 sheets, fully formatted ✅', 'success');
 
         } catch (err) {
             console.error('Export error:', err);

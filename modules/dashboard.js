@@ -14,12 +14,37 @@
  *      + revenue-per-patient stat, all inside a collapsible panel.
  *   6. SECTION ORGANISATION — clear gradient headers on every section so users
  *      know where to look.
+ *   7. MEDICATION BY DEPARTMENT — new section breaking out medication revenue
+ *      per department: the 3 ordinary pharmacy departments (outpatient,
+ *      inpatient, daycare) at full revenue, plus each of the 8 mixed-service
+ *      departments' entries explicitly tagged service_type = 'دواء'.
  */
 (function () {
     'use strict';
 
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const MED_KEYWORDS = ['داي كير', 'صيدلية الخارجي', 'صيدلية الداخلي'];
+    // Any entry tagged with this service_type (from the 8 mixed-service depts —
+    // ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology, Outpatient
+    // Clinics — see revenue.js) is ALSO medication spend, on top of the pharmacy
+    // departments above. Both are summed into medRevenue so "total medication
+    // dispensed" reflects reality, not just what pharmacy departments recorded.
+    const MED_SERVICE_TYPE = 'دواء';
+
+    // The 8 departments where a single bill can carry different service types
+    // (ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology,
+    // Outpatient Clinics — see revenue.js "نوع الخدمة" field).
+    const SERVICE_TYPE_DEPTS = [
+        'العناية المركزة', 'زرع النخاع', 'الطوارئ', 'الاقتصادي',
+        'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
+    ];
+    // Ordinary pharmacy departments, labeled individually (not lumped together)
+    // so the new breakdown table can show each one on its own row.
+    const PHARMACY_DEPTS = [
+        { key: 'صيدلية الخارجي', label: 'Outpatient Pharmacy' },
+        { key: 'صيدلية الداخلي', label: 'Inpatient Pharmacy'  },
+        { key: 'داي كير',        label: 'Daycare Pharmacy'    },
+    ];
 
     const PALETTE = [
         '#6366f1','#10b981','#f59e0b','#ef4444','#8b5cf6',
@@ -70,6 +95,11 @@
         cmpB: { from: null, to: null },
     };
     let shellReady = false;
+
+    /* ── Kept for full-data Excel export (window._db.exportExcel / exportCompareExcel) ── */
+    let lastMetrics     = null;
+    let lastPeriodLabel = '';
+    let lastCompare     = null;   // { mA, mB, daysA, daysB, labelA, labelB }
 
     /* ── Utilities ── */
     function isMedDept(name) { return MED_KEYWORDS.some(k => (name || '').includes(k)); }
@@ -144,7 +174,10 @@
         const dayMap  = {};
         const catMap  = {};   // financial_category_id → { revenue, patients:Set }
         let totalRevenue = 0, totalPatients = new Set(), medRevenue = 0;
+        let medFromPharmacy = 0, medFromServiceType = 0;
         let refundedCount = 0, refundedValue = 0;
+        const svcTypeByDept = {}; // deptId -> { service_type -> value }, direct rows only
+        const svcTypeByDeptPats = {}; // deptId -> { service_type -> Set(patient_id) }, direct rows only
 
         rawEntries.forEach(e => {
             const deptId   = e.sub_department_id || e.department_id;
@@ -175,7 +208,31 @@
                 deptMap[deptId].revenue += val;
                 deptMap[deptId].dailyRev[date] = (deptMap[deptId].dailyRev[date] || 0) + val;
                 totalRevenue += val;
-                if (isMedDept(deptName(deptId))) medRevenue += val;
+
+                // Medication spend = pharmacy departments (whole bill) PLUS any
+                // entry from the 8 mixed-service departments explicitly tagged
+                // service_type = 'دواء'. A single entry can only match one of
+                // these two sources (pharmacy depts never carry service_type).
+                const isPharmacyDept = isMedDept(deptName(deptId));
+                const isTaggedMed    = e.service_type === MED_SERVICE_TYPE;
+                if (isPharmacyDept) {
+                    medRevenue += val; medFromPharmacy += val;
+                } else if (isTaggedMed) {
+                    medRevenue += val; medFromServiceType += val;
+                }
+
+                // Per-department × service_type breakdown (only entries tagged
+                // with a service_type — i.e. the 8 mixed-service departments).
+                if (e.service_type) {
+                    if (!svcTypeByDept[deptId]) svcTypeByDept[deptId] = {};
+                    svcTypeByDept[deptId][e.service_type] = (svcTypeByDept[deptId][e.service_type] || 0) + val;
+
+                    if (pid) {
+                        if (!svcTypeByDeptPats[deptId]) svcTypeByDeptPats[deptId] = {};
+                        if (!svcTypeByDeptPats[deptId][e.service_type]) svcTypeByDeptPats[deptId][e.service_type] = new Set();
+                        svcTypeByDeptPats[deptId][e.service_type].add(pid);
+                    }
+                }
 
                 /* Category revenue accumulation — key by normalized name to merge aliases */
                 if (catId) {
@@ -230,13 +287,53 @@
         const todayPats  = dayMap[today()]?.patients.size || 0;
         const activeDepts = deptList.filter(d => d.revenue > 0).length;
 
+        /* ── Medication breakdown by department ──────────────────────────────
+         * One row per source of medication revenue:
+         *   · The 3 ordinary pharmacy departments (outpatient / inpatient /
+         *     daycare) — their ENTIRE revenue counts as medication.
+         *   · Each of the 8 mixed-service departments (ICU, BMT, ER, Economic,
+         *     Surgery, Pediatrics, Inpatient Oncology, Outpatient Clinics) —
+         *     ONLY the portion of their entries explicitly tagged
+         *     service_type = 'دواء'.
+         * This lets the dashboard show exactly which department each medication
+         * pound came from, instead of one lumped medication total.
+         * ───────────────────────────────────────────────────────────────── */
+        const medByDept = [];
+
+        PHARMACY_DEPTS.forEach(pd => {
+            const deptObj = depts.find(d => d.name_ar === pd.key);
+            const id   = deptObj ? deptObj.id : null;
+            const rec  = id !== null ? deptMap[id] : null;
+            medByDept.push({
+                id, name: pd.label, source: 'pharmacy',
+                revenue: rec ? rec.revenue : 0,
+                patients: rec ? rec.patients.size : 0,
+            });
+        });
+
+        SERVICE_TYPE_DEPTS.forEach(deptNameAr => {
+            const deptObj = depts.find(d => d.name_ar === deptNameAr);
+            const id   = deptObj ? deptObj.id : null;
+            const rev  = (id !== null && svcTypeByDept[id]) ? (svcTypeByDept[id][MED_SERVICE_TYPE] || 0) : 0;
+            const pats = (id !== null && svcTypeByDeptPats[id] && svcTypeByDeptPats[id][MED_SERVICE_TYPE])
+                ? svcTypeByDeptPats[id][MED_SERVICE_TYPE].size : 0;
+            medByDept.push({
+                id, name: deptNameAr, source: 'tagged',
+                revenue: rev, patients: pats,
+            });
+        });
+
+        medByDept.sort((a, b) => b.revenue - a.revenue);
+        const medByDeptTotal = medByDept.reduce((s, d) => s + d.revenue, 0);
+
         return {
             totalRevenue, totalPatients: totalPatients.size, activeDepts,
             refundedCount, refundedValue,
             catList,
-            medRevenue, medPct, avgDaily, stdDaily, bestDay, worstDay,
+            medRevenue, medFromPharmacy, medFromServiceType, medPct, avgDaily, stdDaily, bestDay, worstDay,
             trendPct, dayList, deptList,
             todayRevenue: todayRev, todayPatients: todayPats, revPerPat,
+            medByDept, medByDeptTotal,
         };
     }
 
@@ -299,6 +396,9 @@
                        ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
                        : 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50'}">
             <i class="ri-scales-3-line"></i> Compare Periods</button>
+        <button id="dbExportBtn" onclick="window._db.exportExcel()"
+            class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
+            <i class="ri-file-excel-2-line"></i> Export Excel</button>
     </div>
 </div>
 
@@ -412,6 +512,36 @@ ${state.compareMode ? `
             <span class="text-xs opacity-70">Last 7 days · direct revenue</span>
         </div>
         <div class="p-4"><canvas id="dbTop5" height="175"></canvas></div>
+    </div>
+</div>
+
+<!-- ══ SECTION 4B: MEDICATION REVENUE BY DEPARTMENT ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <div class="db-section-hdr-emerald flex items-center gap-2">
+        <i class="ri-capsule-fill text-white/80"></i>
+        <span class="font-bold">Medication Revenue by Department</span>
+        <span class="text-xs opacity-70 ml-2">Every source of medication revenue, listed separately · refunds excluded</span>
+    </div>
+    <div class="p-4">
+        <p class="text-xs text-gray-400 mb-3">
+            <span class="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 mr-1 align-middle"></span>
+            <strong class="text-gray-600">Pharmacy</strong> = entire department revenue (Outpatient / Inpatient / Daycare Pharmacy submissions).
+            &nbsp;&nbsp;
+            <span class="inline-block w-2.5 h-2.5 rounded-full bg-indigo-500 mr-1 align-middle"></span>
+            <strong class="text-gray-600">Tagged "دواء"</strong> = only the medication-tagged entries within ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology and Outpatient Clinics submissions.
+        </p>
+        <div class="overflow-x-auto">
+            <table id="dbMedByDeptTable" class="w-full text-sm">
+                <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                    <th class="pb-1.5 text-left">Department</th>
+                    <th class="pb-1.5 text-left">Source</th>
+                    <th class="pb-1.5 text-right">Medication Revenue (EGP)</th>
+                    <th class="pb-1.5 text-right">Patients</th>
+                    <th class="pb-1.5 text-right">Share of Total Medication</th>
+                </tr></thead>
+                <tbody><tr><td colspan="5" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+            </table>
+        </div>
     </div>
 </div>
 
@@ -655,7 +785,7 @@ ${state.compareMode ? `
             charts.med = new Chart(c4, {
                 type: 'doughnut',
                 data: {
-                    labels: ['Pharmacy Revenue', 'Other Services'],
+                    labels: ['Medication Revenue', 'Other Services'],
                     datasets: [{ data: [m.medRevenue, otherRev],
                         backgroundColor: ['#10b981', '#6366f1'], borderWidth: 3 }]
                 },
@@ -670,11 +800,15 @@ ${state.compareMode ? `
                         <div>
                             <div class="flex items-center gap-2 mb-1">
                                 <span class="w-3 h-3 rounded-sm bg-emerald-500 flex-shrink-0"></span>
-                                <span class="font-semibold text-gray-700 text-sm">Pharmacy Revenue</span>
+                                <span class="font-semibold text-gray-700 text-sm">Medication Revenue</span>
                             </div>
                             <div class="text-xl font-bold text-emerald-600">${fmt(m.medRevenue)} <span class="text-sm font-normal">EGP</span></div>
                             <div class="text-xs text-gray-400">${m.medPct.toFixed(1)}% of total revenue</div>
-                            <div class="mt-1">${medDeptNames || '<span class="text-xs text-gray-400">No data</span>'}</div>
+                            <div class="mt-2 text-xs text-gray-500">
+                                <div>Pharmacy departments: <strong class="text-gray-700">${fmt(m.medFromPharmacy)} EGP</strong></div>
+                                <div>Tagged "دواء" in ICU/ER/Surgery/etc: <strong class="text-gray-700">${fmt(m.medFromServiceType)} EGP</strong></div>
+                            </div>
+                            <div class="mt-1">${medDeptNames || '<span class="text-xs text-gray-400">No pharmacy-dept data</span>'}</div>
                         </div>
                         <div>
                             <div class="flex items-center gap-2 mb-1">
@@ -779,6 +913,49 @@ ${state.compareMode ? `
             </tr>`;
         }).join('');
         tbl.querySelector('tbody').innerHTML = rows;
+    }
+
+    /* ── Medication-by-department table ── */
+    function renderMedByDeptTable(m) {
+        const tbl = document.getElementById('dbMedByDeptTable');
+        if (!tbl) return;
+        const list = m.medByDept || [];
+        if (!list.length || m.medByDeptTotal <= 0) {
+            tbl.querySelector('tbody').innerHTML = '<tr><td colspan="5" class="text-center text-gray-400 py-4">No medication data for this period</td></tr>';
+            return;
+        }
+        const rows = list.map(d => {
+            const share = m.medByDeptTotal > 0 ? (d.revenue / m.medByDeptTotal * 100) : 0;
+            const badge = d.source === 'pharmacy'
+                ? '<span class="text-xs font-medium bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">Pharmacy</span>'
+                : '<span class="text-xs font-medium bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full">Tagged "دواء"</span>';
+            return `
+            <tr class="db-sparkrow border-b border-gray-50">
+                <td class="py-2 px-2 text-sm text-gray-700">${d.name}</td>
+                <td class="py-2 px-2">${badge}</td>
+                <td class="py-2 px-2 text-sm font-bold text-emerald-700 text-right">${fmt(d.revenue)}</td>
+                <td class="py-2 px-2 text-sm text-gray-500 text-right">${d.patients.toLocaleString('en-US')}</td>
+                <td class="py-2 px-2 text-right">
+                    <div class="flex items-center justify-end gap-1">
+                        <div class="w-16 bg-gray-100 rounded-full h-1.5">
+                            <div class="h-1.5 rounded-full bg-emerald-500" style="width:${share.toFixed(0)}%"></div>
+                        </div>
+                        <span class="text-xs text-gray-500">${share.toFixed(1)}%</span>
+                    </div>
+                </td>
+            </tr>`;
+        }).join('');
+
+        const totalRow = `
+            <tr class="border-t-2 border-gray-200">
+                <td class="py-2 px-2 text-sm font-bold text-gray-800">Total Medication Revenue</td>
+                <td class="py-2 px-2"></td>
+                <td class="py-2 px-2 text-sm font-bold text-emerald-800 text-right">${fmt(m.medByDeptTotal)}</td>
+                <td class="py-2 px-2"></td>
+                <td class="py-2 px-2 text-sm font-bold text-gray-600 text-right">100%</td>
+            </tr>`;
+
+        tbl.querySelector('tbody').innerHTML = rows + totalRow;
     }
 
     /* ── Department cards ── */
@@ -1144,8 +1321,13 @@ ${state.compareMode ? `
             <span class="font-bold">Period Comparison</span>
             <span class="text-xs opacity-80">&nbsp;${labelA}&nbsp; vs &nbsp;${labelB}</span>
         </div>
-        <button onclick="window._db.closeCompare()"
-            class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
+        <div class="flex items-center gap-2">
+            <button onclick="window._db.exportCompareExcel()"
+                class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1">
+                <i class="ri-file-excel-2-line"></i> Export Excel</button>
+            <button onclick="window._db.closeCompare()"
+                class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
+        </div>
     </div>
 
     <!-- Summary table -->
@@ -1295,6 +1477,217 @@ ${state.compareMode ? `
     }
 
     /* ── Window-exposed interactive handlers ── */
+    /* ══════════════════════════════════════════════════════════════════
+       Full-data Excel export (.xlsx) — data tables + chart images.
+       Uses ExcelJS (loaded on demand) so we can embed PNG snapshots of
+       the live Chart.js canvases alongside the underlying data tables.
+       ══════════════════════════════════════════════════════════════════ */
+    async function ensureExcelJS() {
+        if (window.ExcelJS) return window.ExcelJS;
+        return new Promise(resolve => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+            s.onload  = () => resolve(window.ExcelJS);
+            s.onerror = () => { console.warn('ExcelJS unavailable'); resolve(null); };
+            document.head.appendChild(s);
+        });
+    }
+
+    function downloadWorkbookBuffer(buffer, filename) {
+        const blob = new Blob([buffer], { type: 'application/octet-stream' });
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+    }
+
+    function styleHeaderRow(row) {
+        row.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF6366F1' } };
+        row.alignment = { vertical: 'middle', horizontal: 'center' };
+        row.height = 20;
+    }
+
+    function autoWidth(ws, widths) { ws.columns.forEach((c, i) => { c.width = widths[i] || 16; }); }
+
+    function addKPISheet(wb, m, label) {
+        const ws = wb.addWorksheet('KPIs & Summary', { views: [{ rightToLeft: false }] });
+        ws.mergeCells('A1:B1');
+        ws.getCell('A1').value = `Revenue Dashboard — ${label}`;
+        ws.getCell('A1').font = { bold: true, size: 14 };
+        ws.addRow([]);
+        const headerRow = ws.addRow(['Metric', 'Value']);
+        styleHeaderRow(headerRow);
+        const rows = [
+            ['Total Revenue (EGP)', Math.round(m.totalRevenue)],
+            ['Total Patients', m.totalPatients],
+            ['Active Departments', m.activeDepts],
+            ['Medication Revenue — Total (EGP)', Math.round(m.medRevenue)],
+            ['  · From Pharmacy Depts (EGP)', Math.round(m.medFromPharmacy)],
+            ['  · Tagged "دواء" in ICU/ER/Surgery/etc (EGP)', Math.round(m.medFromServiceType)],
+            ['Medication % of Total Revenue', `${m.medPct.toFixed(1)}%`],
+            ['Average Daily Revenue (EGP)', Math.round(m.avgDaily)],
+            ['Daily Revenue Std Dev (EGP)', Math.round(m.stdDaily)],
+            ['Best Day', m.bestDay ? `${m.bestDay.date} (${Math.round(m.bestDay.revenue)} EGP)` : '-'],
+            ['Worst Day', m.worstDay ? `${m.worstDay.date} (${Math.round(m.worstDay.revenue)} EGP)` : '-'],
+            ['Revenue per Patient (EGP)', Math.round(m.revPerPat)],
+            ['Trend (2nd half vs 1st half)', `${m.trendPct.toFixed(1)}%`],
+            ['Refunded Entries', m.refundedCount],
+            ['Refunded Value (EGP)', Math.round(m.refundedValue)],
+        ];
+        rows.forEach(r => ws.addRow(r));
+        autoWidth(ws, [42, 22]);
+        return ws;
+    }
+
+    function addDeptSheet(wb, m) {
+        const ws = wb.addWorksheet('Departments');
+        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Patients', 'Is Medication Dept']);
+        styleHeaderRow(headerRow);
+        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), d.patients, d.isMed ? 'Yes' : 'No']));
+        autoWidth(ws, [34, 18, 12, 16]);
+        return ws;
+    }
+
+    function addCategorySheet(wb, m) {
+        const ws = wb.addWorksheet('Financial Categories');
+        const headerRow = ws.addRow(['Category', 'Revenue (EGP)', 'Patients']);
+        styleHeaderRow(headerRow);
+        m.catList.forEach(c => ws.addRow([c.name, Math.round(c.revenue), c.patients]));
+        autoWidth(ws, [34, 18, 12]);
+        return ws;
+    }
+
+    function addMedByDeptSheet(wb, m) {
+        const ws = wb.addWorksheet('Medication by Department');
+        const headerRow = ws.addRow(['Department', 'Source', 'Medication Revenue (EGP)', 'Patients']);
+        styleHeaderRow(headerRow);
+        (m.medByDept || []).forEach(d => ws.addRow([
+            d.name,
+            d.source === 'pharmacy' ? 'Pharmacy (full revenue)' : 'Tagged "دواء"',
+            Math.round(d.revenue),
+            d.patients,
+        ]));
+        ws.addRow([]);
+        const totalRow = ws.addRow(['Total Medication Revenue', '', Math.round(m.medByDeptTotal || 0), '']);
+        totalRow.font = { bold: true };
+        autoWidth(ws, [30, 24, 24, 12]);
+        return ws;
+    }
+
+    function addDailySheet(wb, m) {
+        const ws = wb.addWorksheet('Daily Breakdown');
+        const headerRow = ws.addRow(['Date', 'Revenue (EGP)', 'Patients']);
+        styleHeaderRow(headerRow);
+        m.dayList.forEach(d => ws.addRow([d.date, Math.round(d.revenue), d.patients]));
+        autoWidth(ws, [16, 18, 12]);
+        return ws;
+    }
+
+    async function addChartsSheet(wb, chartKeys, titles) {
+        const ws = wb.addWorksheet('Charts');
+        let rowCursor = 1;
+        chartKeys.forEach((key, i) => {
+            const chart = charts[key];
+            if (!chart) return;
+            try {
+                const b64 = chart.toBase64Image();
+                const imgId = wb.addImage({ base64: b64, extension: 'png' });
+                ws.getCell(`A${rowCursor}`).value = titles[i] || key;
+                ws.getCell(`A${rowCursor}`).font = { bold: true, size: 12 };
+                ws.addImage(imgId, {
+                    tl: { col: 0, row: rowCursor },
+                    ext: { width: 560, height: 300 },
+                });
+                rowCursor += 18; // leave room for the image before the next chart title
+            } catch (e) { console.warn('Chart image export failed for', key, e); }
+        });
+        ws.getColumn(1).width = 90;
+        return ws;
+    }
+
+    async function exportDashboardWorkbook(m, label, filenamePrefix) {
+        const ExcelJS = await ensureExcelJS();
+        if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
+        const wb = new ExcelJS.Workbook();
+        wb.creator = 'Revenue Dashboard';
+        wb.created = new Date();
+
+        addKPISheet(wb, m, label);
+        addDeptSheet(wb, m);
+        addCategorySheet(wb, m);
+        addMedByDeptSheet(wb, m);
+        addDailySheet(wb, m);
+        await addChartsSheet(
+            wb,
+            ['revByDept', 'patDist', 'trend', 'med', 'top5', 'cat'],
+            ['Revenue by Department', 'Patient Distribution', 'Revenue Trend', 'Medication vs Other Revenue', 'Top 5 Departments', 'Revenue by Category']
+        );
+
+        const buffer = await wb.xlsx.writeBuffer();
+        downloadWorkbookBuffer(buffer, `${filenamePrefix}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    }
+
+    async function exportCompareWorkbook() {
+        if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
+        const ExcelJS = await ensureExcelJS();
+        if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
+        const { mA, mB, daysA, daysB, labelA, labelB } = lastCompare;
+        const wb = new ExcelJS.Workbook();
+        wb.creator = 'Revenue Dashboard';
+        wb.created = new Date();
+
+        const ws = wb.addWorksheet('Comparison Summary');
+        ws.mergeCells('A1:D1');
+        ws.getCell('A1').value = `Period Comparison — A: ${labelA}  vs  B: ${labelB}`;
+        ws.getCell('A1').font = { bold: true, size: 14 };
+        ws.addRow([]);
+        const hdr = ws.addRow(['Metric', `Period A (${daysA}d)`, `Period B (${daysB}d)`, 'Diff (A-B)']);
+        styleHeaderRow(hdr);
+        const avgRevA = mA.totalRevenue / daysA, avgRevB = mB.totalRevenue / daysB;
+        const avgPatsA = mA.totalPatients / daysA, avgPatsB = mB.totalPatients / daysB;
+        const rows = [
+            ['Total Revenue (EGP)', Math.round(mA.totalRevenue), Math.round(mB.totalRevenue), Math.round(mA.totalRevenue - mB.totalRevenue)],
+            ['Avg Daily Revenue (EGP)', Math.round(avgRevA), Math.round(avgRevB), Math.round(avgRevA - avgRevB)],
+            ['Total Patients', mA.totalPatients, mB.totalPatients, mA.totalPatients - mB.totalPatients],
+            ['Avg Daily Patients', avgPatsA.toFixed(1), avgPatsB.toFixed(1), (avgPatsA - avgPatsB).toFixed(1)],
+            ['Medication Revenue (EGP)', Math.round(mA.medRevenue), Math.round(mB.medRevenue), Math.round(mA.medRevenue - mB.medRevenue)],
+            ['Revenue per Patient (EGP)', Math.round(mA.revPerPat), Math.round(mB.revPerPat), Math.round(mA.revPerPat - mB.revPerPat)],
+        ];
+        rows.forEach(r => ws.addRow(r));
+        autoWidth(ws, [30, 20, 20, 20]);
+
+        /* Per-department comparison */
+        const ws2 = wb.addWorksheet('Departments A vs B');
+        const hdr2 = ws2.addRow(['Department', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)']);
+        styleHeaderRow(hdr2);
+        const deptMapB = Object.fromEntries((mB.deptList || []).map(d => [d.id, d]));
+        const seen = new Set();
+        (mA.deptList || []).forEach(dA => {
+            const dB = deptMapB[dA.id] || { revenue: 0 };
+            seen.add(dA.id);
+            ws2.addRow([dA.name, Math.round(dA.revenue), Math.round(dB.revenue), Math.round(dA.revenue - dB.revenue)]);
+        });
+        (mB.deptList || []).filter(d => !seen.has(d.id)).forEach(dB => {
+            ws2.addRow([dB.name, 0, Math.round(dB.revenue), Math.round(-dB.revenue)]);
+        });
+        autoWidth(ws2, [34, 20, 20, 20]);
+
+        /* Chart image of the comparison bar chart, if rendered */
+        if (charts.compare) {
+            const ws3 = wb.addWorksheet('Comparison Chart');
+            try {
+                const b64 = charts.compare.toBase64Image();
+                const imgId = wb.addImage({ base64: b64, extension: 'png' });
+                ws3.addImage(imgId, { tl: { col: 0, row: 0 }, ext: { width: 640, height: 340 } });
+            } catch (e) { console.warn('Compare chart export failed', e); }
+        }
+
+        const buffer = await wb.xlsx.writeBuffer();
+        downloadWorkbookBuffer(buffer, `dashboard_comparison_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    }
+
     window._db = {
         setPeriod(p) {
             state.period = p;
@@ -1336,6 +1729,29 @@ ${state.compareMode ? `
             document.querySelectorAll('.db-dept-card').forEach(c => c.classList.remove('dd-active'));
         },
 
+        /* ── Full-data Excel export ── */
+        async exportExcel() {
+            if (!lastMetrics) { window.showToast ? window.showToast('No data loaded yet', 'error') : alert('No data loaded yet'); return; }
+            const btn = document.getElementById('dbExportBtn');
+            if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Exporting…'; }
+            try {
+                await exportDashboardWorkbook(lastMetrics, lastPeriodLabel, 'dashboard');
+            } catch (e) {
+                console.error('Dashboard export failed', e);
+                window.showToast ? window.showToast('Export failed', 'error') : alert('Export failed: ' + (e.message || e));
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="ri-file-excel-2-line"></i> Export Excel'; }
+            }
+        },
+        async exportCompareExcel() {
+            try {
+                await exportCompareWorkbook();
+            } catch (e) {
+                console.error('Comparison export failed', e);
+                window.showToast ? window.showToast('Export failed', 'error') : alert('Export failed: ' + (e.message || e));
+            }
+        },
+
         /* ── Compare mode ── */
         toggleCompare() {
             state.compareMode = !state.compareMode;
@@ -1375,7 +1791,7 @@ ${state.compareMode ? `
             try {
                 const headers = window.getHeaders ? window.getHeaders() : {};
                 const base    = `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                    `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id`;
+                    `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type`;
 
                 const [entA, entB] = await Promise.all([
                     fetchAllPages(`${base}&revenue_date=gte.${fromA}&revenue_date=lte.${toA}&order=revenue_date.asc`, headers),
@@ -1393,11 +1809,13 @@ ${state.compareMode ? `
 
                 const daysA = computeDays(fromA, toA);
                 const daysB = computeDays(fromB, toB);
-                renderComparePanel(
-                    computeMetrics(entA), computeMetrics(entB),
-                    daysA, daysB,
-                    `${fromA} → ${toA}`, `${fromB} → ${toB}`
-                );
+                const mA = computeMetrics(entA);
+                const mB = computeMetrics(entB);
+                lastCompare = {
+                    mA, mB, daysA, daysB,
+                    labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
+                };
+                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB);
             } catch (err) {
                 console.error('Comparison error:', err);
                 if (panel) panel.innerHTML = `
@@ -1481,7 +1899,7 @@ ${state.compareMode ? `
             const allowedDepts = window.currentUserAllowedDeptIds || [];
             let entryUrl =
                 `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id` +
+                `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type` +
                 `&revenue_date=gte.${from}&revenue_date=lte.${to}&order=revenue_date.asc`;
             if (allowedDepts.length > 0) {
                 // Filter: entry must belong to one of the allowed depts (either direct dept or sub-dept)
@@ -1500,10 +1918,13 @@ ${state.compareMode ? `
             }
 
             const m = computeMetrics(entries);
+            lastMetrics     = m;
+            lastPeriodLabel = `${from} → ${to}`;
             renderKPIs(m);
             renderStatBar(m);
             initCharts(m);
             renderCatSection(m);
+            renderMedByDeptTable(m);
             renderDeptCards(m);
             renderDayTable(m);
 

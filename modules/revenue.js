@@ -20,6 +20,35 @@
     // i.e. they collect bundled decree revenue on behalf of other departments.
     // Edit this list to match your actual department names.
     const COLLECTING_DEPT_KEYWORDS = ['غرفة عمليات', 'عمليات', 'رعاية مركزة', 'زراعة نخاع', 'O.R', 'ICU', 'BMT'];
+
+    // ── Service-type tracking config ──────────────────────────────────────────
+    // These departments are the ones where a single submission can legitimately
+    // represent different underlying service types (medication, lab, scan, ...).
+    // Business rule: a providing department will not accept a bill that mixes
+    // service types — every bill covers exactly ONE service type — so the type
+    // is fully known at submission time, and tagging it here costs nothing extra.
+    // Edit this list to match your actual department names (Arabic spelling
+    // variants included, since ة/ه endings are used inconsistently in the DB).
+    const SERVICE_TYPE_DEPT_KEYWORDS = [
+        'العناية المركزة', 'العنايه المركزه',
+        'زرع النخاع', 'زراعة النخاع', 'زراعة نخاع',
+        'الطوارئ',
+        'الاقتصادي',
+        'الجراحة', 'الجراحه',
+        'الأطفال', 'الاطفال',
+        'الداخلي اورام', 'الداخلي أورام', 'داخلي اورام',
+        'العيادات الخارجية', 'العيادات الخارجيه',
+    ];
+    const SERVICE_TYPES = [
+        'دواء', 'تحليل مختبري', 'أشعة', 'تدخل / إجراء طبي', 'باثولوجي',
+        'بنك الدم', 'مستلزمات', 'إقامة', 'رسوم مرافق', 'أتعاب طبيب',
+        'رسوم خدمة تمريضية', 'رسوم إشراف طبي', 'أخرى',
+    ];
+    function isServiceTypeDept(deptName) {
+        if (!deptName) return false;
+        return SERVICE_TYPE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
+    }
+
     let bundleRows = [];      // [{id, deptId, deptName, value}]
     let bundleRowCounter = 0;
     let _lastReceiptData = null;  // stores last saved receipt so the print button can re-use it
@@ -247,6 +276,26 @@
                                 class="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg hover:bg-indigo-700">
                             <i class="ri-add-line"></i> إضافة قسم مشارك
                         </button>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         SERVICE-TYPE DROPDOWN — appears only for the 8 mixed-
+                         service departments (ICU, BMT, ER, Economic, Surgery,
+                         Pediatrics, Inpatient Oncology, Outpatient Clinics),
+                         and only outside bundle mode. Mandatory when shown.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="serviceTypeSection" class="hidden mb-4 p-3 bg-teal-50 border border-teal-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-teal-700">نوع الخدمة المقدمة *</label>
+                        <select id="revenueServiceType" class="w-full p-2 border rounded-lg" onchange="onServiceTypeChange()">
+                            <option value="">اختر نوع الخدمة</option>
+                            ${SERVICE_TYPES.map(t => `<option value="${t}">${t}</option>`).join('')}
+                        </select>
+                        <textarea id="revenueServiceTypeOther" rows="2" placeholder="حدد نوع الخدمة (أخرى)..."
+                                  class="hidden w-full p-2 border rounded-lg mt-2"></textarea>
+                        <p class="text-xs text-teal-600 mt-1">
+                            هذا القسم قد يقدم أكثر من نوع خدمة — حدد نوع الخدمة في هذه الفاتورة بدقة لضمان صحة تتبع صرف الأدوية والخدمات.
+                            كل فاتورة يجب أن تحمل نوع خدمة واحد فقط — إن احتوت الحالة على أكثر من نوع خدمة، سجّل فاتورة منفصلة لكل نوع.
+                        </p>
                     </div>
 
                     <div class="mb-4">
@@ -618,6 +667,7 @@
                         <th class="p-2 border">القسم الرئيسي</th>
                         <th class="p-2 border">القسم الفرعي</th>
                         <th class="p-2 border">الفئة المالية</th>
+                        <th class="p-2 border">نوع الخدمة</th>
                         <th class="p-2 border">القيمة</th>
                         ${viewAll ? '<th class="p-2 border">تم بواسطة</th>' : ''}
                         <th class="p-2 border">إجراءات</th>
@@ -628,7 +678,7 @@
                 </tbody>
                 <tfoot class="bg-gray-100 font-bold">
                     <tr>
-                        <td colspan="7" class="p-2 border text-right">الإجمالي</td>
+                        <td colspan="8" class="p-2 border text-right">الإجمالي</td>
                         <td class="p-2 border">${totalRevenue.toLocaleString()} ج.م</td>
                         ${viewAll ? '<td class="p-2 border"></td>' : ''}
                         <td class="p-2 border"></td>
@@ -641,7 +691,7 @@
 
     function renderRevenueRows(data, viewAll, userId, adminUser) {
         if (data.length === 0) {
-            const cols = 9 + (viewAll ? 1 : 0);
+            const cols = 10 + (viewAll ? 1 : 0);
             return `<tr><td colspan="${cols}" class="p-4 text-center text-gray-400">لا توجد نتائج تطابق البحث</td></tr>`;
         }
         return data.map(r => {
@@ -652,6 +702,7 @@
             const isCross   = r.department_id !== r.sub_department_id;
             const rowBg     = r.total_value === 0 ? 'bg-purple-50' : isCross ? 'bg-orange-50' : '';
             const searchKey = [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar].filter(Boolean).join(' ').toLowerCase();
+            const svcType   = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
             return `
             <tr class="border-b hover:bg-gray-50 ${rowBg}" data-search="${searchKey.replace(/"/g,'&quot;')}" data-revenue="${r.total_value || 0}">
                 <td class="p-2 border">${r.revenue_date}</td>
@@ -661,6 +712,7 @@
                 <td class="p-2 border text-xs">${r.main_department?.name_ar || '-'}</td>
                 <td class="p-2 border text-xs ${isCross ? 'text-orange-700 font-semibold' : ''}">${r.sub_department?.name_ar || '-'}</td>
                 <td class="p-2 border text-xs">${r.financial_categories?.category_name || '-'}</td>
+                <td class="p-2 border text-xs ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}</td>
                 <td class="p-2 border font-semibold ${(r.total_value || 0) === 0 ? 'text-purple-600' : ''}">${(r.total_value || 0).toLocaleString()} ج.م</td>
                 ${viewAll ? `<td class="p-2 border text-xs">${r.created_by_name || 'غير معروف'}</td>` : ''}
                 <td class="p-2 border whitespace-nowrap">
@@ -743,10 +795,22 @@
                 document.getElementById('revenueDecreeNumber').value = entry.decree_number || '';
                 document.getElementById('revenueDate').value = entry.revenue_date;
                 document.getElementById('revenueDepartment').value = entry.department_id;
+                onMainDeptChange(); // shows/hides bundle & service-type sections for this dept
                 document.getElementById('revenueSubDepartment').value = entry.sub_department_id || '';
+                onSubDeptChange();
                 document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
                 document.getElementById('revenueValue').value = entry.total_value;
                 document.getElementById('revenueNotes').value = entry.notes || '';
+
+                // Restore service-type selection if this entry has one and the
+                // section is applicable for its department
+                if (entry.service_type && !document.getElementById('serviceTypeSection').classList.contains('hidden')) {
+                    document.getElementById('revenueServiceType').value = entry.service_type;
+                    onServiceTypeChange();
+                    if (entry.service_type === 'أخرى') {
+                        document.getElementById('revenueServiceTypeOther').value = entry.service_type_other || '';
+                    }
+                }
 
                 document.getElementById('editModeIndicator').classList.remove('hidden');
                 document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تحديث الإيراد';
@@ -833,7 +897,37 @@
             hideCrossBanner();
         }
 
+        // ── Service-type dropdown: only for the 8 mixed-service depts, and
+        //    never in bundle mode (bundle rows already specify the providing
+        //    department per row, so the service type is implicit there). ──
+        const serviceTypeSection = document.getElementById('serviceTypeSection');
+        const needsServiceType   = !isBundle && dept && isServiceTypeDept(dept.name_ar);
+        if (serviceTypeSection) {
+            if (needsServiceType) {
+                serviceTypeSection.classList.remove('hidden');
+            } else {
+                serviceTypeSection.classList.add('hidden');
+                const sel = document.getElementById('revenueServiceType');
+                const oth = document.getElementById('revenueServiceTypeOther');
+                if (sel) sel.value = '';
+                if (oth) { oth.value = ''; oth.classList.add('hidden'); }
+            }
+        }
+
         onSubDeptChange();
+    }
+
+    // ── Called when the service-type dropdown changes ─────────────────────────
+    function onServiceTypeChange() {
+        const val   = document.getElementById('revenueServiceType')?.value;
+        const other = document.getElementById('revenueServiceTypeOther');
+        if (!other) return;
+        if (val === 'أخرى') {
+            other.classList.remove('hidden');
+        } else {
+            other.classList.add('hidden');
+            other.value = '';
+        }
     }
 
     // ── Called when sub dept changes ──────────────────────────────────────────
@@ -1000,12 +1094,19 @@
         const notes             = document.getElementById('revenueNotes').value;
         const isBundleMode      = !document.getElementById('bundleModeSection').classList.contains('hidden');
         const isPathologyMode   = document.getElementById('pathologyModeCheck')?.checked || false;
+        const serviceTypeVisible = !document.getElementById('serviceTypeSection').classList.contains('hidden');
+        const serviceType        = document.getElementById('revenueServiceType')?.value || '';
+        const serviceTypeOther   = document.getElementById('revenueServiceTypeOther')?.value.trim() || '';
 
         // ── Validation ────────────────────────────────────────────────────────
         if (!patientId)    { window.showToast('الرجاء اختيار مريض', 'error'); return; }
         if (!revenueDate)  { window.showToast('الرجاء اختيار تاريخ الخدمة', 'error'); return; }
         if (!departmentId) { window.showToast('الرجاء اختيار القسم الرئيسي', 'error'); return; }
         if (!financialCategoryId) { window.showToast('الرجاء اختيار الفئة المالية', 'error'); return; }
+        if (serviceTypeVisible) {
+            if (!serviceType) { window.showToast('الرجاء اختيار نوع الخدمة المقدمة', 'error'); return; }
+            if (serviceType === 'أخرى' && !serviceTypeOther) { window.showToast('الرجاء تحديد نوع الخدمة في حقل "أخرى"', 'error'); return; }
+        }
 
         const numericValue = parseFloat(totalValue);
 
@@ -1131,6 +1232,15 @@
                     sub_department_id: parseInt(subDepartmentId),
                     total_value:       isPathologyMode ? 0 : numericValue,
                 };
+
+                // Service-type tag — only set for the 8 mixed-service departments
+                if (serviceTypeVisible) {
+                    revenueData.service_type       = serviceType;
+                    revenueData.service_type_other = serviceType === 'أخرى' ? serviceTypeOther : null;
+                } else {
+                    revenueData.service_type       = null;
+                    revenueData.service_type_other = null;
+                }
 
                 if (isPathologyMode) {
                     revenueData.notes = (notes ? notes + ' | ' : '') + 'تتبع مساهمة — قيمة صفر';
@@ -1470,6 +1580,13 @@
         document.getElementById('revenueValueContainer')?.querySelector('label') &&
             (document.getElementById('revenueValueContainer').querySelector('label').textContent = 'قيمة الإيراد (ج.م) *');
 
+        // Reset service-type section
+        document.getElementById('serviceTypeSection')?.classList.add('hidden');
+        const stSel = document.getElementById('revenueServiceType');
+        if (stSel) stSel.value = '';
+        const stOther = document.getElementById('revenueServiceTypeOther');
+        if (stOther) { stOther.value = ''; stOther.classList.add('hidden'); }
+
         // Re-enable save button
         const saveBtn = document.getElementById('saveRevenueBtn');
         if (saveBtn) { saveBtn.disabled = false; saveBtn.classList.remove('opacity-50', 'cursor-not-allowed'); }
@@ -1590,7 +1707,7 @@
     function buildRevenueTableModule(rows, viewAll) {
         if (rows.length === 0) return '<div class="text-center text-gray-400 py-4">لا توجد إدخالات</div>';
         const subTotal = rows.reduce((s, r) => s + (r.total_value || 0), 0);
-        const colSpanBase = viewAll ? 9 : 8;
+        const colSpanBase = viewAll ? 10 : 9;
         return `
         <div class="overflow-x-auto">
         <table class="w-full text-sm border">
@@ -1603,6 +1720,7 @@
                     <th class="p-2 border">القسم المقدم للخدمة</th>
                     <th class="p-2 border">القسم المحصل للإيراد</th>
                     <th class="p-2 border">الفئة المالية</th>
+                    <th class="p-2 border">نوع الخدمة</th>
                     <th class="p-2 border">القيمة (ج.م)</th>
                     ${viewAll ? '<th class="p-2 border">تم بواسطة</th>' : ''}
                     <th class="p-2 border">ملاحظات</th>
@@ -1612,6 +1730,7 @@
             <tbody>
                 ${rows.map(r => {
                     const searchKey = [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar].filter(Boolean).join(' ').toLowerCase().replace(/"/g, '&quot;');
+                    const svcType = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
                     return `
                     <tr class="border-b hover:bg-gray-50" data-search="${searchKey}" data-revenue="${r.total_value || 0}">
                         <td class="p-2 border">${r.revenue_date}<\/td>
@@ -1621,6 +1740,7 @@
                         <td class="p-2 border">${r.main_department?.name_ar || '-'}<\/td>
                         <td class="p-2 border">${r.sub_department?.name_ar || '-'}<\/td>
                         <td class="p-2 border">${r.financial_categories?.category_name || '-'}<\/td>
+                        <td class="p-2 border ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}<\/td>
                         <td class="p-2 border font-bold">${(r.total_value || 0).toLocaleString()} ج.م<\/td>
                         ${viewAll ? `<td class="p-2 border">${r.created_by_name || '-'}<\/td>` : ''}
                         <td class="p-2 border">${r.notes || '-'}<\/td>
@@ -1807,6 +1927,7 @@
             'القسم المقدم للخدمة': r.main_department?.name_ar || '-',
             'القسم المحصل للإيراد': r.sub_department?.name_ar || '-',
             'الفئة المالية': r.financial_categories?.category_name || '-',
+            'نوع الخدمة': r.service_type ? (r.service_type === 'أخرى' ? `أخرى - ${r.service_type_other || ''}` : r.service_type) : '-',
             'القيمة (ج.م)': r.total_value,
             'تم بواسطة': r.created_by_name || '-',
             'ملاحظات': r.notes || '-'
@@ -1926,6 +2047,7 @@
             window.printRevenueReport = printRevenueReport;
             window.onMainDeptChange = onMainDeptChange;
             window.onSubDeptChange = onSubDeptChange;
+            window.onServiceTypeChange = onServiceTypeChange;
             window.togglePathologyMode = togglePathologyMode;
             window.addBundleRow = addBundleRow;
             window.updateBundleRow = updateBundleRow;
