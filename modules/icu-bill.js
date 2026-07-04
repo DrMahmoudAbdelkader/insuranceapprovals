@@ -91,7 +91,44 @@
     ];
 
     let customServices = [];
-    let billCounter    = 1;
+
+    /* ─── Sequential bill-number generation (DB-backed, not in-memory) ──────
+       The old implementation used a module-level `let billCounter = 1`
+       variable to build numbers like ICU-2026-0001. That variable lives only
+       in the browser tab's memory, so every page reload / new tab / new user
+       reset it back to 1 — producing duplicate bill numbers across sessions.
+
+       This version always asks Supabase for the highest existing bill_number
+       for the current year and returns the next one in sequence. Combined
+       with the UNIQUE constraint added to icu_bills.bill_number in the
+       database (see the SQL migration), duplicates are no longer possible
+       even under concurrent saves from multiple staff members.
+    ──────────────────────────────────────────────────────────────────────── */
+    async function icuGenerateNextBillNumber() {
+        const year    = new Date().getFullYear();
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        try {
+            const res = await fetch(
+                `${SUPABASE_URL}/rest/v1/icu_bills?select=bill_number&bill_number=like.ICU-${year}-%25&order=bill_number.desc&limit=1`,
+                { headers }
+            );
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const rows = await res.json();
+            let next = 1;
+            if (rows.length && rows[0].bill_number) {
+                const m = String(rows[0].bill_number).match(/ICU-\d{4}-(\d+)/);
+                if (m) next = parseInt(m[1], 10) + 1;
+            }
+            return `ICU-${year}-${String(next).padStart(4, '0')}`;
+        } catch (err) {
+            console.error('[ICU] Failed to generate next bill number, using fallback:', err);
+            // Last-resort fallback so the field is never left blank — this is
+            // extremely unlikely to collide, and the DB unique constraint will
+            // catch it (and trigger the retry-on-conflict in icuSaveBill) even
+            // if it somehow does.
+            return `ICU-${year}-T${Date.now().toString().slice(-6)}`;
+        }
+    }
 
     /* ─── Section creation ──────────────────────────────────────────────────── */
     function createSection() {
@@ -374,9 +411,12 @@
     function bindEvents() {
         const billDateEl = document.getElementById('icuBillDate');
         if (billDateEl) billDateEl.value = new Date().toISOString().split('T')[0];
+
         const billNumEl  = document.getElementById('icuBillNumber');
-        if (billNumEl && !billNumEl.value)
-            billNumEl.value = 'ICU-' + new Date().getFullYear() + '-' + String(billCounter++).padStart(4, '0');
+        if (billNumEl && !billNumEl.value) {
+            billNumEl.value = '...';
+            icuGenerateNextBillNumber().then(num => { billNumEl.value = num; });
+        }
 
         const section = document.getElementById('icuBillSection');
         if (section) {
@@ -1004,7 +1044,13 @@ window.icuToggleService = function (id) {
         document.getElementById('icuDaysCount').textContent = '0';
         document.getElementById('icuStayValue').textContent = '0';
         document.getElementById('icuBillDate').value   = new Date().toISOString().split('T')[0];
-        document.getElementById('icuBillNumber').value = 'ICU-' + new Date().getFullYear() + '-' + String(billCounter++).padStart(4, '0');
+
+        const billNumEl = document.getElementById('icuBillNumber');
+        if (billNumEl) {
+            billNumEl.value = '...';
+            icuGenerateNextBillNumber().then(num => { billNumEl.value = num; });
+        }
+
         SERVICES.filter(s => s.type !== 'stay').forEach(s => {
             const chk  = document.getElementById(`chk_${s.id}`);
             const inp  = document.getElementById(`inp_${s.id}`);
@@ -1080,6 +1126,7 @@ window.icuToggleService = function (id) {
         };
     }
 
+    /* ─── Save bill (with automatic retry on bill_number conflict) ─────────── */
     window.icuSaveBill = async function () {
         const ptName = document.getElementById('icuPtName')?.textContent;
         if (!ptName || ptName === '-') {
@@ -1111,15 +1158,37 @@ window.icuToggleService = function (id) {
                         grand_total: state.grand_total, updated_by: uname,
                     })
                 });
-                if (!res.ok) throw new Error('HTTP ' + res.status);
+                if (!res.ok) {
+                    if (res.status === 409) {
+                        // Unique-constraint conflict on bill_number: regenerate and retry once.
+                        state.bill_number = await icuGenerateNextBillNumber();
+                        const billNumEl = document.getElementById('icuBillNumber');
+                        if (billNumEl) billNumEl.value = state.bill_number;
+                        const retryRes = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + _editingBillId, {
+                            method: 'PATCH', headers,
+                            body: JSON.stringify({
+                                bill_number: state.bill_number, bill_date: state.bill_date || null,
+                                patient_name: state.patient_name, patient_nid: state.patient_nid,
+                                patient_file: state.patient_file, financial_state: state.financial_state,
+                                stay_from: state.stay_from || null, stay_to: state.stay_to || null,
+                                stay_days: state.stay_days, services: state.services,
+                                custom_services: state.custom_services, checked_services: state.checked_services,
+                                grand_total: state.grand_total, updated_by: uname,
+                            })
+                        });
+                        if (!retryRes.ok) throw new Error('HTTP ' + retryRes.status);
+                    } else {
+                        throw new Error('HTTP ' + res.status);
+                    }
+                }
                 if (window.showToast) window.showToast('✅ تم تحديث الفاتورة بنجاح', 'success');
                 _editingBillId = null;
                 if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
             } else {
-                const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills', {
+                const doInsert = (billNumber) => fetch(SUPABASE_URL + '/rest/v1/icu_bills', {
                     method: 'POST', headers,
                     body: JSON.stringify({
-                        bill_number: state.bill_number, bill_date: state.bill_date || null,
+                        bill_number: billNumber, bill_date: state.bill_date || null,
                         patient_name: state.patient_name, patient_nid: state.patient_nid,
                         patient_file: state.patient_file, financial_state: state.financial_state,
                         stay_from: state.stay_from || null, stay_to: state.stay_to || null,
@@ -1128,6 +1197,16 @@ window.icuToggleService = function (id) {
                         grand_total: state.grand_total, created_by: uname, updated_by: uname,
                     })
                 });
+
+                let res = await doInsert(state.bill_number);
+                if (!res.ok && res.status === 409) {
+                    // Someone else grabbed this number first (unique constraint fired) —
+                    // generate a fresh one and retry a single time.
+                    state.bill_number = await icuGenerateNextBillNumber();
+                    const billNumEl = document.getElementById('icuBillNumber');
+                    if (billNumEl) billNumEl.value = state.bill_number;
+                    res = await doInsert(state.bill_number);
+                }
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 if (window.showToast) window.showToast('✅ تم حفظ الفاتورة في السجل', 'success');
             }
