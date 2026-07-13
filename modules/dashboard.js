@@ -103,6 +103,7 @@
 
     /* ── Utilities ── */
     function isMedDept(name) { return MED_KEYWORDS.some(k => (name || '').includes(k)); }
+    function isEconomyDept(name) { return (name || '').includes('الاقتصادي'); }
     function deptColor(idx)  { return PALETTE[idx % PALETTE.length]; }
     function deptName(id)    { const d = depts.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
     function catName(id)     { const c = cats.find(c => c.id === id); return c ? c.category_name : 'Uncategorized'; }
@@ -178,6 +179,14 @@
         let refundedCount = 0, refundedValue = 0;
         const svcTypeByDept = {}; // deptId -> { service_type -> value }, direct rows only
         const svcTypeByDeptPats = {}; // deptId -> { service_type -> Set(patient_id) }, direct rows only
+        // Informational only — NEVER added into deptMap[x].revenue or totalRevenue.
+        // Money for an economy entry is already counted once, under the Economy
+        // department. This just tells us, per REAL department, how much of that
+        // Economy money was for services that department actually delivered —
+        // so a viewer can see "true" workload per department without double
+        // counting anything.
+        const economyContribByDept = {};     // realDeptId -> revenue sum
+        const economyContribPatsByDept = {}; // realDeptId -> Set(patient_id)
 
         rawEntries.forEach(e => {
             const deptId   = e.sub_department_id || e.department_id;
@@ -242,6 +251,22 @@
                     if (pid) catMap[cKey].patients.add(pid);
                 }
 
+                // Economy → real-department attribution (informational only).
+                // This entry's `val` was already counted above into
+                // deptMap[deptId].revenue / totalRevenue (deptId = Economy here).
+                // We do NOT add it again anywhere — we only mirror it into a
+                // separate bucket keyed by the department that actually
+                // delivered the service, so that department's card can show
+                // "X EGP via Economy" alongside its own real total.
+                if (isEconomyDept(deptName(deptId)) && e.economy_actual_department_id) {
+                    const realId = e.economy_actual_department_id;
+                    economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
+                    if (pid) {
+                        if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
+                        economyContribPatsByDept[realId].add(pid);
+                    }
+                }
+
                 dayMap[date].revenue += val;
             }
         });
@@ -249,15 +274,39 @@
         const deptList = Object.entries(deptMap)
             .map(([id]) => {
                 const d = deptMap[id];
+                const nid = parseInt(id);
                 return {
-                    id: parseInt(id), name: deptName(parseInt(id)),
+                    id: nid, name: deptName(nid),
                     revenue: d.revenue, patients: d.patients.size,
                     dailyRev: d.dailyRev,
                     dailyPats: Object.fromEntries(Object.entries(d.dailyPats).map(([dt, s]) => [dt, s.size])),
-                    isMed: isMedDept(deptName(parseInt(id))),
+                    isMed: isMedDept(deptName(nid)),
+                    // Informational — services this dept delivered for economy
+                    // patients, whose revenue is already counted under Economy.
+                    // NOT part of `revenue` above and NOT part of totalRevenue.
+                    economyContribution: economyContribByDept[nid] || 0,
+                    economyContribPatients: economyContribPatsByDept[nid] ? economyContribPatsByDept[nid].size : 0,
                 };
-            })
-            .sort((a, b) => b.revenue - a.revenue);
+            });
+
+        // A department can have economy-attributed services with ZERO direct
+        // revenue of its own in this period (e.g. it only ever treats economy
+        // patients). Such a department wouldn't otherwise appear at all — add
+        // it here with revenue: 0 so its economy contribution is still visible.
+        Object.keys(economyContribByDept).forEach(realIdStr => {
+            const realId = parseInt(realIdStr);
+            if (!deptList.some(d => d.id === realId)) {
+                deptList.push({
+                    id: realId, name: deptName(realId),
+                    revenue: 0, patients: 0, dailyRev: {}, dailyPats: {},
+                    isMed: isMedDept(deptName(realId)),
+                    economyContribution: economyContribByDept[realId] || 0,
+                    economyContribPatients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
+                });
+            }
+        });
+
+        deptList.sort((a, b) => b.revenue - a.revenue);
 
         const catList = Object.entries(catMap)
             .map(([name, c]) => ({
@@ -962,7 +1011,7 @@ ${state.compareMode ? `
     function renderDeptCards(m) {
         const el = document.getElementById('dbDeptCards');
         if (!el) return;
-        const list = m.deptList.filter(d => d.revenue > 0 || d.patients > 0);
+        const list = m.deptList.filter(d => d.revenue > 0 || d.patients > 0 || d.economyContribution > 0);
         if (!list.length) {
             el.innerHTML = '<div class="col-span-full text-center text-gray-400 py-6">No data in this period</div>';
             return;
@@ -990,6 +1039,10 @@ ${state.compareMode ? `
                     <span class="${tCls} font-bold text-sm">${tIcon}${chg !== null ? Math.abs(chg).toFixed(0) + '%' : ''}</span>
                 </div>
                 <div class="text-xs text-gray-400 mb-2">EGP direct · ${dept.patients.toLocaleString('en-US')} unique patients</div>
+                ${dept.economyContribution > 0 ? `
+                <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 mb-2 inline-block">
+                    📍 +${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients) — not in total
+                </div>` : ''}
                 <div class="w-full bg-gray-200 rounded-full h-1.5">
                     <div class="h-1.5 rounded-full" style="width:${bar}%;background:${color}"></div>
                 </div>
@@ -1084,7 +1137,23 @@ ${state.compareMode ? `
                 <div class="text-lg font-bold text-rose-700">${activeDays} / ${totalDays}</div>
                 <div class="text-xs text-gray-500 mt-0.5">Active Days / Total Days</div>
             </div>
+            ${dept.economyContribution > 0 ? `
+            <div class="db-deep-stat bg-sky-50 border border-sky-200">
+                <div class="text-lg font-bold text-sky-700">+${fmt(dept.economyContribution)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Via Economy — ${dept.economyContribPatients} patients (recorded under Economy, not counted here)</div>
+            </div>
+            <div class="db-deep-stat bg-gray-100 border border-gray-200">
+                <div class="text-lg font-bold text-gray-700">${fmt(dept.revenue + dept.economyContribution)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">True Workload (Direct + Economy, informational)</div>
+            </div>` : ''}
         </div>
+        ${dept.economyContribution > 0 ? `
+        <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 mb-4">
+            📍 This department delivered <strong>${fmt(dept.economyContribution)} EGP</strong> worth of services to
+            <strong>${dept.economyContribPatients}</strong> economy-status patient(s) in this period. That money is
+            already counted once under the "الاقتصادي" department's total — it is shown here only so you can see
+            this department's real workload, and is <strong>not</strong> added into any revenue total.
+        </div>` : ''}
 
         <!-- Differential analysis: best vs worst -->
         ${bestDayDate && worstDayDate && bestDayDate !== worstDayDate ? `
@@ -1791,7 +1860,7 @@ ${state.compareMode ? `
             try {
                 const headers = window.getHeaders ? window.getHeaders() : {};
                 const base    = `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                    `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type`;
+                    `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type,economy_actual_department_id`;
 
                 const [entA, entB] = await Promise.all([
                     fetchAllPages(`${base}&revenue_date=gte.${fromA}&revenue_date=lte.${toA}&order=revenue_date.asc`, headers),
@@ -1899,7 +1968,7 @@ ${state.compareMode ? `
             const allowedDepts = window.currentUserAllowedDeptIds || [];
             let entryUrl =
                 `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type` +
+                `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type,economy_actual_department_id` +
                 `&revenue_date=gte.${from}&revenue_date=lte.${to}&order=revenue_date.asc`;
             if (allowedDepts.length > 0) {
                 // Filter: entry must belong to one of the allowed depts (either direct dept or sub-dept)

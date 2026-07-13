@@ -240,7 +240,13 @@
                     let  query   = `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id)` +
                                    `&revenue_date=gte.${start}&revenue_date=lte.${end}` +
                                    `&patient_id=in.(${chunk.join(',')})`;
-                    if (deptId) query += `&or=(department_id.eq.${deptId},sub_department_id.eq.${deptId})`;
+                    // Also catch "economy" entries (department_id/sub_department_id stay
+                    // "الاقتصادي" for direct-revenue purposes) that were tagged as
+                    // actually served by THIS department via economy_actual_department_id.
+                    // Including them here only affects *matching* (bill vs revenue for
+                    // this patient) — it does not add extra money anywhere, since these
+                    // rows still only exist once in revenue_entries.
+                    if (deptId) query += `&or=(department_id.eq.${deptId},sub_department_id.eq.${deptId},economy_actual_department_id.eq.${deptId})`;
                     const rRes = await fetch(query, { headers });
                     const entries = await rRes.json();
                     entries.forEach(e => {
@@ -256,7 +262,7 @@
                 const drRes = await fetch(
                     `${SUPABASE_URL}/rest/v1/revenue_entries?select=*,patients(name,national_id)` +
                     `&revenue_date=gte.${start}&revenue_date=lte.${end}` +
-                    `&or=(department_id.eq.${deptId},sub_department_id.eq.${deptId})` +
+                    `&or=(department_id.eq.${deptId},sub_department_id.eq.${deptId},economy_actual_department_id.eq.${deptId})` +
                     `&order=revenue_date.asc&limit=2000`,
                     { headers }
                 );

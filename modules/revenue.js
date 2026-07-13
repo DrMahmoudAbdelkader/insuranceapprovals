@@ -49,9 +49,23 @@
         return SERVICE_TYPE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
+    // ── Economy ("الاقتصادي") tracking config ─────────────────────────────────
+    // Economy patients are recorded with main=sub="الاقتصادي" on purpose (that's
+    // the workflow staff already know, and it's what makes the entry count as
+    // direct revenue). But an economy patient is always physically served by
+    // some real department — ICU, O.R, Lab, etc. This field captures WHICH
+    // department actually served them, without changing the main/sub dept
+    // selection staff are used to.
+    const ECONOMY_DEPT_KEYWORDS = ['الاقتصادي'];
+    function isEconomyDept(deptName) {
+        if (!deptName) return false;
+        return ECONOMY_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
+    }
+
     let bundleRows = [];      // [{id, deptId, deptName, value}]
     let bundleRowCounter = 0;
     let _lastReceiptData = null;  // stores last saved receipt so the print button can re-use it
+    let _isSavingRevenue = false; // guards saveRevenueEntry() against double-submit (slow-network double-clicks)
 
     // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
@@ -298,6 +312,24 @@
                         </p>
                     </div>
 
+                    <!-- ══════════════════════════════════════════════════════════
+                         ECONOMY ACTUAL-DEPARTMENT TRACKER — appears only when
+                         main dept = "الاقتصادي". Main/Sub dept selection stays
+                         exactly "الاقتصادي"/"الاقتصادي" as staff already do it
+                         (so it still counts as direct revenue) — this field only
+                         adds WHERE the economy patient was actually served, so
+                         it can be broken down by real department later.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="economyActualDeptSection" class="hidden mb-4 p-3 bg-sky-50 border border-sky-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-sky-700">القسم الذي تلقى فيه المريض الخدمة فعلياً *</label>
+                        <select id="revenueEconomyActualDept" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر القسم الفعلي</option>
+                        </select>
+                        <p class="text-xs text-sky-600 mt-1">
+                                                            اختر قسم الداخلي اورام في حالة تلقي  المريض للخدمه بالدور الرابع V.I.P
+                        </p>
+                    </div>
+
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">الفئة المالية *</label>
                         <select id="revenueFinancialCategory" class="w-full p-2 border rounded-lg">
@@ -483,6 +515,13 @@
                     visibleDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
 
+            const economyDeptSelect = document.getElementById('revenueEconomyActualDept');
+            if (economyDeptSelect) {
+                const realDepts = visibleDepts.filter(d => !isEconomyDept(d.name_ar));
+                economyDeptSelect.innerHTML = '<option value="">اختر القسم الفعلي</option>' +
+                    realDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
+            }
+
             const reportDeptSelect = document.getElementById('revenueReportDepartment');
             if (reportDeptSelect) {
                 const label = allowedDepts.length > 0 ? 'أقسامي المعيَّنة' : 'جميع الأقسام الرئيسية';
@@ -551,7 +590,10 @@
             data = data.map(r => ({
                 ...r,
                 main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
-                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' },
+                economy_actual_department_name: r.economy_actual_department_id
+                    ? (departments.find(d => d.id === r.economy_actual_department_id)?.name_ar || '-')
+                    : null
             }));
 
             // OPTIMIZED: Batch fetch ALL user names in ONE API call
@@ -709,7 +751,7 @@
                 <td class="p-2 border font-mono text-xs">${r.decree_number || '-'}</td>
                 <td class="p-2 border">${r.patients?.name || '-'}</td>
                 <td class="p-2 border font-mono text-xs">${r.patients?.national_id || '-'}</td>
-                <td class="p-2 border text-xs">${r.main_department?.name_ar || '-'}</td>
+                <td class="p-2 border text-xs">${r.main_department?.name_ar || '-'}${r.economy_actual_department_name ? `<div class="mt-0.5 text-sky-700 bg-sky-50 border border-sky-200 rounded px-1 inline-block">📍 ${r.economy_actual_department_name}</div>` : ''}</td>
                 <td class="p-2 border text-xs ${isCross ? 'text-orange-700 font-semibold' : ''}">${r.sub_department?.name_ar || '-'}</td>
                 <td class="p-2 border text-xs">${r.financial_categories?.category_name || '-'}</td>
                 <td class="p-2 border text-xs ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}</td>
@@ -812,6 +854,12 @@
                     }
                 }
 
+                // Restore economy actual-department selection if this entry has
+                // one and the section is applicable (main dept = "الاقتصادي")
+                if (entry.economy_actual_department_id && !document.getElementById('economyActualDeptSection').classList.contains('hidden')) {
+                    document.getElementById('revenueEconomyActualDept').value = entry.economy_actual_department_id;
+                }
+
                 document.getElementById('editModeIndicator').classList.remove('hidden');
                 document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تحديث الإيراد';
                 document.getElementById('cancelEditBtn').classList.remove('hidden');
@@ -835,19 +883,90 @@
             return;
         }
 
-        if (!confirm('⚠️ هل أنت متأكد من حذف هذا الإيراد نهائياً من قاعدة البيانات؟\nلا يمكن التراجع عن هذه العملية.')) return;
+        const reason = prompt('⚠️ سيتم حذف هذا الإيراد نهائياً وأرشفته في سجل الحذف.\nيمكنك إضافة سبب الحذف (اختياري):');
+        if (reason === null) return; // user pressed Cancel on the prompt itself
 
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
+            // ── Step 1: fetch the full live entry so we archive everything ──────
+            const fetchRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${id}&select=*,patients(name)`,
+                { headers }
+            );
+            const entry = fetchRes.data && fetchRes.data[0];
+            if (!entry) {
+                window.showToast('لم يتم العثور على الإيراد (ربما تم حذفه بالفعل)', 'error');
+                loadRevenueEntriesList();
+                return;
+            }
+
+            // ── Step 2: identify who is deleting it ──────────────────────────────
+            const deleterId = getCurrentUserId();
+            const deleterName = window.currentUserProfile?.full_name
+                || window.currentUser?.user?.email?.split('@')[0]
+                || 'غير معروف';
+
+            // ── Step 3: write the audit/archive row BEFORE deleting the live one ─
+            const archiveRow = {
+                original_id: entry.id,
+                entry_snapshot: entry,
+                revenue_date: entry.revenue_date,
+                total_value: entry.total_value,
+                patient_id: entry.patient_id,
+                patient_name: entry.patients?.name || null,
+                department_id: entry.department_id,
+                sub_department_id: entry.sub_department_id,
+                decree_number: entry.decree_number || null,
+                notes: entry.notes || null,
+                deleted_by: deleterId,
+                deleted_by_name: deleterName,
+                deletion_reason: reason || null
+            };
+
+            await axios.post(
+                `${SUPABASE_URL}/rest/v1/revenue_entries_deleted`,
+                archiveRow,
+                { headers: { ...headers, Prefer: 'return=minimal' } }
+            );
+
+            // ── Step 4: only now delete the live entry ───────────────────────────
             await axios.delete(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${id}`, { headers });
-            window.showToast('✅ تم حذف الإيراد بنجاح', 'success');
+
+            window.showToast('✅ تم حذف الإيراد وحفظ نسخة منه في سجل الحذف', 'success');
             loadRevenueEntriesList();
             loadTodayStats();
         } catch(e) {
             console.error('Error deleting entry:', e);
-            window.showToast('خطأ في حذف الإيراد', 'error');
+            // If the archive insert failed, we deliberately never reach the
+            // axios.delete call above, so the live entry is safe. Surface a
+            // clear message so the admin knows the delete did NOT happen.
+            window.showToast('⚠️ تعذر حذف الإيراد — لم يتم الحذف حفاظاً على سجل الإيرادات', 'error');
+        }
+    }
+
+    // View / browse deleted revenue entries (admin only)
+    async function loadDeletedRevenueEntries(limit = 200) {
+        const admin = await isAdminUser();
+        if (!admin) {
+            window.showToast('❌ سجل الحذف مخصص للمدير العام فقط', 'error');
+            return [];
+        }
+
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/revenue_entries_deleted?select=*&order=deleted_at.desc&limit=${limit}`,
+                { headers }
+            );
+            return res.data || [];
+        } catch(e) {
+            console.error('Error loading deleted revenue entries:', e);
+            window.showToast('خطأ في تحميل سجل الحذف', 'error');
+            return [];
         }
     }
 
@@ -911,6 +1030,20 @@
                 const oth = document.getElementById('revenueServiceTypeOther');
                 if (sel) sel.value = '';
                 if (oth) { oth.value = ''; oth.classList.add('hidden'); }
+            }
+        }
+
+        // ── Economy actual-department tracker: only for "الاقتصادي", never in
+        //    bundle mode. Does not affect main/sub dept selection at all. ──────
+        const economySection = document.getElementById('economyActualDeptSection');
+        const needsEconomyDept = !isBundle && dept && isEconomyDept(dept.name_ar);
+        if (economySection) {
+            if (needsEconomyDept) {
+                economySection.classList.remove('hidden');
+            } else {
+                economySection.classList.add('hidden');
+                const econSel = document.getElementById('revenueEconomyActualDept');
+                if (econSel) econSel.value = '';
             }
         }
 
@@ -1084,6 +1217,37 @@
 
     // Save or update revenue entry
     async function saveRevenueEntry() {
+        // ── Double-submit guard ────────────────────────────────────────────────
+        // Prevents duplicate revenue_entries rows when the network is slow: the
+        // success toast/UI reset can be delayed, so a user re-clicking "save"
+        // before the first request resolves used to fire a second (or third...)
+        // insert. This flag + immediate button lock makes repeated clicks no-ops
+        // until the in-flight request finishes (success OR failure).
+        if (_isSavingRevenue) return;
+        _isSavingRevenue = true;
+
+        const saveBtnEl = document.getElementById('saveRevenueBtn');
+        const saveBtnOriginalHTML = saveBtnEl ? saveBtnEl.innerHTML : '';
+        if (saveBtnEl) {
+            saveBtnEl.disabled = true;
+            saveBtnEl.classList.add('opacity-60', 'cursor-not-allowed');
+            saveBtnEl.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جارٍ الحفظ...';
+        }
+
+        try {
+            await _doSaveRevenueEntry();
+        } finally {
+            _isSavingRevenue = false;
+            if (saveBtnEl) {
+                saveBtnEl.disabled = false;
+                saveBtnEl.classList.remove('opacity-60', 'cursor-not-allowed');
+                saveBtnEl.innerHTML = saveBtnOriginalHTML || '<i class="ri-save-line"></i> تسجيل الإيراد';
+            }
+        }
+    }
+
+    // Actual save logic — unchanged business logic, just wrapped by the guard above.
+    async function _doSaveRevenueEntry() {
         const patientId         = document.getElementById('revenuePatientId').value;
         const decreeNumber      = document.getElementById('revenueDecreeNumber').value.trim();
         const revenueDate       = document.getElementById('revenueDate').value;
@@ -1097,6 +1261,8 @@
         const serviceTypeVisible = !document.getElementById('serviceTypeSection').classList.contains('hidden');
         const serviceType        = document.getElementById('revenueServiceType')?.value || '';
         const serviceTypeOther   = document.getElementById('revenueServiceTypeOther')?.value.trim() || '';
+        const economySectionVisible = !document.getElementById('economyActualDeptSection').classList.contains('hidden');
+        const economyActualDeptId   = document.getElementById('revenueEconomyActualDept')?.value || '';
 
         // ── Validation ────────────────────────────────────────────────────────
         if (!patientId)    { window.showToast('الرجاء اختيار مريض', 'error'); return; }
@@ -1106,6 +1272,10 @@
         if (serviceTypeVisible) {
             if (!serviceType) { window.showToast('الرجاء اختيار نوع الخدمة المقدمة', 'error'); return; }
             if (serviceType === 'أخرى' && !serviceTypeOther) { window.showToast('الرجاء تحديد نوع الخدمة في حقل "أخرى"', 'error'); return; }
+        }
+        if (economySectionVisible && !economyActualDeptId) {
+            window.showToast('الرجاء اختيار القسم الذي تلقى فيه المريض الخدمة فعلياً', 'error');
+            return;
         }
 
         const numericValue = parseFloat(totalValue);
@@ -1241,6 +1411,13 @@
                     revenueData.service_type       = null;
                     revenueData.service_type_other = null;
                 }
+
+                // Economy actual-department tag — only set when main dept = "الاقتصادي".
+                // Purely informational: department_id/sub_department_id stay
+                // "الاقتصادي" as always, so direct-revenue calculation is unaffected.
+                revenueData.economy_actual_department_id = economySectionVisible && economyActualDeptId
+                    ? parseInt(economyActualDeptId)
+                    : null;
 
                 if (isPathologyMode) {
                     revenueData.notes = (notes ? notes + ' | ' : '') + 'تتبع مساهمة — قيمة صفر';
@@ -1587,6 +1764,11 @@
         const stOther = document.getElementById('revenueServiceTypeOther');
         if (stOther) { stOther.value = ''; stOther.classList.add('hidden'); }
 
+        // Reset economy actual-department section
+        document.getElementById('economyActualDeptSection')?.classList.add('hidden');
+        const econSel = document.getElementById('revenueEconomyActualDept');
+        if (econSel) econSel.value = '';
+
         // Re-enable save button
         const saveBtn = document.getElementById('saveRevenueBtn');
         if (saveBtn) { saveBtn.disabled = false; saveBtn.classList.remove('opacity-50', 'cursor-not-allowed'); }
@@ -1737,7 +1919,7 @@
                         <td class="p-2 border font-mono">${r.decree_number || '-'}<\/td>
                         <td class="p-2 border">${r.patients?.name || '-'}<\/td>
                         <td class="p-2 border">${r.patients?.national_id || '-'}<\/td>
-                        <td class="p-2 border">${r.main_department?.name_ar || '-'}<\/td>
+                        <td class="p-2 border">${r.main_department?.name_ar || '-'}${r.economy_actual_department_name ? `<div class="mt-0.5 text-sky-700 bg-sky-50 border border-sky-200 rounded px-1 inline-block text-xs">📍 ${r.economy_actual_department_name}<\/div>` : ''}<\/td>
                         <td class="p-2 border">${r.sub_department?.name_ar || '-'}<\/td>
                         <td class="p-2 border">${r.financial_categories?.category_name || '-'}<\/td>
                         <td class="p-2 border ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}<\/td>
@@ -1811,7 +1993,10 @@
             data = data.map(r => ({
                 ...r,
                 main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
-                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' }
+                sub_department: { name_ar: departments.find(d => d.id === r.sub_department_id)?.name_ar || '-' },
+                economy_actual_department_name: r.economy_actual_department_id
+                    ? (departments.find(d => d.id === r.economy_actual_department_id)?.name_ar || '-')
+                    : null
             }));
 
             // OPTIMIZED: Batch fetch ALL user names in ONE API call
@@ -1928,6 +2113,7 @@
             'القسم المحصل للإيراد': r.sub_department?.name_ar || '-',
             'الفئة المالية': r.financial_categories?.category_name || '-',
             'نوع الخدمة': r.service_type ? (r.service_type === 'أخرى' ? `أخرى - ${r.service_type_other || ''}` : r.service_type) : '-',
+            'القسم الفعلي (اقتصادي)': r.economy_actual_department_name || '-',
             'القيمة (ج.م)': r.total_value,
             'تم بواسطة': r.created_by_name || '-',
             'ملاحظات': r.notes || '-'
@@ -2041,6 +2227,7 @@
             window.editRevenueEntry = editRevenueEntry;
             window.cancelEditRevenue = cancelEditRevenue;
             window.deleteRevenueEntry = deleteRevenueEntry;
+            window.loadDeletedRevenueEntries = loadDeletedRevenueEntries;
             window.generateRevenueReport = generateRevenueReport;
             window.exportDirectToExcel = exportDirectToExcel;
             window.exportCrossToExcel = exportCrossToExcel;
