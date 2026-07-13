@@ -841,8 +841,16 @@
 
             if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري إنشاء الفاتورة...';
 
+            // Keep the clone fully opaque (opacity:1 — html2canvas actually
+            // applies CSS opacity, so opacity:0 captured as blank) AND keep
+            // it the topmost thing in paint order (nothing stacked above it —
+            // a "capture mask" on top caused the Arabic header to render as
+            // disconnected isolated letters, same as any negative z-index
+            // does, since the browser skips proper glyph shaping for
+            // elements hidden behind another paint layer). Off-screen
+            // horizontally is enough to keep it invisible to the user.
             const clone = document.createElement('div');
-            clone.style.cssText = 'position:fixed;top:0;left:0;width:794px;background:#fff;z-index:99999;opacity:0;pointer-events:none;';
+            clone.style.cssText = 'position:fixed;top:0;left:-9999px;width:794px;background:#fff;z-index:99999;opacity:1;pointer-events:none;';
             clone.innerHTML = buildBillHTML(true);
             document.body.appendChild(clone);
 

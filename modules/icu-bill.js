@@ -26,7 +26,7 @@
     const _sigStore = {
         sig1:  null, sig2: null, sig3: null, sig4: null, stamp: null,
         loaded: false,
-        names: { sig1: '1.png', sig2: '2.png', sig3: '3.png', sig4: '4.png', stamp: 'stamp.png' }
+        names: { sig1: '1.png', sig2: '3.png', sig3: '2.png', sig4: '6.png', stamp: 'stamp.png' }
     };
 
     async function _loadSignaturesFromSupabase() {
@@ -151,7 +151,7 @@
         <div class="mb-4 flex justify-between items-center">
             <h2 class="text-2xl font-bold text-slate-800">
                 <i class="ri-file-paper-2-line text-indigo-600"></i>
-                فاتورة حساب مريض رعايه مركزه
+                Intensive Care Patient Bill
             </h2>
             <div class="flex gap-2">
                 <button onclick="icuPreviewBill()" class="bg-indigo-600 text-white px-5 py-2 rounded-lg hover:bg-indigo-700 transition flex items-center gap-2">
@@ -691,7 +691,7 @@ window.icuToggleService = function (id) {
 
             <!-- TITLE BAR -->
             <div style="background:linear-gradient(135deg,#1e3a5f,#2d6a9f);color:#fff;text-align:center;padding:5mm 0;border-radius:4mm;margin-bottom:5mm;">
-                <div style="font-size:16pt;font-weight:bold;letter-spacing:1px;">فاتورة حساب مريض رعايه مركزه</div>
+                <div style="font-size:16pt;font-weight:bold;letter-spacing:1px;">Intensive Care Patient Bill</div>
                 <div style="font-size:9pt;opacity:.85;margin-top:2mm;">ICU Final Bill</div>
             </div>
 
@@ -885,21 +885,34 @@ window.icuToggleService = function (id) {
             /* 3 ── Make sure the bill preview is rendered ── */
             if (signBtn) signBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري إنشاء الفاتورة...';
 
-            // Render a fresh full-size (forPrint=true) clone — kept IN VIEWPORT
-            // (opacity:0) so that web fonts are guaranteed to load and render
-            // correctly. Placing it at left:-9999px caused Arabic text in the
-            // header to render as disconnected isolated letters because the browser
-            // skips font shaping for elements that are both off-screen AND behind
-            // other layers (z-index:-1).
+            // Render a fresh full-size (forPrint=true) clone.
+            //
+            // Two different bugs have lived in this block, and the fix for
+            // each one must NOT reintroduce the other:
+            //   1. opacity:0 → html2canvas actually applies CSS opacity when
+            //      drawing, so the whole capture came out blank (just the
+            //      signatures stamped on top of nothing).
+            //   2. Placing the clone BEHIND another element in paint order
+            //      (a negative z-index, or — as briefly reintroduced here —
+            //      a higher z-index opaque "mask" placed on top of it) makes
+            //      the browser skip proper Arabic glyph shaping, so the
+            //      header renders as disconnected isolated letters instead
+            //      of a normal connected Arabic string.
+            //
+            // The fix that avoids both: keep the clone fully opaque
+            // (opacity:1) AND keep it the topmost thing in paint order (a
+            // high, positive z-index with nothing stacked above it) — just
+            // push it outside the visible viewport horizontally so the user
+            // never sees it. No overlay/mask element needed or wanted.
             const clone = document.createElement('div');
             clone.style.cssText = [
                 'position:fixed',
                 'top:0',
-                'left:0',
+                'left:-9999px',
                 'width:794px',
                 'background:#fff',
                 'z-index:99999',
-                'opacity:0',
+                'opacity:1',
                 'pointer-events:none',
             ].join(';');
             clone.innerHTML = buildBillHTML(true);   // forPrint — no scale transform
