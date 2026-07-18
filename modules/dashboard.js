@@ -35,8 +35,9 @@
     // (ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology,
     // Outpatient Clinics — see revenue.js "نوع الخدمة" field).
     const SERVICE_TYPE_DEPTS = [
-        'العناية المركزة', 'زرع النخاع', 'الطوارئ', 'الاقتصادي',
-        'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
+        'العناية المركزة', 'زرع النخاع', 'العمليات',
+        'الطوارئ', 'الاقتصادي',
+        'الجراحة', 'الأطفال', 'قسم الداخلي أورام',
     ];
     // Ordinary pharmacy departments, labeled individually (not lumped together)
     // so the new breakdown table can show each one on its own row.
@@ -45,6 +46,144 @@
         { key: 'صيدلية الداخلي', label: 'Inpatient Pharmacy'  },
         { key: 'داي كير',        label: 'Daycare Pharmacy'    },
     ];
+
+    // ── Economy department: pre-migration fallback ─────────────────────────
+    // Before the "economy_actual_department_id" tagging feature existed,
+    // economy entries were saved with no record of which department actually
+    // delivered the service. Per instruction, ALL such untagged historical
+    // economy entries are treated as belonging to "قسم الداخلي اورام"
+    // (Inpatient Oncology), department id 14. This is applied at read-time
+    // here (does not require/assume a DB migration has been run — if you DO
+    // run the one-time SQL backfill, this fallback simply becomes a no-op for
+    // those rows, so it's always safe to leave in place).
+    const PRE_MIGRATION_ECONOMY_DEPT_ID = 14;
+
+    // ── Legacy economy revenue redistribution (pre 2026-07-01 entries) ─────
+    // Before economy_actual_department_id existed, ALL economy revenue was
+    // attributed to a single department (PRE_MIGRATION_ECONOMY_DEPT_ID above),
+    // which distorts that department's totals and, worse, distorts period
+    // comparisons that straddle the 2026-07-01 cutover. The user supplied a
+    // ratio (derived from their first month of tagged submissions) of how
+    // economy revenue actually splits across real departments, so that,
+    // for REVENUE only, legacy entries can be distributed the same way
+    // tagged entries now are — instead of dumping 100% into one department.
+    //
+    // Applied at READ TIME ONLY, inside computeMetrics(). Nothing in the
+    // revenue_entries table is modified — the raw ledger stays exactly as
+    // submitted and fully auditable. This is deliberate: fractionally
+    // rewriting historical monetary rows based on a statistical ratio would
+    // fabricate precision the original transactions never had, and the
+    // dashboard doesn't need to touch the source of truth to display a more
+    // accurate comparison.
+    //
+    // ⚠ Percentages sum to 97.8%, not 100% (42.3+20.7+24+1.6+2.9+2.2+1.1+3).
+    // Rather than silently forcing them to sum to 100 (which would invent a
+    // number nobody actually supplied), the 2.2% gap is treated as
+    // deliberately unallocated: it stays inside the Economy department's own
+    // bucket and is shown as an explicit "Unallocated" line in the Economy
+    // breakdown, instead of being smeared across the 8 named departments.
+    // If the true figure becomes available, add it as one more row below and
+    // the gap will close on its own (see LEGACY_ECONOMY_SPLIT_TOTAL).
+    //
+    // Department names are matched against depts[].name_ar at read time
+    // (same pattern as PHARMACY_DEPTS below) — no hardcoded department ID
+    // is required, since the departments table is fetched live from Supabase
+    // and IDs can differ per environment.
+    const LEGACY_ECONOMY_CUTOFF_DATE = '2026-07-01';
+    const LEGACY_ECONOMY_SPLIT = [
+        { name: 'داي كير',            pct: 42.3 },
+        { name: 'العمليات',           pct: 20.7 },
+        { name: 'قسم الداخلي أورام',   pct: 24.0 },
+        { name: 'المعمل',             pct: 1.6  },
+        { name: 'الأشعه',             pct: 2.9  },
+        { name: 'الأشعه التداخليه',   pct: 2.2  },
+        { name: 'باثولوجي',           pct: 1.1  },
+        { name: 'صيدلية الداخلي',     pct: 3.0  },
+    ];
+    const LEGACY_ECONOMY_SPLIT_TOTAL = LEGACY_ECONOMY_SPLIT.reduce((s, d) => s + d.pct, 0); // 97.8
+    const LEGACY_ECONOMY_GAP_PCT = Math.max(0, 100 - LEGACY_ECONOMY_SPLIT_TOTAL);
+
+    // Resolved once depts[] loads (name_ar → id). If a name isn't found in
+    // the live departments table, that department's share is skipped and
+    // folds into the "Unallocated" line rather than silently disappearing.
+    let _legacySplitResolved = null;
+    let _legacySplitWarned   = false;
+    function resolveLegacySplit() {
+        if (_legacySplitResolved) return _legacySplitResolved;
+        _legacySplitResolved = LEGACY_ECONOMY_SPLIT.map(s => {
+            const d = depts.find(x => x.name_ar === s.name);
+            return { name: s.name, pct: s.pct, id: d ? d.id : null };
+        });
+        const missing = _legacySplitResolved.filter(s => s.id === null);
+        if (missing.length && !_legacySplitWarned) {
+            _legacySplitWarned = true;
+            console.warn(
+                '[dashboard] Legacy economy split: department name(s) not found in departments table — ' +
+                'their share will show under "Unallocated" instead of being silently dropped:',
+                missing.map(m => m.name)
+            );
+        }
+        return _legacySplitResolved;
+    }
+
+    // ── Working-day calendar: Fridays + hardcoded national holidays ────────
+    // Used ONLY as the divisor when normalizing metrics for the period
+    // comparison tool ("X per working day") — it never removes revenue,
+    // visits, or patients from the totals themselves, even if that money/
+    // activity happened on a Friday or holiday. Only days OUTSIDE this list
+    // (and not Fridays) count toward the working-day divisor.
+    //
+    // ⚠ PLACEHOLDER — fill in with the real 2026/2027 Egyptian national
+    // holiday dates. Fixed-date holidays are pre-filled below; movable ones
+    // (Eid al-Fitr, Eid al-Adha, Islamic New Year, Prophet's Birthday, Sham
+    // El Nessim, Coptic Christmas per official govt. announcement) are left
+    // out because guessing their dates would silently produce wrong working-
+    // day counts — send the exact dates and they'll be added here.
+    const NATIONAL_HOLIDAYS = new Set([
+        // 2026
+        '2026-01-07', // Coptic Christmas
+        '2026-01-25', // Revolution Day (Jan 25)
+        '2026-04-25', // Sinai Liberation Day
+        '2026-05-01', // Labour Day
+        '2026-06-30', // June 30 Revolution
+        '2026-07-23', // July 23 Revolution
+        '2026-10-06', // Armed Forces Day
+        // 2027
+        '2027-01-07', // Coptic Christmas
+        '2027-01-25', // Revolution Day (Jan 25)
+        '2027-04-25', // Sinai Liberation Day
+        '2027-05-01', // Labour Day
+        '2027-06-30', // June 30 Revolution
+        '2027-07-23', // July 23 Revolution
+        '2027-10-06', // Armed Forces Day
+        // TODO: Eid al-Fitr, Eid al-Adha, Islamic New Year, Prophet's
+        // Birthday, Sham El Nessim, Coptic Christmas (if not fixed) — send
+        // exact dates for 2026 & 2027.
+    ]);
+
+    function isFriday(dateStr) {
+        // getDay(): Sunday=0 ... Friday=5 ... Saturday=6
+        return new Date(dateStr + 'T00:00:00').getDay() === 5;
+    }
+
+    function isWorkingDay(dateStr) {
+        return !isFriday(dateStr) && !NATIONAL_HOLIDAYS.has(dateStr);
+    }
+
+    // Counts working days (excludes Fridays + NATIONAL_HOLIDAYS) in [from, to]
+    // inclusive. Falls back to at least 1 to avoid divide-by-zero if a period
+    // happens to consist entirely of Fridays/holidays.
+    function computeWorkingDays(from, to) {
+        let count = 0;
+        const cur = new Date(from + 'T00:00:00');
+        const end = new Date(to   + 'T00:00:00');
+        while (cur <= end) {
+            const iso = cur.toISOString().slice(0, 10);
+            if (isWorkingDay(iso)) count++;
+            cur.setDate(cur.getDate() + 1);
+        }
+        return Math.max(1, count);
+    }
 
     const PALETTE = [
         '#6366f1','#10b981','#f59e0b','#ef4444','#8b5cf6',
@@ -99,6 +238,7 @@
     /* ── Kept for full-data Excel export (window._db.exportExcel / exportCompareExcel) ── */
     let lastMetrics     = null;
     let lastPeriodLabel = '';
+    let lastWorkingDays = 0;
     let lastCompare     = null;   // { mA, mB, daysA, daysB, labelA, labelB }
 
     /* ── Utilities ── */
@@ -108,6 +248,14 @@
     function deptName(id)    { const d = depts.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
     function catName(id)     { const c = cats.find(c => c.id === id); return c ? c.category_name : 'Uncategorized'; }
     function fmt(n)          { return Math.round(n || 0).toLocaleString('en-US'); }
+    function fmtF(n)         { return (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
+    // Small inline "(X.X/wd)" tag shown right after a summed value, everywhere
+    // a summed value is displayed — per your instruction that every total in
+    // the dashboard should show its working-day-normalized figure alongside it.
+    function wdTag(value, wd) {
+        if (!wd) return '';
+        return `<span class="text-[10px] text-gray-400 font-normal align-middle">(${fmtF((value || 0) / wd)}/wd)</span>`;
+    }
     function fmtDate(s)      { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }); }
     function fmtDateFull(s)  { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }); }
     function today()         { return new Date().toISOString().slice(0, 10); }
@@ -173,7 +321,7 @@
     function computeMetrics(rawEntries) {
         const deptMap = {};
         const dayMap  = {};
-        const catMap  = {};   // financial_category_id → { revenue, patients:Set }
+        const catMap  = {};   // financial_category_id → { revenue, patients:Set, dayPats:{date:Set} }
         let totalRevenue = 0, totalPatients = new Set(), medRevenue = 0;
         let medFromPharmacy = 0, medFromServiceType = 0;
         let refundedCount = 0, refundedValue = 0;
@@ -187,6 +335,21 @@
         // counting anything.
         const economyContribByDept = {};     // realDeptId -> revenue sum
         const economyContribPatsByDept = {}; // realDeptId -> Set(patient_id)
+        const economyContribDayPatsByDept = {}; // realDeptId -> {date -> Set(patient_id)}, for visits
+        // Legacy (pre-2026-07-01, untagged) economy revenue distributed by the
+        // supplied ratio — revenue only (see LEGACY_ECONOMY_SPLIT comment up
+        // top for why patient/visit identity is NOT split the same way).
+        // Kept separate from economyContribByDept so the deep-dive/economy
+        // card can label "tagged" vs "estimated legacy" contributions
+        // distinctly instead of blending them silently.
+        const legacyEconomyByDept = {};      // realDeptId -> revenue sum (estimated)
+        let legacyEconomyUnallocated = 0;    // the 2.2% gap, kept inside Economy's own bucket
+        // Per-department × financial-category breakdown of that department's
+        // OWN entries (economy entries bucket under the Economy dept's own id
+        // here, same as deptMap — this is what powers the Economy card's
+        // "by financial category" table, and the generic "by category" table
+        // on every other department's deep-dive).
+        const catByDept = {}; // deptId -> { catKey -> { revenue, patients:Set, dayPats:{date:Set} } }
 
         rawEntries.forEach(e => {
             const deptId   = e.sub_department_id || e.department_id;
@@ -246,24 +409,90 @@
                 /* Category revenue accumulation — key by normalized name to merge aliases */
                 if (catId) {
                     const cKey = normalizedCatName(catId);
-                    if (!catMap[cKey]) catMap[cKey] = { revenue: 0, patients: new Set() };
+                    if (!catMap[cKey]) catMap[cKey] = { revenue: 0, patients: new Set(), dayPats: {} };
                     catMap[cKey].revenue += val;
                     if (pid) catMap[cKey].patients.add(pid);
+                    if (!catMap[cKey].dayPats[date]) catMap[cKey].dayPats[date] = new Set();
+                    if (pid) catMap[cKey].dayPats[date].add(pid);
+
+                    // Per-department × category breakdown — this department's OWN
+                    // entries only (economy entries bucket under the Economy dept
+                    // itself here, same id as deptMap; NOT re-attributed to the
+                    // real department, since this is a breakdown of what Economy's
+                    // own bucket contains, not a merge into other departments).
+                    if (!catByDept[deptId]) catByDept[deptId] = {};
+                    if (!catByDept[deptId][cKey]) catByDept[deptId][cKey] = { revenue: 0, patients: new Set(), dayPats: {} };
+                    catByDept[deptId][cKey].revenue += val;
+                    if (pid) catByDept[deptId][cKey].patients.add(pid);
+                    if (!catByDept[deptId][cKey].dayPats[date]) catByDept[deptId][cKey].dayPats[date] = new Set();
+                    if (pid) catByDept[deptId][cKey].dayPats[date].add(pid);
                 }
 
-                // Economy → real-department attribution (informational only).
+                // Economy → real-department attribution.
                 // This entry's `val` was already counted above into
-                // deptMap[deptId].revenue / totalRevenue (deptId = Economy here).
-                // We do NOT add it again anywhere — we only mirror it into a
+                // deptMap[deptId].revenue / totalRevenue (deptId = Economy
+                // here) — we do NOT add it again there. We mirror it into a
                 // separate bucket keyed by the department that actually
-                // delivered the service, so that department's card can show
-                // "X EGP via Economy" alongside its own real total.
-                if (isEconomyDept(deptName(deptId)) && e.economy_actual_department_id) {
-                    const realId = e.economy_actual_department_id;
-                    economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
-                    if (pid) {
-                        if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
-                        economyContribPatsByDept[realId].add(pid);
+                // delivered the service, so that department's *combined*
+                // total (below, in deptList) can include it without ever
+                // double-counting the money anywhere.
+                //
+                // Three cases, in priority order:
+                //  1. economy_actual_department_id is set (tagging feature
+                //     active, entry dated on/after the cutover) → attribute
+                //     the FULL amount + patient/visit identity to that dept,
+                //     exactly as before.
+                //  2. No real id AND dated before LEGACY_ECONOMY_CUTOFF_DATE
+                //     → this is exactly the population the supplied ratio was
+                //     computed from. Split the REVENUE only, proportionally,
+                //     across LEGACY_ECONOMY_SPLIT (see comment up top for why
+                //     patient/visit identity isn't split the same way — a
+                //     single patient can't be fractionally attributed to 8
+                //     departments without fabricating who they actually saw).
+                //     Patient/visit identity for these rows still falls back
+                //     to PRE_MIGRATION_ECONOMY_DEPT_ID, same as before.
+                //  3. No real id AND NOT before the cutoff (shouldn't
+                //     normally happen once tagging is live, but kept as a
+                //     safety net) → old single-department fallback, unchanged.
+                if (isEconomyDept(deptName(deptId))) {
+                    if (e.economy_actual_department_id) {
+                        const realId = e.economy_actual_department_id;
+                        economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
+                        if (pid) {
+                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
+                            economyContribPatsByDept[realId].add(pid);
+                        }
+                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
+                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
+                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
+                    } else if (date < LEGACY_ECONOMY_CUTOFF_DATE) {
+                        // Revenue split by the supplied ratio.
+                        resolveLegacySplit().forEach(s => {
+                            if (s.id === null) return;
+                            const share = val * (s.pct / 100);
+                            legacyEconomyByDept[s.id] = (legacyEconomyByDept[s.id] || 0) + share;
+                        });
+                        legacyEconomyUnallocated += val * (LEGACY_ECONOMY_GAP_PCT / 100);
+                        // Patient/visit identity: unchanged fallback (can't be
+                        // fractionally split — see comment above).
+                        const realId = PRE_MIGRATION_ECONOMY_DEPT_ID;
+                        if (pid) {
+                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
+                            economyContribPatsByDept[realId].add(pid);
+                        }
+                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
+                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
+                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
+                    } else {
+                        const realId = PRE_MIGRATION_ECONOMY_DEPT_ID;
+                        economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
+                        if (pid) {
+                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
+                            economyContribPatsByDept[realId].add(pid);
+                        }
+                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
+                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
+                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
                     }
                 }
 
@@ -271,37 +500,133 @@
             }
         });
 
+        // Merge legacy (estimated, revenue-only) contributions into the same
+        // economyContribByDept bucket used for tagged contributions, so every
+        // downstream consumer (deptList merge, economy breakdown table,
+        // period comparison) picks them up automatically without duplicating
+        // logic. They stay individually inspectable via legacyEconomyByDept
+        // for the "tagged vs estimated" split shown in the Economy card.
+        Object.entries(legacyEconomyByDept).forEach(([id, val]) => {
+            economyContribByDept[id] = (economyContribByDept[id] || 0) + val;
+        });
+
+        // Sum of ALL economy-bucket money, broken down by the department that
+        // actually delivered it (pre-migration rows fall back to dept 14 — see
+        // PRE_MIGRATION_ECONOMY_DEPT_ID above). Built once here so the Economy
+        // department's own card can render this breakdown instead of a plain
+        // number (its money now lives inside each real department's total).
+        const economyBreakdown = Object.entries(economyContribByDept)
+            .map(([realIdStr, value]) => {
+                const realId = parseInt(realIdStr);
+                const dayPats = economyContribDayPatsByDept[realId] || {};
+                const visits = Object.values(dayPats).reduce((s, set) => s + set.size, 0);
+                return {
+                    id: realId, name: deptName(realId), value,
+                    patients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
+                    visits,
+                    legacyEstimated: legacyEconomyByDept[realId] || 0,
+                };
+            })
+            .sort((a, b) => b.value - a.value);
+        const economyBreakdownTotal = economyBreakdown.reduce((s, r) => s + r.value, 0);
+
+        // Builds the "by financial category" table for a given department's
+        // OWN entries (used by every deep-dive, including the Economy dept's
+        // own — this reflects Economy's own bucket, not money re-attributed
+        // to real departments).
+        function buildCatBreakdown(deptId) {
+            const src = catByDept[deptId];
+            if (!src) return [];
+            return Object.entries(src).map(([cKey, c]) => {
+                const visits = Object.values(c.dayPats).reduce((s, set) => s + set.size, 0);
+                return { name: cKey, revenue: c.revenue, patients: c.patients.size, visits };
+            }).sort((a, b) => b.revenue - a.revenue);
+        }
+
         const deptList = Object.entries(deptMap)
             .map(([id]) => {
                 const d = deptMap[id];
                 const nid = parseInt(id);
+                const isEcon = isEconomyDept(deptName(nid));
+                const contribution = economyContribByDept[nid] || 0;
+
+                // Merge economy-attributed patients/visits into this REAL
+                // department's own counts via SET UNION (not addition) — a
+                // patient who both has their own direct entry here AND an
+                // economy-attributed entry here in the same period is still
+                // counted once, exactly like revenue already is.
+                const econPatSet    = isEcon ? null : (economyContribPatsByDept[nid] || null);
+                const mergedPatients = econPatSet ? new Set([...d.patients, ...econPatSet]) : d.patients;
+                const econDayPats   = isEcon ? null : (economyContribDayPatsByDept[nid] || null);
+                const mergedDailyPatsSets = {};
+                Object.keys(d.dailyPats).forEach(dt => { mergedDailyPatsSets[dt] = new Set(d.dailyPats[dt]); });
+                if (econDayPats) {
+                    Object.entries(econDayPats).forEach(([dt, set]) => {
+                        if (!mergedDailyPatsSets[dt]) mergedDailyPatsSets[dt] = new Set();
+                        set.forEach(p => mergedDailyPatsSets[dt].add(p));
+                    });
+                }
+                const dailyPatsCounts = Object.fromEntries(Object.entries(mergedDailyPatsSets).map(([dt, s]) => [dt, s.size]));
+                const visits = Object.values(dailyPatsCounts).reduce((s, v) => s + v, 0);
+
                 return {
                     id: nid, name: deptName(nid),
-                    revenue: d.revenue, patients: d.patients.size,
+                    // directRevenue = this department's own direct entries only.
+                    // revenue = the number to actually DISPLAY as this dept's
+                    // total: for a normal department that's direct + whatever
+                    // it delivered under Economy (merged, no double counting —
+                    // that money is only ever added here, nowhere else). For
+                    // the Economy department itself, `revenue` stays as its
+                    // raw bucket total, but the UI should render its
+                    // `economyBreakdown` instead of this number directly (see
+                    // isEconomy flag) since that money is now attributed
+                    // elsewhere. `patients`/`visits` follow the same merge
+                    // rule as revenue — deduped via Set union, never summed.
+                    directRevenue: d.revenue,
+                    revenue: isEcon ? d.revenue : d.revenue + contribution,
+                    directPatients: d.patients.size,
+                    patients: isEcon ? d.patients.size : mergedPatients.size,
+                    visits,
                     dailyRev: d.dailyRev,
-                    dailyPats: Object.fromEntries(Object.entries(d.dailyPats).map(([dt, s]) => [dt, s.size])),
+                    dailyPats: dailyPatsCounts,
                     isMed: isMedDept(deptName(nid)),
-                    // Informational — services this dept delivered for economy
-                    // patients, whose revenue is already counted under Economy.
-                    // NOT part of `revenue` above and NOT part of totalRevenue.
-                    economyContribution: economyContribByDept[nid] || 0,
+                    isEconomy: isEcon,
+                    economyContribution: contribution,
                     economyContribPatients: economyContribPatsByDept[nid] ? economyContribPatsByDept[nid].size : 0,
+                    legacyEconomyEstimated: legacyEconomyByDept[nid] || 0,
+                    economyBreakdown: isEcon ? economyBreakdown : null,
+                    economyBreakdownTotal: isEcon ? economyBreakdownTotal : null,
+                    economyBreakdownUnallocated: isEcon ? legacyEconomyUnallocated : null,
+                    catBreakdown: buildCatBreakdown(nid),
                 };
             });
 
         // A department can have economy-attributed services with ZERO direct
         // revenue of its own in this period (e.g. it only ever treats economy
         // patients). Such a department wouldn't otherwise appear at all — add
-        // it here with revenue: 0 so its economy contribution is still visible.
+        // it here with revenue: 0 (well, = its economy contribution) so it's
+        // still visible.
         Object.keys(economyContribByDept).forEach(realIdStr => {
             const realId = parseInt(realIdStr);
             if (!deptList.some(d => d.id === realId)) {
+                const contribution = economyContribByDept[realId] || 0;
+                const dayPats = economyContribDayPatsByDept[realId] || {};
+                const dailyPatsCounts = Object.fromEntries(Object.entries(dayPats).map(([dt, s]) => [dt, s.size]));
                 deptList.push({
                     id: realId, name: deptName(realId),
-                    revenue: 0, patients: 0, dailyRev: {}, dailyPats: {},
+                    directRevenue: 0, revenue: contribution,
+                    directPatients: 0,
+                    patients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
+                    visits: Object.values(dailyPatsCounts).reduce((s, v) => s + v, 0),
+                    dailyRev: {}, dailyPats: dailyPatsCounts,
                     isMed: isMedDept(deptName(realId)),
-                    economyContribution: economyContribByDept[realId] || 0,
+                    isEconomy: false,
+                    economyContribution: contribution,
                     economyContribPatients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
+                    legacyEconomyEstimated: legacyEconomyByDept[realId] || 0,
+                    economyBreakdown: null, economyBreakdownTotal: null,
+                    economyBreakdownUnallocated: null,
+                    catBreakdown: [],
                 });
             }
         });
@@ -312,6 +637,7 @@
             .map(([name, c]) => ({
                 id: name, name: name,
                 revenue: c.revenue, patients: c.patients.size,
+                visits: Object.values(c.dayPats).reduce((s, set) => s + set.size, 0),
             }))
             .sort((a, b) => b.revenue - a.revenue);
 
@@ -335,6 +661,15 @@
         const todayRev   = dayMap[today()]?.revenue || 0;
         const todayPats  = dayMap[today()]?.patients.size || 0;
         const activeDepts = deptList.filter(d => d.revenue > 0).length;
+
+        // "Visit" = one unique patient on one day. If the same patient has 3
+        // revenue entries on the same day, that's 1 visit; if they also show
+        // up on a different day within the period, that's a 2nd visit. This
+        // sums dayMap[date].patients.size across all days — NOT the same as
+        // totalPatients.size, which dedupes across the whole period (a
+        // repeat-visit patient counts once there, but once per distinct day
+        // here).
+        const totalVisits = Object.values(dayMap).reduce((s, d) => s + d.patients.size, 0);
 
         /* ── Medication breakdown by department ──────────────────────────────
          * One row per source of medication revenue:
@@ -376,7 +711,7 @@
         const medByDeptTotal = medByDept.reduce((s, d) => s + d.revenue, 0);
 
         return {
-            totalRevenue, totalPatients: totalPatients.size, activeDepts,
+            totalRevenue, totalPatients: totalPatients.size, totalVisits, activeDepts,
             refundedCount, refundedValue,
             catList,
             medRevenue, medFromPharmacy, medFromServiceType, medPct, avgDaily, stdDaily, bestDay, worstDay,
@@ -679,7 +1014,7 @@ ${state.compareMode ? `
     }
 
     /* ── KPI tiles ── */
-    function renderKPIs(m) {
+    function renderKPIs(m, wd) {
         const el = document.getElementById('dbKPIs');
         if (!el) return;
         const ti = m.trendPct, ta = Math.abs(ti).toFixed(1);
@@ -688,19 +1023,19 @@ ${state.compareMode ? `
 
         const tiles = [
             { icon: 'ri-money-dollar-circle-fill', bg: 'from-indigo-500 to-indigo-700',
-              val: fmt(m.totalRevenue), unit: 'EGP', label: 'Total Direct Revenue' },
+              val: fmt(m.totalRevenue), unit: `EGP ${wdTag(m.totalRevenue, wd)}`, label: 'Total Direct Revenue' },
             { icon: 'ri-user-heart-fill', bg: 'from-emerald-500 to-emerald-700',
-              val: m.totalPatients.toLocaleString('en-US'), unit: 'patients', label: 'Unique Patients (all types)' },
+              val: m.totalPatients.toLocaleString('en-US'), unit: `patients ${wdTag(m.totalPatients, wd)}`, label: 'Unique Patients (all types)' },
             { icon: 'ri-building-4-fill', bg: 'from-violet-500 to-violet-700',
               val: m.activeDepts.toLocaleString('en-US'), unit: 'active', label: 'Active Departments' },
             { icon: 'ri-capsule-fill', bg: 'from-teal-500 to-teal-700',
-              val: m.medPct.toFixed(1) + '%', unit: fmt(m.medRevenue) + ' EGP', label: 'Pharmacy Revenue Share' },
+              val: m.medPct.toFixed(1) + '%', unit: `${fmt(m.medRevenue)} EGP ${wdTag(m.medRevenue, wd)}`, label: 'Pharmacy Revenue Share' },
             { icon: 'ri-calendar-2-fill', bg: 'from-amber-500 to-amber-700',
               val: fmt(m.todayRevenue), unit: m.todayPatients.toLocaleString('en-US') + ' patients today', label: "Today's Revenue (EGP)" },
             { icon: 'ri-line-chart-fill', bg: 'from-slate-600 to-slate-800',
               val: `<span class="${tClass}">${tIcon} ${ta}%</span>`, unit: 'first vs second half', label: 'Period Trend' },
             { icon: 'ri-refund-2-line', bg: m.refundedCount > 0 ? 'from-rose-500 to-rose-700' : 'from-gray-400 to-gray-600',
-              val: m.refundedCount.toLocaleString('en-US'), unit: fmt(m.refundedValue) + ' EGP excluded', label: 'Refunded Entries' },
+              val: m.refundedCount.toLocaleString('en-US'), unit: `${fmt(m.refundedValue)} EGP excluded ${wdTag(m.refundedValue, wd)}`, label: 'Refunded Entries' },
         ];
 
         el.innerHTML = tiles.map(t => `
@@ -896,7 +1231,7 @@ ${state.compareMode ? `
     }
 
     /* ── Category chart + table ── */
-    function renderCatSection(m) {
+    function renderCatSection(m, wd) {
         /* Pie chart — matches the style of the patient-distribution doughnut */
         const c6 = safeCanvas('dbCatPie');
         if (c6 && m.catList.length) {
@@ -949,8 +1284,8 @@ ${state.compareMode ? `
                     <span class="w-2.5 h-2.5 rounded-full flex-shrink-0" style="background:${color}"></span>
                     ${c.name}
                 </td>
-                <td class="py-2 px-2 text-sm font-bold text-indigo-700 text-right">${fmt(c.revenue)}</td>
-                <td class="py-2 px-2 text-sm text-gray-500 text-right">${c.patients.toLocaleString('en-US')}</td>
+                <td class="py-2 px-2 text-sm font-bold text-indigo-700 text-right">${fmt(c.revenue)} ${wdTag(c.revenue, wd)}</td>
+                <td class="py-2 px-2 text-sm text-gray-500 text-right">${c.patients.toLocaleString('en-US')} ${wdTag(c.patients, wd)}</td>
                 <td class="py-2 px-2 text-right">
                     <div class="flex items-center justify-end gap-1">
                         <div class="w-16 bg-gray-100 rounded-full h-1.5">
@@ -965,7 +1300,7 @@ ${state.compareMode ? `
     }
 
     /* ── Medication-by-department table ── */
-    function renderMedByDeptTable(m) {
+    function renderMedByDeptTable(m, wd) {
         const tbl = document.getElementById('dbMedByDeptTable');
         if (!tbl) return;
         const list = m.medByDept || [];
@@ -982,7 +1317,7 @@ ${state.compareMode ? `
             <tr class="db-sparkrow border-b border-gray-50">
                 <td class="py-2 px-2 text-sm text-gray-700">${d.name}</td>
                 <td class="py-2 px-2">${badge}</td>
-                <td class="py-2 px-2 text-sm font-bold text-emerald-700 text-right">${fmt(d.revenue)}</td>
+                <td class="py-2 px-2 text-sm font-bold text-emerald-700 text-right">${fmt(d.revenue)} ${wdTag(d.revenue, wd)}</td>
                 <td class="py-2 px-2 text-sm text-gray-500 text-right">${d.patients.toLocaleString('en-US')}</td>
                 <td class="py-2 px-2 text-right">
                     <div class="flex items-center justify-end gap-1">
@@ -1008,7 +1343,7 @@ ${state.compareMode ? `
     }
 
     /* ── Department cards ── */
-    function renderDeptCards(m) {
+    function renderDeptCards(m, wd) {
         const el = document.getElementById('dbDeptCards');
         if (!el) return;
         const list = m.deptList.filter(d => d.revenue > 0 || d.patients > 0 || d.economyContribution > 0);
@@ -1027,6 +1362,36 @@ ${state.compareMode ? `
                 ? Math.round((dept.revenue / m.totalRevenue) * 100) : 0;
             const color = deptColor(idx);
             const active = state.deepDeptId === dept.id;
+
+            // ── The Economy department itself: it no longer shows a plain
+            // total (that money now lives inside each real department's
+            // card above) — instead it shows the SAME overall total,
+            // broken down by which department actually delivered it.
+            if (dept.isEconomy) {
+                const rows = (dept.economyBreakdown || []).slice(0, 5);
+                const more = (dept.economyBreakdown || []).length - rows.length;
+                const gap  = dept.economyBreakdownUnallocated || 0;
+                return `
+                <div class="db-dept-card bg-sky-50 border border-sky-200 rounded-xl p-3 ${active ? 'dd-active' : ''}"
+                     onclick="window._db.openDeep(${dept.id})">
+                    <span class="absolute top-2 left-2 text-xs bg-sky-100 text-sky-700 px-1.5 rounded-full">Breakdown</span>
+                    <div class="font-semibold text-gray-800 text-sm leading-tight mb-1 pr-1" style="min-height:2.5rem">
+                        ${dept.name}
+                    </div>
+                    <div class="text-lg font-bold text-gray-900 mb-1">${fmt(dept.economyBreakdownTotal || 0)} ${wdTag(dept.economyBreakdownTotal, wd)}</div>
+                    <div class="text-xs text-gray-400 mb-2">EGP total — already counted inside the departments below, shown here only as a breakdown</div>
+                    <div class="space-y-0.5">
+                        ${rows.map(r => `
+                        <div class="flex justify-between text-xs text-gray-600">
+                            <span>${r.name}${r.legacyEstimated > 0 ? ' <span class="text-amber-500" title="includes a legacy-ratio estimate">≈</span>' : ''}</span><span class="font-medium">${fmt(r.value)}</span>
+                        </div>`).join('')}
+                        ${more > 0 ? `<div class="text-xs text-gray-400">+ ${more} more — see full breakdown below</div>` : ''}
+                    </div>
+                    ${gap > 0 ? `<div class="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mt-2">Unallocated (legacy ratio gap): ${fmt(gap)} EGP</div>` : ''}
+                    <div class="text-xs text-indigo-400 mt-2">click for full breakdown by department &amp; category ↓</div>
+                </div>`;
+            }
+
             return `
             <div class="db-dept-card bg-gray-50 rounded-xl p-3 ${active ? 'dd-active' : ''}"
                  onclick="window._db.openDeep(${dept.id})">
@@ -1035,13 +1400,13 @@ ${state.compareMode ? `
                     ${dept.name}
                 </div>
                 <div class="flex justify-between items-center mb-2">
-                    <div class="text-lg font-bold text-gray-900">${fmt(dept.revenue)}</div>
+                    <div class="text-lg font-bold text-gray-900">${fmt(dept.revenue)} ${wdTag(dept.revenue, wd)}</div>
                     <span class="${tCls} font-bold text-sm">${tIcon}${chg !== null ? Math.abs(chg).toFixed(0) + '%' : ''}</span>
                 </div>
-                <div class="text-xs text-gray-400 mb-2">EGP direct · ${dept.patients.toLocaleString('en-US')} unique patients</div>
+                <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} unique patients ${wdTag(dept.patients, wd)}</div>
                 ${dept.economyContribution > 0 ? `
                 <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 mb-2 inline-block">
-                    📍 +${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients) — not in total
+                    📍 includes ${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients)${dept.legacyEconomyEstimated > 0 ? ` — <span class="text-amber-600" title="estimated from the legacy ratio for pre-Jul-2026 entries">${fmt(dept.legacyEconomyEstimated)} EGP is a legacy-ratio estimate</span>` : ''}
                 </div>` : ''}
                 <div class="w-full bg-gray-200 rounded-full h-1.5">
                     <div class="h-1.5 rounded-full" style="width:${bar}%;background:${color}"></div>
@@ -1052,7 +1417,7 @@ ${state.compareMode ? `
     }
 
     /* ── Deep dive (expanded dept panel) ── */
-    function renderDeepDive(deptId, m) {
+    function renderDeepDive(deptId, m, wd) {
         const panel = document.getElementById('dbDeep');
         const title = document.getElementById('dbDeepTitle');
         const body  = document.getElementById('dbDeepBody');
@@ -1108,16 +1473,100 @@ ${state.compareMode ? `
             </tr>`;
         }).join('');
 
+        /* ── Economy dept only: FULL by-real-department breakdown table
+           (revenue + visits + unique patients), uncapped — this is what was
+           missing before (the card preview stops at 5 rows, but clicking it
+           used to fall through to the generic day-by-day panel with no
+           breakdown at all). Rows that include a legacy-ratio estimate are
+           marked, and the unallocated gap (the 2.2% the supplied percentages
+           don't cover) gets its own explicit row instead of vanishing. ──── */
+        const econGap = dept.economyBreakdownUnallocated || 0;
+        const econDeptTableHtml = dept.isEconomy ? `
+        <div class="mb-5">
+            <h4 class="text-sm font-semibold text-gray-600 mb-2 flex items-center gap-1">
+                <i class="ri-hospital-line text-sky-500"></i>
+                Full Breakdown — by Real Department
+                <span class="text-xs text-gray-400 font-normal ml-1">(${(dept.economyBreakdown || []).length} departments · all figures already counted inside each department's own card, shown here for reference only)</span>
+            </h4>
+            <div class="overflow-y-auto border border-gray-100 rounded-lg" style="max-height:320px">
+                <table class="w-full text-sm">
+                    <thead><tr class="bg-sky-50 text-sky-700 text-xs sticky top-0">
+                        <th class="py-1.5 px-3 text-left">Department</th>
+                        <th class="py-1.5 px-3 text-right">Revenue (EGP)</th>
+                        <th class="py-1.5 px-3 text-center">Visits</th>
+                        <th class="py-1.5 px-3 text-center">Unique Patients</th>
+                    </tr></thead>
+                    <tbody>
+                        ${(dept.economyBreakdown || []).map(r => `
+                        <tr class="db-sparkrow border-b border-gray-50">
+                            <td class="py-2 px-3 text-gray-700">${r.name}${r.legacyEstimated > 0 ? ' <span class="text-amber-500" title="includes '+fmt(r.legacyEstimated)+' EGP legacy-ratio estimate">≈</span>' : ''}</td>
+                            <td class="py-2 px-3 text-right font-bold text-sky-700">${fmt(r.value)} ${wdTag(r.value, wd)}</td>
+                            <td class="py-2 px-3 text-center text-gray-600">${r.visits.toLocaleString('en-US')} ${wdTag(r.visits, wd)}</td>
+                            <td class="py-2 px-3 text-center text-gray-600">${r.patients.toLocaleString('en-US')} ${wdTag(r.patients, wd)}</td>
+                        </tr>`).join('') || '<tr><td colspan="4" class="text-center text-gray-400 py-4">No data</td></tr>'}
+                        ${econGap > 0 ? `
+                        <tr class="bg-amber-50/60 border-t-2 border-amber-200">
+                            <td class="py-2 px-3 text-amber-700 font-medium">Unallocated <span class="font-normal text-amber-500">(legacy ratio only covers ${LEGACY_ECONOMY_SPLIT_TOTAL}% — see note below)</span></td>
+                            <td class="py-2 px-3 text-right font-bold text-amber-700">${fmt(econGap)} ${wdTag(econGap, wd)}</td>
+                            <td class="py-2 px-3 text-center text-gray-400">—</td>
+                            <td class="py-2 px-3 text-center text-gray-400">—</td>
+                        </tr>` : ''}
+                    </tbody>
+                </table>
+            </div>
+        </div>` : '';
+
+        /* ── Every department (including Economy itself): breakdown by
+           financial category — revenue + visits + unique patients. For a
+           normal department this covers ITS OWN direct entries only (not
+           merged with economy-attributed money, so these rows sum to
+           "Own Direct Revenue", not to the combined total above the fold —
+           labeled explicitly below to avoid confusion). ─────────────────── */
+        const catBreakdown = dept.catBreakdown || [];
+        const catTableHtml = `
+        <div class="mb-5">
+            <h4 class="text-sm font-semibold text-gray-600 mb-2 flex items-center gap-1">
+                <i class="ri-price-tag-3-line text-violet-500"></i>
+                Breakdown by Financial Category
+                <span class="text-xs text-gray-400 font-normal ml-1">
+                    (${dept.isEconomy ? "this department's own entries" : "own direct entries only — excludes any Economy-attributed amount shown above"})
+                </span>
+            </h4>
+            <div class="overflow-y-auto border border-gray-100 rounded-lg" style="max-height:320px">
+                <table class="w-full text-sm">
+                    <thead><tr class="bg-violet-50 text-violet-700 text-xs sticky top-0">
+                        <th class="py-1.5 px-3 text-left">Financial Category</th>
+                        <th class="py-1.5 px-3 text-right">Revenue (EGP)</th>
+                        <th class="py-1.5 px-3 text-center">Visits</th>
+                        <th class="py-1.5 px-3 text-center">Unique Patients</th>
+                    </tr></thead>
+                    <tbody>
+                        ${catBreakdown.map(c => `
+                        <tr class="db-sparkrow border-b border-gray-50">
+                            <td class="py-2 px-3 text-gray-700">${c.name}</td>
+                            <td class="py-2 px-3 text-right font-bold text-violet-700">${fmt(c.revenue)} ${wdTag(c.revenue, wd)}</td>
+                            <td class="py-2 px-3 text-center text-gray-600">${c.visits.toLocaleString('en-US')} ${wdTag(c.visits, wd)}</td>
+                            <td class="py-2 px-3 text-center text-gray-600">${c.patients.toLocaleString('en-US')} ${wdTag(c.patients, wd)}</td>
+                        </tr>`).join('') || '<tr><td colspan="4" class="text-center text-gray-400 py-4">No category data</td></tr>'}
+                    </tbody>
+                </table>
+            </div>
+        </div>`;
+
         body.innerHTML = `
         <!-- Deep dive KPI row -->
         <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 mb-5">
             <div class="db-deep-stat bg-indigo-50 border border-indigo-100">
-                <div class="text-lg font-bold text-indigo-700">${fmt(dept.revenue)}</div>
-                <div class="text-xs text-gray-500 mt-0.5">Total Direct Revenue (EGP)</div>
+                <div class="text-lg font-bold text-indigo-700">${fmt(dept.revenue)} ${wdTag(dept.revenue, wd)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Total Revenue (EGP)${dept.economyContribution > 0 ? ' — incl. Economy' : ''}</div>
             </div>
             <div class="db-deep-stat bg-emerald-50 border border-emerald-100">
-                <div class="text-lg font-bold text-emerald-700">${dept.patients.toLocaleString('en-US')}</div>
+                <div class="text-lg font-bold text-emerald-700">${dept.patients.toLocaleString('en-US')} ${wdTag(dept.patients, wd)}</div>
                 <div class="text-xs text-gray-500 mt-0.5">Unique Patients</div>
+            </div>
+            <div class="db-deep-stat bg-cyan-50 border border-cyan-100">
+                <div class="text-lg font-bold text-cyan-700">${dept.visits.toLocaleString('en-US')} ${wdTag(dept.visits, wd)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Visits (patient × day)</div>
             </div>
             <div class="db-deep-stat bg-amber-50 border border-amber-100">
                 <div class="text-lg font-bold text-amber-700">${fmt(avgR)}</div>
@@ -1139,21 +1588,31 @@ ${state.compareMode ? `
             </div>
             ${dept.economyContribution > 0 ? `
             <div class="db-deep-stat bg-sky-50 border border-sky-200">
-                <div class="text-lg font-bold text-sky-700">+${fmt(dept.economyContribution)}</div>
-                <div class="text-xs text-gray-500 mt-0.5">Via Economy — ${dept.economyContribPatients} patients (recorded under Economy, not counted here)</div>
+                <div class="text-lg font-bold text-sky-700">${fmt(dept.economyContribution)} ${wdTag(dept.economyContribution, wd)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Of which via Economy — ${dept.economyContribPatients} patients${dept.legacyEconomyEstimated > 0 ? ` (≈${fmt(dept.legacyEconomyEstimated)} EGP is a legacy-ratio estimate)` : ''}</div>
             </div>
             <div class="db-deep-stat bg-gray-100 border border-gray-200">
-                <div class="text-lg font-bold text-gray-700">${fmt(dept.revenue + dept.economyContribution)}</div>
-                <div class="text-xs text-gray-500 mt-0.5">True Workload (Direct + Economy, informational)</div>
+                <div class="text-lg font-bold text-gray-700">${fmt(dept.directRevenue)} ${wdTag(dept.directRevenue, wd)}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Own Direct Revenue (excl. Economy)</div>
             </div>` : ''}
         </div>
         ${dept.economyContribution > 0 ? `
         <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 mb-4">
-            📍 This department delivered <strong>${fmt(dept.economyContribution)} EGP</strong> worth of services to
-            <strong>${dept.economyContribPatients}</strong> economy-status patient(s) in this period. That money is
-            already counted once under the "الاقتصادي" department's total — it is shown here only so you can see
-            this department's real workload, and is <strong>not</strong> added into any revenue total.
+            📍 This department's total above already includes <strong>${fmt(dept.economyContribution)} EGP</strong>
+            worth of services delivered to <strong>${dept.economyContribPatients}</strong> economy-status patient(s)
+            (visits and unique patients above are also merged the same way — by matching patient, never just added) in this period
+            (recorded under the "الاقتصادي" department, but attributed here since this department
+            actually provided the service). It is counted <strong>once</strong>, here — the "الاقتصادي" department's
+            own card shows this same money only as an informational breakdown, not as its own total.
+            ${dept.legacyEconomyEstimated > 0 ? `<br/>⚠ <strong>${fmt(dept.legacyEconomyEstimated)} EGP</strong> of that is an <strong>estimate</strong>: it comes from
+            entries submitted before ${LEGACY_ECONOMY_CUTOFF_DATE} (before the tagging feature existed), redistributed using the
+            revenue-split ratio you provided — not from an exact tag on those rows. Patient/visit counts for those older entries could
+            not be split the same way (a single patient can't be fractionally divided across departments), so they still follow the old
+            single-department fallback.` : ''}
         </div>` : ''}
+
+        ${econDeptTableHtml}
+        ${catTableHtml}
 
         <!-- Differential analysis: best vs worst -->
         ${bestDayDate && worstDayDate && bestDayDate !== worstDayDate ? `
@@ -1217,6 +1676,7 @@ ${state.compareMode ? `
                 </div>
             </div>
         </div>`;
+
 
         /* Deep dive dual-axis chart */
         setTimeout(() => {
@@ -1307,39 +1767,111 @@ ${state.compareMode ? `
     }
 
     /* ── Period comparison panel renderer ── */
-    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB) {
+    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB) {
         const panel = document.getElementById('dbCompare');
         if (!panel) return;
+
+        // Back-compat: if working days weren't passed in, fall back to
+        // calendar days (old behavior) rather than throwing.
+        wdA = wdA || daysA;
+        wdB = wdB || daysB;
 
         const fmt  = n => (n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
         const fmtF = n => (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
-        /* Normalized (per-day) summary metrics */
-        const avgRevA   = mA.totalRevenue  / daysA;
-        const avgRevB   = mB.totalRevenue  / daysB;
-        const avgPatsA  = mA.totalPatients / daysA;
-        const avgPatsB  = mB.totalPatients / daysB;
-        const rppA      = mA.totalPatients ? mA.totalRevenue / mA.totalPatients : 0;
-        const rppB      = mB.totalPatients ? mB.totalRevenue / mB.totalPatients : 0;
+        /* Normalized (per WORKING day) summary metrics.
+         * "Working day" = calendar day minus Fridays minus NATIONAL_HOLIDAYS
+         * (see top of file). Only the divisor changes — totals (mA.total*)
+         * still include everything that happened on a Friday/holiday. */
+        const avgRevA    = mA.totalRevenue  / wdA;
+        const avgRevB    = mB.totalRevenue  / wdB;
+        const avgVisitsA = (mA.totalVisits || 0) / wdA;
+        const avgVisitsB = (mB.totalVisits || 0) / wdB;
+        const avgPatsA   = mA.totalPatients / wdA;
+        const avgPatsB   = mB.totalPatients / wdB;
+        const rppA       = mA.totalPatients ? mA.totalRevenue / mA.totalPatients : 0;
+        const rppB       = mB.totalPatients ? mB.totalRevenue / mB.totalPatients : 0;
 
-        /* Per-dept normalized comparison */
+        /* Per-dept normalized comparison — three elements per department,
+         * each divided by that period's WORKING days:
+         *   1. revenue        — dept.revenue (already the merged direct +
+         *      economy-contribution total, see computeMetrics — this now
+         *      also includes the legacy-ratio estimate for any pre-cutoff
+         *      economy entries, so departments no longer look artificially
+         *      flat/zero across the 2026-07-01 boundary purely because of
+         *      the tagging cutover)
+         *   2. visits          — Σ(unique patients per day) across the period;
+         *      a patient with 5 entries in one day = 1 visit, the same
+         *      patient showing up on a different day = another visit
+         *   3. unique patients — distinct patient count across the WHOLE
+         *      period (a repeat visitor only counts once here, unlike #2)
+         */
         const deptMapB  = Object.fromEntries((mB.deptList || []).map(d => [d.id, d]));
         const deptCmp   = (mA.deptList || []).map(dA => {
             const dB = deptMapB[dA.id] || { revenue: 0, patients: 0, dailyPats: {} };
-            const aRev  = dA.revenue / daysA;
-            const bRev  = dB.revenue / daysB;
-            const aPats = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / daysA;
-            const bPats = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / daysB;
-            return { id: dA.id, name: deptName(dA.id), aRev, bRev, aPats, bPats, diff: aRev - bRev };
+            const aRev    = dA.revenue / wdA;
+            const bRev    = dB.revenue / wdB;
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const aPats   = (dA.patients || 0) / wdA;
+            const bPats   = (dB.patients || 0) / wdB;
+            return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
         });
         /* Add depts only in B */
         const deptIdsA = new Set((mA.deptList || []).map(d => d.id));
         (mB.deptList || []).filter(d => !deptIdsA.has(d.id)).forEach(dB => {
-            const bRev  = dB.revenue / daysB;
-            const bPats = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / daysB;
-            deptCmp.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aPats: 0, bPats, diff: -bRev });
+            const bRev    = dB.revenue / wdB;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const bPats   = (dB.patients || 0) / wdB;
+            deptCmp.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
         });
         deptCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+        /* Financial-category normalized comparison — same shape as deptCmp,
+           built from catList (revenue + visits + unique patients, already
+           computed per period in computeMetrics). */
+        const catMapB = Object.fromEntries((mB.catList || []).map(c => [c.id, c]));
+        const catCmp  = (mA.catList || []).map(cA => {
+            const cB = catMapB[cA.id] || { revenue: 0, patients: 0, visits: 0 };
+            const aRev = cA.revenue / wdA, bRev = cB.revenue / wdB;
+            const aVisits = (cA.visits || 0) / wdA, bVisits = (cB.visits || 0) / wdB;
+            const aPats = cA.patients / wdA, bPats = cB.patients / wdB;
+            return { name: cA.name, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+        });
+        const catIdsA = new Set((mA.catList || []).map(c => c.id));
+        (mB.catList || []).filter(c => !catIdsA.has(c.id)).forEach(cB => {
+            const bRev = cB.revenue / wdB, bVisits = (cB.visits || 0) / wdB, bPats = cB.patients / wdB;
+            catCmp.push({ name: cB.name, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+        });
+        catCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+        /* ── Top Deviations — pulls every normalized metric from the overall
+           KPI summary, every department (revenue/visits/patients), and every
+           financial category (revenue/visits/patients) into one pool, and
+           ranks by absolute % change so the biggest swings anywhere in the
+           dashboard surface in one place instead of being buried in three
+           separate tables. Built AFTER the summary `rows` array below, since
+           it reuses those same normalized KPI figures — see call site. ──── */
+        function buildTopDeviations(kpiRows) {
+            const pool = [];
+            kpiRows.forEach(r => {
+                if (r.nB > 0 && r.note && r.note.toLowerCase().includes('normalized')) {
+                    pool.push({ scope: 'Overall', metric: r.label, aVal: r.nA, bVal: r.nB, pct: (r.nA - r.nB) / r.nB * 100 });
+                }
+            });
+            deptCmp.forEach(d => {
+                if (d.bRev > 0)    pool.push({ scope: d.name, metric: 'Revenue / Working Day (EGP)', aVal: d.aRev,    bVal: d.bRev,    pct: (d.aRev - d.bRev) / d.bRev * 100 });
+                if (d.bVisits > 0) pool.push({ scope: d.name, metric: 'Visits / Working Day',         aVal: d.aVisits, bVal: d.bVisits, pct: (d.aVisits - d.bVisits) / d.bVisits * 100 });
+                if (d.bPats > 0)   pool.push({ scope: d.name, metric: 'Unique Patients / Working Day', aVal: d.aPats,  bVal: d.bPats,   pct: (d.aPats - d.bPats) / d.bPats * 100 });
+            });
+            catCmp.forEach(c => {
+                if (c.bRev > 0)    pool.push({ scope: c.name, metric: 'Revenue / Working Day (EGP)', aVal: c.aRev,    bVal: c.bRev,    pct: (c.aRev - c.bRev) / c.bRev * 100 });
+                if (c.bVisits > 0) pool.push({ scope: c.name, metric: 'Visits / Working Day',         aVal: c.aVisits, bVal: c.bVisits, pct: (c.aVisits - c.bVisits) / c.bVisits * 100 });
+                if (c.bPats > 0)   pool.push({ scope: c.name, metric: 'Unique Patients / Working Day', aVal: c.aPats,  bVal: c.bPats,   pct: (c.aPats - c.bPats) / c.bPats * 100 });
+            });
+            pool.sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct));
+            return pool.slice(0, 15);
+        }
 
         /* Auto-insights */
         const ovChg = avgRevB > 0 ? ((avgRevA - avgRevB) / avgRevB * 100) : 0;
@@ -1348,39 +1880,49 @@ ${state.compareMode ? `
         const topGain  = [...deptCmp].filter(d => d.diff > 0)[0];
         const topDrop  = [...deptCmp].filter(d => d.diff < 0).sort((a, b) => a.diff - b.diff)[0];
         const patsChg  = avgPatsB > 0 ? ((avgPatsA - avgPatsB) / avgPatsB * 100) : 0;
+        const visitsChg = avgVisitsB > 0 ? ((avgVisitsA - avgVisitsB) / avgVisitsB * 100) : 0;
         const rppChg   = rppB > 0 ? ((rppA - rppB) / rppB * 100) : 0;
+        const usesLegacySplit = (mA.deptList || []).some(d => d.legacyEconomyEstimated > 0)
+            || (mB.deptList || []).some(d => d.legacyEconomyEstimated > 0);
 
         const insights = [];
         if (Math.abs(ovChg) >= 0.1)
-            insights.push(`Overall revenue per day <strong>${ovChg >= 0 ? 'increased' : 'decreased'} by ${Math.abs(ovChg).toFixed(1)}%</strong> — Period A averaged ${fmtF(avgRevA)} vs ${fmtF(avgRevB)} EGP/day in Period B.`);
+            insights.push(`Overall revenue per working day <strong>${ovChg >= 0 ? 'increased' : 'decreased'} by ${Math.abs(ovChg).toFixed(1)}%</strong> — Period A averaged ${fmtF(avgRevA)} vs ${fmtF(avgRevB)} EGP/working day in Period B (${wdA} vs ${wdB} working days).`);
         else
-            insights.push('Overall revenue per day was <strong>essentially unchanged</strong> between the two periods.');
-        if (topGain) insights.push(`Top improving department: <strong>${topGain.name}</strong> — ${fmtF(topGain.aRev)} vs ${fmtF(topGain.bRev)} EGP/day (${topGain.bRev > 0 ? '+' + ((topGain.diff / topGain.bRev) * 100).toFixed(1) + '%' : 'new activity'}).`);
-        if (topDrop) insights.push(`Top declining department: <strong>${topDrop.name}</strong> — ${fmtF(topDrop.aRev)} vs ${fmtF(topDrop.bRev)} EGP/day (${topDrop.bRev > 0 ? ((topDrop.diff / topDrop.bRev) * 100).toFixed(1) + '%' : 'no activity in A'}).`);
+            insights.push('Overall revenue per working day was <strong>essentially unchanged</strong> between the two periods.');
+        if (topGain) insights.push(`Top improving department: <strong>${topGain.name}</strong> — ${fmtF(topGain.aRev)} vs ${fmtF(topGain.bRev)} EGP/working day (${topGain.bRev > 0 ? '+' + ((topGain.diff / topGain.bRev) * 100).toFixed(1) + '%' : 'new activity'}).`);
+        if (topDrop) insights.push(`Top declining department: <strong>${topDrop.name}</strong> — ${fmtF(topDrop.aRev)} vs ${fmtF(topDrop.bRev)} EGP/working day (${topDrop.bRev > 0 ? ((topDrop.diff / topDrop.bRev) * 100).toFixed(1) + '%' : 'no activity in A'}).`);
         if (improved || declined) insights.push(`Across all departments: ${improved} improved, ${declined} declined, ${deptCmp.length - improved - declined} unchanged.`);
+        if (Math.abs(visitsChg) >= 0.5)
+            insights.push(`Visit volume per working day ${visitsChg >= 0 ? 'increased' : 'decreased'} by ${Math.abs(visitsChg).toFixed(1)}% — ${fmtF(avgVisitsA)} vs ${fmtF(avgVisitsB)} avg/working day.`);
         if (Math.abs(patsChg) >= 0.5)
-            insights.push(`Patient volume per day ${patsChg >= 0 ? 'increased' : 'decreased'} by ${Math.abs(patsChg).toFixed(1)}% — ${fmtF(avgPatsA)} vs ${fmtF(avgPatsB)} avg/day.`);
+            insights.push(`Unique patient volume per working day ${patsChg >= 0 ? 'increased' : 'decreased'} by ${Math.abs(patsChg).toFixed(1)}% — ${fmtF(avgPatsA)} vs ${fmtF(avgPatsB)} avg/working day.`);
         if (rppA && rppB)
             insights.push(`Revenue per patient ${rppChg >= 0 ? 'rose' : 'fell'} from ${fmt(rppB)} → ${fmt(rppA)} EGP (${rppChg >= 0 ? '+' : ''}${rppChg.toFixed(1)}%).`);
         if (mA.bestDay?.date && mB.bestDay?.date)
             insights.push(`Best single day — A: ${mA.bestDay.date} (${fmt(mA.bestDay.revenue)} EGP) · B: ${mB.bestDay.date} (${fmt(mB.bestDay.revenue)} EGP).`);
         if (mA.refundedCount || mB.refundedCount)
             insights.push(`Refunded entries excluded — A: ${mA.refundedCount} entries (${fmt(mA.refundedValue)} EGP) · B: ${mB.refundedCount} entries (${fmt(mB.refundedValue)} EGP).`);
+        if (usesLegacySplit)
+            insights.push(`One or both periods include pre-${LEGACY_ECONOMY_CUTOFF_DATE} economy entries. Their revenue is redistributed across departments using your supplied legacy ratio (estimate, revenue only — patient/visit counts for those older rows still fall back to a single department). Departments marked "≈" in the tables below carry this estimate.`);
 
         /* Summary KPI rows */
         const rows = [
-            { label: 'Total Revenue (EGP)',      vA: fmt(mA.totalRevenue),    vB: fmt(mB.totalRevenue),    nA: mA.totalRevenue,    nB: mB.totalRevenue,    inv: false, note: 'raw totals (not normalized)' },
-            { label: 'Avg Daily Revenue (EGP)',   vA: fmtF(avgRevA),           vB: fmtF(avgRevB),           nA: avgRevA,            nB: avgRevB,            inv: false, note: '★ best metric for fair comparison' },
-            { label: 'Total Unique Patients',     vA: fmt(mA.totalPatients),   vB: fmt(mB.totalPatients),   nA: mA.totalPatients,   nB: mB.totalPatients,   inv: false, note: '' },
-            { label: 'Avg Patients / Day',        vA: fmtF(avgPatsA),          vB: fmtF(avgPatsB),          nA: avgPatsA,           nB: avgPatsB,           inv: false, note: 'normalized' },
-            { label: 'Revenue / Patient (EGP)',   vA: fmt(rppA),               vB: fmt(rppB),               nA: rppA,               nB: rppB,               inv: false, note: '' },
-            { label: 'Active Departments',        vA: mA.activeDepts,          vB: mB.activeDepts,          nA: mA.activeDepts,     nB: mB.activeDepts,     inv: false, note: '' },
-            { label: 'Best Day Revenue (EGP)',    vA: fmt(mA.bestDay?.revenue||0), vB: fmt(mB.bestDay?.revenue||0), nA: mA.bestDay?.revenue||0, nB: mB.bestDay?.revenue||0, inv: false, note: '' },
-            { label: 'Refunded Entries',          vA: mA.refundedCount,        vB: mB.refundedCount,        nA: mA.refundedCount,   nB: mB.refundedCount,   inv: true,  note: 'lower is better' },
+            { label: 'Total Revenue (EGP)',            vA: fmt(mA.totalRevenue),    vB: fmt(mB.totalRevenue),    nA: mA.totalRevenue,    nB: mB.totalRevenue,    inv: false, note: 'raw totals (not normalized)' },
+            { label: 'Revenue / Working Day (EGP)',     vA: fmtF(avgRevA),           vB: fmtF(avgRevB),           nA: avgRevA,            nB: avgRevB,            inv: false, note: `★ ${wdA} vs ${wdB} working days (excl. Fridays + holidays)` },
+            { label: 'Total Visits',                    vA: fmt(mA.totalVisits||0),  vB: fmt(mB.totalVisits||0),  nA: mA.totalVisits||0,  nB: mB.totalVisits||0,  inv: false, note: 'unique patient × day' },
+            { label: 'Visits / Working Day',             vA: fmtF(avgVisitsA),        vB: fmtF(avgVisitsB),        nA: avgVisitsA,         nB: avgVisitsB,         inv: false, note: 'normalized' },
+            { label: 'Total Unique Patients',            vA: fmt(mA.totalPatients),   vB: fmt(mB.totalPatients),   nA: mA.totalPatients,   nB: mB.totalPatients,   inv: false, note: 'deduped across whole period' },
+            { label: 'Unique Patients / Working Day',    vA: fmtF(avgPatsA),          vB: fmtF(avgPatsB),          nA: avgPatsA,           nB: avgPatsB,           inv: false, note: 'normalized' },
+            { label: 'Revenue / Patient (EGP)',          vA: fmt(rppA),               vB: fmt(rppB),               nA: rppA,               nB: rppB,               inv: false, note: '' },
+            { label: 'Active Departments',               vA: mA.activeDepts,          vB: mB.activeDepts,          nA: mA.activeDepts,     nB: mB.activeDepts,     inv: false, note: '' },
+            { label: 'Best Day Revenue (EGP)',           vA: fmt(mA.bestDay?.revenue||0), vB: fmt(mB.bestDay?.revenue||0), nA: mA.bestDay?.revenue||0, nB: mB.bestDay?.revenue||0, inv: false, note: '' },
+            { label: 'Refunded Entries',                 vA: mA.refundedCount,        vB: mB.refundedCount,        nA: mA.refundedCount,   nB: mB.refundedCount,   inv: true,  note: 'lower is better' },
         ];
 
         /* Chart data — top 10 depts by max of aRev/bRev (larger = clearer, fewer = no overflow) */
         const chartDepts = deptCmp.slice(0, 10);
+        const topDeviations = buildTopDeviations(rows);
 
         panel.innerHTML = `
 <div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
@@ -1399,20 +1941,28 @@ ${state.compareMode ? `
         </div>
     </div>
 
+    ${usesLegacySplit ? `
+    <div class="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-700">
+        ⚠ One or both periods include pre-${LEGACY_ECONOMY_CUTOFF_DATE} economy entries — those rows' revenue is split across departments
+        using your supplied legacy ratio (covers ${LEGACY_ECONOMY_SPLIT_TOTAL}% of the value; the remaining ${LEGACY_ECONOMY_GAP_PCT.toFixed(1)}% stays
+        unallocated rather than being guessed). This is an estimate, applied for display only — the underlying revenue_entries rows are untouched.
+    </div>` : ''}
+
     <!-- Summary table -->
     <div class="p-4 overflow-x-auto">
         <p class="text-xs text-gray-400 font-semibold uppercase tracking-wide mb-3">
-            ★ Normalized metrics (avg / day) give the most accurate comparison when periods differ in length.
+            ★ Normalized metrics (per WORKING day — Fridays and national holidays excluded from the divisor)
+            give the most accurate comparison when periods differ in length or holiday content.
         </p>
         <table class="w-full text-sm">
             <thead>
                 <tr class="border-b-2 border-gray-200">
                     <th class="text-left py-2.5 px-2 font-semibold text-gray-600 w-56">Metric</th>
                     <th class="text-right py-2.5 px-3 font-bold bg-indigo-100 text-indigo-800 rounded-tl-lg">
-                        Period A&nbsp;<span class="font-normal opacity-70">(${daysA}d)</span>
+                        Period A&nbsp;<span class="font-normal opacity-70">(${daysA}d cal · ${wdA}d work)</span>
                     </th>
                     <th class="text-right py-2.5 px-3 font-bold bg-rose-100 text-rose-800 rounded-tr-lg">
-                        Period B&nbsp;<span class="font-normal opacity-70">(${daysB}d)</span>
+                        Period B&nbsp;<span class="font-normal opacity-70">(${daysB}d cal · ${wdB}d work)</span>
                     </th>
                     <th class="text-right py-2.5 px-3 font-semibold text-gray-400">A vs B</th>
                     <th class="text-left py-2.5 px-3 font-normal text-gray-300">Note</th>
@@ -1440,7 +1990,7 @@ ${state.compareMode ? `
     <!-- Dept comparison bar chart — full width with fixed height to prevent infinite expansion -->
     <div class="p-4 border-t border-gray-100">
         <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">
-            Avg Daily Revenue by Department (EGP/day) — top 10 &nbsp;
+            Revenue by Department (EGP / working day) — top 10 &nbsp;
             <span class="normal-case font-normal">
                 <span class="inline-block w-3 h-3 rounded-sm bg-indigo-500 align-middle mr-1"></span>Period A&nbsp;&nbsp;
                 <span class="inline-block w-3 h-3 rounded-sm bg-rose-500 align-middle mr-1"></span>Period B
@@ -1453,17 +2003,19 @@ ${state.compareMode ? `
 
     <!-- Dept detail table — full width, larger text -->
     <div class="p-4 border-t border-gray-100">
-        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">All Departments — sorted by biggest revenue impact</p>
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">All Departments — sorted by biggest revenue impact (all figures normalized per working day)</p>
         <div class="overflow-y-auto rounded-lg border border-gray-100" style="max-height:400px">
             <table class="w-full text-sm">
                 <thead class="sticky top-0 bg-white shadow-sm">
                     <tr class="border-b border-gray-200">
                         <th class="text-left py-2.5 px-3 font-semibold text-gray-600">Department</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/day (EGP)</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/day (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/wd (EGP)</th>
                         <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ %</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pts/day</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pts/day</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pats/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pats/wd</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-50">
@@ -1479,10 +2031,131 @@ ${state.compareMode ? `
                             <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${fmtF(d.aRev)}</td>
                             <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${fmtF(d.bRev)}</td>
                             <td class="py-2.5 px-3 text-right font-bold text-base ${d.aRev===d.bRev?'t-nt':revCl}">${revStr}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bVisits)}</td>
                             <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aPats)}</td>
                             <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bPats)}</td>
                         </tr>`;
                     }).join('')}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Department Differences — dedicated, sorted purely by size of swing,
+         easy to read at a glance without hunting through the full A/B table -->
+    <div class="p-4 border-t border-gray-100">
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">
+            Department Differences — sorted by biggest swing (largest change first, all normalized per working day)
+        </p>
+        <div class="overflow-y-auto rounded-lg border border-gray-100" style="max-height:420px">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 bg-white shadow-sm">
+                    <tr class="border-b border-gray-200">
+                        <th class="text-left py-2.5 px-3 font-semibold text-gray-600">Department</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Revenue/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ %</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Patients/wd</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-50">
+                    ${deptCmp.map((d, idx) => {
+                        const pct = d.bRev > 0 ? ((d.aRev - d.bRev) / d.bRev * 100) : (d.aRev > 0 ? 100 : 0);
+                        const up  = d.diff >= 0;
+                        const cls = d.diff === 0 ? 't-nt' : (up ? 't-up' : 't-dn');
+                        const barPct = Math.min(100, Math.abs(pct));
+                        return `<tr class="${idx % 2 === 0 ? '' : 'bg-gray-50/50'}">
+                            <td class="py-2.5 px-3 font-medium text-gray-800">${d.name}</td>
+                            <td class="py-2.5 px-3 text-right font-bold ${cls}">${up ? '+' : ''}${fmtF(d.diff)}</td>
+                            <td class="py-2.5 px-3 text-right">
+                                <div class="flex items-center justify-end gap-1.5">
+                                    <div class="w-16 bg-gray-100 rounded-full h-1.5 overflow-hidden">
+                                        <div class="h-1.5 rounded-full ${up ? 'bg-emerald-500' : 'bg-rose-500'}" style="width:${barPct}%"></div>
+                                    </div>
+                                    <span class="text-xs font-bold ${cls}">${up ? '↑' : '↓'} ${Math.abs(pct).toFixed(1)}%</span>
+                                </div>
+                            </td>
+                            <td class="py-2.5 px-3 text-right text-gray-600">${d.aVisits >= d.bVisits ? '↑' : '↓'} ${fmtF(Math.abs(d.aVisits - d.bVisits))}</td>
+                            <td class="py-2.5 px-3 text-right text-gray-600">${d.aPats >= d.bPats ? '↑' : '↓'} ${fmtF(Math.abs(d.aPats - d.bPats))}</td>
+                        </tr>`;
+                    }).join('')}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Financial Category comparison — same normalized shape as the department table -->
+    <div class="p-4 border-t border-gray-100">
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">Financial Categories — Period A vs B (all figures normalized per working day)</p>
+        <div class="overflow-y-auto rounded-lg border border-gray-100" style="max-height:400px">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 bg-white shadow-sm">
+                    <tr class="border-b border-gray-200">
+                        <th class="text-left py-2.5 px-3 font-semibold text-gray-600">Financial Category</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ %</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pats/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pats/wd</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-50">
+                    ${catCmp.map((c, idx) => {
+                        const revChg = c.bRev > 0 ? ((c.aRev - c.bRev) / c.bRev * 100).toFixed(1) : (c.aRev > 0 ? 'New' : '—');
+                        const revCl  = c.aRev >= c.bRev ? 't-up' : 't-dn';
+                        const revStr = typeof revChg === 'string' && (revChg === 'New' || revChg === '—') ? revChg : `${+revChg >= 0 ? '+' : ''}${revChg}%`;
+                        return `<tr class="hover:bg-indigo-50/30 ${idx % 2 === 0 ? '' : 'bg-gray-50/50'}">
+                            <td class="py-2.5 px-3 font-medium text-gray-800">${c.name}</td>
+                            <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${fmtF(c.aRev)}</td>
+                            <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${fmtF(c.bRev)}</td>
+                            <td class="py-2.5 px-3 text-right font-bold text-base ${c.aRev===c.bRev?'t-nt':revCl}">${revStr}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(c.aVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(c.bVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(c.aPats)}</td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(c.bPats)}</td>
+                        </tr>`;
+                    }).join('')}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Top Deviations — the headline table: every normalized metric from the
+         KPI summary, every department, and every financial category, ranked
+         together by absolute % change so the biggest swings anywhere in the
+         whole comparison surface in one place. -->
+    <div class="p-4 border-t border-gray-100 bg-gradient-to-br from-amber-50/40 to-white">
+        <p class="text-xs text-amber-700 font-bold uppercase tracking-wide mb-3 flex items-center gap-1">
+            <i class="ri-flashlight-line"></i> Top Deviations — biggest swings across everything (normalized per working day)
+        </p>
+        <div class="overflow-y-auto rounded-lg border border-amber-100" style="max-height:460px">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 bg-amber-50">
+                    <tr class="border-b border-amber-200">
+                        <th class="text-left py-2.5 px-3 font-semibold text-amber-800">#</th>
+                        <th class="text-left py-2.5 px-3 font-semibold text-amber-800">Where</th>
+                        <th class="text-left py-2.5 px-3 font-semibold text-amber-800">Metric</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-indigo-700">Period A</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-rose-700">Period B</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-600">Δ %</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-amber-50">
+                    ${topDeviations.map((d, idx) => {
+                        const up  = d.pct >= 0;
+                        const cls = up ? 't-up' : 't-dn';
+                        return `<tr class="${idx < 3 ? 'bg-amber-100/50 font-semibold' : idx % 2 === 0 ? '' : 'bg-gray-50/40'}">
+                            <td class="py-2.5 px-3 text-gray-400">${idx + 1}</td>
+                            <td class="py-2.5 px-3 text-gray-800">${d.scope}</td>
+                            <td class="py-2.5 px-3 text-gray-600">${d.metric}</td>
+                            <td class="py-2.5 px-3 text-right text-indigo-800">${fmtF(d.aVal)}</td>
+                            <td class="py-2.5 px-3 text-right text-rose-700">${fmtF(d.bVal)}</td>
+                            <td class="py-2.5 px-3 text-right font-bold ${cls}">${up ? '↑ +' : '↓ '}${d.pct.toFixed(1)}%</td>
+                        </tr>`;
+                    }).join('') || '<tr><td colspan="6" class="text-center text-gray-400 py-4">Not enough data in both periods to compute deviations</td></tr>'}
                 </tbody>
             </table>
         </div>
@@ -1612,10 +2285,10 @@ ${state.compareMode ? `
 
     function addDeptSheet(wb, m) {
         const ws = wb.addWorksheet('Departments');
-        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Patients', 'Is Medication Dept']);
+        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Of which legacy-estimated (EGP)', 'Patients', 'Is Medication Dept']);
         styleHeaderRow(headerRow);
-        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), d.patients, d.isMed ? 'Yes' : 'No']));
-        autoWidth(ws, [34, 18, 12, 16]);
+        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), Math.round(d.legacyEconomyEstimated || 0), d.patients, d.isMed ? 'Yes' : 'No']));
+        autoWidth(ws, [34, 18, 26, 12, 16]);
         return ws;
     }
 
@@ -1702,7 +2375,8 @@ ${state.compareMode ? `
         if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
         const ExcelJS = await ensureExcelJS();
         if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
-        const { mA, mB, daysA, daysB, labelA, labelB } = lastCompare;
+        const { mA, mB, daysA, daysB, wdA: wdA_, wdB: wdB_, labelA, labelB } = lastCompare;
+        const wdA = wdA_ || daysA, wdB = wdB_ || daysB;
         const wb = new ExcelJS.Workbook();
         wb.creator = 'Revenue Dashboard';
         wb.created = new Date();
@@ -1712,36 +2386,50 @@ ${state.compareMode ? `
         ws.getCell('A1').value = `Period Comparison — A: ${labelA}  vs  B: ${labelB}`;
         ws.getCell('A1').font = { bold: true, size: 14 };
         ws.addRow([]);
-        const hdr = ws.addRow(['Metric', `Period A (${daysA}d)`, `Period B (${daysB}d)`, 'Diff (A-B)']);
+        const hdr = ws.addRow(['Metric', `Period A (${daysA}d cal / ${wdA}d work)`, `Period B (${daysB}d cal / ${wdB}d work)`, 'Diff (A-B)']);
         styleHeaderRow(hdr);
-        const avgRevA = mA.totalRevenue / daysA, avgRevB = mB.totalRevenue / daysB;
-        const avgPatsA = mA.totalPatients / daysA, avgPatsB = mB.totalPatients / daysB;
+        const avgRevA    = mA.totalRevenue / wdA,    avgRevB    = mB.totalRevenue / wdB;
+        const avgVisitsA = (mA.totalVisits||0) / wdA, avgVisitsB = (mB.totalVisits||0) / wdB;
+        const avgPatsA   = mA.totalPatients / wdA,   avgPatsB   = mB.totalPatients / wdB;
         const rows = [
             ['Total Revenue (EGP)', Math.round(mA.totalRevenue), Math.round(mB.totalRevenue), Math.round(mA.totalRevenue - mB.totalRevenue)],
-            ['Avg Daily Revenue (EGP)', Math.round(avgRevA), Math.round(avgRevB), Math.round(avgRevA - avgRevB)],
-            ['Total Patients', mA.totalPatients, mB.totalPatients, mA.totalPatients - mB.totalPatients],
-            ['Avg Daily Patients', avgPatsA.toFixed(1), avgPatsB.toFixed(1), (avgPatsA - avgPatsB).toFixed(1)],
+            ['Revenue / Working Day (EGP)', Math.round(avgRevA), Math.round(avgRevB), Math.round(avgRevA - avgRevB)],
+            ['Total Visits', mA.totalVisits||0, mB.totalVisits||0, (mA.totalVisits||0) - (mB.totalVisits||0)],
+            ['Visits / Working Day', avgVisitsA.toFixed(1), avgVisitsB.toFixed(1), (avgVisitsA - avgVisitsB).toFixed(1)],
+            ['Total Unique Patients', mA.totalPatients, mB.totalPatients, mA.totalPatients - mB.totalPatients],
+            ['Unique Patients / Working Day', avgPatsA.toFixed(1), avgPatsB.toFixed(1), (avgPatsA - avgPatsB).toFixed(1)],
             ['Medication Revenue (EGP)', Math.round(mA.medRevenue), Math.round(mB.medRevenue), Math.round(mA.medRevenue - mB.medRevenue)],
             ['Revenue per Patient (EGP)', Math.round(mA.revPerPat), Math.round(mB.revPerPat), Math.round(mA.revPerPat - mB.revPerPat)],
         ];
         rows.forEach(r => ws.addRow(r));
-        autoWidth(ws, [30, 20, 20, 20]);
+        autoWidth(ws, [30, 24, 24, 20]);
 
-        /* Per-department comparison */
+        /* Per-department comparison — revenue figures are the MERGED total
+         * (direct entries + services delivered under Economy attributed to
+         * this department, including the legacy-ratio estimate for
+         * pre-cutoff rows), same figure shown on the dashboard cards. The
+         * "الاقتصادي" department's own row here is its raw bucket total,
+         * shown for reference — it is a breakdown source, not additional
+         * money on top of the other rows. */
         const ws2 = wb.addWorksheet('Departments A vs B');
-        const hdr2 = ws2.addRow(['Department', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)']);
+        const hdr2 = ws2.addRow(['Department', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)', 'Visits A/wd', 'Visits B/wd', 'Patients A/wd', 'Patients B/wd']);
         styleHeaderRow(hdr2);
         const deptMapB = Object.fromEntries((mB.deptList || []).map(d => [d.id, d]));
         const seen = new Set();
         (mA.deptList || []).forEach(dA => {
-            const dB = deptMapB[dA.id] || { revenue: 0 };
+            const dB = deptMapB[dA.id] || { revenue: 0, patients: 0, dailyPats: {} };
             seen.add(dA.id);
-            ws2.addRow([dA.name, Math.round(dA.revenue), Math.round(dB.revenue), Math.round(dA.revenue - dB.revenue)]);
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            ws2.addRow([dA.name, Math.round(dA.revenue), Math.round(dB.revenue), Math.round(dA.revenue - dB.revenue),
+                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wdA).toFixed(1), ((dB.patients||0)/wdB).toFixed(1)]);
         });
         (mB.deptList || []).filter(d => !seen.has(d.id)).forEach(dB => {
-            ws2.addRow([dB.name, 0, Math.round(dB.revenue), Math.round(-dB.revenue)]);
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            ws2.addRow([dB.name, 0, Math.round(dB.revenue), Math.round(-dB.revenue),
+                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wdB).toFixed(1)]);
         });
-        autoWidth(ws2, [34, 20, 20, 20]);
+        autoWidth(ws2, [34, 18, 18, 18, 14, 14, 14, 14]);
 
         /* Chart image of the comparison bar chart, if rendered */
         if (charts.compare) {
@@ -1790,7 +2478,7 @@ ${state.compareMode ? `
                 const oc = c.getAttribute('onclick') || '';
                 c.classList.toggle('dd-active', oc.includes('(' + deptId + ')'));
             });
-            if (entries.length) renderDeepDive(deptId, computeMetrics(entries));
+            if (entries.length) renderDeepDive(deptId, computeMetrics(entries), lastWorkingDays);
         },
         closeDeep() {
             state.deepDeptId = null;
@@ -1878,13 +2566,19 @@ ${state.compareMode ? `
 
                 const daysA = computeDays(fromA, toA);
                 const daysB = computeDays(fromB, toB);
+                // Working days = calendar days minus Fridays minus hardcoded
+                // national holidays (see NATIONAL_HOLIDAYS). Used only as the
+                // divisor for normalized comparison metrics — raw totals
+                // still include everything, including Friday/holiday activity.
+                const wdA = computeWorkingDays(fromA, toA);
+                const wdB = computeWorkingDays(fromB, toB);
                 const mA = computeMetrics(entA);
                 const mB = computeMetrics(entB);
                 lastCompare = {
-                    mA, mB, daysA, daysB,
+                    mA, mB, daysA, daysB, wdA, wdB,
                     labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
                 };
-                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB);
+                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB, wdA, wdB);
             } catch (err) {
                 console.error('Comparison error:', err);
                 if (panel) panel.innerHTML = `
@@ -1950,6 +2644,8 @@ ${state.compareMode ? `
 
         try {
             const { from, to } = getDateRange();
+            const wd = computeWorkingDays(from, to);
+            lastWorkingDays = wd;
             const headers = window.getHeaders ? window.getHeaders() : {};
 
             /* Load departments + financial categories once and cache */
@@ -1989,15 +2685,15 @@ ${state.compareMode ? `
             const m = computeMetrics(entries);
             lastMetrics     = m;
             lastPeriodLabel = `${from} → ${to}`;
-            renderKPIs(m);
-            renderStatBar(m);
+            renderKPIs(m, wd);
+            renderStatBar(m, wd);
             initCharts(m);
-            renderCatSection(m);
-            renderMedByDeptTable(m);
-            renderDeptCards(m);
+            renderCatSection(m, wd);
+            renderMedByDeptTable(m, wd);
+            renderDeptCards(m, wd);
             renderDayTable(m);
 
-            if (state.deepDeptId) renderDeepDive(state.deepDeptId, m);
+            if (state.deepDeptId) renderDeepDive(state.deepDeptId, m, wd);
 
         } catch (err) {
             console.error('Dashboard load error:', err);

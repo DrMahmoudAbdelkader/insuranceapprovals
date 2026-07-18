@@ -15,11 +15,30 @@
     let patientSearchTimeout = null;
     let editingRevenueId = null;
 
-    // ── Bundle / cross-dept config ────────────────────────────────────────────
-    // Department name fragments (Arabic) that are "collecting departments" —
-    // i.e. they collect bundled decree revenue on behalf of other departments.
-    // Edit this list to match your actual department names.
-    const COLLECTING_DEPT_KEYWORDS = ['غرفة عمليات', 'عمليات', 'رعاية مركزة', 'زراعة نخاع', 'O.R', 'ICU', 'BMT'];
+    // ── Cross-revenue dept config ─────────────────────────────────────────────
+    // These 3 departments are the ONLY ones in the system where the department
+    // that physically provides a service can differ from the department that
+    // collects the revenue for it. For any OTHER department, main == sub is
+    // enforced automatically (see onMainDeptChange) — there is no manual
+    // cross-department entry left anywhere else in the system.
+    //
+    // Behavior for these 3 departments:
+    //   - Main dept = Sub dept = the special dept itself, locked, non-editable.
+    //   - User enters ONE revenue value + picks the REAL providing department
+    //     (the department that actually delivered the service) + a service type.
+    //   - On save, the system automatically creates TWO linked rows:
+    //       1) direct entry   : main = sub = special dept        → real collected revenue
+    //       2) cross entry    : main = providing dept, sub = special dept → tracking only
+    //     The two rows are linked via `linked_entry_id` so edit/delete always
+    //     keep them in sync.
+    // Edit this list to match your actual department names (spelling variants
+    // included, since ة/ه endings are used inconsistently in the DB).
+    const CROSS_REVENUE_DEPT_KEYWORDS = [
+        'العمليات',
+        'زرع النخاع', 'زراعة النخاع', 'زراعة نخاع',
+        'العناية المركزة', 'العنايه المركزه',
+        'الرعاية المركزة', 'الرعايه المركزه',
+    ];
 
     // ── Service-type tracking config ──────────────────────────────────────────
     // These departments are the ones where a single submission can legitimately
@@ -27,20 +46,24 @@
     // Business rule: a providing department will not accept a bill that mixes
     // service types — every bill covers exactly ONE service type — so the type
     // is fully known at submission time, and tagging it here costs nothing extra.
+    // NOTE: the 3 cross-revenue departments above are ALSO always service-type
+    // departments — every cross-revenue entry must carry a service type.
     // Edit this list to match your actual department names (Arabic spelling
     // variants included, since ة/ه endings are used inconsistently in the DB).
     const SERVICE_TYPE_DEPT_KEYWORDS = [
         'العناية المركزة', 'العنايه المركزه',
+        'الرعاية المركزة', 'الرعايه المركزه',
         'زرع النخاع', 'زراعة النخاع', 'زراعة نخاع',
+        'العمليات',
         'الطوارئ',
         'الاقتصادي',
-        'الجراحة', 'الجراحه',
-        'الأطفال', 'الاطفال',
-        'الداخلي اورام', 'الداخلي أورام', 'داخلي اورام',
+        'الجراحات', 'الجراحه',
+        'طب الأطفال', 'الاطفال',
+        'قسم الداخلي اورام', 'الداخلي أورام', 'داخلي اورام',
         'العيادات الخارجية', 'العيادات الخارجيه',
     ];
     const SERVICE_TYPES = [
-        'دواء', 'تحليل مختبري', 'أشعة', 'تدخل / إجراء طبي', 'باثولوجي',
+        'دواء', 'تحليل دم', 'أشعة', 'أشعه تداخليه', 'باثولوجي',
         'بنك الدم', 'مستلزمات', 'إقامة', 'رسوم مرافق', 'أتعاب طبيب',
         'رسوم خدمة تمريضية', 'رسوم إشراف طبي', 'أخرى',
     ];
@@ -62,10 +85,9 @@
         return ECONOMY_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
-    let bundleRows = [];      // [{id, deptId, deptName, value}]
-    let bundleRowCounter = 0;
     let _lastReceiptData = null;  // stores last saved receipt so the print button can re-use it
     let _isSavingRevenue = false; // guards saveRevenueEntry() against double-submit (slow-network double-clicks)
+    let editingLinkedCrossId = null; // when editing a cross-revenue dept entry, the id of its linked pair row
 
     // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
@@ -195,108 +217,57 @@
 
                     <div class="mb-4">
                         <label class="block text-sm font-medium mb-2">القسم الفرعي *</label>
-                        <select id="revenueSubDepartment" class="w-full p-2 border rounded-lg" onchange="onSubDeptChange()">
-                            <option value="">اختر القسم الفرعي</option>
+                        <select id="revenueSubDepartment" class="w-full p-2 border rounded-lg bg-gray-100 text-gray-500" disabled>
+                            <option value="">اختر القسم الرئيسي أولاً</option>
                         </select>
-
-                        <!-- Cross-dept confirmation banner (shown when main ≠ sub, non-bundle) -->
-                        <div id="crossDeptBanner" class="hidden mt-2 p-3 bg-amber-50 border border-amber-300 rounded-lg text-sm">
-                            <div class="flex items-start gap-2">
-                                <span class="text-amber-500 text-lg leading-tight">⚠️</span>
-                                <div>
-                                    <span class="font-bold text-amber-700">تأكيد خدمة متقاطعة:</span>
-                                    <span class="text-gray-700"> القسم <strong id="crossMainName"></strong> قدّم الخدمة، والقسم <strong id="crossSubName"></strong> سيحصّل الإيراد. تأكد أن هذا صحيح قبل الحفظ.</span>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Pathology / zero-value contribution suggestion -->
-                        <div id="pathologyContribBanner" class="hidden mt-2 p-3 bg-purple-50 border border-purple-300 rounded-lg text-sm">
-                            <div class="flex items-start gap-2">
-                                <span class="text-purple-500 text-lg leading-tight">🔬</span>
-                                <div>
-                                    <span class="font-bold text-purple-700">وضع التتبع:</span>
-                                    <span class="text-gray-700"> إذا كان القسم الرئيسي يساهم في الخدمة فقط دون تحصيل إيرادها (مثل الباثولوجي)، فعّل وضع التتبع لتسجيل الحالة بقيمة صفر.</span>
-                                </div>
-                            </div>
-                            <label class="flex items-center gap-2 mt-2 cursor-pointer">
-                                <input type="checkbox" id="pathologyModeCheck" class="w-4 h-4 accent-purple-600" onchange="togglePathologyMode()">
-                                <span class="text-purple-700 font-semibold text-xs">تفعيل وضع التتبع (قيمة = صفر — لأغراض الإحصاء فقط)</span>
-                            </label>
-                        </div>
-
-                        <div class="mt-2 rounded-lg overflow-hidden border border-blue-200 text-xs">
-                            <div class="bg-blue-600 text-white px-3 py-1 font-bold">دليل اختيار القسم الرئيسي والفرعي</div>
-                            <div class="bg-emerald-50 border-b border-blue-100 px-3 py-2 flex items-start gap-2">
-                                <span class="text-emerald-600 font-bold mt-0.5">●</span>
-                                <div>
-                                    <span class="font-bold text-emerald-700">إيراد مباشر:</span>
-                                    <span class="text-gray-700"> اختر <strong>نفس القسم</strong> في الرئيسي والفرعي — القسم قدّم الخدمة <u>وحصّل</u>  إيرادها بنفسه - قام بتسميح الخدمه - .</span>
-                                </div>
-                            </div>
-                            <div class="bg-orange-50 px-3 py-2 flex items-start gap-2">
-                                <span class="text-orange-500 font-bold mt-0.5">●</span>
-                                <div>
-                                    <span class="font-bold text-orange-700">خدمة متقاطعة:</span>
-                                    <span class="text-gray-700"> اختر <strong>قسمين مختلفين</strong> — <strong>القسم الرئيسي</strong> هو الذي <u>قدّم الخدمة</u> فعلياً، و<strong>القسم الفرعي</strong> هو الذي <u>حصّل الإيراد</u> (قام بتسميح الخدمه).</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- ══════════════════════════════════════════════════════════
-                         BUNDLE MODE — appears automatically when the selected
-                         main department is a collecting dept (O.R / ICU / BMT).
-                         The O.R user enters the full decree value and allocates
-                         it to each contributing department. Save is locked until
-                         the numbers balance. The system then auto-creates all
-                         cross-department entries without any other dept needing
-                         to submit anything.
-                    ═══════════════════════════════════════════════════════════ -->
-                    <div id="bundleModeSection" class="hidden mb-4 p-4 bg-indigo-50 border border-indigo-300 rounded-xl">
-                        <div class="flex items-center gap-2 mb-3">
-                            <span class="text-xl">🏥</span>
-                            <h3 class="font-bold text-indigo-700">وضع القرار الحكومي المجمّع</h3>
-                            <span class="text-xs bg-indigo-200 text-indigo-800 px-2 py-0.5 rounded-full">نظام التوزيع الآلي</span>
-                        </div>
-                        <p class="text-xs text-indigo-600 mb-3">
-                            ادخل قيمة القرار الكاملة ثم وزّعها على الأقسام المشاركة. لن يُحفظ القرار إلا إذا تساوى مجموع التوزيع مع قيمة القرار تماماً.
-                            سيقوم النظام بإنشاء إدخالات التتبع لكل قسم تلقائياً.
+                        <p class="text-xs text-gray-500 mt-1">
+                            يتم ضبط القسم الفرعي تلقائياً = القسم الرئيسي دائماً، ولا يمكن للمستخدم تغييره.
+                            بالنسبة للأقسام الثلاثة ذات الإيراد المتقاطع (العمليات / زرع النخاع / الرعاية المركزة)
+                            سيقوم النظام بإنشاء قيد التتبع المتقاطع تلقائياً من خلال حقل "القسم المقدِّم فعلياً" أدناه.
                         </p>
-
-                        <!-- Decree total vs allocated balance -->
-                        <div class="grid grid-cols-3 gap-2 mb-3">
-                            <div class="bg-white rounded-lg p-2 text-center border">
-                                <div class="text-xs text-gray-500">قيمة القرار</div>
-                                <div id="bundleDecreeTotalDisplay" class="font-bold text-indigo-700">0</div>
-                            </div>
-                            <div class="bg-white rounded-lg p-2 text-center border">
-                                <div class="text-xs text-gray-500">الموزّع حتى الآن</div>
-                                <div id="bundleAllocatedDisplay" class="font-bold text-orange-600">0</div>
-                            </div>
-                            <div class="bg-white rounded-lg p-2 text-center border">
-                                <div class="text-xs text-gray-500">المتبقي</div>
-                                <div id="bundleRemainingDisplay" class="font-bold text-green-600">0</div>
-                            </div>
-                        </div>
-
-                        <!-- Balance status -->
-                        <div id="bundleBalanceStatus" class="hidden mb-3 p-2 rounded-lg text-xs text-center font-bold"></div>
-
-                        <!-- Contributing departments rows -->
-                        <div id="bundleRowsContainer" class="space-y-2 mb-3"></div>
-
-                        <button type="button" onclick="addBundleRow()"
-                                class="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg hover:bg-indigo-700">
-                            <i class="ri-add-line"></i> إضافة قسم مشارك
-                        </button>
                     </div>
 
                     <!-- ══════════════════════════════════════════════════════════
-                         SERVICE-TYPE DROPDOWN — appears only for the 8 mixed-
-                         service departments (ICU, BMT, ER, Economic, Surgery,
-                         Pediatrics, Inpatient Oncology, Outpatient Clinics),
-                         and only outside bundle mode. Mandatory when shown.
+                         PATIENT CROSS-REVENUE BALANCE — appears when a patient
+                         AND a cross-revenue main dept (العمليات / زرع النخاع /
+                         الرعاية المركزة) are both selected. Shows the sum of all
+                         PRIOR direct entries (main=sub=this dept) for this patient
+                         in this dept, i.e. real revenue already collected from
+                         them here — cross/tracking rows are never included.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="patientCrossBalanceBox" class="hidden mb-4 p-3 bg-cyan-50 border border-cyan-300 rounded-xl text-sm">
+                        <div class="flex items-center justify-between">
+                            <span class="font-bold text-cyan-700">💳 الرصيد الحالي لهذا المريض في هذا القسم</span>
+                            <span id="patientCrossBalanceValue" class="font-bold text-cyan-800 text-lg">0 ج.م</span>
+                        </div>
+                        <p class="text-xs text-cyan-600 mt-1">مجموع الإيرادات المباشرة المسجّلة سابقاً لهذا المريض في هذا القسم (لا يشمل قيود التتبع المتقاطع).</p>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         PROVIDING DEPARTMENT — appears only when main dept is one
+                         of the 3 cross-revenue departments (العمليات / زرع النخاع /
+                         الرعاية المركزة). Mandatory. On save, the system creates
+                         the direct entry (main=sub=this dept) PLUS an automatic
+                         linked cross-tracking entry (main=providing dept,
+                         sub=this dept) — no other department needs to submit
+                         anything themselves.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="providingDepartmentSection" class="hidden mb-4 p-3 bg-orange-50 border border-orange-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-orange-700">القسم الذي قدّم الخدمة فعلياً *</label>
+                        <select id="revenueProvidingDept" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر القسم المقدِّم للخدمة</option>
+                        </select>
+                        <p class="text-xs text-orange-600 mt-1">
+                            سيقوم النظام تلقائياً بإنشاء قيد إيراد مباشر لهذا القسم بكامل القيمة، وقيد تتبع متقاطع
+                            (خدمة متقاطعة) يُنسب للقسم الذي اخترته هنا — دون الحاجة لأي إدخال من هذا القسم بنفسه.
+                        </p>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         SERVICE-TYPE DROPDOWN — appears for all mixed-service
+                         departments, including the 3 cross-revenue departments
+                         above (mandatory for them too). Uses the full service
+                         type list as-is.
                     ═══════════════════════════════════════════════════════════ -->
                     <div id="serviceTypeSection" class="hidden mb-4 p-3 bg-teal-50 border border-teal-300 rounded-xl">
                         <label class="block text-sm font-bold mb-2 text-teal-700">نوع الخدمة المقدمة *</label>
@@ -339,8 +310,7 @@
 
                     <div class="mb-4" id="revenueValueContainer">
                         <label class="block text-sm font-medium mb-2">قيمة الإيراد (ج.م) *</label>
-                        <input type="number" id="revenueValue" placeholder="0.00" class="w-full p-2 border rounded-lg" step="0.01"
-                               oninput="onRevenueValueInput()">
+                        <input type="number" id="revenueValue" placeholder="0.00" class="w-full p-2 border rounded-lg" step="0.01">
                     </div>
 
                     <div class="mb-4">
@@ -371,7 +341,7 @@
             <div class="mt-6 bg-white rounded-xl shadow p-6">
                 <h2 class="text-xl font-bold mb-4">تقارير الإيرادات</h2>
 
-                <div class="grid md:grid-cols-6 gap-3 mb-4">
+                <div class="grid md:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">
                     <div>
                         <label class="block text-sm font-medium mb-1">من تاريخ</label>
                         <input type="date" id="revenueReportStartDate" class="w-full p-2 border rounded-lg">
@@ -398,12 +368,19 @@
                             <option value="all">جميع الفئات</option>
                         </select>
                     </div>
+                    <div id="revenueReportUserContainer" class="hidden">
+                        <label class="block text-sm font-medium mb-1">الموظف</label>
+                        <select id="revenueReportUser" class="w-full p-2 border rounded-lg">
+                            <option value="all">جميع الموظفين</option>
+                        </select>
+                    </div>
                     <div class="flex items-end">
                         <button onclick="generateRevenueReport()" class="bg-indigo-600 text-white w-full py-2 rounded-lg">
                             <i class="ri-bar-chart-line"></i> عرض التقرير
                         </button>
                     </div>
                 </div>
+                <p class="text-xs text-gray-500 mb-4">يمكنك دمج أكثر من فلتر معاً (مثال: موظف + قسم رئيسي + فترة زمنية) — النتيجة تطابق كل الشروط المحددة.</p>
 
                 <div id="revenueSummaryCards" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4"></div>
 
@@ -509,11 +486,9 @@
                     visibleDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
 
-            const subDeptSelect = document.getElementById('revenueSubDepartment');
-            if (subDeptSelect) {
-                subDeptSelect.innerHTML = '<option value="">اختر القسم الفرعي</option>' + 
-                    visibleDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
-            }
+            // Note: revenueSubDepartment is now a locked/disabled field that is
+            // always populated dynamically to mirror the selected main
+            // department (see onMainDeptChange) — no need to pre-fill it here.
 
             const economyDeptSelect = document.getElementById('revenueEconomyActualDept');
             if (economyDeptSelect) {
@@ -550,6 +525,29 @@
             if (reportCatSelect) {
                 reportCatSelect.innerHTML = '<option value="all">جميع الفئات</option>' + 
                     financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
+            }
+
+            // Populate "submitted by" filter — only meaningful for roles that can
+            // already see other people's entries (regular staff only ever see
+            // their own data anyway, so the dropdown stays hidden for them).
+            const reportUserSelect = document.getElementById('revenueReportUser');
+            const reportUserContainer = document.getElementById('revenueReportUserContainer');
+            if (reportUserSelect && reportUserContainer) {
+                const viewAllForFilter = await canViewAllData();
+                if (viewAllForFilter) {
+                    try {
+                        const profilesRes = await axios.get(
+                            `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&order=full_name.asc`,
+                            { headers }
+                        );
+                        const users = profilesRes.data || [];
+                        reportUserSelect.innerHTML = '<option value="all">جميع الموظفين</option>' +
+                            users.map(u => `<option value="${u.id}">${u.full_name || 'غير معروف'}</option>`).join('');
+                        reportUserContainer.classList.remove('hidden');
+                    } catch(e) {
+                        console.error('Error loading users for report filter:', e);
+                    }
+                }
             }
 
             console.log('✅ Revenue data loaded successfully');
@@ -814,6 +812,7 @@
         document.getElementById('revenuePatientSearch').value = `${name} (${nationalId})`;
         document.getElementById('revenuePatientId').value = id;
         document.getElementById('revenuePatientDropdown').classList.add('hidden');
+        updatePatientCrossBalance();
     }
 
     // Edit revenue entry
@@ -828,21 +827,46 @@
             );
 
             if (response.data && response.data.length > 0) {
-                const entry = response.data[0];
+                let entry = response.data[0];
+                let linkedEntry = null;
+
+                // ── If this entry is part of a linked direct/cross pair (one of
+                //    the 3 cross-revenue departments), fetch its linked partner
+                //    too and normalize so `entry` = the direct row (main=sub)
+                //    and `linkedEntry` = the cross-tracking row. ──────────────
+                if (entry.linked_entry_id) {
+                    const linkedRes = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/revenue_entries?select=*&id=eq.${entry.linked_entry_id}`,
+                        { headers }
+                    );
+                    linkedEntry = (linkedRes.data && linkedRes.data[0]) || null;
+
+                    if (linkedEntry && entry.department_id !== entry.sub_department_id) {
+                        // The row that was clicked is actually the CROSS row —
+                        // swap so `entry` always ends up as the direct row.
+                        const tmp = entry;
+                        entry = linkedEntry;
+                        linkedEntry = tmp;
+                    }
+                }
 
                 editingRevenueId = entry.id;
+                editingLinkedCrossId = linkedEntry ? linkedEntry.id : null;
 
                 document.getElementById('revenuePatientId').value = entry.patient_id;
                 document.getElementById('revenuePatientSearch').value = `${entry.patients?.name} (${entry.patients?.national_id})`;
                 document.getElementById('revenueDecreeNumber').value = entry.decree_number || '';
                 document.getElementById('revenueDate').value = entry.revenue_date;
                 document.getElementById('revenueDepartment').value = entry.department_id;
-                onMainDeptChange(); // shows/hides bundle & service-type sections for this dept
-                document.getElementById('revenueSubDepartment').value = entry.sub_department_id || '';
-                onSubDeptChange();
+                onMainDeptChange(); // shows/hides providing-dept & service-type sections for this dept
                 document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
                 document.getElementById('revenueValue').value = entry.total_value;
                 document.getElementById('revenueNotes').value = entry.notes || '';
+
+                // Restore the providing department if this is a cross-revenue dept
+                if (linkedEntry && !document.getElementById('providingDepartmentSection').classList.contains('hidden')) {
+                    document.getElementById('revenueProvidingDept').value = linkedEntry.department_id;
+                }
 
                 // Restore service-type selection if this entry has one and the
                 // section is applicable for its department
@@ -866,7 +890,10 @@
 
                 document.getElementById('revenueSection').scrollIntoView({ behavior: 'smooth' });
 
-                window.showToast('يمكنك الآن تعديل البيانات', 'info');
+                window.showToast(
+                    linkedEntry ? 'يمكنك الآن تعديل الإيراد — سيتم تحديث القيدين المرتبطين معاً' : 'يمكنك الآن تعديل البيانات',
+                    'info'
+                );
             }
         } catch(e) {
             console.error('Error loading entry for edit:', e);
@@ -902,46 +929,100 @@
                 return;
             }
 
+            // ── Step 1b: if this entry is one half of a linked direct/cross pair
+            //    (one of the 3 cross-revenue departments), fetch its partner too
+            //    so both rows get archived and deleted together — never leaving
+            //    an orphaned cross-tracking row behind. ─────────────────────────
+            let linkedEntry = null;
+            if (entry.linked_entry_id) {
+                const linkedRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${entry.linked_entry_id}&select=*,patients(name)`,
+                    { headers }
+                );
+                linkedEntry = (linkedRes.data && linkedRes.data[0]) || null;
+            }
+            const rowsToDelete = linkedEntry ? [entry, linkedEntry] : [entry];
+
+            if (linkedEntry) {
+                const confirmPair = confirm(
+                    'هذا الإيراد مرتبط بقيد تتبع متقاطع آخر (إيراد مباشر + خدمة متقاطعة لنفس العملية).\n' +
+                    'سيتم حذف القيدين معاً للحفاظ على تطابق البيانات. هل تريد المتابعة؟'
+                );
+                if (!confirmPair) return;
+            }
+
             // ── Step 2: identify who is deleting it ──────────────────────────────
             const deleterId = getCurrentUserId();
             const deleterName = window.currentUserProfile?.full_name
                 || window.currentUser?.user?.email?.split('@')[0]
                 || 'غير معروف';
 
-            // ── Step 3: write the audit/archive row BEFORE deleting the live one ─
-            const archiveRow = {
-                original_id: entry.id,
-                entry_snapshot: entry,
-                revenue_date: entry.revenue_date,
-                total_value: entry.total_value,
-                patient_id: entry.patient_id,
-                patient_name: entry.patients?.name || null,
-                department_id: entry.department_id,
-                sub_department_id: entry.sub_department_id,
-                decree_number: entry.decree_number || null,
-                notes: entry.notes || null,
-                deleted_by: deleterId,
-                deleted_by_name: deleterName,
-                deletion_reason: reason || null
-            };
+            // ── Step 3: write the audit/archive row(s) BEFORE deleting the live
+            //    one(s). All rows are archived first; only if every archive
+            //    insert succeeds do we proceed to delete the live rows. ─────────
+            for (const row of rowsToDelete) {
+                const archiveRow = {
+                    original_id: row.id,
+                    entry_snapshot: row,
+                    revenue_date: row.revenue_date,
+                    total_value: row.total_value,
+                    patient_id: row.patient_id,
+                    patient_name: row.patients?.name || null,
+                    department_id: row.department_id,
+                    sub_department_id: row.sub_department_id,
+                    decree_number: row.decree_number || null,
+                    notes: row.notes || null,
+                    deleted_by: deleterId,
+                    deleted_by_name: deleterName,
+                    deletion_reason: reason || null
+                };
 
-            await axios.post(
-                `${SUPABASE_URL}/rest/v1/revenue_entries_deleted`,
-                archiveRow,
-                { headers: { ...headers, Prefer: 'return=minimal' } }
+                await axios.post(
+                    `${SUPABASE_URL}/rest/v1/revenue_entries_deleted`,
+                    archiveRow,
+                    { headers: { ...headers, Prefer: 'return=minimal' } }
+                );
+            }
+
+            // ── Step 4: break the mutual linked_entry_id reference FIRST ─────────
+            //    The direct/cross pair points at each other via linked_entry_id.
+            //    Deleting either row while the other still references it violates
+            //    the revenue_entries_linked_entry_id_fkey constraint (23503).
+            //    Nulling both sides out first removes the reference cleanly so the
+            //    deletes below never hit that constraint, regardless of order.
+            if (linkedEntry) {
+                for (const row of rowsToDelete) {
+                    await axios.patch(
+                        `${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${row.id}`,
+                        { linked_entry_id: null },
+                        { headers: { ...headers, Prefer: 'return=minimal' } }
+                    );
+                }
+            }
+
+            // ── Step 5: only now delete the live entry/entries ───────────────────
+            for (const row of rowsToDelete) {
+                await axios.delete(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${row.id}`, { headers });
+            }
+
+            window.showToast(
+                linkedEntry ? '✅ تم حذف القيدين المرتبطين وحفظ نسخة منهما في سجل الحذف' : '✅ تم حذف الإيراد وحفظ نسخة منه في سجل الحذف',
+                'success'
             );
-
-            // ── Step 4: only now delete the live entry ───────────────────────────
-            await axios.delete(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${id}`, { headers });
-
-            window.showToast('✅ تم حذف الإيراد وحفظ نسخة منه في سجل الحذف', 'success');
-            loadRevenueEntriesList();
+            // Refresh whichever view is currently on screen — the entries list
+            // and the filtered report share the same results container, so
+            // always calling loadRevenueEntriesList() here would silently drop
+            // any active report filters (date range / dept / user / category).
+            if (window._revenueReportMode) {
+                generateRevenueReport();
+            } else {
+                loadRevenueEntriesList();
+            }
             loadTodayStats();
         } catch(e) {
             console.error('Error deleting entry:', e);
-            // If the archive insert failed, we deliberately never reach the
-            // axios.delete call above, so the live entry is safe. Surface a
-            // clear message so the admin knows the delete did NOT happen.
+            // If an archive insert failed, we deliberately never reach the
+            // axios.delete calls above, so the live entry/entries are safe.
             window.showToast('⚠️ تعذر حذف الإيراد — لم يتم الحذف حفاظاً على سجل الإيرادات', 'error');
         }
     }
@@ -973,6 +1054,7 @@
     // Cancel edit
     function cancelEditRevenue() {
         editingRevenueId = null;
+        editingLinkedCrossId = null;
         clearRevenueForm();
         document.getElementById('editModeIndicator').classList.add('hidden');
         document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تسجيل الإيراد';
@@ -980,47 +1062,68 @@
         loadRevenueEntriesList();
     }
 
-    // ── Collecting dept detection ─────────────────────────────────────────────
-    function isCollectingDept(deptName) {
+    // ── Cross-revenue dept detection ──────────────────────────────────────────
+    function isCrossRevenueDept(deptName) {
         if (!deptName) return false;
-        return COLLECTING_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
+        return CROSS_REVENUE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
+    }
+
+    // ── Populate the "providing department" dropdown, excluding the currently
+    //    selected cross-revenue dept itself (a dept can't provide a service to
+    //    itself in the cross sense — that's just a direct entry). ─────────────
+    function populateProvidingDeptOptions(excludeDeptId) {
+        const sel = document.getElementById('revenueProvidingDept');
+        if (!sel) return;
+        const prevValue = sel.value;
+        const options = departments
+            .filter(d => d.id !== parseInt(excludeDeptId))
+            .map(d => `<option value="${d.id}">${d.name_ar}</option>`)
+            .join('');
+        sel.innerHTML = '<option value="">اختر القسم المقدِّم للخدمة</option>' + options;
+        // Preserve previous selection if it's still a valid option (e.g. during edit)
+        if (prevValue && departments.some(d => d.id === parseInt(prevValue) && d.id !== parseInt(excludeDeptId))) {
+            sel.value = prevValue;
+        }
     }
 
     // ── Called when main dept changes ─────────────────────────────────────────
     function onMainDeptChange() {
         const mainId  = document.getElementById('revenueDepartment').value;
         const dept    = departments.find(d => d.id === parseInt(mainId));
-        const isBundle= dept ? isCollectingDept(dept.name_ar) : false;
+        const isCross = dept ? isCrossRevenueDept(dept.name_ar) : false;
 
-        const bundleSection = document.getElementById('bundleModeSection');
-        const subRow        = document.getElementById('revenueSubDepartment').closest('.mb-4');
-        const valueSection  = document.getElementById('revenueValueContainer');
-
-        if (isBundle) {
-            // Show bundle section; hide sub-dept row (not needed in bundle mode)
-            bundleSection.classList.remove('hidden');
-            subRow.classList.add('hidden');
-            // Force sub = main (collecting dept collects itself as the anchor)
-            document.getElementById('revenueSubDepartment').value = mainId;
-            // Show decree value label hint
-            valueSection.querySelector('label').textContent = 'قيمة القرار الكاملة (ج.م) *';
-            // Reset bundle rows
-            bundleRows = [];
-            bundleRowCounter = 0;
-            document.getElementById('bundleRowsContainer').innerHTML = '';
-            updateBundleBalance();
+        // Sub department is ALWAYS locked to the main department — there is no
+        // manual cross-department entry left anywhere in the system. For the 3
+        // cross-revenue depts, the actual cross-tracking row is generated
+        // automatically from the "providing department" field below.
+        const subSelect = document.getElementById('revenueSubDepartment');
+        if (mainId) {
+            subSelect.innerHTML = `<option value="${mainId}">${dept ? dept.name_ar : ''}</option>`;
+            subSelect.value = mainId;
         } else {
-            bundleSection.classList.add('hidden');
-            subRow.classList.remove('hidden');
-            valueSection.querySelector('label').textContent = 'قيمة الإيراد (ج.م) *';
-            hideCrossBanner();
+            subSelect.innerHTML = '<option value="">اختر القسم الرئيسي أولاً</option>';
         }
 
-        // ── Service-type dropdown: only for the 8 mixed-service depts, and
-        //    never in bundle mode (bundle rows already specify the providing
-        //    department per row, so the service type is implicit there). ──
+        const valueSection = document.getElementById('revenueValueContainer');
+        valueSection.querySelector('label').textContent = 'قيمة الإيراد (ج.م) *';
+
+        // ── Providing-department section: only for the 3 cross-revenue depts ──
+        const providingSection = document.getElementById('providingDepartmentSection');
+        if (providingSection) {
+            if (isCross) {
+                providingSection.classList.remove('hidden');
+                populateProvidingDeptOptions(mainId);
+            } else {
+                providingSection.classList.add('hidden');
+                const psel = document.getElementById('revenueProvidingDept');
+                if (psel) psel.value = '';
+            }
+        }
+
+        // ── Service-type dropdown: for all mixed-service departments,
+        //    including the 3 cross-revenue departments (mandatory for them). ──
         const serviceTypeSection = document.getElementById('serviceTypeSection');
-        const needsServiceType   = !isBundle && dept && isServiceTypeDept(dept.name_ar);
+        const needsServiceType   = dept && isServiceTypeDept(dept.name_ar);
         if (serviceTypeSection) {
             if (needsServiceType) {
                 serviceTypeSection.classList.remove('hidden');
@@ -1033,10 +1136,9 @@
             }
         }
 
-        // ── Economy actual-department tracker: only for "الاقتصادي", never in
-        //    bundle mode. Does not affect main/sub dept selection at all. ──────
+        // ── Economy actual-department tracker: only for "الاقتصادي". ──────────
         const economySection = document.getElementById('economyActualDeptSection');
-        const needsEconomyDept = !isBundle && dept && isEconomyDept(dept.name_ar);
+        const needsEconomyDept = dept && isEconomyDept(dept.name_ar);
         if (economySection) {
             if (needsEconomyDept) {
                 economySection.classList.remove('hidden');
@@ -1047,7 +1149,7 @@
             }
         }
 
-        onSubDeptChange();
+        updatePatientCrossBalance();
     }
 
     // ── Called when the service-type dropdown changes ─────────────────────────
@@ -1063,155 +1165,40 @@
         }
     }
 
-    // ── Called when sub dept changes ──────────────────────────────────────────
-    function onSubDeptChange() {
-        const mainId = document.getElementById('revenueDepartment').value;
-        const subId  = document.getElementById('revenueSubDepartment').value;
-        if (!mainId || !subId) { hideCrossBanner(); hidePathologyBanner(); return; }
+    // ── Patient cross-revenue balance lookup ──────────────────────────────────
+    // Shows the sum of PRIOR direct entries (main=sub=cross-revenue dept) for
+    // the selected patient in the selected cross-revenue dept. Direct entries
+    // only — cross/tracking rows are never included, to avoid double counting.
+    async function updatePatientCrossBalance() {
+        const box   = document.getElementById('patientCrossBalanceBox');
+        const valEl = document.getElementById('patientCrossBalanceValue');
+        if (!box || !valEl) return;
 
-        const mainDept = departments.find(d => d.id === parseInt(mainId));
-        const subDept  = departments.find(d => d.id === parseInt(subId));
+        const patientId = document.getElementById('revenuePatientId')?.value;
+        const mainId     = document.getElementById('revenueDepartment')?.value;
+        const dept       = departments.find(d => d.id === parseInt(mainId));
+        const isCross    = dept ? isCrossRevenueDept(dept.name_ar) : false;
 
-        if (!mainDept || !subDept) { hideCrossBanner(); hidePathologyBanner(); return; }
-
-        const isCross = (mainId !== subId);
-
-        if (isCross) {
-            // Show cross warning banner
-            document.getElementById('crossMainName').textContent = mainDept.name_ar;
-            document.getElementById('crossSubName').textContent  = subDept.name_ar;
-            document.getElementById('crossDeptBanner').classList.remove('hidden');
-            // Show pathology mode suggestion
-            document.getElementById('pathologyContribBanner').classList.remove('hidden');
-        } else {
-            hideCrossBanner();
-            hidePathologyBanner();
-        }
-    }
-
-    function hideCrossBanner() {
-        document.getElementById('crossDeptBanner')?.classList.add('hidden');
-    }
-    function hidePathologyBanner() {
-        const el = document.getElementById('pathologyContribBanner');
-        if (el) el.classList.add('hidden');
-        const chk = document.getElementById('pathologyModeCheck');
-        if (chk) chk.checked = false;
-        togglePathologyMode(); // reset value field
-    }
-
-    function togglePathologyMode() {
-        const isPathMode = document.getElementById('pathologyModeCheck')?.checked;
-        const valueInput = document.getElementById('revenueValue');
-        if (isPathMode) {
-            valueInput.value = '0';
-            valueInput.readOnly = true;
-            valueInput.classList.add('bg-gray-100', 'text-gray-400');
-        } else {
-            valueInput.readOnly = false;
-            valueInput.classList.remove('bg-gray-100', 'text-gray-400');
-            if (valueInput.value === '0') valueInput.value = '';
-        }
-    }
-
-    // ── Bundle row management ─────────────────────────────────────────────────
-    function addBundleRow() {
-        const rid = ++bundleRowCounter;
-        bundleRows.push({ id: rid, deptId: '', deptName: '', value: 0 });
-
-        const deptOptions = departments.map(d =>
-            `<option value="${d.id}">${d.name_ar}</option>`
-        ).join('');
-
-        const row = document.createElement('div');
-        row.id = `bundleRow_${rid}`;
-        row.className = 'flex gap-2 items-center bg-white border border-indigo-200 rounded-lg p-2';
-        row.innerHTML = `
-            <select onchange="updateBundleRow(${rid}, 'dept', this.value)"
-                    class="flex-1 p-1.5 border rounded text-sm">
-                <option value="">اختر القسم المشارك</option>
-                ${deptOptions}
-            </select>
-            <input type="number" placeholder="القيمة" min="0" step="0.01"
-                   onchange="updateBundleRow(${rid}, 'value', this.value)"
-                   oninput="updateBundleRow(${rid}, 'value', this.value)"
-                   class="w-32 p-1.5 border rounded text-sm text-left">
-            <span class="text-xs text-gray-400">ج.م</span>
-            <button type="button" onclick="removeBundleRow(${rid})"
-                    class="text-red-400 hover:text-red-600 text-sm px-1">✕</button>
-        `;
-        document.getElementById('bundleRowsContainer').appendChild(row);
-    }
-
-    function updateBundleRow(rid, field, val) {
-        const row = bundleRows.find(r => r.id === rid);
-        if (!row) return;
-        if (field === 'dept') {
-            row.deptId   = val;
-            const dept   = departments.find(d => d.id === parseInt(val));
-            row.deptName = dept ? dept.name_ar : '';
-        } else {
-            row.value = parseFloat(val) || 0;
-        }
-        updateBundleBalance();
-    }
-
-    function removeBundleRow(rid) {
-        bundleRows = bundleRows.filter(r => r.id !== rid);
-        document.getElementById(`bundleRow_${rid}`)?.remove();
-        updateBundleBalance();
-    }
-
-    function onRevenueValueInput() {
-        updateBundleBalance();
-    }
-
-    function updateBundleBalance() {
-        const decreeTotal = parseFloat(document.getElementById('revenueValue')?.value) || 0;
-        const allocated   = bundleRows.reduce((s, r) => s + r.value, 0);
-        const remaining   = decreeTotal - allocated;
-
-        const dispTotal   = document.getElementById('bundleDecreeTotalDisplay');
-        const dispAlloc   = document.getElementById('bundleAllocatedDisplay');
-        const dispRem     = document.getElementById('bundleRemainingDisplay');
-        const status      = document.getElementById('bundleBalanceStatus');
-
-        if (!dispTotal) return;
-
-        dispTotal.textContent = decreeTotal.toLocaleString();
-        dispAlloc.textContent = allocated.toLocaleString();
-        dispRem.textContent   = Math.abs(remaining).toLocaleString() + (remaining < 0 ? ' (تجاوز!)' : '');
-        dispRem.className     = remaining < -0.01 ? 'font-bold text-red-600' : remaining < 0.01 ? 'font-bold text-green-600' : 'font-bold text-amber-600';
-
-        const saveBtn = document.getElementById('saveRevenueBtn');
-
-        if (document.getElementById('bundleModeSection')?.classList.contains('hidden')) {
-            // Not in bundle mode — always enable save
-            if (saveBtn) { saveBtn.disabled = false; saveBtn.classList.remove('opacity-50', 'cursor-not-allowed'); }
-            status.classList.add('hidden');
+        if (!patientId || !mainId || !isCross) {
+            box.classList.add('hidden');
             return;
         }
 
-        if (decreeTotal <= 0) {
-            status.classList.remove('hidden');
-            status.className = 'mb-3 p-2 rounded-lg text-xs text-center font-bold bg-gray-100 text-gray-600';
-            status.textContent = 'أدخل قيمة القرار الكاملة أولاً';
-            if (saveBtn) { saveBtn.disabled = true; saveBtn.classList.add('opacity-50', 'cursor-not-allowed'); }
-            return;
-        }
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
 
-        const balanced = Math.abs(remaining) < 0.01;
-        status.classList.remove('hidden');
-        if (balanced) {
-            status.className = 'mb-3 p-2 rounded-lg text-xs text-center font-bold bg-green-100 text-green-700';
-            status.textContent = '✅ التوزيع متوازن — يمكن حفظ القرار';
-            if (saveBtn) { saveBtn.disabled = false; saveBtn.classList.remove('opacity-50', 'cursor-not-allowed'); }
-        } else {
-            status.className = 'mb-3 p-2 rounded-lg text-xs text-center font-bold bg-red-100 text-red-700';
-            status.textContent = remaining > 0
-                ? `⚠️ لا يزال ${remaining.toLocaleString()} ج.م غير موزع — أضف أقساماً أو عدّل القيم`
-                : `❌ تجاوز ${Math.abs(remaining).toLocaleString()} ج.م — قلّل قيم الأقسام`;
-            if (saveBtn) { saveBtn.disabled = true; saveBtn.classList.add('opacity-50', 'cursor-not-allowed'); }
+        try {
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value` +
+                `&patient_id=eq.${patientId}&department_id=eq.${mainId}&sub_department_id=eq.${mainId}`,
+                { headers }
+            );
+            const total = (res.data || []).reduce((s, r) => s + (r.total_value || 0), 0);
+            valEl.textContent = total.toLocaleString() + ' ج.م';
+            box.classList.remove('hidden');
+        } catch (e) {
+            console.error('Error loading patient cross-revenue balance:', e);
+            box.classList.add('hidden');
         }
     }
 
@@ -1252,17 +1239,20 @@
         const decreeNumber      = document.getElementById('revenueDecreeNumber').value.trim();
         const revenueDate       = document.getElementById('revenueDate').value;
         const departmentId      = document.getElementById('revenueDepartment').value;
-        const subDepartmentId   = document.getElementById('revenueSubDepartment').value;
         const financialCategoryId = document.getElementById('revenueFinancialCategory').value;
         const totalValue        = document.getElementById('revenueValue').value;
         const notes             = document.getElementById('revenueNotes').value;
-        const isBundleMode      = !document.getElementById('bundleModeSection').classList.contains('hidden');
-        const isPathologyMode   = document.getElementById('pathologyModeCheck')?.checked || false;
         const serviceTypeVisible = !document.getElementById('serviceTypeSection').classList.contains('hidden');
         const serviceType        = document.getElementById('revenueServiceType')?.value || '';
         const serviceTypeOther   = document.getElementById('revenueServiceTypeOther')?.value.trim() || '';
         const economySectionVisible = !document.getElementById('economyActualDeptSection').classList.contains('hidden');
         const economyActualDeptId   = document.getElementById('revenueEconomyActualDept')?.value || '';
+        const providingSectionVisible = !document.getElementById('providingDepartmentSection').classList.contains('hidden');
+        const providingDeptId       = document.getElementById('revenueProvidingDept')?.value || '';
+
+        // Sub department is always locked to main department — no manual
+        // cross-dept selection anywhere in the system anymore.
+        const subDepartmentId = departmentId;
 
         // ── Validation ────────────────────────────────────────────────────────
         if (!patientId)    { window.showToast('الرجاء اختيار مريض', 'error'); return; }
@@ -1277,38 +1267,15 @@
             window.showToast('الرجاء اختيار القسم الذي تلقى فيه المريض الخدمة فعلياً', 'error');
             return;
         }
-
-        const numericValue = parseFloat(totalValue);
-
-        if (!isPathologyMode) {
-            if (!totalValue || numericValue <= 0) {
-                window.showToast('الرجاء إدخال قيمة صحيحة للإيراد', 'error');
-                return;
-            }
+        if (providingSectionVisible && !providingDeptId) {
+            window.showToast('الرجاء اختيار القسم الذي قدّم الخدمة فعلياً', 'error');
+            return;
         }
 
-        // Bundle mode extra validation
-        if (isBundleMode) {
-            if (bundleRows.length === 0) {
-                window.showToast('الرجاء إضافة قسم مشارك واحد على الأقل في وضع القرار المجمّع', 'error');
-                return;
-            }
-            const allocated = bundleRows.reduce((s, r) => s + r.value, 0);
-            if (Math.abs(numericValue - allocated) > 0.01) {
-                window.showToast('مجموع التوزيع لا يساوي قيمة القرار — يرجى التصحيح', 'error');
-                return;
-            }
-            for (const row of bundleRows) {
-                if (!row.deptId) {
-                    window.showToast('الرجاء اختيار القسم لكل صف في التوزيع', 'error');
-                    return;
-                }
-            }
-        } else {
-            if (!subDepartmentId) {
-                window.showToast('الرجاء اختيار القسم الفرعي', 'error');
-                return;
-            }
+        const numericValue = parseFloat(totalValue);
+        if (!totalValue || numericValue <= 0) {
+            window.showToast('الرجاء إدخال قيمة صحيحة للإيراد', 'error');
+            return;
         }
 
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
@@ -1324,86 +1291,115 @@
         };
         if (decreeNumber) baseData.decree_number = decreeNumber;
 
+        const mainDeptId = parseInt(departmentId);
+        const mainDeptNameStd = departments.find(d => d.id === mainDeptId)?.name_ar || '-';
+        const catNameStd      = financialCategories.find(c => c.id === parseInt(financialCategoryId))?.category_name || '-';
+        const patientNameStd  = document.getElementById('revenuePatientSearch').value.split('(')[0].trim();
+        const patientNatIdStd = document.getElementById('revenuePatientSearch').value.match(/\(([^)]+)\)/)?.[1] || '-';
+
         try {
-            if (isBundleMode) {
-                // ── Bundle mode logic ─────────────────────────────────────────────
-                // The correct model:
-                //   1. ONE direct entry: main=sub=collecting dept, value=FULL decree
-                //      → This is what counts as real revenue for O.R/ICU/BMT
-                //   2. ONE cross entry per contributing dept: main=that dept, sub=collecting dept
-                //      → These are tracking-only (main≠sub), value = that dept's portion
-                //      → They show up in stats as "services provided by Lab/Pharmacy/etc"
-                //      → They do NOT get double-counted in revenue because main≠sub
-                //
-                // This way:
-                //   - O.R shows: direct revenue = full decree value ✓
-                //   - Lab shows: provided 800 EGP (cross entry), collected 0 from this decree ✓
-                //   - No duplication in revenue flash ✓
+            if (providingSectionVisible) {
+                // ══════════════════════════════════════════════════════════════
+                // CROSS-REVENUE DEPARTMENT FLOW (العمليات / زرع النخاع / الرعاية
+                // المركزة). A single user submission creates TWO linked rows:
+                //   1) direct entry : main=sub=this dept  → real collected revenue
+                //   2) cross entry  : main=providing dept, sub=this dept → tracking
+                //      only (main≠sub — never double-counted as revenue)
+                // The two rows are linked both ways via linked_entry_id so any
+                // future edit or delete keeps them in sync.
+                // ══════════════════════════════════════════════════════════════
+                const providingDeptIdInt  = parseInt(providingDeptId);
+                const providingDeptName  = departments.find(d => d.id === providingDeptIdInt)?.name_ar || '';
 
-                const mainDeptId   = parseInt(departmentId);
-                const collectingDeptName = departments.find(d => d.id === mainDeptId)?.name_ar || '';
-
-                // Entry 1: Full decree as direct revenue for the collecting dept (main=sub)
                 const directEntry = { ...baseData,
-                    department_id:     mainDeptId,
-                    sub_department_id: mainDeptId,   // direct: main = sub
-                    total_value:       numericValue,
-                    notes:             (notes ? notes + ' | ' : '') + `قرار مجمّع — الإيراد الكلي — ${bundleRows.length} قسم مشارك`,
+                    department_id:            mainDeptId,
+                    sub_department_id:        mainDeptId,
+                    total_value:              numericValue,
+                    service_type:             serviceType || null,
+                    service_type_other:       serviceType === 'أخرى' ? serviceTypeOther : null,
+                    economy_actual_department_id: null,
+                    providing_department_id:  providingDeptIdInt,
                 };
+                const crossEntry = { ...baseData,
+                    department_id:            providingDeptIdInt,
+                    sub_department_id:        mainDeptId,
+                    total_value:              numericValue,
+                    service_type:             serviceType || null,
+                    service_type_other:       serviceType === 'أخرى' ? serviceTypeOther : null,
+                    economy_actual_department_id: null,
+                    providing_department_id:  null,
+                    notes: (notes ? notes + ' | ' : '') + `تتبع متقاطع — قدّمها: ${providingDeptName} ← حصّلها: ${mainDeptNameStd}`,
+                };
+
+                let savedEntryId = editingRevenueId || null;
 
                 if (editingRevenueId) {
+                    // Update the direct row
                     await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${editingRevenueId}`, directEntry, { headers });
+
+                    if (editingLinkedCrossId) {
+                        // Update the existing cross row (providing dept may have changed)
+                        await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${editingLinkedCrossId}`, crossEntry, { headers });
+                    } else {
+                        // Legacy row with no linked partner yet — create one now and link both ways
+                        const crossRes = await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, crossEntry, { headers: { ...headers, Prefer: 'return=representation' } });
+                        const newCrossId = crossRes.data?.[0]?.id;
+                        if (newCrossId) {
+                            await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${editingRevenueId}`, { linked_entry_id: newCrossId }, { headers });
+                            await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${newCrossId}`, { linked_entry_id: editingRevenueId }, { headers });
+                        }
+                    }
+                    window.showToast('✅ تم تحديث الإيراد وقيد التتبع المتقاطع المرتبط به', 'success');
+                    cancelEditRevenue();
                 } else {
-                    await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, directEntry, { headers });
+                    const directRes = await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, directEntry, { headers: { ...headers, Prefer: 'return=representation' } });
+                    const directId  = directRes.data?.[0]?.id;
+                    savedEntryId = directId || null;
+
+                    const crossRes  = await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, { ...crossEntry, linked_entry_id: directId }, { headers: { ...headers, Prefer: 'return=representation' } });
+                    const crossId   = crossRes.data?.[0]?.id;
+
+                    if (directId && crossId) {
+                        await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${directId}`, { linked_entry_id: crossId }, { headers });
+                    }
+
+                    window.showToast('✅ تم تسجيل الإيراد — تم إنشاء قيد التتبع المتقاطع تلقائياً', 'success');
+                    clearRevenueForm();
                 }
 
-                // Entries 2…N: Cross-tracking entries for each contributing dept (main≠sub)
-                for (const row of bundleRows) {
-                    const crossEntry = { ...baseData,
-                        department_id:     parseInt(row.deptId),  // main = service provider
-                        sub_department_id: mainDeptId,            // sub  = revenue collector
-                        total_value:       row.value,
-                        notes:             (notes ? notes + ' | ' : '') + `تتبع متقاطع — قدّمها: ${row.deptName} ← حصّلها: ${collectingDeptName}`,
-                    };
-                    await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, crossEntry, { headers });
-                }
-
-                // Build receipt data for bundle
-                const patientName = document.getElementById('revenuePatientSearch').value.split('(')[0].trim();
-                const patientNatId = document.getElementById('revenuePatientSearch').value.match(/\(([^)]+)\)/)?.[1] || '-';
-                const catName = financialCategories.find(c => c.id === parseInt(financialCategoryId))?.category_name || '-';
                 const receiptData = {
-                    type: 'bundle',
-                    patientName,
-                    patientId: patientId,
-                    patientNatId,
+                    type: 'cross',
+                    entryId:           savedEntryId,
+                    patientName:       patientNameStd,
+                    patientId:         patientId,
+                    patientNatId:      patientNatIdStd,
                     decreeNumber,
-                    date: revenueDate,
-                    mainDept: collectingDeptName,
-                    subDept: collectingDeptName,
-                    financialCategory: catName,
-                    totalValue: numericValue,
+                    date:              revenueDate,
+                    mainDept:          providingDeptName,   // القسم المقدِّم فعلياً
+                    subDept:           mainDeptNameStd,      // القسم المحصِّل
+                    financialCategory: catNameStd,
+                    totalValue:        numericValue,
                     notes,
-                    bundleRows: bundleRows.map(r => ({ deptName: r.deptName, value: r.value })),
-                    submittedBy: window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
-                    printedAt: new Date().toLocaleString('ar-EG'),
+                    bundleRows:        [],
+                    submittedBy:       window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
+                    printedAt:         new Date().toLocaleString('ar-EG'),
                 };
-
-                window.showToast(`✅ تم حفظ القرار المجمّع — ${bundleRows.length + 1} إدخالات تلقائية`, 'success');
-                cancelEditRevenue();
                 _lastReceiptData = receiptData;
                 _showPrintReceiptBtn();
 
             } else {
-                // ── Standard single entry (direct or cross or pathology tracking) ──
+                // ── Standard single entry — every non-cross-revenue department.
+                //    main = sub always (locked). Covers plain departments,
+                //    service-type departments, and Economy (with its own
+                //    "actual department" tag). ──────────────────────────────────
                 const revenueData = {
                     ...baseData,
-                    department_id:     parseInt(departmentId),
-                    sub_department_id: parseInt(subDepartmentId),
-                    total_value:       isPathologyMode ? 0 : numericValue,
+                    department_id:     mainDeptId,
+                    sub_department_id: mainDeptId,
+                    total_value:       numericValue,
+                    providing_department_id: null,
                 };
 
-                // Service-type tag — only set for the 8 mixed-service departments
                 if (serviceTypeVisible) {
                     revenueData.service_type       = serviceType;
                     revenueData.service_type_other = serviceType === 'أخرى' ? serviceTypeOther : null;
@@ -1412,44 +1408,35 @@
                     revenueData.service_type_other = null;
                 }
 
-                // Economy actual-department tag — only set when main dept = "الاقتصادي".
-                // Purely informational: department_id/sub_department_id stay
-                // "الاقتصادي" as always, so direct-revenue calculation is unaffected.
                 revenueData.economy_actual_department_id = economySectionVisible && economyActualDeptId
                     ? parseInt(economyActualDeptId)
                     : null;
 
-                if (isPathologyMode) {
-                    revenueData.notes = (notes ? notes + ' | ' : '') + 'تتبع مساهمة — قيمة صفر';
-                }
-
-                const mainDeptNameStd = departments.find(d => d.id === parseInt(departmentId))?.name_ar || '-';
-                const subDeptNameStd  = departments.find(d => d.id === parseInt(subDepartmentId))?.name_ar || '-';
-                const catNameStd      = financialCategories.find(c => c.id === parseInt(financialCategoryId))?.category_name || '-';
-                const patientNameStd  = document.getElementById('revenuePatientSearch').value.split('(')[0].trim();
-                const patientNatIdStd = document.getElementById('revenuePatientSearch').value.match(/\(([^)]+)\)/)?.[1] || '-';
+                let savedEntryId = editingRevenueId || null;
 
                 if (editingRevenueId) {
                     await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${editingRevenueId}`, revenueData, { headers });
                     window.showToast('تم تحديث الإيراد بنجاح', 'success');
                     cancelEditRevenue();
                 } else {
-                    await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, revenueData, { headers });
-                    window.showToast(isPathologyMode ? '✅ تم تسجيل مساهمة التتبع (قيمة صفر)' : 'تم تسجيل الإيراد بنجاح', 'success');
+                    const revenueRes = await axios.post(`${SUPABASE_URL}/rest/v1/revenue_entries`, revenueData, { headers: { ...headers, Prefer: 'return=representation' } });
+                    savedEntryId = revenueRes.data?.[0]?.id || null;
+                    window.showToast('تم تسجيل الإيراد بنجاح', 'success');
                     clearRevenueForm();
                 }
 
                 const receiptData = {
-                    type: isPathologyMode ? 'tracking' : (parseInt(departmentId) === parseInt(subDepartmentId) ? 'direct' : 'cross'),
+                    type:              'direct',
+                    entryId:           savedEntryId,
                     patientName:       patientNameStd,
                     patientId:         patientId,
                     patientNatId:      patientNatIdStd,
                     decreeNumber,
                     date:              revenueDate,
                     mainDept:          mainDeptNameStd,
-                    subDept:           subDeptNameStd,
+                    subDept:           mainDeptNameStd,
                     financialCategory: catNameStd,
-                    totalValue:        isPathologyMode ? 0 : numericValue,
+                    totalValue:        numericValue,
                     notes,
                     bundleRows:        [],
                     submittedBy:       window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
@@ -1510,12 +1497,16 @@
 <title>إيصال إيراد</title>
 <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* No fixed "size" here on purpose — leaving it unset lets the paper that
+       is actually chosen in the print dialog (thermal roll vs A4) drive the
+       page box, which is what makes the A4 auto-detection below possible.
+       Regular receipt-printer output is completely unaffected and prints
+       exactly as it always has. */
     @page {
-        size: 80mm auto;
         margin: 3mm;
     }
     @media print {
-        body { width: 74mm; margin: 0; padding: 0; }
         .no-print { display: none !important; }
     }
     body {
@@ -1523,6 +1514,7 @@
         direction: rtl;
         width: 74mm;
         max-width: 74mm;
+        margin: 0 auto;
         background: white;
         font-size: 9px;
         color: #222;
@@ -1532,6 +1524,49 @@
         border: 1px solid #333;
         border-radius: 4px;
         padding: 6px;
+    }
+    .serial-row {
+        text-align: center;
+        font-size: 7.5px;
+        color: #444;
+        letter-spacing: .3px;
+        margin: -2px 0 5px;
+    }
+    .serial-num { font-weight: bold; color: #1a3a5c; }
+
+    /* ── A4 (or any paper ≥150mm wide) auto-detected layout ──────────────────
+       Chrome/Edge re-evaluate this the instant the paper size is switched in
+       the print-preview "Paper size" dropdown, so this toggles automatically
+       between a receipt printer (~80mm, never matches) and A4 — no separate
+       button or setting needed. The card is capped to ~65% of A4 width and
+       ~50%+ of A4 height, centered, leaving the rest of the sheet blank. */
+    @media print and (min-width: 150mm) {
+        @page { margin: 10mm; }
+        body {
+            width: 100%;
+            max-width: 100%;
+            display: flex;
+            justify-content: center;
+            padding: 0;
+            font-size: 12px;
+        }
+        .receipt-wrap {
+            width: 65%;
+            min-height: 150mm; /* ~50%+ of A4's 297mm height */
+            margin: 15mm auto 0;
+            padding: 16px 20px;
+            border-width: 1.5px;
+        }
+        .logo-row img { height: 60px; }
+        .header-bar { font-size: 15px; padding: 10px; }
+        .header-sub { font-size: 10px; }
+        .serial-row { font-size: 11px; margin: 2px 0 8px; }
+        .type-badge { font-size: 12px; padding: 6px; }
+        .row { font-size: 11px; padding: 5px 0; }
+        .total-box { font-size: 16px; padding: 10px; }
+        .sig-area { font-size: 10px; }
+        .sig-line { width: 90px; }
+        .footer-note { font-size: 9px; }
     }
     .logo-row {
         text-align: center;
@@ -1639,6 +1674,9 @@
         <div class="header-sub">Goustave Roussy International Egypt — Revenue Entry Receipt</div>
     </div>
 
+    <!-- Serial number — matches this entry's id in the revenue_entries table -->
+    <div class="serial-row">رقم الإيصال / Serial No. <span class="serial-num">#${data.entryId ?? '—'}</span></div>
+
     <!-- Entry type badge -->
     <div class="type-badge">● ${typeInfo.label}</div>
 
@@ -1734,28 +1772,21 @@
         document.getElementById('revenueDecreeNumber').value = '';
         document.getElementById('revenueDate').value = new Date().toISOString().split('T')[0];
         document.getElementById('revenueDepartment').value = '';
-        document.getElementById('revenueSubDepartment').value = '';
+        document.getElementById('revenueSubDepartment').innerHTML = '<option value="">اختر القسم الرئيسي أولاً</option>';
         document.getElementById('revenueFinancialCategory').value = '';
         document.getElementById('revenueValue').value = '';
         document.getElementById('revenueNotes').value = '';
 
-        // Reset bundle mode
-        bundleRows = [];
-        bundleRowCounter = 0;
-        document.getElementById('bundleModeSection')?.classList.add('hidden');
-        document.getElementById('bundleRowsContainer') && (document.getElementById('bundleRowsContainer').innerHTML = '');
-        document.getElementById('bundleBalanceStatus')?.classList.add('hidden');
-        document.getElementById('revenueSubDepartment').closest('.mb-4')?.classList.remove('hidden');
-
-        // Reset pathology mode
-        const chk = document.getElementById('pathologyModeCheck');
-        if (chk) chk.checked = false;
-        document.getElementById('pathologyContribBanner')?.classList.add('hidden');
-        document.getElementById('crossDeptBanner')?.classList.add('hidden');
-        const valInput = document.getElementById('revenueValue');
-        if (valInput) { valInput.readOnly = false; valInput.classList.remove('bg-gray-100', 'text-gray-400'); }
         document.getElementById('revenueValueContainer')?.querySelector('label') &&
             (document.getElementById('revenueValueContainer').querySelector('label').textContent = 'قيمة الإيراد (ج.م) *');
+
+        // Reset providing-department section
+        document.getElementById('providingDepartmentSection')?.classList.add('hidden');
+        const provSel = document.getElementById('revenueProvidingDept');
+        if (provSel) provSel.value = '';
+
+        // Reset patient cross-revenue balance panel
+        document.getElementById('patientCrossBalanceBox')?.classList.add('hidden');
 
         // Reset service-type section
         document.getElementById('serviceTypeSection')?.classList.add('hidden');
@@ -1886,7 +1917,7 @@
 
     // Module-level helper — renders one revenue table (direct or cross).
     // Each <tr> carries data-search (for instant show/hide) and data-revenue (for totals).
-    function buildRevenueTableModule(rows, viewAll) {
+    function buildRevenueTableModule(rows, viewAll, adminUser) {
         if (rows.length === 0) return '<div class="text-center text-gray-400 py-4">لا توجد إدخالات</div>';
         const subTotal = rows.reduce((s, r) => s + (r.total_value || 0), 0);
         const colSpanBase = viewAll ? 10 : 9;
@@ -1926,8 +1957,9 @@
                         <td class="p-2 border font-bold">${(r.total_value || 0).toLocaleString()} ج.م<\/td>
                         ${viewAll ? `<td class="p-2 border">${r.created_by_name || '-'}<\/td>` : ''}
                         <td class="p-2 border">${r.notes || '-'}<\/td>
-                        <td class="p-2 border">
+                        <td class="p-2 border whitespace-nowrap">
                             <button onclick="editRevenueEntry(${r.id})" class="text-blue-500 hover:text-blue-700 text-sm"><i class="ri-edit-line"><\/i> تعديل<\/button>
+                            ${adminUser ? `<button onclick="deleteRevenueEntry(${r.id})" class="text-red-500 hover:text-red-700 text-sm mr-2"><i class="ri-delete-bin-line"><\/i> حذف<\/button>` : ''}
                         <\/td>
                     <\/tr>`;
                 }).join('')}
@@ -1946,6 +1978,7 @@
         const departmentId = document.getElementById('revenueReportDepartment').value;
         const subDepartmentId = document.getElementById('revenueReportSubDepartment').value;
         const financialCategoryId = document.getElementById('revenueReportFinancialCategory').value;
+        const filterUserId = document.getElementById('revenueReportUser')?.value || 'all';
 
         if (!startDate || !endDate) {
             window.showToast('الرجاء اختيار الفترة الزمنية', 'error');
@@ -1956,6 +1989,7 @@
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
+        const adminUser = await isAdminUser();
 
         if (!viewAll && !userId) {
             window.showToast('الرجاء تسجيل الدخول لعرض التقرير', 'error');
@@ -1976,6 +2010,10 @@
             }
             if (!viewAll) {
                 query += `&created_by=eq.${userId}`;
+            } else if (filterUserId !== 'all') {
+                // Only privileged roles ever see this filter (dropdown is hidden
+                // otherwise), so this never conflicts with the !viewAll branch above.
+                query += `&created_by=eq.${filterUserId}`;
             }
 
             // dept_viewer: restrict to their allowed departments (overrides any user selection)
@@ -2076,6 +2114,9 @@
                         &nbsp;|&nbsp; <strong>عدد العمليات:</strong> ${currentRevenueData.length}
                     </div>
                 </div>
+                ${adminUser ? `<div class="mb-2 px-3 py-1.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold">
+                    🔐 وضع المدير العام — صلاحية الحذف مفعّلة لحسابك فقط
+                </div>` : ''}
                 <!-- Report tables — replaced by filterRevenueEntries on search -->
                 <div id="revenueReportContent">
                     <div class="mb-6">
@@ -2084,7 +2125,7 @@
                             <h3 class="font-bold text-emerald-700">الإيرادات المباشرة <span class="text-gray-500 font-normal text-sm">(القسم المقدم = القسم المحصل)</span></h3>
                             <span class="ml-auto text-sm font-bold text-emerald-700">${directData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
                         </div>
-                        ${buildRevenueTableModule(directData, viewAll)}
+                        ${buildRevenueTableModule(directData, viewAll, adminUser)}
                     </div>
                     <div>
                         <div class="flex items-center gap-2 mb-3">
@@ -2092,7 +2133,7 @@
                             <h3 class="font-bold text-orange-700">الخدمات المتقاطعة <span class="text-gray-500 font-normal text-sm">(قسم مقدم الخدمة يختلف عن قسم التحصيل)</span></h3>
                             <span class="ml-auto text-sm font-bold text-orange-700">${crossData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
                         </div>
-                        ${buildRevenueTableModule(crossData, viewAll)}
+                        ${buildRevenueTableModule(crossData, viewAll, adminUser)}
                     </div>
                 </div>
             `;
@@ -2233,13 +2274,7 @@
             window.exportCrossToExcel = exportCrossToExcel;
             window.printRevenueReport = printRevenueReport;
             window.onMainDeptChange = onMainDeptChange;
-            window.onSubDeptChange = onSubDeptChange;
             window.onServiceTypeChange = onServiceTypeChange;
-            window.togglePathologyMode = togglePathologyMode;
-            window.addBundleRow = addBundleRow;
-            window.updateBundleRow = updateBundleRow;
-            window.removeBundleRow = removeBundleRow;
-            window.onRevenueValueInput = onRevenueValueInput;
             window.printRevenueReceipt = printRevenueReceipt;
             window.filterRevenueEntries = filterRevenueEntries;
 

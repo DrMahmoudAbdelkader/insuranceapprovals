@@ -316,6 +316,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
         { id: 'icurevenuecycle',  title: 'دورة إيرادات العناية المركزة',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'patientBalances',  title: 'أرصدة المرضى المتقاطعة',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'archiveClaims',    title: 'أرشيف المطالبات المغلقة',          icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
@@ -341,7 +342,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
-            ids: ['revenue','revenuestats','icurevenuecycle'],
+            ids: ['revenue','revenuestats','icurevenuecycle','patientBalances'],
         },
         {
             id: 'claims_group',
@@ -443,6 +444,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         setActive(id);
         if (id === 'rcmauthorization' && window.rcmLoadOrders) window.rcmLoadOrders();
         if (id === 'dashboard'         && window.loadDashboard)  window.loadDashboard();
+        if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
     }
     window._rcmNavigate = navigateTo;
 
@@ -595,6 +597,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['claimsReports',         'modules/claims-reports.js'],
             ['revenue',               'modules/revenue.js'],
             ['revenueStats',          'modules/revenue-stats.js'],
+            ['patientBalances',       'modules/patient-balances.js'],
             ['archiveDecrees',        'modules/archive-decrees.js'],
             ['archiveClaims',         'modules/archive-claims.js'],
             ['userManagement',        'modules/user-management.js'],
@@ -616,6 +619,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');
             if (window.revenueModuleReady)         ensureSection('revenueSection',           'الإيرادات اليومية');
             if (window.revenueStatsReady)          ensureSection('revenueStatsSection',      'تحليلات الإيرادات');
+            if (window.patientBalancesModuleReady) ensureSection('patientBalancesSection',   'أرصدة المرضى المتقاطعة');
             if (window.archiveDecreesReady)        ensureSection('archiveDecreesSection',    'أرشيف القرارات');
             if (window.archiveClaimsReady)         ensureSection('archiveClaimsSection',     'أرشيف المطالبات');
             if (window.userManagementReady)        ensureSection('userManagementSection',    'إدارة المستخدمين');

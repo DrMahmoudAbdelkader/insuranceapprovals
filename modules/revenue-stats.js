@@ -105,7 +105,8 @@
     // ── Service-type tracking (medication / procedure tagging) ────────────────
     // Mirrors the revenue.js "نوع الخدمة" field, mandatory for these 8 depts.
     const SERVICE_TYPE_DEPTS = [
-        'العناية المركزة', 'زرع النخاع', 'الطوارئ', 'الاقتصادي',
+        'العناية المركزة', 'الرعاية المركزة', 'زرع النخاع', 'العمليات',
+        'الطوارئ', 'الاقتصادي',
         'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
     ];
     const MED_SERVICE_TYPE  = 'دواء';
