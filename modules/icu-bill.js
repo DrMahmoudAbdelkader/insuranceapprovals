@@ -287,9 +287,16 @@
                     <i class="ri-archive-line"></i> سجل الفواتير المحفوظة
                 </div>
                 <div class="flex items-center gap-3">
-                    <input type="text" id="icuLogSearch" placeholder="بحث بالاسم أو رقم الفاتورة..."
-                           class="px-3 py-1.5 rounded-lg text-sm text-gray-800 w-56 outline-none focus:ring-2 focus:ring-teal-400"
+                    <input type="text" id="icuLogSearch" placeholder="بحث بالاسم أو رقم الفاتورة أو الرقم القومي أو رقم الملف..."
+                           class="px-3 py-1.5 rounded-lg text-sm text-gray-800 w-64 outline-none focus:ring-2 focus:ring-teal-400"
                            oninput="icuFilterLog()">
+                    <select id="icuLogUserFilter" onchange="icuFilterLog()"
+                            class="px-3 py-1.5 rounded-lg text-sm text-gray-800 w-40 outline-none focus:ring-2 focus:ring-teal-400">
+                        <option value="">كل المستخدمين</option>
+                    </select>
+                    <button onclick="icuExportBillsExcel()" class="bg-green-600 hover:bg-green-500 text-white px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition">
+                        <i class="ri-file-excel-2-line"></i> تصدير Excel
+                    </button>
                     <button onclick="icuLoadBillsLog()" class="bg-slate-600 hover:bg-slate-500 text-white px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition">
                         <i class="ri-refresh-line"></i> تحديث
                     </button>
@@ -343,7 +350,23 @@
                         <div class="text-xs text-gray-500">هذا الإجراء لا يمكن التراجع عنه</div>
                     </div>
                 </div>
-                <p class="text-sm text-gray-700 mb-5" id="icuDeleteMsg">هل أنت متأكد من حذف هذه الفاتورة؟</p>
+                <p class="text-sm text-gray-700 mb-4" id="icuDeleteMsg">هل أنت متأكد من حذف هذه الفاتورة؟</p>
+                <div class="mb-4">
+                    <label class="block text-xs font-semibold text-gray-600 mb-1">
+                        سبب الحذف <span class="text-red-500">*</span>
+                    </label>
+                    <select id="icuDeleteReasonSelect" onchange="icuHandleReasonSelect()"
+                            class="w-full p-2 border rounded-lg text-sm mb-2 focus:ring-2 focus:ring-red-300 outline-none">
+                        <option value="">— اختر سبب شائع (اختياري) —</option>
+                        <option value="خطأ في الإدخال">خطأ في الإدخال</option>
+                        <option value="فاتورة مكررة">فاتورة مكررة</option>
+                        <option value="بيانات مريض غير صحيحة">بيانات مريض غير صحيحة</option>
+                        <option value="طلب إلغاء من الإدارة">طلب إلغاء من الإدارة</option>
+                        <option value="__other__">سبب آخر (اكتب أدناه)</option>
+                    </select>
+                    <textarea id="icuDeleteReasonText" rows="2" placeholder="اكتب سبب الحذف هنا..."
+                              class="w-full p-2 border rounded-lg text-sm focus:ring-2 focus:ring-red-300 outline-none"></textarea>
+                </div>
                 <div class="flex gap-3 justify-end">
                     <button onclick="icuCloseDeleteModal()"
                             class="px-4 py-2 rounded-lg border border-gray-300 text-sm hover:bg-gray-50 transition">إلغاء</button>
@@ -1101,11 +1124,37 @@ window.icuToggleService = function (id) {
     let _editingBillId = null, _pendingDeleteId = null;
     const LOG_PAGE_SIZE = 15;
 
+    // Admin status is cached (it's read synchronously all over the render code)
+    // and refreshed asynchronously against the app's real role source, mirroring
+    // the revenue module's _loadRole(): window.getSharedRole() first, then the
+    // currentUserRole/localStorage cache, then a legacy currentUser.role read as
+    // a last resort so nothing breaks if none of the above exist yet.
+    let _isAdminCached = false;
+
     function icuIsAdmin() {
-        const u = window.currentUser || window.user;
-        if (!u) return false;
-        const r = (u.role || u.user_role || '').toLowerCase();
-        return r === 'admin' || r === 'administrator' || r === 'مدير';
+        return _isAdminCached;
+    }
+
+    async function icuRefreshAdminStatus() {
+        try {
+            if (typeof window.getSharedRole === 'function') {
+                const r = await window.getSharedRole();
+                _isAdminCached = !!(r && r.isAdmin);
+            } else {
+                const role = window.currentUserRole || (window.localStorage && localStorage.getItem('_cachedUserRole')) || '';
+                if (role) {
+                    _isAdminCached = (role === 'admin');
+                } else {
+                    const u = window.currentUser || window.user;
+                    const r = ((u && (u.role || u.user_role)) || '').toLowerCase();
+                    _isAdminCached = (r === 'admin' || r === 'administrator' || r === 'مدير');
+                }
+            }
+        } catch (e) {
+            console.error('ICU admin-status check failed:', e);
+            _isAdminCached = false;
+        }
+        icuRenderLog();
     }
 
     function icuCollectFormState() {
@@ -1242,19 +1291,43 @@ window.icuToggleService = function (id) {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             _logAllRows = await res.json();
             _logPage = 1;
+            icuPopulateUserFilter();
             icuFilterLog();
+            icuRefreshAdminStatus();
         } catch (err) {
             console.error('ICU log load:', err);
             if (tbody) tbody.innerHTML = '<tr><td colspan="10" class="text-center py-8 text-red-400">❌ ' + err.message + '</td></tr>';
         }
     };
 
+    /* ─── Populate "filter by user" dropdown from the loaded bills ─────────── */
+    function icuPopulateUserFilter() {
+        const sel = document.getElementById('icuLogUserFilter');
+        if (!sel) return;
+        const current = sel.value;
+        const names = new Set();
+        _logAllRows.forEach(r => {
+            if (r.created_by) names.add(r.created_by);
+            if (r.updated_by) names.add(r.updated_by);
+        });
+        const sorted = Array.from(names).sort((a, b) => a.localeCompare('ar'));
+        sel.innerHTML = '<option value="">كل المستخدمين</option>' +
+            sorted.map(n => `<option value="${escQ(n)}">${n}</option>`).join('');
+        if (current && names.has(current)) sel.value = current;
+    }
+
     window.icuFilterLog = function () {
-        const q = ((document.getElementById('icuLogSearch') || {}).value || '').trim().toLowerCase();
-        _logFiltered = q ? _logAllRows.filter(r =>
-            (r.patient_name || '').toLowerCase().includes(q) ||
-            (r.bill_number  || '').toLowerCase().includes(q) ||
-            (r.patient_nid  || '').includes(q)) : _logAllRows.slice();
+        const q       = ((document.getElementById('icuLogSearch') || {}).value || '').trim().toLowerCase();
+        const userSel = (document.getElementById('icuLogUserFilter') || {}).value || '';
+        _logFiltered = _logAllRows.filter(r => {
+            const matchesText = !q ||
+                (r.patient_name || '').toLowerCase().includes(q) ||
+                (r.bill_number  || '').toLowerCase().includes(q) ||
+                (r.patient_nid  || '').includes(q) ||
+                (r.patient_file || '').toLowerCase().includes(q);
+            const matchesUser = !userSel || r.created_by === userSel || r.updated_by === userSel;
+            return matchesText && matchesUser;
+        });
         _logPage = 1;
         icuRenderLog();
     };
@@ -1326,6 +1399,110 @@ window.icuToggleService = function (id) {
         const pages = Math.ceil(_logFiltered.length / LOG_PAGE_SIZE);
         _logPage    = Math.max(1, Math.min(pages, _logPage + delta));
         icuRenderLog();
+    };
+
+    /* ─── Excel export (exports exactly what icuFilterLog currently shows) ─── */
+    function _ensureXLSXLoaded() {
+        if (window.XLSX) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const existing = document.getElementById('xlsxCdnScript');
+            if (existing) { existing.addEventListener('load', resolve); existing.addEventListener('error', reject); return; }
+            const s = document.createElement('script');
+            s.id  = 'xlsxCdnScript';
+            s.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+            s.onload  = resolve;
+            s.onerror = () => reject(new Error('فشل تحميل مكتبة Excel'));
+            document.head.appendChild(s);
+        });
+    }
+
+    function icuCountBillItems(r) {
+        let n = 0;
+        if (r.stay_days) n++;
+        n += Object.keys(r.checked_services || {}).length;
+        n += (r.custom_services || []).filter(c => c && c.name).length;
+        return n;
+    }
+
+    // Rebuilds a clean {name, qty, unitPrice, total} breakdown per bill from the
+    // saved checked_services + custom_services, using the SERVICES catalogue for
+    // rates/types (rather than re-parsing the human-readable service labels).
+    function icuBuildItemBreakdown(r) {
+        const items = [];
+        if (r.stay_days) {
+            items.push({ name: 'الإقامة', qty: r.stay_days, unitPrice: 390, total: r.stay_days * 390 });
+        }
+        const cs = r.checked_services || {};
+        Object.keys(cs).forEach(sid => {
+            const svc = SERVICES.find(s => s.id === sid);
+            if (!svc) return;
+            const data = cs[sid] || {};
+            if (svc.type === 'free') {
+                items.push({ name: svc.name, qty: 1, unitPrice: data.value || 0, total: data.value || 0 });
+            } else if (svc.type === 'per_day' && svc.customDays) {
+                const qty = svc.rate > 0 ? Math.round((data.value || 0) / svc.rate) : 0;
+                items.push({ name: svc.name, qty, unitPrice: svc.rate, total: data.value || 0 });
+            } else if (svc.type === 'per_day') {
+                items.push({ name: svc.name, qty: r.stay_days || 0, unitPrice: svc.rate, total: data.value || 0 });
+            } else if (svc.type === 'per_sess') {
+                items.push({ name: svc.name, qty: data.sessions || 0, unitPrice: svc.rate, total: data.value || 0 });
+            }
+        });
+        (r.custom_services || []).forEach(c => {
+            if (!c || !c.name) return;
+            items.push({ name: c.name, qty: 1, unitPrice: c.value || 0, total: c.value || 0 });
+        });
+        return items;
+    }
+
+    window.icuExportBillsExcel = async function () {
+        if (!_logFiltered.length) {
+            if (window.showToast) window.showToast('⚠️ لا توجد بيانات لتصديرها — عدّل الفلتر أو اضغط بحث أولاً', 'warning');
+            return;
+        }
+        try {
+            await _ensureXLSXLoaded();
+
+            const summaryRows = _logFiltered.map(r => ({
+                'رقم الفاتورة':       r.bill_number || '',
+                'رقم الملف':         r.patient_file || '',
+                'الرقم القومي':      r.patient_nid || '',
+                'اسم المريض':        r.patient_name || '',
+                'عدد الأصناف':       icuCountBillItems(r),
+                'من تاريخ':          r.stay_from || '',
+                'إلى تاريخ':         r.stay_to || '',
+                'عدد أيام الإقامة':  r.stay_days || 0,
+                'الإجمالي (ج.م)':    parseFloat(r.grand_total) || 0,
+                'تاريخ الحفظ':       r.created_at ? new Date(r.created_at).toLocaleString('ar-EG') : '',
+                'بواسطة':            r.updated_by || r.created_by || '',
+            }));
+
+            const detailRows = [];
+            _logFiltered.forEach(r => {
+                icuBuildItemBreakdown(r).forEach(item => {
+                    detailRows.push({
+                        'رقم الفاتورة':       r.bill_number || '',
+                        'اسم المريض':         r.patient_name || '',
+                        'اسم الخدمة / الصنف': item.name,
+                        'الكمية':             item.qty,
+                        'سعر الوحدة (ج.م)':   item.unitPrice,
+                        'الإجمالي (ج.م)':     item.total,
+                    });
+                });
+            });
+
+            const wb  = XLSX.utils.book_new();
+            const ws1 = XLSX.utils.json_to_sheet(summaryRows);
+            const ws2 = XLSX.utils.json_to_sheet(detailRows);
+            XLSX.utils.book_append_sheet(wb, ws1, 'البيانات العامة');
+            XLSX.utils.book_append_sheet(wb, ws2, 'تفصيل الأصناف');
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+            XLSX.writeFile(wb, `فواتير_العناية_المركزة_${stamp}.xlsx`);
+            if (window.showToast) window.showToast('✅ تم تصدير ' + _logFiltered.length + ' فاتورة إلى Excel', 'success');
+        } catch (err) {
+            console.error('ICU excel export error:', err);
+            if (window.showToast) window.showToast('❌ فشل التصدير: ' + err.message, 'error');
+        }
     };
 
     window.icuLoadBillForEdit = function (id) {
@@ -1418,8 +1595,21 @@ window.icuToggleService = function (id) {
         _pendingDeleteId = id;
         const msg = document.getElementById('icuDeleteMsg');
         if (msg) msg.textContent = `هل أنت متأكد من حذف فاتورة رقم "${billNum}" للمريض "${patientName}"؟ لا يمكن التراجع عن هذا الإجراء.`;
+        const selEl = document.getElementById('icuDeleteReasonSelect');
+        if (selEl) selEl.value = '';
+        const txtEl = document.getElementById('icuDeleteReasonText');
+        if (txtEl) txtEl.value = '';
         const modal = document.getElementById('icuDeleteModal');
         if (modal) modal.classList.remove('hidden');
+    };
+
+    // Picking a canned reason fills the textarea (still editable); picking
+    // "سبب آخر" just clears it so the admin can type their own from scratch.
+    window.icuHandleReasonSelect = function () {
+        const sel = document.getElementById('icuDeleteReasonSelect');
+        const txt = document.getElementById('icuDeleteReasonText');
+        if (!sel || !txt) return;
+        txt.value = (sel.value && sel.value !== '__other__') ? sel.value : '';
     };
 
     window.icuCloseDeleteModal = function () {
@@ -1430,10 +1620,53 @@ window.icuToggleService = function (id) {
 
     window.icuConfirmDelete = async function () {
         if (!_pendingDeleteId || !icuIsAdmin()) { icuCloseDeleteModal(); return; }
+
+        // Reason is mandatory — validate BEFORE closing the modal so the admin
+        // can fill it in without having to reopen the delete flow.
+        const reasonEl = document.getElementById('icuDeleteReasonText');
+        const reason   = (reasonEl?.value || '').trim();
+        if (!reason) {
+            if (window.showToast) window.showToast('⚠️ يرجى إدخال سبب الحذف قبل التأكيد', 'warning');
+            return;
+        }
+
         const idToDelete = _pendingDeleteId;
+        // Grab the full row now, before closing the modal clears any state.
+        let row = null;
+        for (let i = 0; i < _logAllRows.length; i++) { if (_logAllRows[i].id === idToDelete) { row = _logAllRows[i]; break; } }
         icuCloseDeleteModal();
         try {
-            const headers = window.getHeaders ? window.getHeaders() : {};
+            const headers  = window.getHeaders ? window.getHeaders() : {};
+            const u        = window.currentUser || window.user;
+            const deleterId = (window.currentUser && window.currentUser.user && window.currentUser.user.id) || null;
+            const deleterName = window.currentUserProfile?.full_name
+                         || window.currentUser?.user?.email?.split('@')[0]
+                         || (u && (u.name || u.email || u.username))
+                         || 'غير معروف';
+
+            // ── Step 1: archive a full snapshot BEFORE deleting the live row.
+            //    Only proceed to delete if the archive insert succeeds, so a
+            //    failed archive never leaves an un-logged deletion. ─────────
+            if (row) {
+                const archiveHeaders = Object.assign({}, headers, { 'Content-Type': 'application/json', 'Prefer': 'return=minimal' });
+                const archiveRow = {
+                    original_id:      row.id,
+                    bill_snapshot:    row,
+                    bill_number:      row.bill_number || null,
+                    patient_name:     row.patient_name || null,
+                    patient_nid:      row.patient_nid || null,
+                    grand_total:      row.grand_total || null,
+                    deleted_by:       deleterId,
+                    deleted_by_name:  deleterName,
+                    deletion_reason:  reason,
+                };
+                const archiveRes = await fetch(SUPABASE_URL + '/rest/v1/icu_bills_deleted', {
+                    method: 'POST', headers: archiveHeaders, body: JSON.stringify(archiveRow)
+                });
+                if (!archiveRes.ok) throw new Error('تعذر أرشفة الفاتورة قبل الحذف (HTTP ' + archiveRes.status + ')');
+            }
+
+            // ── Step 2: only now delete the live row ────────────────────────
             const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + idToDelete, { method:'DELETE', headers });
             if (!res.ok) throw new Error('HTTP ' + res.status);
             if (_editingBillId === idToDelete) {
@@ -1441,11 +1674,11 @@ window.icuToggleService = function (id) {
                 const sb = document.getElementById('icuSaveBtn');
                 if (sb) sb.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
             }
-            if (window.showToast) window.showToast('🗑️ تم حذف الفاتورة من السجل', 'success');
+            if (window.showToast) window.showToast('🗑️ تم حذف الفاتورة وحفظ نسخة منها في سجل الحذف', 'success');
             await icuLoadBillsLog();
         } catch (err) {
             console.error('ICU delete error:', err);
-            if (window.showToast) window.showToast('❌ فشل الحذف: ' + err.message, 'error');
+            if (window.showToast) window.showToast('❌ فشل الحذف — لم يتم الحذف حفاظاً على السجل: ' + err.message, 'error');
         }
     };
 
@@ -1485,8 +1718,10 @@ window.icuToggleService = function (id) {
              'icuAddCustomService','icuPreviewBill','icuResetBill','icuSearchPatient',
              'icuSelectPatient','icuRenderPreview','icuSignBill','icuSaveBill',
              'icuLoadBillsLog','icuFilterLog','icuLogPage','icuLoadBillForEdit',
-             'icuRequestDelete','icuCloseDeleteModal','icuConfirmDelete','icuClearSignatures'
+             'icuRequestDelete','icuCloseDeleteModal','icuConfirmDelete','icuClearSignatures',
+             'icuExportBillsExcel','icuHandleReasonSelect'
             ].forEach(fn => { window[fn] = window[fn]; });
+            icuRefreshAdminStatus();
             setTimeout(icuLoadBillsLog, 400);
             console.log('✅ ICU Bill Module ready');
             window.icuBillReady = true;

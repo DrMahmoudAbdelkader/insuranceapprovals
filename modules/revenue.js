@@ -132,26 +132,58 @@
     }
 
     // ── PATCH C: Paginated fetcher — delegate to shared-utils.js (same retry logic, no duplication) ──
+    // NOTE: window.fetchAllPages (shared-utils.js) is what actually runs whenever that
+    // file is loaded — it is NOT included in what was reviewed here. If it still walks
+    // offsets one page at a time (the pattern this local fallback used to have), that is
+    // very likely the real source of the "separate calls / lag while importing" behavior
+    // across BOTH this module and the prescribing dashboard, since they both defer to it.
+    // Apply the same count-first/parallel-pages approach there for the fix to take effect
+    // app-wide. This local fallback (used only when shared-utils.js isn't loaded) now uses
+    // that approach too, so it's fast even without shared-utils.js.
     async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
         if (typeof window.fetchAllPages === 'function') {
             return window.fetchAllPages(baseQuery, headers, pageSize);
         }
-        // Fallback with retry if shared-utils.js isn't loaded
         const MAX_RETRY = 3;
-        let allData = [], offset = 0;
-        while (true) {
+        const CONCURRENCY = 6;
+
+        async function fetchPage(offset) {
             const pageUrl = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
-            let pageData = null;
             for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
-                try {
-                    const response = await axios.get(pageUrl, { headers });
-                    pageData = response.data || [];
-                    break;
-                } catch(e) {
-                    if (attempt === MAX_RETRY - 1) throw e;
-                    await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
+                try { const response = await axios.get(pageUrl, { headers }); return response.data || []; }
+                catch (e) { if (attempt === MAX_RETRY - 1) throw e; await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt))); }
+            }
+            return [];
+        }
+
+        let total = null;
+        try {
+            const sep = baseQuery.includes('?') ? '&' : '?';
+            const r = await axios.get(`${baseQuery}${sep}limit=1`, { headers: { ...headers, Prefer: 'count=exact' } });
+            const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
+            if (range && range.includes('/')) total = parseInt(range.split('/')[1], 10);
+            if (Number.isNaN(total)) total = null;
+        } catch (e) { /* fall through to sequential walk below */ }
+
+        if (total != null) {
+            const offsets = [];
+            for (let o = 0; o < Math.min(total, 200000); o += pageSize) offsets.push(o);
+            const results = new Array(offsets.length);
+            let cursor = 0;
+            async function worker() {
+                while (cursor < offsets.length) {
+                    const i = cursor++;
+                    results[i] = await fetchPage(offsets[i]);
                 }
             }
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, offsets.length) }, worker));
+            return results.flat();
+        }
+
+        // Fallback: sequential walk (original behavior) when total is unknown.
+        let allData = [], offset = 0;
+        while (true) {
+            const pageData = await fetchPage(offset);
             allData = allData.concat(pageData);
             if (pageData.length < pageSize) break;
             offset += pageSize;

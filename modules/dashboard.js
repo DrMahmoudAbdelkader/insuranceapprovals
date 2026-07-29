@@ -58,74 +58,6 @@
     // those rows, so it's always safe to leave in place).
     const PRE_MIGRATION_ECONOMY_DEPT_ID = 14;
 
-    // ── Legacy economy revenue redistribution (pre 2026-07-01 entries) ─────
-    // Before economy_actual_department_id existed, ALL economy revenue was
-    // attributed to a single department (PRE_MIGRATION_ECONOMY_DEPT_ID above),
-    // which distorts that department's totals and, worse, distorts period
-    // comparisons that straddle the 2026-07-01 cutover. The user supplied a
-    // ratio (derived from their first month of tagged submissions) of how
-    // economy revenue actually splits across real departments, so that,
-    // for REVENUE only, legacy entries can be distributed the same way
-    // tagged entries now are — instead of dumping 100% into one department.
-    //
-    // Applied at READ TIME ONLY, inside computeMetrics(). Nothing in the
-    // revenue_entries table is modified — the raw ledger stays exactly as
-    // submitted and fully auditable. This is deliberate: fractionally
-    // rewriting historical monetary rows based on a statistical ratio would
-    // fabricate precision the original transactions never had, and the
-    // dashboard doesn't need to touch the source of truth to display a more
-    // accurate comparison.
-    //
-    // ⚠ Percentages sum to 97.8%, not 100% (42.3+20.7+24+1.6+2.9+2.2+1.1+3).
-    // Rather than silently forcing them to sum to 100 (which would invent a
-    // number nobody actually supplied), the 2.2% gap is treated as
-    // deliberately unallocated: it stays inside the Economy department's own
-    // bucket and is shown as an explicit "Unallocated" line in the Economy
-    // breakdown, instead of being smeared across the 8 named departments.
-    // If the true figure becomes available, add it as one more row below and
-    // the gap will close on its own (see LEGACY_ECONOMY_SPLIT_TOTAL).
-    //
-    // Department names are matched against depts[].name_ar at read time
-    // (same pattern as PHARMACY_DEPTS below) — no hardcoded department ID
-    // is required, since the departments table is fetched live from Supabase
-    // and IDs can differ per environment.
-    const LEGACY_ECONOMY_CUTOFF_DATE = '2026-07-01';
-    const LEGACY_ECONOMY_SPLIT = [
-        { name: 'داي كير',            pct: 42.3 },
-        { name: 'العمليات',           pct: 20.7 },
-        { name: 'قسم الداخلي أورام',   pct: 24.0 },
-        { name: 'المعمل',             pct: 1.6  },
-        { name: 'الأشعه',             pct: 2.9  },
-        { name: 'الأشعه التداخليه',   pct: 2.2  },
-        { name: 'باثولوجي',           pct: 1.1  },
-        { name: 'صيدلية الداخلي',     pct: 3.0  },
-    ];
-    const LEGACY_ECONOMY_SPLIT_TOTAL = LEGACY_ECONOMY_SPLIT.reduce((s, d) => s + d.pct, 0); // 97.8
-    const LEGACY_ECONOMY_GAP_PCT = Math.max(0, 100 - LEGACY_ECONOMY_SPLIT_TOTAL);
-
-    // Resolved once depts[] loads (name_ar → id). If a name isn't found in
-    // the live departments table, that department's share is skipped and
-    // folds into the "Unallocated" line rather than silently disappearing.
-    let _legacySplitResolved = null;
-    let _legacySplitWarned   = false;
-    function resolveLegacySplit() {
-        if (_legacySplitResolved) return _legacySplitResolved;
-        _legacySplitResolved = LEGACY_ECONOMY_SPLIT.map(s => {
-            const d = depts.find(x => x.name_ar === s.name);
-            return { name: s.name, pct: s.pct, id: d ? d.id : null };
-        });
-        const missing = _legacySplitResolved.filter(s => s.id === null);
-        if (missing.length && !_legacySplitWarned) {
-            _legacySplitWarned = true;
-            console.warn(
-                '[dashboard] Legacy economy split: department name(s) not found in departments table — ' +
-                'their share will show under "Unallocated" instead of being silently dropped:',
-                missing.map(m => m.name)
-            );
-        }
-        return _legacySplitResolved;
-    }
-
     // ── Working-day calendar: Fridays + hardcoded national holidays ────────
     // Used ONLY as the divisor when normalizing metrics for the period
     // comparison tool ("X per working day") — it never removes revenue,
@@ -232,6 +164,15 @@
         compareMode: false,
         cmpA: { from: null, to: null },
         cmpB: { from: null, to: null },
+        juneFix: {
+            open: false,
+            from: '2026-06-01', to: '2026-06-30',
+            loading: false, saving: false, error: null,
+            rows: [],           // untagged economy entries in range: { id, revenue_date, total_value, patient_id }
+            assignments: {},    // entry id -> chosen real department id (only rows the user has touched)
+            checked: {},        // entry id -> true, for bulk-assign selection
+            bulkDeptId: '',
+        },
     };
     let shellReady = false;
 
@@ -259,6 +200,16 @@
     function fmtDate(s)      { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }); }
     function fmtDateFull(s)  { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }); }
     function today()         { return new Date().toISOString().slice(0, 10); }
+
+    /* window.currentUserRole is set by loader.js after sidebar renders, but
+       code here can run before that, so fall back the same way everywhere
+       role is needed (loadDashboard's guard, the June-fix admin gate). */
+    function getUserRole() {
+        return window.currentUserRole
+            || window.currentUserProfile?.role
+            || localStorage.getItem('_cachedUserRole')
+            || '';
+    }
 
     function stdDev(arr) {
         if (!arr.length) return 0;
@@ -336,14 +287,6 @@
         const economyContribByDept = {};     // realDeptId -> revenue sum
         const economyContribPatsByDept = {}; // realDeptId -> Set(patient_id)
         const economyContribDayPatsByDept = {}; // realDeptId -> {date -> Set(patient_id)}, for visits
-        // Legacy (pre-2026-07-01, untagged) economy revenue distributed by the
-        // supplied ratio — revenue only (see LEGACY_ECONOMY_SPLIT comment up
-        // top for why patient/visit identity is NOT split the same way).
-        // Kept separate from economyContribByDept so the deep-dive/economy
-        // card can label "tagged" vs "estimated legacy" contributions
-        // distinctly instead of blending them silently.
-        const legacyEconomyByDept = {};      // realDeptId -> revenue sum (estimated)
-        let legacyEconomyUnallocated = 0;    // the 2.2% gap, kept inside Economy's own bucket
         // Per-department × financial-category breakdown of that department's
         // OWN entries (economy entries bucket under the Economy dept's own id
         // here, same as deptMap — this is what powers the Economy card's
@@ -437,77 +380,29 @@
                 // total (below, in deptList) can include it without ever
                 // double-counting the money anywhere.
                 //
-                // Three cases, in priority order:
-                //  1. economy_actual_department_id is set (tagging feature
-                //     active, entry dated on/after the cutover) → attribute
-                //     the FULL amount + patient/visit identity to that dept,
-                //     exactly as before.
-                //  2. No real id AND dated before LEGACY_ECONOMY_CUTOFF_DATE
-                //     → this is exactly the population the supplied ratio was
-                //     computed from. Split the REVENUE only, proportionally,
-                //     across LEGACY_ECONOMY_SPLIT (see comment up top for why
-                //     patient/visit identity isn't split the same way — a
-                //     single patient can't be fractionally attributed to 8
-                //     departments without fabricating who they actually saw).
-                //     Patient/visit identity for these rows still falls back
-                //     to PRE_MIGRATION_ECONOMY_DEPT_ID, same as before.
-                //  3. No real id AND NOT before the cutoff (shouldn't
-                //     normally happen once tagging is live, but kept as a
-                //     safety net) → old single-department fallback, unchanged.
+                // Two cases, in priority order:
+                //  1. economy_actual_department_id is set (tagged, either via
+                //     the live tagging feature or a manual data-fix pass on
+                //     older rows) → attribute the FULL amount + patient/visit
+                //     identity to that real department.
+                //  2. No real id → single-department fallback
+                //     (PRE_MIGRATION_ECONOMY_DEPT_ID). No estimate, no split —
+                //     just parked under that one department until it's
+                //     actually tagged.
                 if (isEconomyDept(deptName(deptId))) {
-                    if (e.economy_actual_department_id) {
-                        const realId = e.economy_actual_department_id;
-                        economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
-                        if (pid) {
-                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
-                            economyContribPatsByDept[realId].add(pid);
-                        }
-                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
-                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
-                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
-                    } else if (date < LEGACY_ECONOMY_CUTOFF_DATE) {
-                        // Revenue split by the supplied ratio.
-                        resolveLegacySplit().forEach(s => {
-                            if (s.id === null) return;
-                            const share = val * (s.pct / 100);
-                            legacyEconomyByDept[s.id] = (legacyEconomyByDept[s.id] || 0) + share;
-                        });
-                        legacyEconomyUnallocated += val * (LEGACY_ECONOMY_GAP_PCT / 100);
-                        // Patient/visit identity: unchanged fallback (can't be
-                        // fractionally split — see comment above).
-                        const realId = PRE_MIGRATION_ECONOMY_DEPT_ID;
-                        if (pid) {
-                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
-                            economyContribPatsByDept[realId].add(pid);
-                        }
-                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
-                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
-                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
-                    } else {
-                        const realId = PRE_MIGRATION_ECONOMY_DEPT_ID;
-                        economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
-                        if (pid) {
-                            if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
-                            economyContribPatsByDept[realId].add(pid);
-                        }
-                        if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
-                        if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
-                        if (pid) economyContribDayPatsByDept[realId][date].add(pid);
+                    const realId = e.economy_actual_department_id || PRE_MIGRATION_ECONOMY_DEPT_ID;
+                    economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
+                    if (pid) {
+                        if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
+                        economyContribPatsByDept[realId].add(pid);
                     }
+                    if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
+                    if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
+                    if (pid) economyContribDayPatsByDept[realId][date].add(pid);
                 }
 
                 dayMap[date].revenue += val;
             }
-        });
-
-        // Merge legacy (estimated, revenue-only) contributions into the same
-        // economyContribByDept bucket used for tagged contributions, so every
-        // downstream consumer (deptList merge, economy breakdown table,
-        // period comparison) picks them up automatically without duplicating
-        // logic. They stay individually inspectable via legacyEconomyByDept
-        // for the "tagged vs estimated" split shown in the Economy card.
-        Object.entries(legacyEconomyByDept).forEach(([id, val]) => {
-            economyContribByDept[id] = (economyContribByDept[id] || 0) + val;
         });
 
         // Sum of ALL economy-bucket money, broken down by the department that
@@ -524,7 +419,6 @@
                     id: realId, name: deptName(realId), value,
                     patients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
                     visits,
-                    legacyEstimated: legacyEconomyByDept[realId] || 0,
                 };
             })
             .sort((a, b) => b.value - a.value);
@@ -593,10 +487,8 @@
                     isEconomy: isEcon,
                     economyContribution: contribution,
                     economyContribPatients: economyContribPatsByDept[nid] ? economyContribPatsByDept[nid].size : 0,
-                    legacyEconomyEstimated: legacyEconomyByDept[nid] || 0,
                     economyBreakdown: isEcon ? economyBreakdown : null,
                     economyBreakdownTotal: isEcon ? economyBreakdownTotal : null,
-                    economyBreakdownUnallocated: isEcon ? legacyEconomyUnallocated : null,
                     catBreakdown: buildCatBreakdown(nid),
                 };
             });
@@ -623,9 +515,7 @@
                     isEconomy: false,
                     economyContribution: contribution,
                     economyContribPatients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
-                    legacyEconomyEstimated: legacyEconomyByDept[realId] || 0,
                     economyBreakdown: null, economyBreakdownTotal: null,
-                    economyBreakdownUnallocated: null,
                     catBreakdown: [],
                 });
             }
@@ -783,6 +673,10 @@
         <button id="dbExportBtn" onclick="window._db.exportExcel()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
+        ${getUserRole() === 'admin' ? `
+        <button onclick="window._db.openJuneFix()"
+            class="px-4 py-1.5 rounded-full text-sm font-medium bg-amber-500 text-white hover:bg-amber-600 flex items-center gap-1 shadow-sm">
+            <i class="ri-tools-line"></i> Fix June Economy Entries</button>` : ''}
     </div>
 </div>
 
@@ -827,6 +721,9 @@ ${state.compareMode ? `
 
 <!-- ══ COMPARE RESULTS PANEL ══ -->
 <div id="dbCompare" class="hidden mb-4"></div>
+
+<!-- ══ JUNE ECONOMY ATTRIBUTION FIX PANEL (admin only) ══ -->
+<div id="dbJuneFix" class="${state.juneFix.open ? '' : 'hidden'} mb-4"></div>
 
 <!-- ══ SECTION 1: KEY PERFORMANCE INDICATORS ══ -->
 <div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
@@ -1011,6 +908,7 @@ ${state.compareMode ? `
     </div>
 </div>`;
         shellReady = true;
+        if (state.juneFix.open) renderJuneFixPanel();
     }
 
     /* ── KPI tiles ── */
@@ -1370,7 +1268,6 @@ ${state.compareMode ? `
             if (dept.isEconomy) {
                 const rows = (dept.economyBreakdown || []).slice(0, 5);
                 const more = (dept.economyBreakdown || []).length - rows.length;
-                const gap  = dept.economyBreakdownUnallocated || 0;
                 return `
                 <div class="db-dept-card bg-sky-50 border border-sky-200 rounded-xl p-3 ${active ? 'dd-active' : ''}"
                      onclick="window._db.openDeep(${dept.id})">
@@ -1383,11 +1280,10 @@ ${state.compareMode ? `
                     <div class="space-y-0.5">
                         ${rows.map(r => `
                         <div class="flex justify-between text-xs text-gray-600">
-                            <span>${r.name}${r.legacyEstimated > 0 ? ' <span class="text-amber-500" title="includes a legacy-ratio estimate">≈</span>' : ''}</span><span class="font-medium">${fmt(r.value)}</span>
+                            <span>${r.name}</span><span class="font-medium">${fmt(r.value)}</span>
                         </div>`).join('')}
                         ${more > 0 ? `<div class="text-xs text-gray-400">+ ${more} more — see full breakdown below</div>` : ''}
                     </div>
-                    ${gap > 0 ? `<div class="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mt-2">Unallocated (legacy ratio gap): ${fmt(gap)} EGP</div>` : ''}
                     <div class="text-xs text-indigo-400 mt-2">click for full breakdown by department &amp; category ↓</div>
                 </div>`;
             }
@@ -1406,7 +1302,7 @@ ${state.compareMode ? `
                 <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} unique patients ${wdTag(dept.patients, wd)}</div>
                 ${dept.economyContribution > 0 ? `
                 <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 mb-2 inline-block">
-                    📍 includes ${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients)${dept.legacyEconomyEstimated > 0 ? ` — <span class="text-amber-600" title="estimated from the legacy ratio for pre-Jul-2026 entries">${fmt(dept.legacyEconomyEstimated)} EGP is a legacy-ratio estimate</span>` : ''}
+                    📍 includes ${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients)
                 </div>` : ''}
                 <div class="w-full bg-gray-200 rounded-full h-1.5">
                     <div class="h-1.5 rounded-full" style="width:${bar}%;background:${color}"></div>
@@ -1477,10 +1373,7 @@ ${state.compareMode ? `
            (revenue + visits + unique patients), uncapped — this is what was
            missing before (the card preview stops at 5 rows, but clicking it
            used to fall through to the generic day-by-day panel with no
-           breakdown at all). Rows that include a legacy-ratio estimate are
-           marked, and the unallocated gap (the 2.2% the supplied percentages
-           don't cover) gets its own explicit row instead of vanishing. ──── */
-        const econGap = dept.economyBreakdownUnallocated || 0;
+           breakdown at all). ──────────────────────────────────────────── */
         const econDeptTableHtml = dept.isEconomy ? `
         <div class="mb-5">
             <h4 class="text-sm font-semibold text-gray-600 mb-2 flex items-center gap-1">
@@ -1499,18 +1392,11 @@ ${state.compareMode ? `
                     <tbody>
                         ${(dept.economyBreakdown || []).map(r => `
                         <tr class="db-sparkrow border-b border-gray-50">
-                            <td class="py-2 px-3 text-gray-700">${r.name}${r.legacyEstimated > 0 ? ' <span class="text-amber-500" title="includes '+fmt(r.legacyEstimated)+' EGP legacy-ratio estimate">≈</span>' : ''}</td>
+                            <td class="py-2 px-3 text-gray-700">${r.name}</td>
                             <td class="py-2 px-3 text-right font-bold text-sky-700">${fmt(r.value)} ${wdTag(r.value, wd)}</td>
                             <td class="py-2 px-3 text-center text-gray-600">${r.visits.toLocaleString('en-US')} ${wdTag(r.visits, wd)}</td>
                             <td class="py-2 px-3 text-center text-gray-600">${r.patients.toLocaleString('en-US')} ${wdTag(r.patients, wd)}</td>
                         </tr>`).join('') || '<tr><td colspan="4" class="text-center text-gray-400 py-4">No data</td></tr>'}
-                        ${econGap > 0 ? `
-                        <tr class="bg-amber-50/60 border-t-2 border-amber-200">
-                            <td class="py-2 px-3 text-amber-700 font-medium">Unallocated <span class="font-normal text-amber-500">(legacy ratio only covers ${LEGACY_ECONOMY_SPLIT_TOTAL}% — see note below)</span></td>
-                            <td class="py-2 px-3 text-right font-bold text-amber-700">${fmt(econGap)} ${wdTag(econGap, wd)}</td>
-                            <td class="py-2 px-3 text-center text-gray-400">—</td>
-                            <td class="py-2 px-3 text-center text-gray-400">—</td>
-                        </tr>` : ''}
                     </tbody>
                 </table>
             </div>
@@ -1589,7 +1475,7 @@ ${state.compareMode ? `
             ${dept.economyContribution > 0 ? `
             <div class="db-deep-stat bg-sky-50 border border-sky-200">
                 <div class="text-lg font-bold text-sky-700">${fmt(dept.economyContribution)} ${wdTag(dept.economyContribution, wd)}</div>
-                <div class="text-xs text-gray-500 mt-0.5">Of which via Economy — ${dept.economyContribPatients} patients${dept.legacyEconomyEstimated > 0 ? ` (≈${fmt(dept.legacyEconomyEstimated)} EGP is a legacy-ratio estimate)` : ''}</div>
+                <div class="text-xs text-gray-500 mt-0.5">Of which via Economy — ${dept.economyContribPatients} patients</div>
             </div>
             <div class="db-deep-stat bg-gray-100 border border-gray-200">
                 <div class="text-lg font-bold text-gray-700">${fmt(dept.directRevenue)} ${wdTag(dept.directRevenue, wd)}</div>
@@ -1604,11 +1490,6 @@ ${state.compareMode ? `
             (recorded under the "الاقتصادي" department, but attributed here since this department
             actually provided the service). It is counted <strong>once</strong>, here — the "الاقتصادي" department's
             own card shows this same money only as an informational breakdown, not as its own total.
-            ${dept.legacyEconomyEstimated > 0 ? `<br/>⚠ <strong>${fmt(dept.legacyEconomyEstimated)} EGP</strong> of that is an <strong>estimate</strong>: it comes from
-            entries submitted before ${LEGACY_ECONOMY_CUTOFF_DATE} (before the tagging feature existed), redistributed using the
-            revenue-split ratio you provided — not from an exact tag on those rows. Patient/visit counts for those older entries could
-            not be split the same way (a single patient can't be fractionally divided across departments), so they still follow the old
-            single-department fallback.` : ''}
         </div>` : ''}
 
         ${econDeptTableHtml}
@@ -1795,11 +1676,9 @@ ${state.compareMode ? `
         /* Per-dept normalized comparison — three elements per department,
          * each divided by that period's WORKING days:
          *   1. revenue        — dept.revenue (already the merged direct +
-         *      economy-contribution total, see computeMetrics — this now
-         *      also includes the legacy-ratio estimate for any pre-cutoff
-         *      economy entries, so departments no longer look artificially
-         *      flat/zero across the 2026-07-01 boundary purely because of
-         *      the tagging cutover)
+         *      economy-contribution total, see computeMetrics; untagged
+         *      economy entries fall back to a single department until
+         *      they're tagged with economy_actual_department_id)
          *   2. visits          — Σ(unique patients per day) across the period;
          *      a patient with 5 entries in one day = 1 visit, the same
          *      patient showing up on a different day = another visit
@@ -1882,8 +1761,6 @@ ${state.compareMode ? `
         const patsChg  = avgPatsB > 0 ? ((avgPatsA - avgPatsB) / avgPatsB * 100) : 0;
         const visitsChg = avgVisitsB > 0 ? ((avgVisitsA - avgVisitsB) / avgVisitsB * 100) : 0;
         const rppChg   = rppB > 0 ? ((rppA - rppB) / rppB * 100) : 0;
-        const usesLegacySplit = (mA.deptList || []).some(d => d.legacyEconomyEstimated > 0)
-            || (mB.deptList || []).some(d => d.legacyEconomyEstimated > 0);
 
         const insights = [];
         if (Math.abs(ovChg) >= 0.1)
@@ -1903,8 +1780,6 @@ ${state.compareMode ? `
             insights.push(`Best single day — A: ${mA.bestDay.date} (${fmt(mA.bestDay.revenue)} EGP) · B: ${mB.bestDay.date} (${fmt(mB.bestDay.revenue)} EGP).`);
         if (mA.refundedCount || mB.refundedCount)
             insights.push(`Refunded entries excluded — A: ${mA.refundedCount} entries (${fmt(mA.refundedValue)} EGP) · B: ${mB.refundedCount} entries (${fmt(mB.refundedValue)} EGP).`);
-        if (usesLegacySplit)
-            insights.push(`One or both periods include pre-${LEGACY_ECONOMY_CUTOFF_DATE} economy entries. Their revenue is redistributed across departments using your supplied legacy ratio (estimate, revenue only — patient/visit counts for those older rows still fall back to a single department). Departments marked "≈" in the tables below carry this estimate.`);
 
         /* Summary KPI rows */
         const rows = [
@@ -1940,13 +1815,6 @@ ${state.compareMode ? `
                 class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
         </div>
     </div>
-
-    ${usesLegacySplit ? `
-    <div class="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-700">
-        ⚠ One or both periods include pre-${LEGACY_ECONOMY_CUTOFF_DATE} economy entries — those rows' revenue is split across departments
-        using your supplied legacy ratio (covers ${LEGACY_ECONOMY_SPLIT_TOTAL}% of the value; the remaining ${LEGACY_ECONOMY_GAP_PCT.toFixed(1)}% stays
-        unallocated rather than being guessed). This is an estimate, applied for display only — the underlying revenue_entries rows are untouched.
-    </div>` : ''}
 
     <!-- Summary table -->
     <div class="p-4 overflow-x-auto">
@@ -2285,10 +2153,10 @@ ${state.compareMode ? `
 
     function addDeptSheet(wb, m) {
         const ws = wb.addWorksheet('Departments');
-        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Of which legacy-estimated (EGP)', 'Patients', 'Is Medication Dept']);
+        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Patients', 'Is Medication Dept']);
         styleHeaderRow(headerRow);
-        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), Math.round(d.legacyEconomyEstimated || 0), d.patients, d.isMed ? 'Yes' : 'No']));
-        autoWidth(ws, [34, 18, 26, 12, 16]);
+        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), d.patients, d.isMed ? 'Yes' : 'No']));
+        autoWidth(ws, [34, 18, 12, 16]);
         return ws;
     }
 
@@ -2406,8 +2274,7 @@ ${state.compareMode ? `
 
         /* Per-department comparison — revenue figures are the MERGED total
          * (direct entries + services delivered under Economy attributed to
-         * this department, including the legacy-ratio estimate for
-         * pre-cutoff rows), same figure shown on the dashboard cards. The
+         * this department), same figure shown on the dashboard cards. The
          * "الاقتصادي" department's own row here is its raw bucket total,
          * shown for reference — it is a breakdown source, not additional
          * money on top of the other rows. */
@@ -2443,6 +2310,192 @@ ${state.compareMode ? `
 
         const buffer = await wb.xlsx.writeBuffer();
         downloadWorkbookBuffer(buffer, `dashboard_comparison_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    }
+
+    /* ── June economy-attribution fix panel ──────────────────────────────
+       Lets an admin manually tag untagged Economy-department entries with
+       the department that actually delivered the service, using the real
+       breakdown data they've since obtained for June — instead of relying
+       on any statistical estimate. Writes economy_actual_department_id
+       directly on the revenue_entries rows, so those rows become genuinely
+       "tagged" from then on (same as entries the tagging feature captures
+       going forward) rather than falling into the single-department
+       fallback bucket. */
+    async function juneFixLoad() {
+        const jf = state.juneFix;
+        jf.loading = true; jf.error = null;
+        renderJuneFixPanel();
+        try {
+            const econDept = depts.find(d => isEconomyDept(d.name_ar));
+            if (!econDept) throw new Error('Economy department not found in the departments table.');
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            const url = `${SUPABASE_URL}/rest/v1/revenue_entries` +
+                `?select=id,revenue_date,total_value,patient_id,is_refunded` +
+                `&economy_actual_department_id=is.null` +
+                `&revenue_date=gte.${jf.from}&revenue_date=lte.${jf.to}` +
+                `&or=(department_id.eq.${econDept.id},sub_department_id.eq.${econDept.id})` +
+                `&order=revenue_date.asc`;
+            const rows = await fetchAllPages(url, headers);
+            jf.rows = rows.filter(r => r.is_refunded !== true);
+            jf.assignments = {};
+            jf.checked = {};
+        } catch (err) {
+            jf.error = err.message || String(err);
+        } finally {
+            jf.loading = false;
+            renderJuneFixPanel();
+        }
+    }
+
+    async function juneFixSave() {
+        const jf = state.juneFix;
+        const ids = Object.keys(jf.assignments);
+        if (!ids.length) return;
+        if (getUserRole() !== 'admin') {
+            jf.error = 'Admin role required to save changes.';
+            renderJuneFixPanel();
+            return;
+        }
+        jf.saving = true; jf.error = null;
+        renderJuneFixPanel();
+        const headers = {
+            ...(window.getHeaders ? window.getHeaders() : {}),
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal',
+        };
+        let failed = 0;
+        for (const id of ids) {
+            const realId = jf.assignments[id];
+            try {
+                await axios.patch(
+                    `${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${id}`,
+                    { economy_actual_department_id: realId },
+                    { headers }
+                );
+            } catch (err) {
+                failed++;
+            }
+        }
+        jf.saving = false;
+        if (failed) {
+            jf.error = `${failed} of ${ids.length} update(s) failed — check your connection/permissions and hit Save again (already-saved rows are harmless to resend).`;
+        } else {
+            jf.rows = jf.rows.filter(r => jf.assignments[r.id] === undefined);
+            jf.assignments = {};
+            jf.checked = {};
+        }
+        renderJuneFixPanel();
+        if (!failed) window.loadDashboard(); // refresh main dashboard so newly-tagged entries show up
+    }
+
+    function renderJuneFixPanel() {
+        const el = document.getElementById('dbJuneFix');
+        if (!el) return;
+        const jf = state.juneFix;
+        if (!jf.open) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+        el.classList.remove('hidden');
+
+        const deptOptions = depts.filter(d => !isEconomyDept(d.name_ar));
+        const assignedCount = Object.keys(jf.assignments).length;
+
+        el.innerHTML = `
+        <div class="bg-white rounded-xl shadow-sm overflow-hidden">
+            <div class="db-section-hdr-amber flex items-center justify-between flex-wrap gap-2">
+                <div class="flex items-center gap-2">
+                    <i class="ri-tools-line text-white/80"></i>
+                    <span class="font-bold">Fix Economy Entries — Real Department Attribution</span>
+                </div>
+                <button onclick="window._db.closeJuneFix()"
+                    class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
+            </div>
+
+            <div class="p-4 border-b border-gray-100 flex flex-wrap items-end gap-3">
+                <div>
+                    <label class="text-xs text-gray-500 block mb-1">From</label>
+                    <input type="date" value="${jf.from}" onchange="window._db.juneFixSetFrom(this.value)"
+                        class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+                </div>
+                <div>
+                    <label class="text-xs text-gray-500 block mb-1">To</label>
+                    <input type="date" value="${jf.to}" onchange="window._db.juneFixSetTo(this.value)"
+                        class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+                </div>
+                <button onclick="window._db.juneFixReload()"
+                    class="px-4 py-1.5 rounded-lg text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700">
+                    Load Entries
+                </button>
+                <p class="text-xs text-gray-400 flex-1 min-w-[200px]">
+                    Shows Economy-department entries in this range with no real department tagged yet.
+                    Assign each one (or select several and bulk-assign) to the department that actually
+                    delivered the service, then Save — this writes directly to the entry, it's not an estimate.
+                </p>
+            </div>
+
+            ${jf.error ? `
+            <div class="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-700">${jf.error}</div>` : ''}
+
+            ${jf.loading ? `
+            <div class="text-center text-gray-400 py-10 animate-pulse">Loading entries…</div>` : `
+
+            <div class="p-4 border-b border-gray-100 flex flex-wrap items-center gap-2 bg-amber-50/40">
+                <label class="flex items-center gap-1 text-xs text-gray-600">
+                    <input type="checkbox" onchange="window._db.juneFixToggleAll(this.checked)"/> Select all
+                </label>
+                <select onchange="window._db.juneFixSetBulkDept(this.value)"
+                    class="text-xs border border-gray-300 rounded px-2 py-1.5">
+                    <option value="">Bulk-assign selected to…</option>
+                    ${deptOptions.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('')}
+                </select>
+                <button onclick="window._db.juneFixBulkApply()"
+                    class="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 text-white hover:bg-gray-800">
+                    Apply to Checked
+                </button>
+                <span class="text-xs text-gray-400 ml-auto">${jf.rows.length} untagged entr${jf.rows.length === 1 ? 'y' : 'ies'} · ${assignedCount} assigned so far</span>
+            </div>
+
+            <div class="overflow-y-auto" style="max-height:420px">
+                <table class="w-full text-sm">
+                    <thead class="sticky top-0 bg-white shadow-sm">
+                        <tr class="border-b border-gray-200">
+                            <th class="w-8 py-2 px-3"></th>
+                            <th class="text-left py-2 px-3 font-semibold text-gray-600">Date</th>
+                            <th class="text-right py-2 px-3 font-semibold text-gray-600">Value (EGP)</th>
+                            <th class="text-left py-2 px-3 font-semibold text-gray-600">Patient ID</th>
+                            <th class="text-left py-2 px-3 font-semibold text-gray-600">Actual Department</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-50">
+                        ${jf.rows.length ? jf.rows.map(r => `
+                        <tr class="${jf.assignments[r.id] ? 'bg-emerald-50/40' : ''}">
+                            <td class="py-1.5 px-3 text-center">
+                                <input type="checkbox" ${jf.checked[r.id] ? 'checked' : ''}
+                                    onchange="window._db.juneFixToggleRow('${r.id}', this.checked)"/>
+                            </td>
+                            <td class="py-1.5 px-3 text-gray-700">${r.revenue_date}</td>
+                            <td class="py-1.5 px-3 text-right font-medium text-gray-800">${fmt(r.total_value)}</td>
+                            <td class="py-1.5 px-3 text-gray-500">${r.patient_id || '—'}</td>
+                            <td class="py-1.5 px-3">
+                                <select onchange="window._db.juneFixSetDept('${r.id}', this.value)"
+                                    class="text-xs border border-gray-300 rounded px-2 py-1 w-full max-w-[220px]">
+                                    <option value="">— choose —</option>
+                                    ${deptOptions.map(d => `<option value="${d.id}" ${jf.assignments[r.id] === d.id ? 'selected' : ''}>${d.name_ar}</option>`).join('')}
+                                </select>
+                            </td>
+                        </tr>`).join('') : `
+                        <tr><td colspan="5" class="text-center text-gray-400 py-6">No untagged Economy entries in this range.</td></tr>`}
+                    </tbody>
+                </table>
+            </div>
+
+            <div class="p-4 flex items-center gap-3">
+                <button onclick="window._db.juneFixSave()" ${assignedCount === 0 || jf.saving ? 'disabled' : ''}
+                    class="px-5 py-2 rounded-lg text-sm font-medium text-white flex items-center gap-1
+                           ${assignedCount === 0 || jf.saving ? 'bg-gray-300 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'}">
+                    <i class="ri-save-line"></i> ${jf.saving ? 'Saving…' : `Save ${assignedCount} Assignment${assignedCount === 1 ? '' : 's'}`}
+                </button>
+                <p class="text-xs text-gray-400">Only rows you've assigned a department to are written; everything else is left untouched.</p>
+            </div>`}
+        </div>`;
     }
 
     window._db = {
@@ -2594,7 +2647,45 @@ ${state.compareMode ? `
         closeCompare() {
             const panel = document.getElementById('dbCompare');
             if (panel) panel.classList.add('hidden');
-        }
+        },
+
+        openJuneFix() {
+            if (getUserRole() !== 'admin') return;
+            state.juneFix.open = true;
+            juneFixLoad();
+        },
+        closeJuneFix() {
+            state.juneFix.open = false;
+            const panel = document.getElementById('dbJuneFix');
+            if (panel) { panel.classList.add('hidden'); panel.innerHTML = ''; }
+        },
+        juneFixSetFrom(v) { state.juneFix.from = v; },
+        juneFixSetTo(v)   { state.juneFix.to   = v; },
+        juneFixReload()   { juneFixLoad(); },
+        juneFixSetDept(id, deptId) {
+            const jf = state.juneFix;
+            if (deptId) jf.assignments[id] = parseInt(deptId);
+            else delete jf.assignments[id];
+        },
+        juneFixToggleRow(id, checked) {
+            if (checked) state.juneFix.checked[id] = true;
+            else delete state.juneFix.checked[id];
+        },
+        juneFixToggleAll(checked) {
+            const jf = state.juneFix;
+            jf.checked = {};
+            if (checked) jf.rows.forEach(r => { jf.checked[r.id] = true; });
+            renderJuneFixPanel();
+        },
+        juneFixSetBulkDept(v) { state.juneFix.bulkDeptId = v; },
+        juneFixBulkApply() {
+            const jf = state.juneFix;
+            if (!jf.bulkDeptId) return;
+            const deptId = parseInt(jf.bulkDeptId);
+            Object.keys(jf.checked).forEach(id => { jf.assignments[id] = deptId; });
+            renderJuneFixPanel();
+        },
+        juneFixSave
     };
 
     /* ── Main loader ── */
@@ -2602,14 +2693,8 @@ ${state.compareMode ? `
         const section = document.getElementById('dashboardSection');
         if (!section || section.classList.contains('hidden')) return;
 
-        /* Role guard — admin / manager / supervisor only.
-           window.currentUserRole is set by loader.js after sidebar renders,
-           but loadDashboard() may be called first (from index.html loadAllData).
-           Fall back to window.currentUserProfile?.role which is set during login. */
-        const role = window.currentUserRole
-            || window.currentUserProfile?.role
-            || localStorage.getItem('_cachedUserRole')
-            || '';
+        /* Role guard — admin / manager / supervisor only. */
+        const role = getUserRole();
         if (!['admin', 'manager', 'supervisor'].includes(role)) {
             section.innerHTML = `
                 <div class="flex flex-col items-center justify-center py-20 text-gray-400">

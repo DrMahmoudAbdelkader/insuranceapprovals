@@ -1,0 +1,1758 @@
+/**
+ * Prescribing Dashboard Module — v1
+ *
+ * Reads the `investigations` table (with light-touch context counts from
+ * `medical_reports` and `mdt_forms`) and turns it into an interactive
+ * analytics view: KPIs, daily trend, status/order-type breakdowns, a
+ * sortable/searchable per-physician table with drill-down, a top-tests
+ * table, and a turnaround-time panel — plus an Excel export.
+ *
+ * ── IMPORTANT: de-duplication across daily loader runs ──────────────────
+ * `investigations` is an append-only archive: every time the loader script
+ * re-runs, it re-inserts every row it sees that day with a *new* row_hash
+ * (row_hash includes run_date), even if the underlying investigation never
+ * changed. So the raw table can contain the SAME investigation multiple
+ * times — once per extraction run that happened to include it.
+ *
+ * A single investigation line is identified by (mr_code, order_number,
+ * test_name) — one row per test within an order. Before computing any
+ * stat, this module collapses the raw rows down to one row per identity,
+ * keeping only the row with the highest run_date (its most recently seen
+ * state — e.g. status may have changed from "Ordered" to "Registered").
+ * Skipping this step would inflate every count by however many times the
+ * loader has run. See dedupeRows().
+ *
+ * ── Data volume note ─────────────────────────────────────────────────────
+ * order_date is a free-text "YYYY-MM-DD" string and schedule_date is a
+ * free-text "DD/MM/YYYY hh:mm:ss AM/PM" string — neither is a queryable
+ * date column, so PostgREST can't filter by date range at the DB level.
+ * This module fetches the FULL table once per session (paginated, ~45k
+ * rows today), caches it in memory, and does all period filtering
+ * client-side. If this table grows very large, consider adding a real
+ * `order_date_parsed date` column server-side and filtering on that instead.
+ */
+(function () {
+    'use strict';
+
+    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co'; // same project as other modules — update if investigations lives elsewhere
+
+    const PALETTE = [
+        '#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6',
+        '#06b6d4', '#ec4899', '#f97316', '#14b8a6', '#84cc16',
+        '#a855f7', '#0ea5e9', '#d946ef', '#64748b', '#f43f5e'
+    ];
+
+    /* ── Working-day calendar — SAME rule as the revenue dashboard ──────────
+     * "Working day" = calendar day minus Fridays minus NATIONAL_HOLIDAYS.
+     * Used ONLY as the divisor for normalized ("X/working day") figures —
+     * it never removes any investigation/order from the raw totals, even if
+     * it happened on a Friday or holiday. Keep this list in sync with
+     * dashboard.js's NATIONAL_HOLIDAYS if holiday dates ever change there. */
+    const NATIONAL_HOLIDAYS = new Set([
+        // 2026
+        '2026-01-07', '2026-01-25', '2026-04-25', '2026-05-01',
+        '2026-06-30', '2026-07-23', '2026-10-06',
+        // 2027
+        '2027-01-07', '2027-01-25', '2027-04-25', '2027-05-01',
+        '2027-06-30', '2027-07-23', '2027-10-06',
+        // TODO: Eid al-Fitr, Eid al-Adha, Islamic New Year, Prophet's
+        // Birthday, Sham El Nessim — movable dates, add once known.
+    ]);
+    function isFriday(dateStr) { return new Date(dateStr + 'T00:00:00').getDay() === 5; }
+    function isWorkingDay(dateStr) { return !isFriday(dateStr) && !NATIONAL_HOLIDAYS.has(dateStr); }
+    function computeWorkingDays(from, to) {
+        if (!from || !to) return 1;
+        let count = 0;
+        const cur = new Date(from + 'T00:00:00');
+        const end = new Date(to + 'T00:00:00');
+        while (cur <= end) {
+            const iso = cur.toISOString().slice(0, 10);
+            if (isWorkingDay(iso)) count++;
+            cur.setDate(cur.getDate() + 1);
+        }
+        return Math.max(1, count);
+    }
+
+    /* ── Service-type taxonomy ────────────────────────────────────────────
+     * The source system only tags order_type as RAD / LAB / PA — but
+     * "Intervention Radiology" services are folded into RAD alongside plain
+     * "Scan" services with no distinguishing field. The interventional
+     * services are a short, known list, so we split RAD by test_name:
+     * anything in IR_TEST_NAMES becomes its own "IR" service type; every
+     * other RAD row stays "SCAN". These 4 service types — Lab, Pathology,
+     * Scan, Intervention Radiology — are the actual investigation-providing
+     * departments conversion tracking targets (see computeMetrics). */
+    const IR_TEST_NAMES = new Set([
+        'Porta-Cath Insertion',
+        'Porta-Cath Removal',
+        'Central Venous Catheter Insertion',
+        'Clip Marker Insertion in Breast Tumor',
+        'Bilateral Nephrostomy Tube Insertion',
+        'انتقال جهاز السونار في حالات اخذ عينة او شفط سائل بالأدوار او الرعاية',
+        'المذعينة بالموجات الصوتية من اي مكان (غير شامله قيمة الابرة)',
+    ]);
+    const SERVICE_TYPE_LABELS = { LAB: 'Lab', PA: 'Pathology', SCAN: 'Scan', IR: 'Intervention Radiology' };
+    const SERVICE_TYPE_LABELS_AR = { LAB: 'المعمل', PA: 'الباثولوجي', SCAN: 'الأشعة', IR: 'الأشعة التداخلية' };
+    const SERVICE_TYPE_COLORS = { LAB: '#10b981', PA: '#f59e0b', SCAN: '#6366f1', IR: '#ec4899' };
+    function serviceType(orderTypeRaw, testName) {
+        const t = (orderTypeRaw || '').trim();
+        if (t === 'RAD') return IR_TEST_NAMES.has(String(testName || '').trim()) ? 'IR' : 'SCAN';
+        if (t === 'LAB') return 'LAB';
+        if (t === 'PA') return 'PA';
+        return 'OTHER';
+    }
+    function svcLabel(t) { return SERVICE_TYPE_LABELS[t] || t || 'Other'; }
+    function svcLabelBi(t) { return SERVICE_TYPE_LABELS[t] ? `${SERVICE_TYPE_LABELS[t]} · ${SERVICE_TYPE_LABELS_AR[t]}` : (t || 'Other'); }
+    function svcColor(t, idx) { return SERVICE_TYPE_COLORS[t] || PALETTE[idx % PALETTE.length]; }
+
+    function isCancelled(status) { return /cancel/i.test(status || ''); }
+    function isRegistered(status) { return /regist/i.test(status || ''); }
+    function isOrdered(status) { return /order/i.test(status || ''); }
+    // Status codes carry trailing digits (e.g. "Ordered8", "Canceled7") — strip
+    // them for display so the UI shows a clean label while raw values are kept
+    // for filtering/grouping (two differently-suffixed codes are NOT merged,
+    // since the suffix may be meaningful upstream — only the *label* is cleaned).
+    function statusLabel(s) { return (s || 'Unknown').replace(/\d+$/, ''); }
+    function statusColor(s) {
+        if (isCancelled(s)) return '#ef4444';
+        if (isRegistered(s)) return '#10b981';
+        if (isOrdered(s)) return '#f59e0b';
+        return '#64748b';
+    }
+
+    /* ── Closure state ── */
+    let rawRows   = [];      // deduped investigation rows, full history
+    let loaded    = false;
+    let loading   = false;
+    let charts    = {};
+    let overview  = { medicalReports: null, mdt: null };
+    /* ── Conversion-tracking join data: investigations.mr_code → patients.mr_code
+     * → patients.id → revenue_entries.patient_id. Patient-level match (see
+     * module header note) — a prescribed test counts as "converted" if that
+     * patient has ANY non-refunded revenue entry on record, not a guaranteed
+     * 1:1 match to that specific order. */
+    let patientMrToId   = new Map();   // mr_code -> patients.id
+    let revenueByPatient = new Map();  // patients.id -> [{department_id, total_value}, ...] (non-refunded)
+    let deptById         = new Map();  // department_id -> name_ar
+    function deptName(id) { return deptById.get(id) || 'Unallocated'; }
+    let reportDatesByMr  = new Map();  // mr_code -> Set(ISO report_date) — for scan/IR & MDT-intervention documentation crosslink
+    let mdtRows = []; // deduped raw mdt_forms rows
+    let lastMetrics = null;
+    let lastMdtMetrics = null;
+    let lastPeriodLabel = '';
+    let state = {
+        period: 'month', customFrom: null, customTo: null,
+        physicianSearch: '', testSearch: '',
+        physicianSort: { col: 'total', dir: 'desc' },
+        deepPhysician: null,
+        mdtClinicSearch: '', mdtClinicSort: { col: 'total', dir: 'desc' },
+    };
+
+    /* ── Formatting helpers ── */
+    function fmt(n) { return Math.round(n || 0).toLocaleString('en-US'); }
+    function fmtF(n) { return (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
+    function pct(n, d) { return d > 0 ? (100 * n / d) : 0; }
+    // Small inline "(X.X/wd)" tag — same convention as the revenue dashboard.
+    function wdTag(value, wd) {
+        if (!wd) return '';
+        return `<span class="text-[10px] opacity-60 font-normal align-middle">(${fmtF((value || 0) / wd)}/wd)</span>`;
+    }
+    function fmtDate(s) { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }); }
+    function fmtDateFull(s) { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }); }
+    function today() { return new Date().toISOString().slice(0, 10); }
+    function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+    /* ── DD/MM/YYYY hh:mm:ss AM/PM → Date  (schedule_date shape ONLY) ── */
+    function parseOrderDateTime(str) {
+        if (!str) return null;
+        const m = String(str).trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})\s*(AM|PM)$/i);
+        if (!m) return null;
+        const [, dd, mo, yyyy, hh, min, ss, ap] = m;
+        let hour = parseInt(hh, 10) % 12;
+        if (/PM/i.test(ap)) hour += 12;
+        const d = new Date(parseInt(yyyy, 10), parseInt(mo, 10) - 1, parseInt(dd, 10), hour, parseInt(min, 10), parseInt(ss, 10));
+        return isNaN(d.getTime()) ? null : d;
+    }
+
+    /* ── order_date is a PLAIN "YYYY-MM-DD" string in this table — NOT the
+     * "DD/MM/YYYY hh:mm:ss AM/PM" shape that schedule_date uses. Using
+     * parseOrderDateTime() on it (as v1 did) always failed to match, so
+     * every row fell into dayKey='Unknown Date' and period filters (which
+     * require a parsed date) silently dropped every row → the "Invalid
+     * Date" / empty-dashboard symptom. This parser handles the real shape,
+     * with a fallback to parseOrderDateTime() in case a future extraction
+     * run ever emits the timestamped format for this field too. */
+    function parseOrderDate(str) {
+        if (!str) return null;
+        const s = String(str).trim();
+        const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); // "YYYY-MM-DD" or "YYYY-MM-DDTHH:mm:ss"
+        if (m) {
+            const d = new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+            return isNaN(d.getTime()) ? null : d;
+        }
+        return parseOrderDateTime(s); // fallback for the other shape, just in case
+    }
+    function toISODate(d) {
+        if (!d) return null;
+        const p = n => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    }
+
+    /* ── medical_reports.report_date is free text with no guaranteed shape —
+     * try the two known investigation date shapes first, then a bare
+     * DD/MM/YYYY with no time component (seen in some report exports). */
+    function parseReportDate(str) {
+        if (!str) return null;
+        const s = String(str).trim();
+        let d = parseOrderDate(s);
+        if (d) return d;
+        const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        if (m) {
+            const dt = new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10));
+            return isNaN(dt.getTime()) ? null : dt;
+        }
+        return null;
+    }
+
+    function getDateRange() {
+        const now = new Date(), t = today();
+        switch (state.period) {
+            case 'today': return { from: t, to: t };
+            case 'week': { const f = new Date(now); f.setDate(now.getDate() - 6); return { from: f.toISOString().slice(0, 10), to: t }; }
+            case 'month': { const f = new Date(now.getFullYear(), now.getMonth(), 1); return { from: f.toISOString().slice(0, 10), to: t }; }
+            case 'quarter': { const f = new Date(now); f.setDate(now.getDate() - 89); return { from: f.toISOString().slice(0, 10), to: t }; }
+            case 'custom': return { from: state.customFrom || t, to: state.customTo || t };
+            case 'all':
+            default: return { from: null, to: null };
+        }
+    }
+
+    /* ── mdt_forms re-extraction produces a new row_hash even for the same
+     * logical MDT entry (whitespace/timestamp drift) — dedupe the same way
+     * investigations does, keyed on the actual content, keeping the latest
+     * run_date. */
+    function dedupeMdtRows(rows) {
+        const map = new Map();
+        for (const r of rows) {
+            const key = `${r.mr_code}|${r.mdt_date}|${r.outcome}`;
+            const prev = map.get(key);
+            if (!prev || String(r.run_date) > String(prev.run_date)) map.set(key, r);
+        }
+        return Array.from(map.values());
+    }
+
+    /* ── Intervention-service detection in free-text MDT outcomes ──────────
+     * The wording for requesting these services varies a lot (typos,
+     * spacing, "insertion" vs "removal" vs bare mention), so each category
+     * is matched by a tolerant regex/substring rather than an exact phrase
+     * list. PORTACATH is the flagship metric per the requirement — its
+     * pattern requires "port" immediately followed (allowing only spaces/
+     * hyphens/one optional "a") by something that reduces to "cath", so it
+     * does NOT fire on the very common unrelated "PORT to <site>" radiotherapy-
+     * portal phrasing (there's always another word — "to", "CW", etc. — in
+     * between there, which this pattern refuses to skip over).
+     * CLIP_MARKER matches the breast-tumor marker-clip insertion service —
+     * in this MDT corpus essentially every "clip"/"clipping"/"bracketing
+     * with clips" mention is that service, so a bare substring is safe here. */
+    const PORTACATH_RE = /port[\s-]*a?[\s-]*c[a-z]{0,2}th?\b/i;
+    const CLIP_MARKER_RE = /\bclip(s|ping)?\b/i;
+    const CVC_RE = /central\s+venous\s+cath/i;
+    const NEPHROSTOMY_RE = /nephrostomy/i;
+    const SONO_GUIDED_PHRASES = [
+        'انتقال جهاز السونار في حالات اخذ عينة او شفط سائل بالأدوار او الرعاية',
+        'المذعينة بالموجات الصوتية من اي مكان (غير شامله قيمة الابرة)',
+    ];
+    const INTERVENTION_TYPES = {
+        PORTACATH: 'Porta-Cath Insertion/Removal',
+        CLIP_MARKER: 'Clip Marker Insertion',
+        CVC: 'Central Venous Catheter Insertion',
+        NEPHROSTOMY: 'Nephrostomy Tube Insertion',
+        SONO_GUIDED: 'Sonar-Guided Procedure',
+    };
+    function classifyIntervention(outcomeText) {
+        const s = String(outcomeText || '');
+        const hits = [];
+        if (PORTACATH_RE.test(s)) hits.push('PORTACATH');
+        if (CLIP_MARKER_RE.test(s)) hits.push('CLIP_MARKER');
+        if (CVC_RE.test(s)) hits.push('CVC');
+        if (NEPHROSTOMY_RE.test(s)) hits.push('NEPHROSTOMY');
+        if (SONO_GUIDED_PHRASES.some(p => s.includes(p))) hits.push('SONO_GUIDED');
+        return hits;
+    }
+
+    /* ── Paginated fetch (delegates to shared-utils.js if present, same as other modules) ──
+     * v1 fetched one page, awaited it, THEN requested the next — for a
+     * ~45k row table at pageSize 1000 that's ~45 round-trips in series,
+     * which is the "lag while importing" the person is seeing. This
+     * version asks PostgREST for the total row count first (cheap: a
+     * single HEAD-ish request via Prefer: count=exact, no rows returned),
+     * then fires every page request CONCURRENTLY (capped by CONCURRENCY so
+     * we don't flood the API/browser), which turns ~45 sequential
+     * round-trips into a handful of parallel batches. Falls back to the
+     * old sequential walk if the count can't be determined (e.g. RLS hides
+     * the count header) so it still works, just slower. */
+    async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        if (typeof window.fetchAllPages === 'function') return window.fetchAllPages(baseQuery, headers, pageSize);
+        const MAX_RETRY = 3;
+        const CONCURRENCY = 6;
+
+        async function fetchPage(offset) {
+            const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
+            for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
+                try { const r = await axios.get(url, { headers }); return r.data || []; }
+                catch (e) { if (attempt === MAX_RETRY - 1) throw e; await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt))); }
+            }
+            return [];
+        }
+
+        // Try to get the exact total up front so every page can be requested in parallel.
+        let total = null;
+        try {
+            const sep = baseQuery.includes('?') ? '&' : '?';
+            const r = await axios.get(`${baseQuery}${sep}limit=1`, { headers: { ...headers, Prefer: 'count=exact' } });
+            const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
+            if (range && range.includes('/')) total = parseInt(range.split('/')[1], 10);
+            if (Number.isNaN(total)) total = null;
+        } catch (e) { /* fall through to sequential walk below */ }
+
+        if (total != null) {
+            const offsets = [];
+            for (let o = 0; o < total; o += pageSize) offsets.push(o);
+            const results = new Array(offsets.length);
+            let cursor = 0;
+            async function worker() {
+                while (cursor < offsets.length) {
+                    const i = cursor++;
+                    results[i] = await fetchPage(offsets[i]);
+                }
+            }
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, offsets.length) }, worker));
+            return results.flat();
+        }
+
+        // Fallback: sequential walk (original behavior) when total is unknown.
+        let offset = 0, all = [];
+        while (true) {
+            const rows = await fetchPage(offset);
+            all = all.concat(rows);
+            if (rows.length < pageSize) break;
+            offset += pageSize;
+        }
+        return all;
+    }
+
+    /* ── Cheap row-count via Content-Range header, no data transferred ── */
+    async function fetchCount(table, headers) {
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=id&limit=1`, {
+                headers: { ...headers, Prefer: 'count=exact' }
+            });
+            const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
+            if (range && range.includes('/')) return parseInt(range.split('/')[1], 10) || 0;
+        } catch (e) { console.warn('[prescribing-dashboard] count fetch failed for', table, e); }
+        return null;
+    }
+
+    /* ── De-duplicate across loader runs: keep the highest run_date per (mr_code, order_number, test_name) ── */
+    function dedupeRows(rows) {
+        const map = new Map();
+        for (const r of rows) {
+            const key = `${r.mr_code}|${r.order_number}|${r.test_name}`;
+            const prev = map.get(key);
+            if (!prev || String(r.run_date) > String(prev.run_date)) map.set(key, r);
+        }
+        return Array.from(map.values());
+    }
+
+    /* ── Fetch + cache (only refetches when forced) ── */
+    async function ensureData(force) {
+        if (loaded && !force) return;
+        loading = true;
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        const [countsResult, invResult, patientsResult, revenueResult, deptResult, reportsResult, mdtResult] = await Promise.all([
+            Promise.all([
+                fetchCount('medical_reports', headers),
+                fetchCount('mdt_forms', headers),
+            ]),
+            fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/investigations` +
+                `?select=mr_code,status,order_type,test_name,order_date,requesting_physician,schedule_date,order_number,case_number,run_date` +
+                `&order=mr_code.asc,order_number.asc`,
+                headers
+            ),
+            // mr_code → patients.id bridge (populated by the mr-code importer)
+            fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/patients?select=id,mr_code&mr_code=not.is.null`,
+                headers
+            ),
+            // Only non-refunded entries count toward conversion; only patient_id/department_id/total_value are needed
+            fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/revenue_entries` +
+                `?select=patient_id,department_id,sub_department_id,total_value,is_refunded` +
+                `&is_refunded=eq.false&patient_id=not.is.null`,
+                headers
+            ),
+            axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar`, { headers }).then(r => r.data || []).catch(() => []),
+            // For the scan/IR → medical-report same-day documentation crosslink
+            fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/medical_reports?select=mr_code,report_date`,
+                headers
+            ),
+            // MDT outcomes — parsed client-side for intervention-service requests (see classifyIntervention)
+            fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/mdt_forms?select=mr_code,clinic,mdt_date,outcome,run_date`,
+                headers
+            ),
+        ]);
+
+        overview.medicalReports = countsResult[0];
+        overview.mdt = countsResult[1];
+        rawRows = dedupeRows(invResult);
+
+        patientMrToId = new Map();
+        for (const p of patientsResult) { if (p.mr_code != null) patientMrToId.set(p.mr_code, p.id); }
+
+        revenueByPatient = new Map();
+        for (const e of revenueResult) {
+            const deptId = e.sub_department_id || e.department_id; // same "which dept actually did it" rule as the revenue dashboard
+            if (!revenueByPatient.has(e.patient_id)) revenueByPatient.set(e.patient_id, []);
+            revenueByPatient.get(e.patient_id).push({ department_id: deptId, total_value: e.total_value || 0 });
+        }
+
+        deptById = new Map();
+        for (const d of deptResult) deptById.set(d.id, d.name_ar);
+
+        reportDatesByMr = new Map();
+        for (const rep of reportsResult) {
+            const d = parseReportDate(rep.report_date);
+            if (!d || rep.mr_code == null) continue;
+            const iso = toISODate(d);
+            if (!reportDatesByMr.has(rep.mr_code)) reportDatesByMr.set(rep.mr_code, new Set());
+            reportDatesByMr.get(rep.mr_code).add(iso);
+        }
+
+        mdtRows = dedupeMdtRows(mdtResult);
+
+        loaded = true;
+        loading = false;
+    }
+
+    /* ── Core aggregation ── */
+    function computeMetrics(rows, from, to) {
+        let filtered = rows;
+        if (from || to) {
+            filtered = rows.filter(r => {
+                const d = parseOrderDate(r.order_date);
+                if (!d) return false;
+                const iso = toISODate(d);
+                if (from && iso < from) return false;
+                if (to && iso > to) return false;
+                return true;
+            });
+        }
+
+        const orderSet = new Set();
+        const patientSet = new Set();
+        const byStatus = {};
+        const byType = {};
+        const byDay = new Map();    // date -> { total, byType:{} }
+        const byPhysician = new Map(); // name -> {...}
+        const byTest = new Map();  // test -> { count, byType:{}, physicians:Set }
+        let cancelledCount = 0, registeredCount = 0, orderedCount = 0;
+        const turnaroundDays = [];
+        let scheduledCount = 0;
+        let minDate = null, maxDate = null;
+        const prescribedPatients = new Set(); // mr_codes with ≥1 non-cancelled line in period, in a real service type — the conversion denominator
+        const prescribedByType = { LAB: new Set(), PA: new Set(), SCAN: new Set(), IR: new Set() };
+        // Documentation compliance: for every non-cancelled Scan/IR order (NOT lab/pathology),
+        // a medical_reports row for that patient dated the SAME DAY as order_date should exist.
+        let docTotal = 0, docDocumented = 0;
+        const docByType = { SCAN: { total: 0, documented: 0 }, IR: { total: 0, documented: 0 } };
+
+        for (const r of filtered) {
+            const dt = parseOrderDate(r.order_date);
+            const dayKey = dt ? toISODate(dt) : 'Unknown Date';
+            const physician = (r.requesting_physician || 'Unknown').trim() || 'Unknown';
+            const type = serviceType(r.order_type, r.test_name);
+            const status = r.status || 'Unknown';
+            const test = (r.test_name || 'Unknown').trim() || 'Unknown';
+
+            if (r.order_number != null) orderSet.add(r.order_number);
+            if (r.mr_code != null) patientSet.add(r.mr_code);
+
+            byStatus[status] = (byStatus[status] || 0) + 1;
+            byType[type] = (byType[type] || 0) + 1;
+            if (isCancelled(status)) cancelledCount++;
+            else if (isRegistered(status)) registeredCount++;
+            else if (isOrdered(status)) orderedCount++;
+            if (!isCancelled(status) && r.mr_code != null && type !== 'OTHER') {
+                prescribedPatients.add(r.mr_code);
+                prescribedByType[type].add(r.mr_code);
+            }
+
+            // Documentation compliance — Scan/IR orders only, per the requirement that a
+            // medical report must be filed the SAME DAY the service was prescribed.
+            if (!isCancelled(status) && (type === 'SCAN' || type === 'IR') && dayKey !== 'Unknown Date') {
+                const reportDates = reportDatesByMr.get(r.mr_code);
+                const documented = !!(reportDates && reportDates.has(dayKey));
+                docTotal++; docByType[type].total++;
+                if (documented) { docDocumented++; docByType[type].documented++; }
+            }
+
+            if (!byDay.has(dayKey)) byDay.set(dayKey, { date: dayKey, total: 0, byType: {} });
+            const dRec = byDay.get(dayKey);
+            dRec.total++;
+            dRec.byType[type] = (dRec.byType[type] || 0) + 1;
+
+            if (!byPhysician.has(physician)) byPhysician.set(physician, {
+                name: physician, total: 0, patients: new Set(), byType: {}, cancelled: 0,
+                byDay: {}, tests: {}, firstDate: null, lastDate: null,
+                scanIRTotal: 0, scanIRDocumented: 0,
+            });
+            const p = byPhysician.get(physician);
+            p.total++;
+            if (r.mr_code != null) p.patients.add(r.mr_code);
+            p.byType[type] = (p.byType[type] || 0) + 1;
+            if (isCancelled(status)) p.cancelled++;
+            p.byDay[dayKey] = (p.byDay[dayKey] || 0) + 1;
+            p.tests[test] = (p.tests[test] || 0) + 1;
+            if (!isCancelled(status) && (type === 'SCAN' || type === 'IR') && dayKey !== 'Unknown Date') {
+                p.scanIRTotal++;
+                const reportDates = reportDatesByMr.get(r.mr_code);
+                if (reportDates && reportDates.has(dayKey)) p.scanIRDocumented++;
+            }
+            if (dayKey !== 'Unknown Date') {
+                if (!p.firstDate || dayKey < p.firstDate) p.firstDate = dayKey;
+                if (!p.lastDate || dayKey > p.lastDate) p.lastDate = dayKey;
+            }
+
+            if (!byTest.has(test)) byTest.set(test, { name: test, count: 0, byType: {}, physicians: new Set() });
+            const tRec = byTest.get(test);
+            tRec.count++;
+            tRec.byType[type] = (tRec.byType[type] || 0) + 1;
+            tRec.physicians.add(physician);
+
+            if (dayKey !== 'Unknown Date') {
+                if (!minDate || dayKey < minDate) minDate = dayKey;
+                if (!maxDate || dayKey > maxDate) maxDate = dayKey;
+            }
+
+            const schedDt = parseOrderDateTime(r.schedule_date);
+            if (schedDt && dt) {
+                scheduledCount++;
+                turnaroundDays.push((schedDt - dt) / 86400000);
+            }
+        }
+
+        const dayList = Array.from(byDay.values()).sort((a, b) => a.date < b.date ? -1 : 1);
+        const physicianList = Array.from(byPhysician.values()).map(p => ({
+            ...p, docRate: p.scanIRTotal > 0 ? pct(p.scanIRDocumented, p.scanIRTotal) : null,
+        }));
+        const testList = Array.from(byTest.values()).sort((a, b) => b.count - a.count);
+
+        const calendarDays = (minDate && maxDate)
+            ? Math.max(1, Math.round((new Date(maxDate) - new Date(minDate)) / 86400000) + 1)
+            : 1;
+
+        // Working days = calendar days minus Fridays minus NATIONAL_HOLIDAYS —
+        // same rule as the revenue dashboard. Use the selected period's
+        // [from,to] when one was given (explicit period filter); otherwise
+        // fall back to the actual min/max dates seen in the data (period='all').
+        const workingDays = (from && to) ? computeWorkingDays(from, to)
+            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate)
+            : 1;
+
+        turnaroundDays.sort((a, b) => a - b);
+        const taAvg = turnaroundDays.length ? turnaroundDays.reduce((a, b) => a + b, 0) / turnaroundDays.length : null;
+        const taMedian = turnaroundDays.length ? turnaroundDays[Math.floor(turnaroundDays.length / 2)] : null;
+        const taMin = turnaroundDays.length ? turnaroundDays[0] : null;
+        const taMax = turnaroundDays.length ? turnaroundDays[turnaroundDays.length - 1] : null;
+
+        /* ── Conversion tracking: prescription → order → department → revenue ──
+         * For every patient with ≥1 non-cancelled prescribed line in this
+         * period, check whether patients.mr_code → patients.id →
+         * revenue_entries.patient_id resolves to ANY non-refunded revenue
+         * entry on record. This is a PATIENT-level match (revenue_entries has
+         * no order_number to tie a specific test to a specific bill), so
+         * "converted" means "this prescribing patient went on to generate
+         * revenue somewhere" rather than a guaranteed 1:1 order→bill link.
+         * Department breakdown attributes each converted patient's revenue
+         * to whichever department(s) it actually landed in. */
+        let convertedPatientCount = 0;
+        const unmatchedMrCount = { total: 0 }; // mr_code never bridged to a patients.id (importer not run / no match)
+        const deptConv = new Map(); // department_id -> { patients:Set(mr_code), revenue:number }
+        for (const mrCode of prescribedPatients) {
+            const patientId = patientMrToId.get(mrCode);
+            if (patientId == null) { unmatchedMrCount.total++; continue; }
+            const revs = revenueByPatient.get(patientId);
+            if (!revs || !revs.length) continue;
+            convertedPatientCount++;
+            const seenDept = new Set();
+            for (const e of revs) {
+                const deptId = e.department_id;
+                if (deptId == null) continue;
+                if (!deptConv.has(deptId)) deptConv.set(deptId, { patients: new Set(), revenue: 0 });
+                const d = deptConv.get(deptId);
+                d.revenue += e.total_value || 0;
+                if (!seenDept.has(deptId)) { d.patients.add(mrCode); seenDept.add(deptId); }
+            }
+        }
+        const conversionRate = pct(convertedPatientCount, prescribedPatients.size);
+        const deptConversionList = Array.from(deptConv.entries())
+            .map(([deptId, d]) => ({
+                deptId, name: deptName(deptId),
+                patients: d.patients.size, revenue: d.revenue,
+                rate: pct(d.patients.size, prescribedPatients.size),
+            }))
+            .sort((a, b) => b.patients - a.patients);
+
+        // Conversion scoped to each of the 4 real investigation-providing
+        // departments (Lab / Pathology / Scan / Intervention Radiology)
+        // rather than lumped into one overall figure.
+        const serviceTypeConversion = ['LAB', 'PA', 'SCAN', 'IR'].map(t => {
+            const set = prescribedByType[t];
+            let converted = 0;
+            for (const mrCode of set) {
+                const patientId = patientMrToId.get(mrCode);
+                const revs = patientId != null ? revenueByPatient.get(patientId) : null;
+                if (revs && revs.length) converted++;
+            }
+            return { type: t, name: svcLabelBi(t), prescribed: set.size, converted, rate: pct(converted, set.size) };
+        });
+
+        const docByTypeList = ['SCAN', 'IR'].map(t => ({
+            type: t, name: svcLabelBi(t), total: docByType[t].total, documented: docByType[t].documented,
+            rate: pct(docByType[t].documented, docByType[t].total),
+        }));
+
+        return {
+            total: filtered.length,
+            totalOrders: orderSet.size,
+            uniquePatients: patientSet.size,
+            distinctPhysicians: byPhysician.size,
+            distinctTests: byTest.size,
+            byStatus, byType, dayList, physicianList, testList,
+            cancelledCount, registeredCount, orderedCount,
+            cancelRate: pct(cancelledCount, filtered.length),
+            avgPerDay: filtered.length / calendarDays,
+            avgPerWorkingDay: filtered.length / workingDays,
+            calendarDays, workingDays, minDate, maxDate,
+            scheduledCount, taAvg, taMedian, taMin, taMax,
+            prescribedPatientCount: prescribedPatients.size,
+            convertedPatientCount, conversionRate,
+            unmatchedMrCount: unmatchedMrCount.total,
+            deptConversionList, serviceTypeConversion, prescribedByType,
+            docTotal, docDocumented, docRate: pct(docDocumented, docTotal), docByTypeList,
+        };
+    }
+
+    /* ── MDT intervention-request aggregation — same shape/conventions as
+     * computeMetrics() above (working-day normalization, same-day
+     * documentation crosslink), scoped to mdt_forms.outcome text that
+     * classifyIntervention() flags as requesting one of the tracked
+     * intervention services. A single MDT row can request more than one
+     * service (e.g. "Portacath insertion + Clipping"), in which case it
+     * contributes to each matched category independently. */
+    function computeMdtMetrics(rows, from, to) {
+        let filtered = rows;
+        if (from || to) {
+            filtered = rows.filter(r => {
+                const d = parseReportDate(r.mdt_date);
+                if (!d) return false;
+                const iso = toISODate(d);
+                if (from && iso < from) return false;
+                if (to && iso > to) return false;
+                return true;
+            });
+        }
+
+        const byCategory = {}; // code -> { total, documented }
+        const byDay = new Map(); // date -> { total, byCategory:{} }
+        const byClinic = new Map(); // clinic -> { name, total, documented, byCategory:{} }
+        let totalMdtForms = filtered.length;
+        let totalRequestRows = 0; // rows with ≥1 intervention match
+        let totalRequestInstances = 0; // sum across categories (a row can count in >1)
+        let totalDocumented = 0; // instance-level documented count
+        let minDate = null, maxDate = null;
+        const portacath = { total: 0, documented: 0 };
+
+        for (const r of filtered) {
+            const hits = classifyIntervention(r.outcome);
+            if (!hits.length) continue;
+            totalRequestRows++;
+
+            const dt = parseReportDate(r.mdt_date);
+            const dayKey = dt ? toISODate(dt) : 'Unknown Date';
+            const clinic = (r.clinic || 'Unknown').trim() || 'Unknown';
+            const reportDates = reportDatesByMr.get(r.mr_code);
+            const documentedThisRow = !!(reportDates && dayKey !== 'Unknown Date' && reportDates.has(dayKey));
+
+            if (dayKey !== 'Unknown Date') {
+                if (!minDate || dayKey < minDate) minDate = dayKey;
+                if (!maxDate || dayKey > maxDate) maxDate = dayKey;
+            }
+            if (!byDay.has(dayKey)) byDay.set(dayKey, { date: dayKey, total: 0, byCategory: {} });
+            const dRec = byDay.get(dayKey);
+
+            if (!byClinic.has(clinic)) byClinic.set(clinic, { name: clinic, total: 0, documented: 0, byCategory: {} });
+            const cRec = byClinic.get(clinic);
+            cRec.total++;
+            if (documentedThisRow) cRec.documented++;
+
+            for (const code of hits) {
+                totalRequestInstances++;
+                if (documentedThisRow) totalDocumented++;
+                if (!byCategory[code]) byCategory[code] = { total: 0, documented: 0 };
+                byCategory[code].total++;
+                if (documentedThisRow) byCategory[code].documented++;
+                dRec.byCategory[code] = (dRec.byCategory[code] || 0) + 1;
+                cRec.byCategory[code] = (cRec.byCategory[code] || 0) + 1;
+                if (code === 'PORTACATH') {
+                    portacath.total++;
+                    if (documentedThisRow) portacath.documented++;
+                }
+            }
+            dRec.total++;
+        }
+
+        const dayList = Array.from(byDay.values()).sort((a, b) => a.date < b.date ? -1 : 1);
+        const clinicList = Array.from(byClinic.values()).map(c => ({ ...c, docRate: pct(c.documented, c.total) }));
+
+        const workingDays = (from && to) ? computeWorkingDays(from, to)
+            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate)
+            : 1;
+
+        const categoryList = Object.entries(byCategory)
+            .map(([code, v]) => ({ code, name: INTERVENTION_TYPES[code] || code, total: v.total, documented: v.documented, rate: pct(v.documented, v.total) }))
+            .sort((a, b) => b.total - a.total);
+
+        return {
+            totalMdtForms, totalRequestRows, totalRequestInstances, totalDocumented,
+            docRate: pct(totalDocumented, totalRequestInstances),
+            portacathTotal: portacath.total, portacathDocumented: portacath.documented,
+            portacathRate: pct(portacath.documented, portacath.total),
+            categoryList, dayList, clinicList,
+            workingDays, minDate, maxDate,
+            requestsPerWorkingDay: totalRequestInstances / workingDays,
+        };
+    }
+
+    function clinicComparator(col, dir) {
+        const mul = dir === 'asc' ? 1 : -1;
+        return (a, b) => {
+            let va, vb;
+            switch (col) {
+                case 'name': return mul * a.name.localeCompare(b.name);
+                case 'documented': va = a.documented; vb = b.documented; break;
+                case 'docRate': va = a.docRate; vb = b.docRate; break;
+                case 'total': default: va = a.total; vb = b.total; break;
+            }
+            return mul * (va - vb);
+        };
+    }
+
+    function physicianComparator(col, dir) {
+        const mul = dir === 'asc' ? 1 : -1;
+        return (a, b) => {
+            let va, vb;
+            switch (col) {
+                case 'name': va = a.name; vb = b.name; return mul * va.localeCompare(vb);
+                case 'patients': va = a.patients.size; vb = b.patients.size; break;
+                case 'cancelRate': va = pct(a.cancelled, a.total); vb = pct(b.cancelled, b.total); break;
+                case 'LAB': case 'PA': case 'SCAN': case 'IR': va = a.byType[col] || 0; vb = b.byType[col] || 0; break;
+                case 'docRate': va = a.docRate == null ? -1 : a.docRate; vb = b.docRate == null ? -1 : b.docRate; break;
+                case 'total': default: va = a.total; vb = b.total; break;
+            }
+            return mul * (va - vb);
+        };
+    }
+
+    /* ═══════════════════════════ RENDER: SHELL ═══════════════════════════ */
+    function renderShell() {
+        const section = document.getElementById('prescribingDashboardSection');
+        if (!section) return;
+        const { from, to } = getDateRange();
+        const pLabels = { today: 'Today', week: 'Last 7 Days', month: 'This Month', quarter: 'Last 90 Days', all: 'All Time', custom: 'Custom' };
+        const periodText = state.period === 'all' ? 'Full archive' : `${from} → ${to}`;
+
+        section.innerHTML = `
+<style>
+.pd-kpi{transition:transform .15s,box-shadow .15s;cursor:default}
+.pd-kpi:hover{transform:translateY(-3px);box-shadow:0 8px 25px rgba(0,0,0,.15)}
+.pd-pill{transition:all .12s;cursor:pointer}
+.pd-pill.p-active{background:#6366f1;color:#fff;border-color:#6366f1}
+.pd-section-hdr{background:linear-gradient(135deg,#6366f1 0%,#8b5cf6 100%);color:#fff;border-radius:12px 12px 0 0;padding:12px 16px}
+.pd-section-hdr-amber{background:linear-gradient(135deg,#f59e0b 0%,#d97706 100%);color:#fff;border-radius:12px 12px 0 0;padding:12px 16px}
+.pd-section-hdr-emerald{background:linear-gradient(135deg,#10b981 0%,#059669 100%);color:#fff;border-radius:12px 12px 0 0;padding:12px 16px}
+.pd-section-hdr-slate{background:linear-gradient(135deg,#475569 0%,#1e293b 100%);color:#fff;border-radius:12px 12px 0 0;padding:12px 16px}
+.pd-row{cursor:pointer;transition:background .1s}
+.pd-row:hover{background:#f8fafc}
+.pd-sort{cursor:pointer;user-select:none}
+.pd-sort:hover{color:#4f46e5}
+.pd-rot{transform:rotate(180deg)}
+.pd-svc-row{cursor:pointer;transition:background .1s}
+.pd-svc-row:hover{background:#f0fdf4}
+</style>
+
+<!-- ══ HEADER ══ -->
+<div class="flex flex-wrap gap-3 items-start justify-between mb-3">
+    <div>
+        <h2 class="text-2xl font-bold text-gray-800 flex items-center gap-2">
+            <span class="inline-block w-1 h-7 rounded-full bg-indigo-500"></span>
+            Prescribing Dashboard
+        </h2>
+        <p class="text-xs text-gray-400 mt-1 ml-3">Investigations · Period: <strong>${periodText}</strong></p>
+    </div>
+    <div class="flex flex-wrap gap-2 items-center">
+        ${Object.entries(pLabels).map(([p, l]) => `
+        <button onclick="window._pd.setPeriod('${p}')"
+            class="pd-pill px-4 py-1.5 rounded-full text-sm font-medium bg-white shadow-sm border border-gray-200 text-gray-600 ${state.period === p ? 'p-active' : ''}">
+            ${l}</button>`).join('')}
+        <div id="pdCustomRange" class="${state.period === 'custom' ? 'flex' : 'hidden'} gap-1 items-center">
+            <input type="date" id="pdFrom" value="${from || ''}" onchange="window._pd.setCustom()" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+            <span class="text-gray-400 text-xs">—</span>
+            <input type="date" id="pdTo" value="${to || ''}" onchange="window._pd.setCustom()" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+        </div>
+        <button onclick="window._pd.refresh()" class="px-4 py-1.5 rounded-full text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1 shadow-sm">
+            <i class="ri-refresh-line"></i> Refresh</button>
+        <button id="pdExportBtn" onclick="window._pd.exportExcel()" class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
+            <i class="ri-file-excel-2-line"></i> Export Excel</button>
+    </div>
+</div>
+
+<!-- ══ CONTEXT STRIP ══ -->
+<div class="flex flex-wrap gap-4 text-xs text-gray-500 mb-5 ml-3">
+    <span><i class="ri-file-text-line"></i> ${overview.medicalReports != null ? fmt(overview.medicalReports) : '—'} medical reports on file</span>
+    <span><i class="ri-team-line"></i> ${overview.mdt != null ? fmt(overview.mdt) : '—'} MDT sessions on file</span>
+</div>
+
+<!-- ══ KPIs ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
+    <div class="pd-section-hdr flex items-center gap-2">
+        <i class="ri-dashboard-3-line text-white/80"></i>
+        <span class="font-bold">Key Performance Indicators</span>
+        <span class="text-xs opacity-70 ml-2">Overall summary for the selected period</span>
+    </div>
+    <div id="pdKPIs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-8 gap-3 p-4">
+        <div class="col-span-full text-center text-gray-400 py-6 animate-pulse">Loading data…</div>
+    </div>
+</div>
+
+<!-- ══ DAILY TREND ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <div class="pd-section-hdr-emerald flex items-center gap-2">
+        <i class="ri-line-chart-line text-white/80"></i>
+        <span class="font-bold">Daily Trend</span>
+        <span class="text-xs opacity-70">Investigations ordered per day, split by service type</span>
+    </div>
+    <div class="p-4"><canvas id="pdTrend" height="90"></canvas></div>
+</div>
+
+<!-- ══ STATUS / TYPE BREAKDOWN ══ -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+    <div class="bg-white rounded-xl shadow-sm overflow-hidden">
+        <div class="pd-section-hdr flex items-center gap-2">
+            <i class="ri-flag-2-line text-white/80"></i>
+            <span class="font-bold">By Status</span>
+        </div>
+        <div class="p-4 flex gap-4 items-center">
+            <div style="width:150px;height:150px;flex-shrink:0"><canvas id="pdStatusChart"></canvas></div>
+            <div id="pdStatusLegend" class="flex-1 text-sm"></div>
+        </div>
+    </div>
+    <div class="bg-white rounded-xl shadow-sm overflow-hidden">
+        <div class="pd-section-hdr-amber flex items-center gap-2">
+            <i class="ri-flask-line text-white/80"></i>
+            <span class="font-bold">By Service Type</span>
+        </div>
+        <div class="p-4 flex gap-4 items-center">
+            <div style="width:150px;height:150px;flex-shrink:0"><canvas id="pdTypeChart"></canvas></div>
+            <div id="pdTypeLegend" class="flex-1 text-sm"></div>
+        </div>
+    </div>
+</div>
+
+<!-- ══ TURNAROUND ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <div class="pd-section-hdr-slate flex items-center gap-2">
+        <i class="ri-timer-line text-white/80"></i>
+        <span class="font-bold">Scheduling Turnaround</span>
+        <span class="text-xs opacity-70">Order date → schedule date, only for orders that have a schedule date</span>
+    </div>
+    <div id="pdTurnaround" class="grid grid-cols-2 md:grid-cols-5 gap-3 p-4"></div>
+</div>
+
+<!-- ══ CONVERSION BY INVESTIGATION-PROVIDING DEPARTMENT ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <div class="pd-section-hdr-emerald flex items-center gap-2">
+        <i class="ri-exchange-dollar-line text-white/80"></i>
+        <span class="font-bold">Conversion by Department</span>
+        <span class="text-xs opacity-70">Prescribed → billed, scoped to the 4 investigation-providing departments · click a row to see where its revenue landed</span>
+    </div>
+    <div id="pdConvNote" class="px-4 pt-3 text-xs text-amber-600 hidden"></div>
+    <div class="overflow-x-auto p-4">
+        <table class="w-full text-sm">
+            <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                <th class="pb-1.5 text-left">Department</th>
+                <th class="pb-1.5 text-right">Prescribed Patients</th>
+                <th class="pb-1.5 text-right">Converted</th>
+                <th class="pb-1.5 text-right">Conversion Rate</th>
+            </tr></thead>
+            <tbody id="pdSvcConvTable"><tr><td colspan="4" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+        </table>
+    </div>
+    <div id="pdSvcConvDrill" class="hidden border-t border-gray-100 bg-gray-50 p-4"></div>
+
+    <!-- ══ Billing-department detail (secondary view, collapsible) ══ -->
+    <div class="border-t border-gray-100">
+        <button onclick="window._pd.toggleCard('pdBillDept')" class="w-full flex items-center justify-between px-4 py-2.5 text-xs font-semibold text-gray-500 hover:bg-gray-50">
+            <span><i class="ri-building-2-line"></i>&nbsp; Where did that revenue actually land? (by billing department)</span>
+            <i id="pdBillDeptChev" class="ri-arrow-down-s-line transition-transform"></i>
+        </button>
+        <div id="pdBillDeptBody" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4 p-4 pt-0">
+            <div><canvas id="pdConvChart" height="220"></canvas></div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                    <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                        <th class="pb-1.5 text-left">Billing Department</th>
+                        <th class="pb-1.5 text-right">Converted Patients</th>
+                        <th class="pb-1.5 text-right">Conversion Rate</th>
+                        <th class="pb-1.5 text-right">Revenue (EGP)</th>
+                    </tr></thead>
+                    <tbody id="pdConvTable"><tr><td colspan="4" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ══ DOCUMENTATION COMPLIANCE (Scan/IR ↔ medical_reports crosslink) ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <button onclick="window._pd.toggleCard('pdDoc')" class="w-full pd-section-hdr-slate flex items-center gap-2 text-left">
+        <i class="ri-file-shield-2-line text-white/80"></i>
+        <span class="font-bold">Documentation Compliance</span>
+        <span class="text-xs opacity-70">Scan &amp; Intervention Radiology orders only — does a medical report exist for the same day it was prescribed?</span>
+        <i id="pdDocChev" class="ri-arrow-down-s-line ml-auto transition-transform text-white/80"></i>
+    </button>
+    <div id="pdDocBody" class="p-4">
+        <div id="pdDocSummary" class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4"></div>
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Physician Documentation Rate — see the "Doc %" column in the table below, sortable</p>
+    </div>
+</div>
+
+<!-- ══ PHYSICIAN TABLE ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-4">
+    <div class="pd-section-hdr flex flex-wrap gap-3 items-center justify-between">
+        <div class="flex items-center gap-2">
+            <i class="ri-user-star-line text-white/80"></i>
+            <span class="font-bold">By Requesting Physician</span>
+            <span class="text-xs opacity-70">Click a row to drill into that physician's activity · "Doc %" = same-day medical report rate for their Scan/IR orders</span>
+        </div>
+        <input id="pdPhysicianSearch" type="text" placeholder="Search physician…" oninput="window._pd.filterPhysicians(this.value)"
+            class="text-xs border-0 rounded-full px-3 py-1.5 shadow-sm text-gray-700 w-48"/>
+    </div>
+    <div class="overflow-x-auto p-4">
+        <table class="w-full text-sm">
+            <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                <th class="pb-1.5 text-left pd-sort" onclick="window._pd.sortPhysicians('name')">Physician</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('total')">Total</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('patients')">Patients</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('LAB')">Lab</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('PA')">Path</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('SCAN')">Scan</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('IR')">IR</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('docRate')">Doc %</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortPhysicians('cancelRate')">Cancel %</th>
+            </tr></thead>
+            <tbody id="pdPhysicianTable"><tr><td colspan="9" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</div>
+
+<!-- ══ DEEP DIVE ══ -->
+<div id="pdDeep" class="hidden bg-white rounded-xl shadow-sm overflow-hidden mb-4 border-2 border-indigo-400">
+    <div class="pd-section-hdr flex justify-between items-center">
+        <div class="flex items-center gap-2">
+            <i class="ri-search-eye-line text-white/80"></i>
+            <span id="pdDeepTitle" class="font-bold">Physician Detail</span>
+        </div>
+        <button onclick="window._pd.closeDeep()" class="text-white/70 hover:text-white text-xl leading-none px-2">&times; Close</button>
+    </div>
+    <div id="pdDeepBody" class="p-4"></div>
+</div>
+
+<!-- ══ TOP TESTS ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden">
+    <div class="pd-section-hdr-amber flex flex-wrap gap-3 items-center justify-between">
+        <div class="flex items-center gap-2">
+            <i class="ri-test-tube-line text-white/80"></i>
+            <span class="font-bold">Top Tests</span>
+            <span class="text-xs opacity-70">Most frequently ordered tests in this period</span>
+        </div>
+        <input id="pdTestSearch" type="text" placeholder="Search test…" oninput="window._pd.filterTests(this.value)"
+            class="text-xs border-0 rounded-full px-3 py-1.5 shadow-sm text-gray-700 w-48"/>
+    </div>
+    <div class="overflow-x-auto p-4">
+        <table class="w-full text-sm">
+            <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                <th class="pb-1.5 text-left">Test</th>
+                <th class="pb-1.5 text-left">Type</th>
+                <th class="pb-1.5 text-right">Count</th>
+                <th class="pb-1.5 text-right">Distinct Physicians</th>
+                <th class="pb-1.5 text-right">Share</th>
+            </tr></thead>
+            <tbody id="pdTestTable"><tr><td colspan="5" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</div>
+
+<!-- ══ MDT INTERVENTION REQUESTS ══ -->
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mt-4">
+    <div class="pd-section-hdr flex items-center gap-2">
+        <i class="ri-file-list-2-line text-white/80"></i>
+        <span class="font-bold">MDT Intervention Requests</span>
+        <span class="text-xs opacity-70">Intervention services (Porta-Cath, clip markers, etc.) requested in MDT outcomes, and whether a same-day medical report backs the request</span>
+    </div>
+    <p class="text-xs text-gray-400 px-4 pt-3">Detected by keyword pattern from free-text outcomes — a request that's phrased unusually could be missed. Porta-Cath detection specifically requires "port" immediately followed by "cath" (allowing typos/spacing), so it does not fire on the unrelated "PORT to &lt;site&gt;" radiotherapy-portal phrasing.</p>
+    <div id="pdMdtKPIs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 p-4">
+        <div class="col-span-full text-center text-gray-400 py-6 animate-pulse">Loading data…</div>
+    </div>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 px-4 pb-4">
+        <div class="border border-gray-100 rounded-xl p-3">
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Requests Over Time</p>
+            <canvas id="pdMdtTrend" height="140"></canvas>
+        </div>
+        <div class="border border-gray-100 rounded-xl p-3">
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">By Intervention Type</p>
+            <div class="flex gap-4 items-center">
+                <div style="width:130px;height:130px;flex-shrink:0"><canvas id="pdMdtCatChart"></canvas></div>
+                <div id="pdMdtCatLegend" class="flex-1 text-sm"></div>
+            </div>
+        </div>
+    </div>
+    <div class="border-t border-gray-100 flex flex-wrap gap-3 items-center justify-between px-4 py-2.5">
+        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500">
+            <i class="ri-hospital-line"></i>&nbsp; By Requesting Clinic — click a column header to sort
+        </div>
+        <input id="pdMdtClinicSearch" type="text" placeholder="Search clinic…" oninput="window._pd.filterMdtClinics(this.value)"
+            class="text-xs border-0 rounded-full px-3 py-1.5 shadow-sm bg-gray-50 text-gray-700 w-48"/>
+    </div>
+    <div class="overflow-x-auto p-4 pt-0">
+        <table class="w-full text-sm">
+            <thead><tr class="text-xs text-gray-400 font-semibold border-b">
+                <th class="pb-1.5 text-left pd-sort" onclick="window._pd.sortMdtClinics('name')">Clinic</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortMdtClinics('total')">Requests</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortMdtClinics('documented')">Documented</th>
+                <th class="pb-1.5 text-right pd-sort" onclick="window._pd.sortMdtClinics('docRate')">Doc %</th>
+            </tr></thead>
+            <tbody id="pdMdtClinicTable"><tr><td colspan="4" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</div>`;
+    }
+
+    /* ═══════════════════════════ RENDER: KPIs ═══════════════════════════ */
+    function renderKPIs(m) {
+        const el = document.getElementById('pdKPIs');
+        if (!el) return;
+        const tiles = [
+            { icon: 'ri-flask-fill', bg: 'from-indigo-500 to-indigo-700', val: fmt(m.total), unit: `investigations · ${fmtF(m.avgPerWorkingDay)}/working day`, label: 'Total Investigations' },
+            { icon: 'ri-file-list-3-fill', bg: 'from-violet-500 to-violet-700', val: fmt(m.totalOrders), unit: `distinct orders ${wdTag(m.totalOrders, m.workingDays)}`, label: 'Total Orders' },
+            { icon: 'ri-user-heart-fill', bg: 'from-emerald-500 to-emerald-700', val: fmt(m.uniquePatients), unit: `unique MR codes ${wdTag(m.uniquePatients, m.workingDays)}`, label: 'Unique Patients' },
+            { icon: 'ri-user-star-fill', bg: 'from-teal-500 to-teal-700', val: fmt(m.distinctPhysicians), unit: 'requesting', label: 'Distinct Physicians' },
+            { icon: 'ri-test-tube-fill', bg: 'from-cyan-500 to-cyan-700', val: fmt(m.distinctTests), unit: 'distinct tests', label: 'Test Variety' },
+            { icon: 'ri-check-double-line', bg: 'from-amber-500 to-amber-700', val: fmt(m.registeredCount), unit: `${pct(m.registeredCount, m.total).toFixed(1)}% of total`, label: 'Registered' },
+            { icon: 'ri-close-circle-line', bg: m.cancelledCount > 0 ? 'from-rose-500 to-rose-700' : 'from-gray-400 to-gray-600', val: fmt(m.cancelledCount), unit: `${m.cancelRate.toFixed(1)}% cancel rate`, label: 'Cancelled' },
+            { icon: 'ri-exchange-dollar-line', bg: 'from-fuchsia-500 to-fuchsia-700', val: `${m.conversionRate.toFixed(1)}%`, unit: `${fmt(m.convertedPatientCount)} of ${fmt(m.prescribedPatientCount)} patients billed`, label: 'Prescription → Revenue Conversion' },
+            { icon: 'ri-file-shield-2-line', bg: m.docRate >= 90 ? 'from-emerald-500 to-emerald-700' : m.docRate >= 60 ? 'from-amber-500 to-amber-700' : 'from-rose-500 to-rose-700', val: `${m.docRate.toFixed(1)}%`, unit: `${fmt(m.docDocumented)} of ${fmt(m.docTotal)} Scan/IR orders documented`, label: 'Same-Day Report Documentation' },
+        ];
+        el.innerHTML = tiles.map(t => `
+            <div class="pd-kpi bg-gradient-to-br ${t.bg} text-white rounded-xl p-4 shadow-sm">
+                <i class="${t.icon} text-2xl opacity-70 block mb-2"></i>
+                <div class="text-xl font-bold leading-tight">${t.val}</div>
+                <div class="text-xs opacity-60 mt-0.5">${t.unit}</div>
+                <div class="text-xs opacity-80 mt-2 font-medium">${t.label}</div>
+            </div>`).join('');
+    }
+
+    function renderTurnaround(m) {
+        const el = document.getElementById('pdTurnaround');
+        if (!el) return;
+        if (!m.scheduledCount) {
+            el.innerHTML = `<div class="col-span-full text-center text-gray-400 py-4">No orders in this period have a schedule date</div>`;
+            return;
+        }
+        const items = [
+            { label: 'Scheduled Orders', val: fmt(m.scheduledCount), sub: `${pct(m.scheduledCount, m.total).toFixed(1)}% of total` },
+            { label: 'Avg. Turnaround', val: `${fmtF(m.taAvg)} days`, sub: 'order → schedule' },
+            { label: 'Median Turnaround', val: `${fmtF(m.taMedian)} days`, sub: '' },
+            { label: 'Fastest', val: `${fmtF(m.taMin)} days`, sub: '' },
+            { label: 'Slowest', val: `${fmtF(m.taMax)} days`, sub: '' },
+        ];
+        el.innerHTML = items.map(i => `
+            <div class="bg-gray-50 rounded-xl p-3 border border-gray-100 text-center">
+                <div class="font-bold text-gray-800 text-lg">${i.val}</div>
+                <div class="text-xs text-gray-500 mt-0.5">${i.label}</div>
+                ${i.sub ? `<div class="text-[10px] text-gray-400 mt-0.5">${i.sub}</div>` : ''}
+            </div>`).join('');
+    }
+
+    /* ═══════════════════════════ RENDER: CHARTS ═══════════════════════════ */
+    function destroyCharts() { Object.values(charts).forEach(c => { try { c.destroy(); } catch (e) {} }); charts = {}; }
+    function safeCanvas(id) { return document.getElementById(id); }
+
+    function renderTrendChart(m) {
+        const c = safeCanvas('pdTrend');
+        if (!c || !m.dayList.length) return;
+        const types = Object.keys(m.byType);
+        charts.trend = new Chart(c, {
+            type: 'bar',
+            data: {
+                labels: m.dayList.map(d => fmtDate(d.date)),
+                datasets: types.map((t, i) => ({
+                    label: svcLabel(t),
+                    data: m.dayList.map(d => d.byType[t] || 0),
+                    backgroundColor: svcColor(t, i),
+                    stack: 'stack1',
+                    borderRadius: 2,
+                })),
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { position: 'top', labels: { font: { size: 11 }, boxWidth: 10, padding: 8 } } },
+                scales: { x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 20 } }, y: { stacked: true } },
+            },
+        });
+    }
+
+    function renderStatusChart(m) {
+        const c = safeCanvas('pdStatusChart');
+        if (!c) return;
+        const entries = Object.entries(m.byStatus);
+        charts.status = new Chart(c, {
+            type: 'doughnut',
+            data: {
+                labels: entries.map(([s]) => statusLabel(s)),
+                datasets: [{ data: entries.map(([, v]) => v), backgroundColor: entries.map(([s]) => statusColor(s)), borderWidth: 2 }],
+            },
+            options: { responsive: true, cutout: '58%', plugins: { legend: { display: false } } },
+        });
+        const leg = document.getElementById('pdStatusLegend');
+        if (leg) {
+            leg.innerHTML = entries.sort((a, b) => b[1] - a[1]).map(([s, v]) => `
+                <div class="flex items-center justify-between py-0.5">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm flex-shrink-0" style="background:${statusColor(s)}"></span>${esc(statusLabel(s))}</span>
+                    <span class="text-gray-500">${fmt(v)} · ${pct(v, m.total).toFixed(1)}%</span>
+                </div>`).join('');
+        }
+    }
+
+    function renderTypeChart(m) {
+        const c = safeCanvas('pdTypeChart');
+        if (!c) return;
+        const entries = Object.entries(m.byType);
+        charts.type = new Chart(c, {
+            type: 'doughnut',
+            data: {
+                labels: entries.map(([t]) => svcLabel(t)),
+                datasets: [{ data: entries.map(([, v]) => v), backgroundColor: entries.map(([t], i) => svcColor(t, i)), borderWidth: 2 }],
+            },
+            options: { responsive: true, cutout: '58%', plugins: { legend: { display: false } } },
+        });
+        const leg = document.getElementById('pdTypeLegend');
+        if (leg) {
+            leg.innerHTML = entries.sort((a, b) => b[1] - a[1]).map(([t, v], i) => `
+                <div class="flex items-center justify-between py-0.5">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm flex-shrink-0" style="background:${svcColor(t, i)}"></span>${esc(svcLabel(t))}</span>
+                    <span class="text-gray-500">${fmt(v)} · ${pct(v, m.total).toFixed(1)}%</span>
+                </div>`).join('');
+        }
+    }
+
+    function renderConversionChart(m) {
+        const note = document.getElementById('pdConvNote');
+        if (note) {
+            if (m.unmatchedMrCount > 0) {
+                note.classList.remove('hidden');
+                note.innerHTML = `<i class="ri-error-warning-line"></i> ${fmt(m.unmatchedMrCount)} prescribing patient(s) have no matching patients.mr_code — run/re-run the mr_code ↔ national_id importer to bridge them; they're excluded from these breakdowns but still counted as "prescribed".`;
+            } else {
+                note.classList.add('hidden');
+            }
+        }
+
+        const c = safeCanvas('pdConvChart');
+        const tbody = document.getElementById('pdConvTable');
+        const list = m.deptConversionList.slice(0, 12);
+
+        if (!list.length) {
+            if (tbody) tbody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-400 py-4">No matched revenue found for prescribing patients in this period yet</td></tr>`;
+            return;
+        }
+
+        if (c) {
+            charts.conv = new Chart(c, {
+                type: 'bar',
+                data: {
+                    labels: list.map(d => d.name),
+                    datasets: [{ label: 'Conversion Rate (%)', data: list.map(d => d.rate), backgroundColor: '#10b981', borderRadius: 3 }],
+                },
+                options: {
+                    indexAxis: 'y',
+                    responsive: true,
+                    plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => `${ctx.parsed.x.toFixed(1)}% conversion` } } },
+                    scales: { x: { beginAtZero: true, ticks: { callback: v => v + '%' } } },
+                },
+            });
+        }
+        if (tbody) {
+            tbody.innerHTML = list.map(d => `
+                <tr class="border-b border-gray-50">
+                    <td class="py-2 text-gray-700">${esc(d.name)}</td>
+                    <td class="py-2 text-right">${fmt(d.patients)}</td>
+                    <td class="py-2 text-right text-emerald-600 font-medium">${d.rate.toFixed(1)}%</td>
+                    <td class="py-2 text-right text-gray-500">${fmt(d.revenue)}</td>
+                </tr>`).join('');
+        }
+    }
+
+    /* Primary conversion view — the 4 real investigation-providing departments.
+     * Each row is clickable to reveal (on demand, from lastMetrics) which
+     * billing departments that type's converted patients' revenue landed in. */
+    function renderServiceTypeConversion(m) {
+        const tbody = document.getElementById('pdSvcConvTable');
+        if (!tbody) return;
+        tbody.innerHTML = m.serviceTypeConversion.map(s => `
+            <tr class="pd-svc-row border-b border-gray-50" onclick="window._pd.openSvcConvDrill('${s.type}')">
+                <td class="py-2 text-gray-700 font-medium">${esc(s.name)}</td>
+                <td class="py-2 text-right">${fmt(s.prescribed)}</td>
+                <td class="py-2 text-right">${fmt(s.converted)}</td>
+                <td class="py-2 text-right text-emerald-600 font-medium">${s.rate.toFixed(1)}%</td>
+            </tr>`).join('');
+    }
+
+    /* Click-through drill-down: for the clicked service type, compute (on the
+     * fly, from the sets kept on lastMetrics) which billing departments its
+     * converted patients' revenue actually landed in — same logic as the
+     * overall deptConversionList but scoped to just this one service type. */
+    function renderSvcConvDrill(type) {
+        const m = lastMetrics;
+        const panel = document.getElementById('pdSvcConvDrill');
+        if (!m || !panel) return;
+        const set = m.prescribedByType[type];
+        const deptMap = new Map(); // deptId -> Set(mr_code)
+        for (const mrCode of set) {
+            const patientId = patientMrToId.get(mrCode);
+            const revs = patientId != null ? revenueByPatient.get(patientId) : null;
+            if (!revs || !revs.length) continue;
+            for (const e of revs) {
+                if (e.department_id == null) continue;
+                if (!deptMap.has(e.department_id)) deptMap.set(e.department_id, new Set());
+                deptMap.get(e.department_id).add(mrCode);
+            }
+        }
+        const rows = Array.from(deptMap.entries())
+            .map(([deptId, s]) => ({ name: deptName(deptId), patients: s.size }))
+            .sort((a, b) => b.patients - a.patients)
+            .slice(0, 10);
+
+        panel.classList.remove('hidden');
+        panel.innerHTML = rows.length ? `
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">${esc(svcLabelBi(type))} — converted patients by billing department</p>
+            <div class="flex flex-wrap gap-2">
+                ${rows.map(r => `<span class="text-xs bg-white border border-gray-200 rounded-full px-3 py-1.5 shadow-sm">${esc(r.name)} <strong class="text-emerald-600">${fmt(r.patients)}</strong></span>`).join('')}
+            </div>` :
+            `<p class="text-xs text-gray-400">No converted patients for ${esc(svcLabelBi(type))} in this period yet.</p>`;
+    }
+
+    function renderDocSummary(m) {
+        const el = document.getElementById('pdDocSummary');
+        if (!el) return;
+        const cards = [
+            { label: 'Overall', total: m.docTotal, documented: m.docDocumented, rate: m.docRate },
+            ...m.docByTypeList.map(d => ({ label: d.name, total: d.total, documented: d.documented, rate: d.rate })),
+        ];
+        el.innerHTML = cards.map(c => `
+            <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                <div class="font-bold text-lg ${c.total === 0 ? 'text-gray-300' : c.rate >= 90 ? 'text-emerald-600' : c.rate >= 60 ? 'text-amber-600' : 'text-rose-500'}">${c.total === 0 ? '—' : c.rate.toFixed(1) + '%'}</div>
+                <div class="text-xs text-gray-500 mt-0.5">${esc(c.label)} · ${fmt(c.documented)}/${fmt(c.total)}</div>
+            </div>`).join('');
+    }
+
+    /* ═══════════════════════════ RENDER: PHYSICIAN TABLE ═══════════════════════════ */
+    function renderPhysicianTable(m) {
+        const tbody = document.getElementById('pdPhysicianTable');
+        if (!tbody) return;
+        let list = m.physicianList.filter(p => !state.physicianSearch || p.name.toLowerCase().includes(state.physicianSearch.toLowerCase()));
+        list = list.slice().sort(physicianComparator(state.physicianSort.col, state.physicianSort.dir));
+
+        if (!list.length) { tbody.innerHTML = `<tr><td colspan="9" class="text-center text-gray-400 py-4">No matching physicians</td></tr>`; return; }
+
+        tbody.innerHTML = list.map(p => `
+            <tr class="pd-row border-b border-gray-50" onclick="window._pd.openDeep('${esc(p.name).replace(/'/g, "\\'")}')">
+                <td class="py-2 text-gray-700 font-medium">${esc(p.name)}</td>
+                <td class="py-2 text-right">${fmt(p.total)}</td>
+                <td class="py-2 text-right">${fmt(p.patients.size)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(p.byType.LAB || 0)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(p.byType.PA || 0)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(p.byType.SCAN || 0)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(p.byType.IR || 0)}</td>
+                <td class="py-2 text-right font-medium ${p.docRate == null ? 'text-gray-300' : p.docRate >= 90 ? 'text-emerald-600' : p.docRate >= 60 ? 'text-amber-600' : 'text-rose-500'}">${p.docRate == null ? '—' : p.docRate.toFixed(1) + '%'}</td>
+                <td class="py-2 text-right ${p.cancelled > 0 ? 'text-rose-500' : 'text-gray-400'}">${pct(p.cancelled, p.total).toFixed(1)}%</td>
+            </tr>`).join('');
+    }
+
+    function renderDeepDive(name, m) {
+        const panel = document.getElementById('pdDeep');
+        const title = document.getElementById('pdDeepTitle');
+        const body = document.getElementById('pdDeepBody');
+        if (!panel || !body) return;
+        const p = m.physicianList.find(x => x.name === name);
+        if (!p) { panel.classList.add('hidden'); return; }
+
+        panel.classList.remove('hidden');
+        if (title) title.textContent = name;
+
+        const days = Object.keys(p.byDay).sort();
+        const topTests = Object.entries(p.tests).sort((a, b) => b[1] - a[1]).slice(0, 10);
+
+        body.innerHTML = `
+            <div class="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-gray-800 text-lg">${fmt(p.total)}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Total Investigations</div>
+                </div>
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-gray-800 text-lg">${fmt(p.patients.size)}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Unique Patients</div>
+                </div>
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-lg ${p.docRate == null ? 'text-gray-300' : p.docRate >= 90 ? 'text-emerald-600' : p.docRate >= 60 ? 'text-amber-600' : 'text-rose-500'}">${p.docRate == null ? '—' : p.docRate.toFixed(1) + '%'}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Doc Rate (${fmt(p.scanIRTotal)} Scan/IR)</div>
+                </div>
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-gray-800 text-lg">${pct(p.cancelled, p.total).toFixed(1)}%</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Cancel Rate</div>
+                </div>
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-gray-800 text-lg">${days.length}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Active Days</div>
+                </div>
+                <div class="bg-gray-50 rounded-xl p-3 text-center border border-gray-100">
+                    <div class="font-bold text-gray-800 text-sm">${p.firstDate ? fmtDate(p.firstDate) : '—'} → ${p.lastDate ? fmtDate(p.lastDate) : '—'}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">Date Range</div>
+                </div>
+            </div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div>
+                    <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Daily Activity</p>
+                    <canvas id="pdDeepChart" height="180"></canvas>
+                </div>
+                <div>
+                    <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Top Tests Ordered</p>
+                    <table class="w-full text-sm">
+                        <tbody>
+                            ${topTests.map(([t, v]) => `
+                                <tr class="border-b border-gray-50">
+                                    <td class="py-1.5 text-gray-700">${esc(t)}</td>
+                                    <td class="py-1.5 text-right text-gray-500">${fmt(v)}</td>
+                                </tr>`).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+
+        const dc = document.getElementById('pdDeepChart');
+        if (dc) {
+            if (charts.deep) { try { charts.deep.destroy(); } catch (e) {} }
+            charts.deep = new Chart(dc, {
+                type: 'bar',
+                data: { labels: days.map(fmtDate), datasets: [{ label: 'Investigations', data: days.map(d => p.byDay[d]), backgroundColor: '#6366f1', borderRadius: 3 }] },
+                options: { responsive: true, plugins: { legend: { display: false } } },
+            });
+        }
+    }
+
+    /* ═══════════════════════════ RENDER: TEST TABLE ═══════════════════════════ */
+    function renderTestTable(m) {
+        const tbody = document.getElementById('pdTestTable');
+        if (!tbody) return;
+        let list = m.testList.filter(t => !state.testSearch || t.name.toLowerCase().includes(state.testSearch.toLowerCase()));
+        list = list.slice(0, 30);
+        if (!list.length) { tbody.innerHTML = `<tr><td colspan="5" class="text-center text-gray-400 py-4">No matching tests</td></tr>`; return; }
+        tbody.innerHTML = list.map(t => {
+            const topType = Object.entries(t.byType).sort((a, b) => b[1] - a[1])[0];
+            return `
+            <tr class="border-b border-gray-50">
+                <td class="py-2 text-gray-700">${esc(t.name)}</td>
+                <td class="py-2 text-gray-500">${topType ? esc(svcLabel(topType[0])) : '—'}</td>
+                <td class="py-2 text-right">${fmt(t.count)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(t.physicians.size)}</td>
+                <td class="py-2 text-right text-gray-500">${pct(t.count, m.total).toFixed(1)}%</td>
+            </tr>`;
+        }).join('');
+    }
+
+    /* ═══════════════════════════ RENDER: MDT INTERVENTION REQUESTS ═══════════════════════════ */
+    function renderMdtKPIs(m) {
+        const el = document.getElementById('pdMdtKPIs');
+        if (!el) return;
+        const portaTile = {
+            icon: 'ri-syringe-line', bg: m.portacathRate >= 90 ? 'from-emerald-500 to-emerald-700' : m.portacathRate >= 60 ? 'from-amber-500 to-amber-700' : 'from-rose-500 to-rose-700',
+            val: `${m.portacathRate.toFixed(1)}%`, unit: `${fmt(m.portacathDocumented)} of ${fmt(m.portacathTotal)} Porta-Cath requests documented`, label: 'Porta-Cath Documentation Rate',
+        };
+        const tiles = [
+            { icon: 'ri-file-list-2-line', bg: 'from-indigo-500 to-indigo-700', val: fmt(m.totalMdtForms), unit: 'MDT forms in period', label: 'Total MDT Forms' },
+            { icon: 'ri-scissors-cut-line', bg: 'from-violet-500 to-violet-700', val: fmt(m.totalRequestRows), unit: `${fmt(m.totalRequestInstances)} service instances · ${fmtF(m.requestsPerWorkingDay)}/working day`, label: 'Forms Requesting an Intervention' },
+            portaTile,
+            { icon: 'ri-file-shield-2-line', bg: m.docRate >= 90 ? 'from-emerald-500 to-emerald-700' : m.docRate >= 60 ? 'from-amber-500 to-amber-700' : 'from-rose-500 to-rose-700', val: `${m.docRate.toFixed(1)}%`, unit: `${fmt(m.totalDocumented)} of ${fmt(m.totalRequestInstances)} instances (all types)`, label: 'Overall Documentation Rate' },
+        ];
+        el.innerHTML = tiles.map(t => `
+            <div class="rounded-xl p-3.5 text-white bg-gradient-to-br ${t.bg} shadow-sm">
+                <div class="flex items-center justify-between mb-1"><i class="${t.icon} text-lg opacity-80"></i></div>
+                <div class="text-xl font-bold leading-tight">${t.val}</div>
+                <div class="text-[11px] opacity-90 mt-0.5">${t.unit}</div>
+                <div class="text-[10px] opacity-70 mt-1 uppercase tracking-wide">${t.label}</div>
+            </div>`).join('');
+    }
+
+    function renderMdtTrend(m) {
+        const c = safeCanvas('pdMdtTrend');
+        if (!c) return;
+        const codes = Object.keys(INTERVENTION_TYPES).filter(code => m.categoryList.some(cat => cat.code === code));
+        charts.mdtTrend = new Chart(c, {
+            type: 'bar',
+            data: {
+                labels: m.dayList.map(d => fmtDate(d.date === 'Unknown Date' ? today() : d.date)),
+                datasets: codes.map((code, i) => ({
+                    label: INTERVENTION_TYPES[code],
+                    data: m.dayList.map(d => d.byCategory[code] || 0),
+                    backgroundColor: PALETTE[i % PALETTE.length],
+                })),
+            },
+            options: {
+                responsive: true,
+                scales: { x: { stacked: true, ticks: { maxTicksLimit: 12 } }, y: { stacked: true, beginAtZero: true } },
+                plugins: { legend: { display: codes.length > 1, position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } },
+            },
+        });
+    }
+
+    function renderMdtCategoryChart(m) {
+        const c = safeCanvas('pdMdtCatChart');
+        const legend = document.getElementById('pdMdtCatLegend');
+        if (!m.categoryList.length) {
+            if (legend) legend.innerHTML = `<p class="text-xs text-gray-400">No intervention requests detected in this period.</p>`;
+            return;
+        }
+        if (c) {
+            charts.mdtCat = new Chart(c, {
+                type: 'doughnut',
+                data: {
+                    labels: m.categoryList.map(x => x.name),
+                    datasets: [{ data: m.categoryList.map(x => x.total), backgroundColor: m.categoryList.map((_, i) => PALETTE[i % PALETTE.length]), borderWidth: 2 }],
+                },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } },
+            });
+        }
+        if (legend) {
+            legend.innerHTML = m.categoryList.map((x, i) => `
+                <div class="flex items-center justify-between py-0.5">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm flex-shrink-0" style="background:${PALETTE[i % PALETTE.length]}"></span>${esc(x.name)}</span>
+                    <span class="text-gray-500">${fmt(x.total)} <span class="${x.rate >= 90 ? 'text-emerald-600' : x.rate >= 60 ? 'text-amber-600' : 'text-rose-500'}">(${x.rate.toFixed(0)}% doc)</span></span>
+                </div>`).join('');
+        }
+    }
+
+    function renderMdtClinicTable(m) {
+        const tbody = document.getElementById('pdMdtClinicTable');
+        if (!tbody) return;
+        let list = m.clinicList.filter(c => !state.mdtClinicSearch || c.name.toLowerCase().includes(state.mdtClinicSearch.toLowerCase()));
+        list = list.slice().sort(clinicComparator(state.mdtClinicSort.col, state.mdtClinicSort.dir));
+
+        if (!list.length) { tbody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-400 py-4">No matching clinics</td></tr>`; return; }
+
+        tbody.innerHTML = list.map(c => `
+            <tr class="border-b border-gray-50">
+                <td class="py-2 text-gray-700 font-medium">${esc(c.name)}</td>
+                <td class="py-2 text-right">${fmt(c.total)}</td>
+                <td class="py-2 text-right text-gray-500">${fmt(c.documented)}</td>
+                <td class="py-2 text-right font-medium ${c.docRate >= 90 ? 'text-emerald-600' : c.docRate >= 60 ? 'text-amber-600' : 'text-rose-500'}">${c.docRate.toFixed(1)}%</td>
+            </tr>`).join('');
+    }
+
+    function renderMdtAll() {
+        const { from, to } = getDateRange();
+        const m = computeMdtMetrics(mdtRows, from, to);
+        lastMdtMetrics = m;
+        renderMdtKPIs(m);
+        renderMdtTrend(m);
+        renderMdtCategoryChart(m);
+        renderMdtClinicTable(m);
+    }
+
+    /* ═══════════════════════════ EXCEL EXPORT ═══════════════════════════ */
+    async function ensureExcelJS() {
+        if (window.ExcelJS) return window.ExcelJS;
+        return new Promise(resolve => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+            s.onload = () => resolve(window.ExcelJS);
+            s.onerror = () => { console.warn('ExcelJS unavailable'); resolve(null); };
+            document.head.appendChild(s);
+        });
+    }
+    function downloadWorkbookBuffer(buffer, filename) {
+        const blob = new Blob([buffer], { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+    }
+    function styleHeaderRow(row) {
+        row.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF6366F1' } };
+        row.alignment = { vertical: 'middle', horizontal: 'center' };
+        row.height = 20;
+    }
+    function autoWidth(ws, widths) { ws.columns.forEach((c, i) => { c.width = widths[i] || 16; }); }
+
+    async function exportExcel() {
+        if (!lastMetrics) { window.showToast ? window.showToast('No data loaded yet', 'error') : alert('No data loaded yet'); return; }
+        const btn = document.getElementById('pdExportBtn');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Exporting…'; }
+        try {
+            const ExcelJS = await ensureExcelJS();
+            if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
+            const m = lastMetrics;
+            const wb = new ExcelJS.Workbook();
+            wb.creator = 'Prescribing Dashboard'; wb.created = new Date();
+
+            const ws1 = wb.addWorksheet('KPIs & Summary');
+            ws1.mergeCells('A1:B1');
+            ws1.getCell('A1').value = `Prescribing Dashboard — ${lastPeriodLabel}`;
+            ws1.getCell('A1').font = { bold: true, size: 14 };
+            ws1.addRow([]);
+            styleHeaderRow(ws1.addRow(['Metric', 'Value']));
+            [
+                ['Total Investigations', m.total],
+                ['Total Orders', m.totalOrders],
+                ['Unique Patients', m.uniquePatients],
+                ['Distinct Physicians', m.distinctPhysicians],
+                ['Distinct Tests', m.distinctTests],
+                ['Registered', m.registeredCount],
+                ['Cancelled', m.cancelledCount],
+                ['Cancel Rate (%)', m.cancelRate.toFixed(1)],
+                ['Avg. per Working Day', m.avgPerWorkingDay.toFixed(1)],
+                ['Working Days in Period', m.workingDays],
+                ['Scheduled Orders', m.scheduledCount],
+                ['Avg. Turnaround (days)', m.taAvg != null ? m.taAvg.toFixed(1) : '-'],
+                ['Median Turnaround (days)', m.taMedian != null ? m.taMedian.toFixed(1) : '-'],
+                ['Prescribed Patients', m.prescribedPatientCount],
+                ['Converted Patients (billed)', m.convertedPatientCount],
+                ['Conversion Rate (%)', m.conversionRate.toFixed(1)],
+                ['Unmatched MR Codes', m.unmatchedMrCount],
+                ['Scan/IR Orders Needing a Report', m.docTotal],
+                ['Scan/IR Orders Documented Same-Day', m.docDocumented],
+                ['Documentation Rate (%)', m.docRate.toFixed(1)],
+            ].forEach(r => ws1.addRow(r));
+            autoWidth(ws1, [32, 20]);
+
+            const wsSvc = wb.addWorksheet('Conversion by Dept');
+            styleHeaderRow(wsSvc.addRow(['Investigation-Providing Dept', 'Prescribed Patients', 'Converted', 'Conversion Rate (%)']));
+            m.serviceTypeConversion.forEach(s => wsSvc.addRow([s.name, s.prescribed, s.converted, s.rate.toFixed(1)]));
+            autoWidth(wsSvc, [32, 20, 14, 18]);
+
+            const ws5 = wb.addWorksheet('Conversion by Billing Dept');
+            styleHeaderRow(ws5.addRow(['Billing Department', 'Converted Patients', 'Conversion Rate (%)', 'Revenue (EGP)']));
+            m.deptConversionList.forEach(d => ws5.addRow([d.name, d.patients, d.rate.toFixed(1), Math.round(d.revenue)]));
+            autoWidth(ws5, [30, 18, 18, 16]);
+
+            const wsDoc = wb.addWorksheet('Documentation Compliance');
+            styleHeaderRow(wsDoc.addRow(['Physician', 'Scan/IR Orders', 'Documented Same-Day', 'Doc Rate (%)']));
+            m.physicianList.filter(p => p.scanIRTotal > 0).slice()
+                .sort((a, b) => (a.docRate ?? 0) - (b.docRate ?? 0)) // worst compliance first, easiest to act on
+                .forEach(p => wsDoc.addRow([p.name, p.scanIRTotal, p.scanIRDocumented, (p.docRate ?? 0).toFixed(1)]));
+            autoWidth(wsDoc, [30, 16, 20, 14]);
+
+            const ws2 = wb.addWorksheet('By Physician');
+            styleHeaderRow(ws2.addRow(['Physician', 'Total', 'Patients', 'Lab', 'Path', 'Scan', 'IR', 'Doc %', 'Cancelled', 'Cancel %', 'First Date', 'Last Date']));
+            m.physicianList.slice().sort((a, b) => b.total - a.total).forEach(p => ws2.addRow([
+                p.name, p.total, p.patients.size, p.byType.LAB || 0, p.byType.PA || 0, p.byType.SCAN || 0, p.byType.IR || 0,
+                p.docRate == null ? '' : p.docRate.toFixed(1), p.cancelled, pct(p.cancelled, p.total).toFixed(1), p.firstDate || '', p.lastDate || '',
+            ]));
+            autoWidth(ws2, [30, 10, 10, 8, 8, 8, 8, 10, 10, 10, 12, 12]);
+
+            const ws3 = wb.addWorksheet('Daily Breakdown');
+            styleHeaderRow(ws3.addRow(['Date', 'Total', 'Lab', 'Path', 'Scan', 'IR']));
+            m.dayList.forEach(d => ws3.addRow([d.date, d.total, d.byType.LAB || 0, d.byType.PA || 0, d.byType.SCAN || 0, d.byType.IR || 0]));
+            autoWidth(ws3, [14, 10, 8, 8, 8, 8]);
+
+            const ws4 = wb.addWorksheet('Top Tests');
+            styleHeaderRow(ws4.addRow(['Test', 'Count', 'Distinct Physicians', 'Share (%)']));
+            m.testList.forEach(t => ws4.addRow([t.name, t.count, t.physicians.size, pct(t.count, m.total).toFixed(1)]));
+            autoWidth(ws4, [40, 10, 18, 12]);
+
+            if (lastMdtMetrics) {
+                const mm = lastMdtMetrics;
+                const wsMdt1 = wb.addWorksheet('MDT Interventions Summary');
+                styleHeaderRow(wsMdt1.addRow(['Metric', 'Value']));
+                [
+                    ['Total MDT Forms', mm.totalMdtForms],
+                    ['Forms Requesting an Intervention', mm.totalRequestRows],
+                    ['Total Intervention Instances', mm.totalRequestInstances],
+                    ['Instances Documented Same-Day', mm.totalDocumented],
+                    ['Overall Documentation Rate (%)', mm.docRate.toFixed(1)],
+                    ['Porta-Cath Requests', mm.portacathTotal],
+                    ['Porta-Cath Documented Same-Day', mm.portacathDocumented],
+                    ['Porta-Cath Documentation Rate (%)', mm.portacathRate.toFixed(1)],
+                    ['Requests per Working Day', mm.requestsPerWorkingDay.toFixed(1)],
+                ].forEach(r => wsMdt1.addRow(r));
+                autoWidth(wsMdt1, [36, 20]);
+
+                const wsMdt2 = wb.addWorksheet('MDT By Type');
+                styleHeaderRow(wsMdt2.addRow(['Intervention Type', 'Requests', 'Documented', 'Doc Rate (%)']));
+                mm.categoryList.forEach(c => wsMdt2.addRow([c.name, c.total, c.documented, c.rate.toFixed(1)]));
+                autoWidth(wsMdt2, [32, 12, 14, 14]);
+
+                const wsMdt3 = wb.addWorksheet('MDT By Clinic');
+                styleHeaderRow(wsMdt3.addRow(['Clinic', 'Requests', 'Documented', 'Doc Rate (%)']));
+                mm.clinicList.slice().sort((a, b) => b.total - a.total).forEach(c => wsMdt3.addRow([c.name, c.total, c.documented, c.docRate.toFixed(1)]));
+                autoWidth(wsMdt3, [30, 12, 14, 14]);
+            }
+
+            const buffer = await wb.xlsx.writeBuffer();
+            downloadWorkbookBuffer(buffer, `prescribing_dashboard_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        } catch (e) {
+            console.error('Export failed:', e);
+            window.showToast ? window.showToast('Export failed', 'error') : alert('Export failed: ' + (e.message || e));
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="ri-file-excel-2-line"></i> Export Excel'; }
+        }
+    }
+
+    /* ═══════════════════════════ MAIN RENDER PASS ═══════════════════════════ */
+    function renderAll() {
+        const { from, to } = getDateRange();
+        const m = computeMetrics(rawRows, from, to);
+        lastMetrics = m;
+        lastPeriodLabel = state.period === 'all' ? 'Full archive' : `${from} → ${to}`;
+
+        renderKPIs(m);
+        destroyCharts();
+        renderTrendChart(m);
+        renderStatusChart(m);
+        renderTypeChart(m);
+        renderTurnaround(m);
+        renderServiceTypeConversion(m);
+        renderDocSummary(m);
+        // Billing-department chart lives inside a collapsed-by-default card;
+        // only (re)draw it if the card is currently expanded, otherwise skip
+        // to avoid sizing a Chart.js canvas that has zero visible width.
+        const billBody = document.getElementById('pdBillDeptBody');
+        if (billBody && !billBody.classList.contains('hidden')) renderConversionChart(m);
+        const drillPanel = document.getElementById('pdSvcConvDrill');
+        if (drillPanel) drillPanel.classList.add('hidden'); // period changed — collapse any open drill-down
+        renderPhysicianTable(m);
+        renderTestTable(m);
+        renderMdtAll();
+
+        if (state.deepPhysician) renderDeepDive(state.deepPhysician, m);
+    }
+
+    /* ═══════════════════════════ PUBLIC API ═══════════════════════════ */
+    window._pd = {
+        setPeriod(p) {
+            state.period = p;
+            state.deepPhysician = null;
+            renderShell();
+            if (p !== 'custom') renderAll();
+            else renderPhysicianTable(lastMetrics || { physicianList: [] });
+        },
+        setCustom() {
+            const f = document.getElementById('pdFrom')?.value;
+            const t = document.getElementById('pdTo')?.value;
+            if (f) state.customFrom = f;
+            if (t) state.customTo = t;
+            if (state.customFrom && state.customTo) renderAll();
+        },
+        async refresh() {
+            const btn = event?.target?.closest('button');
+            if (btn) { btn.disabled = true; }
+            await ensureData(true);
+            renderShell();
+            renderAll();
+            if (btn) { btn.disabled = false; }
+        },
+        sortPhysicians(col) {
+            if (state.physicianSort.col === col) state.physicianSort.dir = state.physicianSort.dir === 'asc' ? 'desc' : 'asc';
+            else state.physicianSort = { col, dir: 'desc' };
+            if (lastMetrics) renderPhysicianTable(lastMetrics);
+        },
+        filterPhysicians(v) { state.physicianSearch = v; if (lastMetrics) renderPhysicianTable(lastMetrics); },
+        filterTests(v) { state.testSearch = v; if (lastMetrics) renderTestTable(lastMetrics); },
+        sortMdtClinics(col) {
+            if (state.mdtClinicSort.col === col) state.mdtClinicSort.dir = state.mdtClinicSort.dir === 'asc' ? 'desc' : 'asc';
+            else state.mdtClinicSort = { col, dir: 'desc' };
+            if (lastMdtMetrics) renderMdtClinicTable(lastMdtMetrics);
+        },
+        filterMdtClinics(v) { state.mdtClinicSearch = v; if (lastMdtMetrics) renderMdtClinicTable(lastMdtMetrics); },
+        openDeep(name) { state.deepPhysician = name; if (lastMetrics) renderDeepDive(name, lastMetrics); },
+        toggleCard(id) {
+            const body = document.getElementById(id + 'Body');
+            const chev = document.getElementById(id + 'Chev');
+            if (!body) return;
+            const opening = body.classList.contains('hidden');
+            body.classList.toggle('hidden');
+            if (chev) chev.classList.toggle('pd-rot');
+            if (opening && id === 'pdBillDept' && lastMetrics) {
+                if (charts.conv) { try { charts.conv.destroy(); } catch (e) {} }
+                renderConversionChart(lastMetrics);
+            }
+        },
+        openSvcConvDrill(type) { renderSvcConvDrill(type); },
+        closeDeep() {
+            state.deepPhysician = null;
+            const panel = document.getElementById('pdDeep');
+            if (panel) panel.classList.add('hidden');
+        },
+        exportExcel,
+    };
+
+    /* ═══════════════════════════ ENTRY POINT ═══════════════════════════ */
+    window.loadPrescribingDashboard = async function () {
+        const section = document.getElementById('prescribingDashboardSection');
+        if (!section || section.classList.contains('hidden')) return;
+
+        const role = window.currentUserRole || window.currentUserProfile?.role || localStorage.getItem('_cachedUserRole') || '';
+        if (!['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer'].includes(role)) {
+            section.innerHTML = `
+                <div class="flex flex-col items-center justify-center py-20 text-gray-400">
+                    <i class="ri-lock-line text-6xl mb-4 opacity-30"></i>
+                    <p class="text-xl font-semibold text-gray-600">Access Restricted</p>
+                    <p class="text-sm mt-2">The prescribing dashboard is not available for your role.</p>
+                </div>`;
+            return;
+        }
+
+        renderShell();
+        try {
+            await ensureData(false);
+            renderShell();
+            renderAll();
+        } catch (err) {
+            console.error('Prescribing dashboard load error:', err);
+            const kpiEl = document.getElementById('pdKPIs');
+            if (kpiEl) kpiEl.innerHTML = `
+                <div class="col-span-full text-center py-8">
+                    <p class="text-red-500 font-semibold">Failed to load prescribing dashboard data</p>
+                    <p class="text-xs text-gray-400 mt-1">${esc(err.message || String(err))}</p>
+                    <button onclick="window.loadPrescribingDashboard()" class="mt-3 px-4 py-2 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700">Retry</button>
+                </div>`;
+        }
+    };
+
+    window.prescribingDashboardReady = true;
+    console.log('💊 Prescribing Dashboard module loaded');
+})();

@@ -155,32 +155,69 @@
     }
 
     // ── 4. Paginated fetcher with retry ──────────────────────────────────────
+    // v1 walked offsets sequentially — await page 1, THEN request page 2, etc.
+    // For a table with tens of thousands of rows at pageSize 1000, that's
+    // dozens of round-trips in series, one after another, which is the load
+    // lag felt across every module that calls this (prescribing dashboard,
+    // revenue reports, etc). This version gets the exact row count first
+    // (one cheap request, Prefer: count=exact, no rows transferred), then
+    // fires page requests CONCURRENTLY through a small worker pool instead
+    // of one at a time, and reassembles them in the original order. Falls
+    // back to the original sequential walk if the count can't be read
+    // (e.g. RLS/policy hides the count header) so it still works either way.
     window.fetchAllPages = async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
         const MAX_RETRY = 3;
-        let offset = 0;
-        let all = [];
+        const CONCURRENCY = 6;
+        const OFFSET_CEILING = 500000;
 
-        while (true) {
+        async function fetchPage(offset) {
             const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
-            let rows = null;
-
             for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
                 try {
                     const r = await axios.get(url, { headers });
-                    rows = r.data || [];
-                    break;
+                    return r.data || [];
                 } catch (e) {
                     if (attempt === MAX_RETRY - 1) throw e;
-                    await new Promise(r => setTimeout(r, 800 * Math.pow(2, attempt)));
+                    await new Promise(res => setTimeout(res, 800 * Math.pow(2, attempt)));
                 }
             }
+            return [];
+        }
 
+        let total = null;
+        try {
+            const sep = baseQuery.includes('?') ? '&' : '?';
+            const r = await axios.get(`${baseQuery}${sep}limit=1`, { headers: { ...headers, Prefer: 'count=exact' } });
+            const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
+            if (range && range.includes('/')) total = parseInt(range.split('/')[1], 10);
+            if (Number.isNaN(total)) total = null;
+        } catch (e) { /* fall through to sequential walk below */ }
+
+        if (total != null) {
+            const offsets = [];
+            for (let o = 0; o < Math.min(total, OFFSET_CEILING); o += pageSize) offsets.push(o);
+            const results = new Array(offsets.length);
+            let cursor = 0;
+            async function worker() {
+                while (cursor < offsets.length) {
+                    const i = cursor++;
+                    results[i] = await fetchPage(offsets[i]);
+                }
+            }
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, offsets.length || 1) }, worker));
+            return results.flat();
+        }
+
+        // Fallback: sequential walk (original behavior) when total is unknown.
+        let offset = 0;
+        let all = [];
+        while (true) {
+            const rows = await fetchPage(offset);
             all = all.concat(rows);
             if (rows.length < pageSize) break;
             offset += pageSize;
-            if (offset > 500000) break;
+            if (offset > OFFSET_CEILING) break;
         }
-
         return all;
     };
 

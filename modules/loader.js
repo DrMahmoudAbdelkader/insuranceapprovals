@@ -25,6 +25,8 @@
         rcmAuthorization: false, patientBilling: false, icuBill: false,
         icuRevenueCycle: false,
         orBill: false,
+        prescribingDashboard: false,
+        mrCodeImporter: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -328,6 +330,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'patientbilling',   title: 'فاتورة المريض النهائية',           icon: 'ri-bill-line',                allowedRoles: ['admin','manager','supervisor'] },
         { id: 'icubill',          title: 'فاتورة العناية المركزة',           icon: 'ri-file-paper-2-line',        allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'orbill',           title: 'فاتورة غرفة العمليات',             icon: 'ri-surgical-mask-line',       allowedRoles: ['admin','manager','supervisor','staff'] },
+        { id: 'prescribingdashboard', title: 'Prescriptions-Tracker-Dashboard',        icon: 'ri-flask-line',               allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer'] },
+        { id: 'mrcodeimporter',   title: 'ربط الأكواد الطبية بالأرقام القومية', icon: 'ri-link',                allowedRoles: ['admin'] },
     ];
 
     /* ─── Navigation groups ─────────────────────────────────────────────────── */
@@ -336,7 +340,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'patients_care',
             label: 'المرضى والرعاية',
             icon: 'ri-heart-pulse-line',
-            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling'],
+            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard'],
         },
         {
             id: 'revenue_group',
@@ -360,7 +364,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'settings_group',
             label: 'الإعدادات والإدارة',
             icon: 'ri-settings-3-line',
-            ids: ['dashboard','admin','userManagement','changepassword'],
+            ids: ['dashboard','admin','userManagement','changepassword','mrcodeimporter'],
         },
     ];
 
@@ -375,6 +379,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icubill:          'icuBillSection',
             orbill:           'orBillSection',
             icurevenuecycle:  'icuRevenueCycleSection',
+            prescribingdashboard: 'prescribingDashboardSection',
+            mrcodeimporter:   'mrCodeImporterSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -445,6 +451,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'rcmauthorization' && window.rcmLoadOrders) window.rcmLoadOrders();
         if (id === 'dashboard'         && window.loadDashboard)  window.loadDashboard();
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
+        if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
+        if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
     }
     window._rcmNavigate = navigateTo;
 
@@ -608,6 +616,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['icuBill',               'modules/icu-bill.js'],
             ['orBill',                'modules/or-bill.js'],
             ['icuRevenueCycle',       'modules/icu-revenue-cycle.js'],
+            ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
+            ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -630,6 +640,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.icuBillReady)               ensureSection('icuBillSection',           'فاتورة العناية المركزة');
             if (window.orBillReady)                ensureSection('orBillSection',            'فاتورة غرفة العمليات');
             if (window.icuRevenueCycleReady)       ensureSection('icuRevenueCycleSection',   'دورة إيرادات العناية');
+            if (window.prescribingDashboardReady)  ensureSection('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
+            if (window.mrCodeImporterReady)        ensureSection('mrCodeImporterSection',     'ربط الأكواد الطبية بالأرقام القومية');
 
             await renderSidebar();
 
