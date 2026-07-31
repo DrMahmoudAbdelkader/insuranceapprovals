@@ -158,6 +158,17 @@
         /* Merge 2: former category 24 → التأمين الصحي الحكومي */
         'التأمين الصحي':           'التأمين الصحي الحكومي',
     };
+
+    /* ── State-funded financial categories ────────────────────────────────
+     * Per instruction: financial_category_id 1, 4, and 6 are the three
+     * categories to be grouped together as "state-funded" for the new
+     * per-department, per-working-day comparison tables in the Period
+     * Comparison panel — every other financial_category_id (or none set)
+     * falls into the "other" bucket. Additive only: never changes
+     * totalRevenue, deptList, or any existing metric — built alongside
+     * them (see deptCatSplit / deptCatSplitList in computeMetrics). ───── */
+    const STATE_FUNDED_CAT_IDS = new Set([1, 4, 6]);
+    const STATE_FUNDED_LABEL   = 'نفقة الدوله، التأمين الصحي الحكومي، التأمين الصحي الشامل';
     function normalizedCatName(catId) {
         /* Strip any leading/trailing straight or curly quote chars the DB may include */
         const raw = catName(catId)
@@ -306,6 +317,12 @@
         // "by financial category" table, and the generic "by category" table
         // on every other department's deep-dive).
         const catByDept = {}; // deptId -> { catKey -> { revenue, patients:Set, dayPats:{date:Set} } }
+        // Per-department split of revenue into "state-funded" (financial_category_id
+        // 1, 4, or 6 — see STATE_FUNDED_CAT_IDS) vs. "other" financial categories.
+        // Same isDirect/deptId scoping as catByDept above (economy entries bucket
+        // under the Economy department's own id, not re-attributed). Powers the
+        // two new per-working-day comparison tables in the Period Comparison panel.
+        const deptCatSplit = {}; // deptId -> { state:{revenue,patients:Set,dayPats}, other:{revenue,patients:Set,dayPats} }
 
         rawEntries.forEach(e => {
             const deptId   = e.sub_department_id || e.department_id;
@@ -382,6 +399,18 @@
                     if (pid) catByDept[deptId][cKey].patients.add(pid);
                     if (!catByDept[deptId][cKey].dayPats[date]) catByDept[deptId][cKey].dayPats[date] = new Set();
                     if (pid) catByDept[deptId][cKey].dayPats[date].add(pid);
+
+                    // State-funded (cat 1/4/6) vs. other — per department.
+                    const grp = STATE_FUNDED_CAT_IDS.has(catId) ? 'state' : 'other';
+                    if (!deptCatSplit[deptId]) deptCatSplit[deptId] = {
+                        state: { revenue: 0, patients: new Set(), dayPats: {} },
+                        other: { revenue: 0, patients: new Set(), dayPats: {} },
+                    };
+                    const splitBucket = deptCatSplit[deptId][grp];
+                    splitBucket.revenue += val;
+                    if (pid) splitBucket.patients.add(pid);
+                    if (!splitBucket.dayPats[date]) splitBucket.dayPats[date] = new Set();
+                    if (pid) splitBucket.dayPats[date].add(pid);
                 }
 
                 // Economy → real-department attribution.
@@ -613,6 +642,21 @@
         medByDept.sort((a, b) => b.revenue - a.revenue);
         const medByDeptTotal = medByDept.reduce((s, d) => s + d.revenue, 0);
 
+        /* ── Per-department state-funded vs. other breakdown (see
+         * STATE_FUNDED_CAT_IDS / deptCatSplit above) — collapsed from Sets
+         * into plain counts, one row per department that had at least one
+         * categorized entry. `visits` = Σ(unique patients per day), same
+         * definition used everywhere else in this file. */
+        const deptCatSplitList = Object.entries(deptCatSplit).map(([idStr, g]) => {
+            const id = parseInt(idStr, 10);
+            const collapse = b => ({
+                revenue: b.revenue,
+                patients: b.patients.size,
+                visits: Object.values(b.dayPats).reduce((s, set) => s + set.size, 0),
+            });
+            return { id, name: deptName(id), state: collapse(g.state), other: collapse(g.other) };
+        });
+
         return {
             totalRevenue, totalPatients: totalPatients.size, totalVisits, activeDepts,
             refundedCount, refundedValue,
@@ -621,6 +665,7 @@
             trendPct, dayList, deptList,
             todayRevenue: todayRev, todayPatients: todayPats, revPerPat,
             medByDept, medByDeptTotal,
+            deptCatSplitList,
         };
     }
 
@@ -1814,6 +1859,38 @@ ${state.compareMode ? `
         });
         catCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
+        /* Per-department, per-working-day comparison split by financial
+         * category group — "state" = financial_category_id 1/4/6
+         * (STATE_FUNDED_CAT_IDS), "other" = every other category. Built
+         * from deptCatSplitList (computeMetrics). Same shape/sort as
+         * deptCmp/deptCmpEx above so it can reuse deptTableHtml() as-is.
+         * Departments with zero activity in BOTH periods for a given
+         * group are dropped — with categories split two ways, most
+         * departments only have meaningful numbers in one of the two
+         * tables, and empty rows in both would just be noise. */
+        const splitMapB = Object.fromEntries((mB.deptCatSplitList || []).map(d => [d.id, d]));
+        const splitIdsA = new Set((mA.deptCatSplitList || []).map(d => d.id));
+        function buildDeptCatSplitCmp(group) {
+            const list = (mA.deptCatSplitList || []).map(dA => {
+                const dB = splitMapB[dA.id] || { state: { revenue: 0, patients: 0, visits: 0 }, other: { revenue: 0, patients: 0, visits: 0 } };
+                const a = dA[group], b = dB[group];
+                const aRev    = a.revenue / wdA, bRev    = b.revenue / wdB;
+                const aVisits = a.visits  / wdA, bVisits = b.visits  / wdB;
+                const aPats   = a.patients / wdA, bPats  = b.patients / wdB;
+                return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+            });
+            (mB.deptCatSplitList || []).filter(d => !splitIdsA.has(d.id)).forEach(dB => {
+                const b = dB[group];
+                const bRev = b.revenue / wdB, bVisits = b.visits / wdB, bPats = b.patients / wdB;
+                list.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+            });
+            const filtered = list.filter(d => d.aRev || d.bRev || d.aVisits || d.bVisits || d.aPats || d.bPats);
+            filtered.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+            return filtered;
+        }
+        const deptCmpState = buildDeptCatSplitCmp('state');
+        const deptCmpOther = buildDeptCatSplitCmp('other');
+
         /* ── Top Deviations — pulls every normalized metric from the overall
            KPI summary, every department (revenue/visits/patients), and every
            financial category (revenue/visits/patients) into one pool, and
@@ -2110,6 +2187,24 @@ ${state.compareMode ? `
             </table>
         </div>
     </div>
+
+    <!-- Per-department comparison, split by financial category group:
+         entries saved under the three state-funded categories (id 1, 4, 6)
+         vs. entries saved under every other financial category. Same
+         normalized-per-working-day shape as the "All Departments" tables
+         above, built from a department's OWN entries only (economy entries
+         bucket under the Economy department's own row, not re-attributed —
+         same scoping as the Financial Categories table above it). -->
+    ${deptTableHtml(
+        deptCmpState,
+        `By Department — State-Funded Entries Only (${STATE_FUNDED_LABEL}) — sorted by biggest revenue impact (figures normalized per working day)`,
+        'Revenue = only this department\'s entries whose financial category is one of the three state-funded categories above. Departments with no activity in either period, in this group, are omitted.'
+    )}
+    ${deptTableHtml(
+        deptCmpOther,
+        'By Department — All Other Financial Categories — sorted by biggest revenue impact (figures normalized per working day)',
+        'Revenue = only this department\'s entries whose financial category is NOT one of the three state-funded categories above. Departments with no activity in either period, in this group, are omitted.'
+    )}
 
     <!-- Top Deviations — the headline table: every normalized metric from the
          KPI summary, every department, and every financial category, ranked
@@ -2440,6 +2535,46 @@ ${state.compareMode ? `
                 '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wdB).toFixed(1)]);
         });
         autoWidth(ws2b, [34, 20, 20, 18, 14, 14, 14, 14]);
+
+        /* Per-department comparison split by financial category group —
+         * "state" = financial_category_id 1/4/6 (STATE_FUNDED_CAT_IDS),
+         * "other" = every other category. Mirrors the two new tables in
+         * the on-screen Period Comparison panel. Rows with zero activity
+         * in both periods for a given group are skipped, same as on-screen. */
+        const splitMapBx = Object.fromEntries((mB.deptCatSplitList || []).map(d => [d.id, d]));
+        const splitIdsAx = new Set((mA.deptCatSplitList || []).map(d => d.id));
+        function writeSplitSheet(title, group) {
+            const ws = wb.addWorksheet(title);
+            ws.mergeCells('A1:D1');
+            ws.getCell('A1').value = group === 'state'
+                ? `State-Funded Entries Only (${STATE_FUNDED_LABEL})`
+                : 'All Other Financial Categories';
+            ws.getCell('A1').font = { bold: true, size: 12 };
+            const hdr = ws.addRow(['Department', 'Revenue A/wd (EGP)', 'Revenue B/wd (EGP)', 'Diff (EGP)', 'Visits A/wd', 'Visits B/wd', 'Patients A/wd', 'Patients B/wd']);
+            styleHeaderRow(hdr);
+            const seenSplit = new Set();
+            (mA.deptCatSplitList || []).forEach(dA => {
+                const dB = splitMapBx[dA.id] || { state: { revenue: 0, patients: 0, visits: 0 }, other: { revenue: 0, patients: 0, visits: 0 } };
+                seenSplit.add(dA.id);
+                const a = dA[group], b = dB[group];
+                const aRev = a.revenue / wdA, bRev = b.revenue / wdB;
+                const aVisits = a.visits / wdA, bVisits = b.visits / wdB;
+                const aPats = a.patients / wdA, bPats = b.patients / wdB;
+                if (!aRev && !bRev && !aVisits && !bVisits && !aPats && !bPats) return;
+                ws.addRow([deptName(dA.id), Math.round(aRev), Math.round(bRev), Math.round(aRev - bRev),
+                    aVisits.toFixed(1), bVisits.toFixed(1), aPats.toFixed(1), bPats.toFixed(1)]);
+            });
+            (mB.deptCatSplitList || []).filter(d => !seenSplit.has(d.id)).forEach(dB => {
+                const b = dB[group];
+                const bRev = b.revenue / wdB, bVisits = b.visits / wdB, bPats = b.patients / wdB;
+                if (!bRev && !bVisits && !bPats) return;
+                ws.addRow([deptName(dB.id), 0, Math.round(bRev), Math.round(-bRev),
+                    '0.0', bVisits.toFixed(1), '0.0', bPats.toFixed(1)]);
+            });
+            autoWidth(ws, [34, 18, 18, 18, 14, 14, 14, 14]);
+        }
+        writeSplitSheet('Dept — State-Funded', 'state');
+        writeSplitSheet('Dept — Other Categories', 'other');
 
         /* Chart image of the comparison bar chart, if rendered */
         if (charts.compare) {
