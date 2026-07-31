@@ -117,6 +117,19 @@
         return Math.max(1, count);
     }
 
+    // Counts working days in the WHOLE calendar month that `dateStr` falls
+    // in (used to project a partial period's per-working-day average out to
+    // a full-month expected total). Anchored on the period's START date —
+    // if a compared period happens to straddle two calendar months, the
+    // projection is for the month the period starts in.
+    function monthWorkingDays(dateStr) {
+        const d     = new Date(dateStr + 'T00:00:00');
+        const y     = d.getFullYear(), m = d.getMonth();
+        const first = new Date(y, m, 1).toISOString().slice(0, 10);
+        const last  = new Date(y, m + 1, 0).toISOString().slice(0, 10);
+        return computeWorkingDays(first, last);
+    }
+
     const PALETTE = [
         '#6366f1','#10b981','#f59e0b','#ef4444','#8b5cf6',
         '#06b6d4','#ec4899','#f97316','#14b8a6','#84cc16',
@@ -638,6 +651,10 @@
 .db-section-hdr-rose{background:linear-gradient(135deg,#f43f5e 0%,#be123c 100%);color:#fff;border-radius:12px 12px 0 0;padding:12px 16px}
 .db-deep-stat{border-radius:12px;padding:12px 16px;text-align:center}
 .db-day-badge{display:inline-block;padding:2px 8px;border-radius:9999px;font-size:.7rem;font-weight:600}
+.db-tt{position:relative;cursor:help;border-bottom:1px dashed currentColor;display:inline-block}
+.db-tt .db-tt-box{visibility:hidden;opacity:0;pointer-events:none;transition:opacity .12s;position:absolute;bottom:130%;left:50%;transform:translateX(-50%);background:#1e293b;color:#fff;font-size:22px;line-height:1.3;font-weight:600;padding:12px 20px;border-radius:12px;white-space:nowrap;z-index:60;box-shadow:0 6px 16px rgba(0,0,0,.3)}
+.db-tt .db-tt-box::after{content:'';position:absolute;top:100%;left:50%;margin-left:-8px;border:8px solid transparent;border-top-color:#1e293b}
+.db-tt:hover .db-tt-box{visibility:visible;opacity:1}
 </style>
 
 <!-- ══ HEADER ══ -->
@@ -673,10 +690,13 @@
         <button id="dbExportBtn" onclick="window._db.exportExcel()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
-        ${getUserRole() === 'admin' ? `
+        <!-- ══ June Economy Attribution Fix — DISABLED per request. ══
+             Original trigger button (kept here, commented out, so it can be
+             restored later just by uncommenting):
         <button onclick="window._db.openJuneFix()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-amber-500 text-white hover:bg-amber-600 flex items-center gap-1 shadow-sm">
-            <i class="ri-tools-line"></i> Fix June Economy Entries</button>` : ''}
+            <i class="ri-tools-line"></i> Fix June Economy Entries</button>
+        -->
     </div>
 </div>
 
@@ -722,8 +742,10 @@ ${state.compareMode ? `
 <!-- ══ COMPARE RESULTS PANEL ══ -->
 <div id="dbCompare" class="hidden mb-4"></div>
 
-<!-- ══ JUNE ECONOMY ATTRIBUTION FIX PANEL (admin only) ══ -->
+<!-- ══ JUNE ECONOMY ATTRIBUTION FIX PANEL (admin only) — DISABLED per
+     request; container left commented out rather than deleted. ══
 <div id="dbJuneFix" class="${state.juneFix.open ? '' : 'hidden'} mb-4"></div>
+-->
 
 <!-- ══ SECTION 1: KEY PERFORMANCE INDICATORS ══ -->
 <div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
@@ -908,7 +930,7 @@ ${state.compareMode ? `
     </div>
 </div>`;
         shellReady = true;
-        if (state.juneFix.open) renderJuneFixPanel();
+        // DISABLED per request: if (state.juneFix.open) renderJuneFixPanel();
     }
 
     /* ── KPI tiles ── */
@@ -1648,7 +1670,7 @@ ${state.compareMode ? `
     }
 
     /* ── Period comparison panel renderer ── */
-    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB) {
+    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB) {
         const panel = document.getElementById('dbCompare');
         if (!panel) return;
 
@@ -1656,9 +1678,50 @@ ${state.compareMode ? `
         // calendar days (old behavior) rather than throwing.
         wdA = wdA || daysA;
         wdB = wdB || daysB;
+        // Back-compat: if start dates weren't passed in (older call sites),
+        // fall back to today so month-projection still renders something
+        // sane instead of throwing.
+        fromA = fromA || new Date().toISOString().slice(0, 10);
+        fromB = fromB || new Date().toISOString().slice(0, 10);
 
         const fmt  = n => (n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
         const fmtF = n => (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+        /* ── Whole-month expected revenue projection ─────────────────────
+         * "Working day" average (already computed everywhere as total /
+         * working-days-in-the-SELECTED-period) multiplied by the number of
+         * working days in the ENTIRE calendar month the period starts in.
+         * e.g. comparing the first 20 days of a month → projects what that
+         * department/period would total across the whole month at the same
+         * per-working-day pace. Purely informational (shown in hover boxes,
+         * never added into any totals or charts). */
+        const monthWdA = monthWorkingDays(fromA);
+        const monthWdB = monthWorkingDays(fromB);
+        const projectMonth = (perWorkingDayValue, monthWd) => perWorkingDayValue * monthWd;
+
+        /* Floating hover-box tooltip: wraps `innerHtml` (the visible value)
+         * with a `.db-tt-box` that appears above it on hover (CSS-only,
+         * see .db-tt rules in the shell <style> block). */
+        const ttWrap = (innerHtml, tooltipText) =>
+            `<span class="db-tt">${innerHtml}<span class="db-tt-box">${tooltipText}</span></span>`;
+        const monthProjTip = (perWdValue, monthWd, label) =>
+            `Expected full month${label ? ' (' + label + ')' : ''}: ${fmt(projectMonth(perWdValue, monthWd))} EGP over ${monthWd} working days`;
+
+        /* Percentage change helper for Δ% columns (visits/patients, same
+         * shape as the existing revenue Δ% logic below). Returns a plain
+         * object so callers can pick text vs. color class. */
+        const pctChange = (a, b) => {
+            if (b > 0) return { pct: (a - b) / b * 100, str: null };
+            const str = a > 0 ? 'New' : '—';
+            return { pct: a > 0 ? Infinity : 0, str };
+        };
+        const pctChangeHtml = (a, b) => {
+            const { pct, str } = pctChange(a, b);
+            if (str) return `<span class="t-nt">${str}</span>`;
+            const cls = pct > 0 ? 't-up' : pct < 0 ? 't-dn' : 't-nt';
+            const ico = pct > 0 ? '↑' : pct < 0 ? '↓' : '';
+            return `<span class="${cls} font-semibold">${ico} ${Math.abs(pct).toFixed(1)}%</span>`;
+        };
 
         /* Normalized (per WORKING day) summary metrics.
          * "Working day" = calendar day minus Fridays minus NATIONAL_HOLIDAYS
@@ -1705,6 +1768,33 @@ ${state.compareMode ? `
             deptCmp.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
         });
         deptCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+        /* Second per-dept comparison — identical shape to deptCmp, but using
+         * directRevenue (this department's own entries only) instead of the
+         * merged `revenue` figure, so the economy department's contribution
+         * to each real department is EXCLUDED here. Visits/unique-patients
+         * are left as-is (only the revenue value changes per the request —
+         * those counts aren't a "revenue value added" the same way). For
+         * the Economy department's own row, directRevenue === its raw
+         * bucket total (it has no other department's contribution mixed
+         * in), same as elsewhere in this file (see computeMetrics). */
+        const deptCmpEx = (mA.deptList || []).map(dA => {
+            const dB = deptMapB[dA.id] || { directRevenue: 0, patients: 0, dailyPats: {} };
+            const aRev    = (dA.directRevenue || 0) / wdA;
+            const bRev    = (dB.directRevenue || 0) / wdB;
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const aPats   = (dA.patients || 0) / wdA;
+            const bPats   = (dB.patients || 0) / wdB;
+            return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+        });
+        (mB.deptList || []).filter(d => !deptIdsA.has(d.id)).forEach(dB => {
+            const bRev    = (dB.directRevenue || 0) / wdB;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const bPats   = (dB.patients || 0) / wdB;
+            deptCmpEx.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+        });
+        deptCmpEx.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
         /* Financial-category normalized comparison — same shape as deptCmp,
            built from catList (revenue + visits + unique patients, already
@@ -1783,8 +1873,10 @@ ${state.compareMode ? `
 
         /* Summary KPI rows */
         const rows = [
-            { label: 'Total Revenue (EGP)',            vA: fmt(mA.totalRevenue),    vB: fmt(mB.totalRevenue),    nA: mA.totalRevenue,    nB: mB.totalRevenue,    inv: false, note: 'raw totals (not normalized)' },
-            { label: 'Revenue / Working Day (EGP)',     vA: fmtF(avgRevA),           vB: fmtF(avgRevB),           nA: avgRevA,            nB: avgRevB,            inv: false, note: `★ ${wdA} vs ${wdB} working days (excl. Fridays + holidays)` },
+            { label: 'Total Revenue (EGP)',            vA: fmt(mA.totalRevenue),    vB: fmt(mB.totalRevenue),    nA: mA.totalRevenue,    nB: mB.totalRevenue,    inv: false, note: 'raw totals (not normalized)',
+              ttA: monthProjTip(avgRevA, monthWdA), ttB: monthProjTip(avgRevB, monthWdB) },
+            { label: 'Revenue / Working Day (EGP)',     vA: fmtF(avgRevA),           vB: fmtF(avgRevB),           nA: avgRevA,            nB: avgRevB,            inv: false, note: `★ ${wdA} vs ${wdB} working days (excl. Fridays + holidays)`,
+              ttA: monthProjTip(avgRevA, monthWdA), ttB: monthProjTip(avgRevB, monthWdB) },
             { label: 'Total Visits',                    vA: fmt(mA.totalVisits||0),  vB: fmt(mB.totalVisits||0),  nA: mA.totalVisits||0,  nB: mB.totalVisits||0,  inv: false, note: 'unique patient × day' },
             { label: 'Visits / Working Day',             vA: fmtF(avgVisitsA),        vB: fmtF(avgVisitsB),        nA: avgVisitsA,         nB: avgVisitsB,         inv: false, note: 'normalized' },
             { label: 'Total Unique Patients',            vA: fmt(mA.totalPatients),   vB: fmt(mB.totalPatients),   nA: mA.totalPatients,   nB: mB.totalPatients,   inv: false, note: 'deduped across whole period' },
@@ -1798,6 +1890,60 @@ ${state.compareMode ? `
         /* Chart data — top 10 depts by max of aRev/bRev (larger = clearer, fewer = no overflow) */
         const chartDepts = deptCmp.slice(0, 10);
         const topDeviations = buildTopDeviations(rows);
+
+        /* Builds one "All Departments" comparison table. Used twice below:
+         * once for `deptCmp` (revenue incl. Economy attribution) and once
+         * for `deptCmpEx` (revenue excl. Economy attribution) — identical
+         * shape/columns, different revenue source. */
+        function deptTableHtml(list, title, subtitle) {
+            return `
+    <div class="p-4 border-t border-gray-100">
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-1">${title}</p>
+        ${subtitle ? `<p class="text-xs text-gray-400 mb-3">${subtitle}</p>` : '<div class="mb-3"></div>'}
+        <div class="overflow-y-auto rounded-lg border border-gray-100" style="max-height:400px">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 bg-white shadow-sm">
+                    <tr class="border-b border-gray-200">
+                        <th class="text-left py-2.5 px-3 font-semibold text-gray-600">Department</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/wd (EGP)</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Rev %</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Visits %</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pats/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pats/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Pats %</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-50">
+                    ${list.map((d, idx) => {
+                        const revChg = d.bRev > 0
+                            ? ((d.aRev - d.bRev) / d.bRev * 100).toFixed(1)
+                            : (d.aRev > 0 ? 'New' : '—');
+                        const revCl  = d.aRev >= d.bRev ? 't-up' : 't-dn';
+                        const revStr = typeof revChg === 'string' ? revChg : `${+revChg >= 0 ? '+' : ''}${revChg}%`;
+                        const rowBg  = idx % 2 === 0 ? '' : 'bg-gray-50/50';
+                        const aRevCell = ttWrap(fmtF(d.aRev), monthProjTip(d.aRev, monthWdA, d.name));
+                        const bRevCell = ttWrap(fmtF(d.bRev), monthProjTip(d.bRev, monthWdB, d.name));
+                        return `<tr class="hover:bg-indigo-50/30 ${rowBg}">
+                            <td class="py-2.5 px-3 font-medium text-gray-800" title="${d.name}">${d.name}</td>
+                            <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${aRevCell}</td>
+                            <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${bRevCell}</td>
+                            <td class="py-2.5 px-3 text-right font-bold text-base ${d.aRev===d.bRev?'t-nt':revCl}">${revStr}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bVisits)}</td>
+                            <td class="py-2.5 px-3 text-right">${pctChangeHtml(d.aVisits, d.bVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aPats)}</td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bPats)}</td>
+                            <td class="py-2.5 px-3 text-right">${pctChangeHtml(d.aPats, d.bPats)}</td>
+                        </tr>`;
+                    }).join('')}
+                </tbody>
+            </table>
+        </div>
+    </div>`;
+        }
 
         panel.innerHTML = `
 <div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
@@ -1845,8 +1991,8 @@ ${state.compareMode ? `
                     const isNormalized = r.note && r.note.includes('normalized') || r.note.includes('best metric');
                     return `<tr class="hover:bg-gray-50 ${isNormalized ? 'font-semibold' : ''}">
                         <td class="py-2.5 px-2 text-gray-700 font-medium">${r.label}</td>
-                        <td class="py-2.5 px-3 text-right font-bold text-indigo-800 bg-indigo-50">${r.vA}</td>
-                        <td class="py-2.5 px-3 text-right font-bold text-rose-700 bg-rose-50">${r.vB}</td>
+                        <td class="py-2.5 px-3 text-right font-bold text-indigo-800 bg-indigo-50">${r.ttA ? ttWrap(r.vA, r.ttA) : r.vA}</td>
+                        <td class="py-2.5 px-3 text-right font-bold text-rose-700 bg-rose-50">${r.ttB ? ttWrap(r.vB, r.ttB) : r.vB}</td>
                         <td class="py-2.5 px-3 text-right text-sm font-bold ${chgCl}">${chgStr}</td>
                         <td class="py-2.5 px-3 text-left text-xs text-gray-400">${r.note}</td>
                     </tr>`;
@@ -1869,46 +2015,20 @@ ${state.compareMode ? `
         </div>
     </div>
 
-    <!-- Dept detail table — full width, larger text -->
-    <div class="p-4 border-t border-gray-100">
-        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">All Departments — sorted by biggest revenue impact (all figures normalized per working day)</p>
-        <div class="overflow-y-auto rounded-lg border border-gray-100" style="max-height:400px">
-            <table class="w-full text-sm">
-                <thead class="sticky top-0 bg-white shadow-sm">
-                    <tr class="border-b border-gray-200">
-                        <th class="text-left py-2.5 px-3 font-semibold text-gray-600">Department</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/wd (EGP)</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/wd (EGP)</th>
-                        <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ %</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits/wd</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits/wd</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pats/wd</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pats/wd</th>
-                    </tr>
-                </thead>
-                <tbody class="divide-y divide-gray-50">
-                    ${deptCmp.map((d, idx) => {
-                        const revChg = d.bRev > 0
-                            ? ((d.aRev - d.bRev) / d.bRev * 100).toFixed(1)
-                            : (d.aRev > 0 ? 'New' : '—');
-                        const revCl  = d.aRev >= d.bRev ? 't-up' : 't-dn';
-                        const revStr = typeof revChg === 'string' ? revChg : `${+revChg >= 0 ? '+' : ''}${revChg}%`;
-                        const rowBg  = idx % 2 === 0 ? '' : 'bg-gray-50/50';
-                        return `<tr class="hover:bg-indigo-50/30 ${rowBg}">
-                            <td class="py-2.5 px-3 font-medium text-gray-800" title="${d.name}">${d.name}</td>
-                            <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${fmtF(d.aRev)}</td>
-                            <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${fmtF(d.bRev)}</td>
-                            <td class="py-2.5 px-3 text-right font-bold text-base ${d.aRev===d.bRev?'t-nt':revCl}">${revStr}</td>
-                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aVisits)}</td>
-                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bVisits)}</td>
-                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aPats)}</td>
-                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bPats)}</td>
-                        </tr>`;
-                    }).join('')}
-                </tbody>
-            </table>
-        </div>
-    </div>
+    <!-- Dept detail tables — full width, larger text. Two tables: one with
+         each department's revenue merged with its Economy-attributed share
+         (matches the dashboard cards), one with that Economy share excluded
+         so you can see each department's own direct performance in isolation. -->
+    ${deptTableHtml(
+        deptCmp,
+        'All Departments — including Economy revenue attribution — sorted by biggest revenue impact (figures normalized per working day)',
+        'Revenue = department\'s own entries + its share of Economy-tagged entries attributed to it. Hover an A/B Rev/wd value for the projected full-month total.'
+    )}
+    ${deptTableHtml(
+        deptCmpEx,
+        'All Departments — excluding Economy revenue attribution — sorted by biggest revenue impact (figures normalized per working day)',
+        'Revenue = department\'s own direct entries only — Economy-attributed amounts are excluded here. Hover an A/B Rev/wd value for the projected full-month total.'
+    )}
 
     <!-- Department Differences — dedicated, sorted purely by size of swing,
          easy to read at a glance without hunting through the full A/B table -->
@@ -2298,6 +2418,29 @@ ${state.compareMode ? `
         });
         autoWidth(ws2, [34, 18, 18, 18, 14, 14, 14, 14]);
 
+        /* Same per-department comparison, but revenue excludes each
+         * department's Economy-attributed share (directRevenue only) —
+         * mirrors the "excluding Economy revenue attribution" table on
+         * the dashboard. Visits/patients are unchanged from ws2. */
+        const ws2b = wb.addWorksheet('Departments A vs B (excl Economy)');
+        const hdr2b = ws2b.addRow(['Department', 'Direct Revenue A (EGP)', 'Direct Revenue B (EGP)', 'Diff (EGP)', 'Visits A/wd', 'Visits B/wd', 'Patients A/wd', 'Patients B/wd']);
+        styleHeaderRow(hdr2b);
+        const seenEx = new Set();
+        (mA.deptList || []).forEach(dA => {
+            const dB = deptMapB[dA.id] || { directRevenue: 0, patients: 0, dailyPats: {} };
+            seenEx.add(dA.id);
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            ws2b.addRow([dA.name, Math.round(dA.directRevenue || 0), Math.round(dB.directRevenue || 0), Math.round((dA.directRevenue || 0) - (dB.directRevenue || 0)),
+                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wdA).toFixed(1), ((dB.patients||0)/wdB).toFixed(1)]);
+        });
+        (mB.deptList || []).filter(d => !seenEx.has(d.id)).forEach(dB => {
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            ws2b.addRow([dB.name, 0, Math.round(dB.directRevenue || 0), Math.round(-(dB.directRevenue || 0)),
+                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wdB).toFixed(1)]);
+        });
+        autoWidth(ws2b, [34, 20, 20, 18, 14, 14, 14, 14]);
+
         /* Chart image of the comparison bar chart, if rendered */
         if (charts.compare) {
             const ws3 = wb.addWorksheet('Comparison Chart');
@@ -2628,10 +2771,10 @@ ${state.compareMode ? `
                 const mA = computeMetrics(entA);
                 const mB = computeMetrics(entB);
                 lastCompare = {
-                    mA, mB, daysA, daysB, wdA, wdB,
+                    mA, mB, daysA, daysB, wdA, wdB, fromA, fromB,
                     labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
                 };
-                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB, wdA, wdB);
+                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB, wdA, wdB, fromA, fromB);
             } catch (err) {
                 console.error('Comparison error:', err);
                 if (panel) panel.innerHTML = `
