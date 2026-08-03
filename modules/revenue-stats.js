@@ -145,6 +145,28 @@
         };
     }
 
+    // ── Economy ("الاقتصادي") providing-department attribution ────────────────
+    // Mirrors revenue.js's ECONOMY_DEPT_KEYWORDS / economy_actual_department_id
+    // and dashboard.js's PRE_MIGRATION_ECONOMY_DEPT_ID fallback: economy entries
+    // are saved with main = sub = "الاقتصادي", but the department that actually
+    // delivered the service is tagged separately in economy_actual_department_id.
+    // Rows saved before that tagging feature existed carry no id at all, so
+    // (same as the dashboard) they fall back to department 14 (قسم الداخلي أورام)
+    // rather than being shown blank.
+    const ECONOMY_DEPT_KEYWORDS         = ['الاقتصادي'];
+    const PRE_MIGRATION_ECONOMY_DEPT_ID = 14;
+    function isEconomyDept(name) { return ECONOMY_DEPT_KEYWORDS.some(k => (name || '').includes(k)); }
+
+    // Returns { text, isFallback } describing the real providing department for
+    // an economy-dept row, or null for any row that isn't an economy entry.
+    function economyProvidingDept(r) {
+        if (!isEconomyDept(mainName(r))) return null;
+        const tagged   = !!r.economy_actual_department_id;
+        const realId   = r.economy_actual_department_id || PRE_MIGRATION_ECONOMY_DEPT_ID;
+        const deptName = departments.find(d => d.id === realId)?.name_ar || 'غير معروف';
+        return { text: deptName, isFallback: !tagged };
+    }
+
     function mainName(r) { return r.main_department?.name_ar || 'غير معروف'; }
     function subName(r)  { return r.sub_department?.name_ar  || 'غير معروف'; }
     function catName(r)  {
@@ -153,6 +175,22 @@
             .replace(/^[\u0022\u0027\u201C\u201D\s]+|[\u0022\u0027\u201C\u201D\s]+$/g, '')
             .trim();
         return CAT_ALIASES[raw] || raw;
+    }
+
+    // Mirrors dashboard.js's economyContribByDept: for every direct economy-dept
+    // entry, resolves the REAL department that delivered the service (tagged id,
+    // or the pre-migration fallback) and sums how much of Economy's own revenue
+    // that department is responsible for. Keyed by department NAME (not id) to
+    // match buildDeptStats' existing name-keyed aggregation.
+    function computeEconomyContribution(data) {
+        const byRealDeptName = {};
+        data.filter(r => isDirect(r) && isEconomyDept(mainName(r))).forEach(r => {
+            const val    = r.total_value || 0;
+            const realId = r.economy_actual_department_id || PRE_MIGRATION_ECONOMY_DEPT_ID;
+            const name   = departments.find(d => d.id === realId)?.name_ar || 'غير معروف';
+            byRealDeptName[name] = (byRealDeptName[name] || 0) + val;
+        });
+        return byRealDeptName;
     }
 
     // ── Aggregations ──────────────────────────────────────────────────────────
@@ -174,8 +212,15 @@
             }
         });
 
+        // Economy-attributed revenue, per REAL delivering department — same
+        // rule the dashboard uses to fold Economy's revenue into each real
+        // department's displayed total. NEVER added into the Economy
+        // department's own row (that money is already inside its `own`
+        // figure once) — only into every OTHER department's `combined`.
+        const econContrib = computeEconomyContribution(data);
+
         const allDepts = [...new Set([
-            ...Object.keys(totalProvided), ...Object.keys(crossReceived),
+            ...Object.keys(totalProvided), ...Object.keys(crossReceived), ...Object.keys(econContrib),
         ])].sort();
 
         return allDepts.map(dept => {
@@ -183,9 +228,16 @@
             const own      = ownCollected[dept]   || 0;
             const given    = crossGiven[dept]     || 0;
             const received = crossReceived[dept]  || 0;
+            const econ     = isEconomyDept(dept) ? 0 : (econContrib[dept] || 0);
+            // combined = the figure that should match the dashboard's per-
+            // department card total: own direct revenue + whatever that
+            // department delivered under the Economy bucket. For the Economy
+            // department itself, combined === own (its raw bucket, unchanged
+            // — see dashboard.js's `isEcon ? d.revenue : d.revenue + contribution`).
+            const combined = own + econ;
             const net      = own;
             const gap      = given - received;
-            return { dept, provided, own, given, received, net, gap };
+            return { dept, provided, own, given, received, net, gap, econ, combined };
         });
     }
 
@@ -460,9 +512,11 @@
     //  UI renderers (unchanged from original)
     // ════════════════════════════════════════════════════════════════════════
     function generateMasterPivotTable(data, startDate, endDate) {
-        const stats     = buildDeptStats(data);
-        const grandOwn  = stats.reduce((s, r) => s + r.own,      0);
-        const grandProv = stats.reduce((s, r) => s + r.provided, 0);
+        const stats      = buildDeptStats(data);
+        const grandOwn   = stats.reduce((s, r) => s + r.own,      0);
+        const grandProv  = stats.reduce((s, r) => s + r.provided, 0);
+        const grandEcon  = stats.reduce((s, r) => s + r.econ,     0);
+        const grandComb  = stats.reduce((s, r) => s + r.combined, 0);
 
         const rows = stats.map(r => {
             const pct      = grandOwn > 0 ? ((r.own / grandOwn) * 100).toFixed(1) : '0.0';
@@ -470,11 +524,16 @@
             const gapSign  = r.gap > 0 ? '+' : r.gap < 0 ? '-' : '';
             const badgeCls = gapBadgeClass(r.gap);
             const label    = gapLabel(r.gap);
+            const econCell = r.econ > 0
+                ? `<td class="p-2 border text-left text-sky-700">${r.econ.toLocaleString()}</td>`
+                : `<td class="p-2 border text-left text-gray-300">—</td>`;
             return `
                 <tr class="border-b hover:bg-gray-50">
                     <td class="p-2 border font-semibold text-gray-800">${r.dept}</td>
                     <td class="p-2 border text-left text-gray-700">${r.provided.toLocaleString()}</td>
                     <td class="p-2 border text-left font-bold text-blue-700">${r.own.toLocaleString()}</td>
+                    ${econCell}
+                    <td class="p-2 border text-left font-bold text-sky-800 bg-sky-50/50">${r.combined.toLocaleString()}</td>
                     <td class="p-2 border text-left text-amber-700">${r.given.toLocaleString()}</td>
                     <td class="p-2 border text-left text-indigo-700">${r.received.toLocaleString()}</td>
                     <td class="p-2 border text-left font-bold text-green-700">${r.net.toLocaleString()}</td>
@@ -494,6 +553,10 @@
                     <div>
                         <h3 class="text-xl font-bold text-gray-800">📊 جدول الإيرادات الموحد — كل الأقسام</h3>
                         <p class="text-sm text-gray-500 mt-1">الفترة: ${startDate} → ${endDate}</p>
+                        <p class="text-xs text-sky-700 mt-1">
+                            🏥 عمود "منسوب من الاقتصادي" و"الإجمالي الفعلي" يطابقان نفس منطق تحليل قسم "الاقتصادي" في لوحة المعلومات (Dashboard):
+                            كل قيمة اقتصادي محسوبة مرة واحدة تحت قسم "الاقتصادي" نفسه، وتُعرض هنا أيضًا منسوبة للقسم الذي قدّم الخدمة فعليًا — للمرجعية فقط، وليست إضافة مزدوجة للصافي الكلي.
+                        </p>
                     </div>
                 </div>
                 <div class="overflow-x-auto p-4">
@@ -502,7 +565,9 @@
                             <tr class="bg-gray-100 text-gray-700">
                                 <th class="p-2 border text-right font-bold">القسم</th>
                                 <th class="p-2 border text-right bg-gray-50">إجمالي الخدمات (ج.م)</th>
-                                <th class="p-2 border text-right bg-blue-50">الإيرادات المحصلة (ج.م) ✓</th>
+                                <th class="p-2 border text-right bg-blue-50">الإيرادات المحصلة مباشرة (ج.م) ✓</th>
+                                <th class="p-2 border text-right bg-sky-50">منسوب من الاقتصادي (مرجعي) (ج.م)</th>
+                                <th class="p-2 border text-right bg-sky-100">الإجمالي الفعلي = مباشر + اقتصادي (ج.م)</th>
                                 <th class="p-2 border text-right bg-amber-50">منحها للأقسام (ج.م)</th>
                                 <th class="p-2 border text-right bg-indigo-50">حصل عليها (ج.م)</th>
                                 <th class="p-2 border text-right bg-green-50">صافي الإيراد (ج.م)</th>
@@ -516,6 +581,8 @@
                                 <td class="p-2 border">الإجمالي</td>
                                 <td class="p-2 border text-left">${grandProv.toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-blue-50">${grandOwn.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-sky-50">${grandEcon.toLocaleString()} ج.م</td>
+                                <td class="p-2 border text-left bg-sky-100">${grandComb.toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-amber-50">${stats.reduce((s,r)=>s+r.given,0).toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-indigo-50">${stats.reduce((s,r)=>s+r.received,0).toLocaleString()} ج.م</td>
                                 <td class="p-2 border text-left bg-green-50">${grandOwn.toLocaleString()} ج.م</td>
@@ -524,6 +591,11 @@
                             </tr>
                         </tfoot>
                     </table>
+                    <p class="text-xs text-gray-400 mt-2">
+                        ⚠️ ملاحظة: مجموع عمود "الإجمالي الفعلي" (${grandComb.toLocaleString()} ج.م) أعلى من صافي الإيراد الحقيقي (${grandOwn.toLocaleString()} ج.م)
+                        لأن مبالغ الاقتصادي مُحتسبة مرتين بالعرض فقط: مرة داخل صف "الاقتصادي" نفسه، ومرة أخرى منسوبة لصف القسم الذي قدّم الخدمة —
+                        صافي الإيراد الحقيقي للمنشأة يبقى العمود الأزرق "الإيرادات المحصلة مباشرة" فقط (نفس رقم لوحة المعلومات تمامًا).
+                    </p>
                 </div>
             </div>`;
     }
@@ -1078,8 +1150,10 @@
         const grandProv    = stats.reduce(function(s, r) { return s + r.provided; }, 0);
         const grandGiven   = stats.reduce(function(s, r) { return s + r.given; },    0);
         const grandRcv     = stats.reduce(function(s, r) { return s + r.received; }, 0);
+        const grandEcon    = stats.reduce(function(s, r) { return s + r.econ; },     0);
+        const grandComb    = stats.reduce(function(s, r) { return s + r.combined; }, 0);
 
-        const NC = 9;
+        const NC = 11;
         const rows = [], merges = [];
 
         // ── Row 0: main title ─────────────────────────────────────────────
@@ -1089,7 +1163,7 @@
         // ── Row 1: subtitle ───────────────────────────────────────────────
         merges.push(mrg(1, 0, 1, NC - 1));
         rows.push([xc(
-            'Period: ' + period + '   |   Real Revenue = Direct Records (Main = Sub) Only',
+            'Period: ' + period + '   |   Real Revenue = Direct Records (Main = Sub) Only   |   Combined column folds in Economy-attributed revenue, same logic as the live Dashboard module',
             { font:{ name:'Arial', sz:10, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
         )]);
 
@@ -1128,13 +1202,15 @@
 
         // ── Row 9: section heading ────────────────────────────────────────
         merges.push(mrg(9, 0, 9, NC - 1));
-        rows.push([xc('Department Revenue Summary  (Revenue = Direct Records Only)', hSt(XC.TEAL, 12))]);
+        rows.push([xc('Department Revenue Summary  (Direct Records + Economy-Attributed, same logic as the Dashboard module)', hSt(XC.TEAL, 12))]);
 
         // ── Row 10: table header ──────────────────────────────────────────
         rows.push([
             xc('Department',                      hSt(XC.NAVY, 9)),
             xc('Total Services\n(incl. tracking)', hSt(XC.NAVY, 9)),
             xc('Direct Revenue\nCollected',        hSt(XC.NAVY, 9)),
+            xc('Economy-Attributed\n(reference only)', hSt(XC.NAVY, 9)),
+            xc('Combined Revenue\n(Direct + Economy)',  hSt(XC.NAVY, 9)),
             xc('Granted to\nOthers (tracking)',    hSt(XC.NAVY, 9)),
             xc('Received from\nOthers (tracking)', hSt(XC.NAVY, 9)),
             xc('Net Actual\nRevenue',              hSt(XC.NAVY, 9)),
@@ -1154,6 +1230,8 @@
                 xc(r.dept,     bSt(bg, 'left', true)),
                 xc(r.provided, bSt(bg, 'right'), '#,##0.00'),
                 xc(r.own,      bSt(bg, 'right', false, '1A5276'), '#,##0.00'),
+                xc(r.econ,     bSt(bg, 'right', false, '0D7377'), '#,##0.00'),
+                xc(r.combined, bSt(bg, 'right', true, '0D3B5C'), '#,##0.00'),
                 xc(r.given,    bSt(bg, 'right', false, '8B4513'), '#,##0.00'),
                 xc(r.received, bSt(bg, 'right', false, '4A235A'), '#,##0.00'),
                 xc(r.net,      bSt(bg, 'right', true, XC.GREEN_POS), '#,##0.00'),
@@ -1168,6 +1246,8 @@
             xc('TOTAL',      totSt()),
             xc(grandProv,    Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandOwn,     Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandEcon,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandComb,    Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandGiven,   Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandRcv,     Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandOwn,     Object.assign({}, totSt(), { z:'#,##0.00' })),
@@ -1176,7 +1256,16 @@
             xc('',           totSt()),
         ]);
 
-        return mkSheet(rows, [24, 18, 18, 18, 18, 16, 14, 12, 34], merges);
+        // ── Reconciliation note ──────────────────────────────────────────
+        rows.push([]);
+        merges.push(mrg(rows.length, 0, rows.length, NC - 1));
+        rows.push([xc(
+            'Note: "Combined Revenue" total (' + grandComb.toLocaleString('en-US', {minimumFractionDigits:2}) + ' EGP) is higher than the true facility total (' +
+            grandOwn.toLocaleString('en-US', {minimumFractionDigits:2}) + ' EGP) by design — Economy money is shown twice for reference: once under the Economy department\'s own row, and again attributed to the department that actually delivered it. The true, single-counted facility total is "Direct Revenue Collected" / "Net Actual Revenue" — same figure the live Dashboard module reports.',
+            noteSt(XC.SOFT_BLUE)
+        )]);
+
+        return mkSheet(rows, [24, 16, 16, 16, 16, 16, 16, 14, 12, 10, 30], merges);
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -1188,7 +1277,9 @@
         const grandProv  = stats.reduce(function(s, r) { return s + r.provided; }, 0);
         const grandGiven = stats.reduce(function(s, r) { return s + r.given; },    0);
         const grandRcv   = stats.reduce(function(s, r) { return s + r.received; }, 0);
-        const NC = 9;
+        const grandEcon  = stats.reduce(function(s, r) { return s + r.econ; },     0);
+        const grandComb  = stats.reduce(function(s, r) { return s + r.combined; }, 0);
+        const NC = 11;
         const rows = [], merges = [];
 
         // Title
@@ -1197,7 +1288,7 @@
 
         merges.push(mrg(1, 0, 1, NC - 1));
         rows.push([xc(
-            'Note: Net Actual Revenue = Direct Records Only (Main = Sub)  |  Cross records are tracking entries — NOT counted as revenue',
+            'Note: Net Actual Revenue = Direct Records Only (Main = Sub)  |  Cross records are tracking entries — NOT counted as revenue  |  Combined Revenue folds in Economy-attributed money, same logic as the live Dashboard module',
             { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
         )]);
         rows.push([]); // spacer row 2
@@ -1207,6 +1298,8 @@
             xc('Department',                           hSt(XC.NAVY, 9)),
             xc('Total Services\nRendered',             hSt(XC.NAVY, 9)),
             xc('Direct Revenue\nCollected (Real)',     hSt(XC.NAVY, 9)),
+            xc('Economy-Attributed\n(reference only)', hSt(XC.NAVY, 9)),
+            xc('Combined Revenue\n(Direct + Economy)',  hSt(XC.NAVY, 9)),
             xc('Granted to\nOther Depts',              hSt(XC.NAVY, 9)),
             xc('Received from\nOther Depts',           hSt(XC.NAVY, 9)),
             xc('Net Actual\nRevenue (Real)',            hSt(XC.NAVY, 9)),
@@ -1225,6 +1318,8 @@
                 xc(r.dept,     bSt(bg, 'left', true)),
                 xc(r.provided, bSt(bg, 'right'), '#,##0.00'),
                 xc(r.own,      bSt(bg, 'right', false, '1A5276'), '#,##0.00'),
+                xc(r.econ,     bSt(bg, 'right', false, '0D7377'), '#,##0.00'),
+                xc(r.combined, bSt(bg, 'right', true, '0D3B5C'), '#,##0.00'),
                 xc(r.given,    bSt(bg, 'right', false, '8B4513'), '#,##0.00'),
                 xc(r.received, bSt(bg, 'right', false, '4A235A'), '#,##0.00'),
                 xc(r.net,      bSt(bg, 'right', true, XC.GREEN_POS), '#,##0.00'),
@@ -1238,6 +1333,8 @@
             xc('TOTAL',     totSt()),
             xc(grandProv,   Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandOwn,    Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandEcon,   Object.assign({}, totSt(), { z:'#,##0.00' })),
+            xc(grandComb,   Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandGiven,  Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandRcv,    Object.assign({}, totSt(), { z:'#,##0.00' })),
             xc(grandOwn,    Object.assign({}, totSt(), { z:'#,##0.00' })),
@@ -1257,14 +1354,16 @@
             'Total Services Rendered = all records for the Main dept (Direct + Cross) — reflects actual workload, not revenue.',
             'Granted to Other Depts = services the dept performed whose revenue is collected by another dept (tracking only).',
             'Gap = Granted to Others − Received from Others   (positive = Net Provider,  negative = Net Receiver).',
-            'Data integrity: sum of "Direct Revenue Collected" across all depts = total facility revenue (each EGP counted once).',
+            'Economy-Attributed = the portion of the Economy department\'s own revenue that this department actually delivered (tagged via the providing-department field, or the pre-migration fallback department for older untagged rows) — mirrors the Dashboard module\'s per-department card total exactly.',
+            'Combined Revenue = Direct Revenue Collected + Economy-Attributed. This is the figure that matches each department\'s card total on the live Dashboard — it is NOT the same as this department\'s single-counted share of facility revenue, since Economy money is intentionally shown twice (once here, once under the Economy row) for workload visibility.',
+            'Data integrity: sum of "Direct Revenue Collected" across all depts = total facility revenue (each EGP counted once). Sum of "Combined Revenue" will be higher than this by exactly the Economy-Attributed total — that duplication is expected, not an error.',
         ];
         notes.forEach(function(note, ni) {
             merges.push(mrg(rows.length, 0, rows.length, NC - 1));
             rows.push([xc('•  ' + note, noteSt(ni % 2 === 0 ? XC.SOFT_BLUE : XC.LIGHT_BG))]);
         });
 
-        return mkSheet(rows, [26, 18, 20, 18, 20, 18, 18, 12, 36], merges);
+        return mkSheet(rows, [26, 16, 18, 18, 18, 16, 18, 16, 18, 12, 36], merges);
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -1566,7 +1665,7 @@
     //  SHEET 7 — TRANSACTION DETAIL  (Arabic data preserved as-is)
     // ════════════════════════════════════════════════════════════════════════
     function buildTransactionDetailSheet(data, period) {
-        const NC = 11;
+        const NC = 12;
         const rows = [], merges = [];
 
         merges.push(mrg(0, 0, 0, NC - 1));
@@ -1574,7 +1673,7 @@
 
         merges.push(mrg(1, 0, 1, NC - 1));
         rows.push([xc(
-            'Period: ' + period + '   |   Green = Direct / Real Revenue (Main = Sub)   |   Yellow = Cross-Dept Tracking Only (Main ≠ Sub) — NOT counted in revenue',
+            'Period: ' + period + '   |   Green = Direct / Real Revenue (Main = Sub)   |   Yellow = Cross-Dept Tracking Only (Main ≠ Sub) — NOT counted in revenue   |   Actual Providing Dept (*) = pre-migration row, not yet tagged, shown under the fallback department',
             { font:{ name:'Arial', sz:9, color:{ rgb:'CCDDEE' } }, fill: mkFill(XC.TEAL), alignment:{ horizontal:'center', wrapText:true } }
         )]);
         rows.push([]); // spacer
@@ -1587,6 +1686,7 @@
             xc('National ID',        hSt('4A148C', 9)),
             xc('Provider Dept',      hSt('4A148C', 9)),
             xc('Collector Dept',     hSt('4A148C', 9)),
+            xc('Actual Providing Dept (Economy)', hSt('4A148C', 9)),  // Arabic value kept below
             xc('Record Type',        hSt('4A148C', 9)),
             xc('Financial Category', hSt('4A148C', 9)),  // Arabic value kept below
             xc('Service Type',       hSt('4A148C', 9)),  // Arabic value kept below (8 depts only)
@@ -1601,6 +1701,14 @@
             const typeLabel = direct ? 'Direct (Main = Sub)' : 'Cross-Dept (Main ≠ Sub)';
             const typeFg    = direct ? XC.GREEN_POS : '8B4513';
 
+            const econ      = economyProvidingDept(r);
+            const econText  = econ ? (econ.text + (econ.isFallback ? ' *' : '')) : '—';
+            const econStyle = econ
+                ? Object.assign({}, bSt(bg, 'right'), econ.isFallback
+                    ? { font:{ name:'Arial', sz:9, italic:true, color:{ rgb:'8B4513' } } }
+                    : { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'1B3A6B' } } })
+                : bSt(bg, 'center');
+
             rows.push([
                 xc(r.revenue_date               || '—', bSt(bg, 'center')),
                 xc(r.decree_number              || '—', bSt(bg, 'center')),
@@ -1608,6 +1716,7 @@
                 xc((r.patients && r.patients.national_id)  || '—', bSt(bg, 'center')),  // Arabic ID kept
                 xc(mainName(r),                           bSt(bg, 'right')),             // Arabic dept kept
                 xc(subName(r),                            bSt(bg, 'right')),             // Arabic dept kept
+                xc(econText,                              econStyle),                    // Arabic dept kept — economy rows only
                 xc(typeLabel, { font:{ name:'Arial', sz:8, bold:true, color:{ rgb: typeFg } }, fill: mkFill(bg), alignment:{ horizontal:'center', vertical:'center' }, border: mkBorder() }),
                 xc(catName(r),                            bSt(bg, 'right')),             // Arabic category kept
                 xc(svcType(r)                    || '—', Object.assign({}, bSt(bg, 'right'), svcType(r) === MED_SERVICE_TYPE ? { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'1B3A6B' } } } : {})), // Arabic service type kept
@@ -1616,7 +1725,7 @@
             ]);
         });
 
-        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 22, 18, 16, 14, 22], merges);
+        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 24, 22, 18, 16, 14, 22], merges);
     }
 
     // ════════════════════════════════════════════════════════════════════════

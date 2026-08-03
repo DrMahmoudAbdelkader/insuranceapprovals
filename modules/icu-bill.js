@@ -302,6 +302,42 @@
                     </button>
                 </div>
             </div>
+            <div id="icuLogSummaryBar" class="px-5 py-3 bg-teal-50 border-b border-teal-100 hidden">
+                <div class="flex flex-wrap gap-x-6 gap-y-2 items-center text-sm">
+                    <div class="flex items-center gap-1.5 text-slate-700">
+                        <i class="ri-file-list-3-line text-teal-600"></i>
+                        <span>عدد الفواتير المعروضه:</span>
+                        <span id="icuSumBillCount" class="font-bold text-slate-900"></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 text-slate-700">
+                        <i class="ri-user-line text-teal-600"></i>
+                        <span>عدد المرضى:</span>
+                        <span id="icuSumPatientCount" class="font-bold text-slate-900"></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 text-emerald-700">
+                        <i class="ri-money-dollar-circle-line"></i>
+                        <span>إجمالي المبلغ:</span>
+                        <span id="icuSumTotalAmount" class="font-bold"></span>
+                        <span class="text-xs text-emerald-600">ج.م</span>
+                    </div>
+                    <div id="icuSumSinglePatientStats" class="hidden flex flex-wrap gap-x-6 gap-y-2 items-center">
+                        <div class="flex items-center gap-1.5 text-blue-700">
+                            <i class="ri-calendar-2-line"></i>
+                            <span>عدد فترات الإقامة:</span>
+                            <span id="icuSumPeriodsCount" class="font-bold"></span>
+                        </div>
+                        <div class="flex items-center gap-1.5 text-indigo-700">
+                            <i class="ri-hourglass-line"></i>
+                            <span>إجمالي أيام الإقامة (كل الفترات):</span>
+                            <span id="icuSumTotalDays" class="font-bold"></span>
+                        </div>
+                        <div id="icuSumDuplicateNote" class="hidden flex items-center gap-1.5 text-amber-600 text-xs">
+                            <i class="ri-alert-line"></i>
+                            <span id="icuSumDuplicateText"></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
             <div class="overflow-x-auto">
                 <table class="w-full text-sm" dir="rtl">
                     <thead>
@@ -1332,9 +1368,97 @@ window.icuToggleService = function (id) {
         icuRenderLog();
     };
 
+    /* ─── Summary stats for the currently filtered result set ──────────────────
+       - total amount / bill count / unique-patient count always shown.
+       - When the filter narrows results down to a single patient (by national
+         ID), we additionally group their bills by (stay_from, stay_to) since
+         that pair uniquely defines one ICU admission/"stay period". The vast
+         majority of the time there's exactly one bill per period; on the rare
+         occasion two bills were saved for the same period, they still count
+         as ONE period (not two) so total-days doesn't get inflated — we just
+         flag it in a small note so it's not silently swallowed.
+    ──────────────────────────────────────────────────────────────────────── */
+    function icuComputeLogSummary(rows) {
+        const totalAmount = rows.reduce((s, r) => s + (parseFloat(r.grand_total) || 0), 0);
+        const totalBills  = rows.length;
+
+        const nidSet = new Set();
+        rows.forEach(r => {
+            const nid = (r.patient_nid || '').trim();
+            // Rows without a national id shouldn't collapse into one bucket —
+            // treat each such row as its own "unknown" patient.
+            nidSet.add(nid ? nid : ('__noid_' + r.id));
+        });
+        const uniquePatients = nidSet.size;
+
+        let periodsCount = null, totalStayDays = null, duplicateBillsInSamePeriod = 0;
+        if (uniquePatients === 1 && totalBills > 0) {
+            const periodMap = new Map();
+            rows.forEach(r => {
+                const key = (r.stay_from || '?') + '__' + (r.stay_to || '?');
+                const days = parseInt(r.stay_days) || 0;
+                if (!periodMap.has(key)) {
+                    periodMap.set(key, { days, billCount: 1 });
+                } else {
+                    const p = periodMap.get(key);
+                    p.billCount++;
+                    // Same period should carry the same day count; if it
+                    // somehow differs across bills, keep the larger figure
+                    // rather than double-counting by summing both.
+                    p.days = Math.max(p.days, days);
+                }
+            });
+            periodsCount  = periodMap.size;
+            totalStayDays = 0;
+            periodMap.forEach(p => {
+                totalStayDays += p.days;
+                if (p.billCount > 1) duplicateBillsInSamePeriod++;
+            });
+        }
+
+        return { totalAmount, totalBills, uniquePatients, periodsCount, totalStayDays, duplicateBillsInSamePeriod };
+    }
+
+    function icuRenderLogSummary() {
+        const bar = document.getElementById('icuLogSummaryBar');
+        if (!bar) return;
+        if (!_logFiltered.length) { bar.classList.add('hidden'); return; }
+
+        const s = icuComputeLogSummary(_logFiltered);
+        bar.classList.remove('hidden');
+
+        const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+        setTxt('icuSumBillCount',    s.totalBills.toLocaleString('ar-EG'));
+        setTxt('icuSumPatientCount', s.uniquePatients.toLocaleString('ar-EG'));
+        setTxt('icuSumTotalAmount',  s.totalAmount.toLocaleString('ar-EG', { maximumFractionDigits: 2 }));
+
+        const singleBlock = document.getElementById('icuSumSinglePatientStats');
+        if (singleBlock) {
+            if (s.uniquePatients === 1) {
+                singleBlock.classList.remove('hidden');
+                setTxt('icuSumPeriodsCount', s.periodsCount.toLocaleString('ar-EG'));
+                setTxt('icuSumTotalDays',    s.totalStayDays.toLocaleString('ar-EG') + ' يوم');
+
+                const dupNote = document.getElementById('icuSumDuplicateNote');
+                if (dupNote) {
+                    if (s.duplicateBillsInSamePeriod > 0) {
+                        dupNote.classList.remove('hidden');
+                        setTxt('icuSumDuplicateText',
+                            `تنبيه: يوجد ${s.duplicateBillsInSamePeriod} فترة إقامة لها أكثر من فاتورة واحدة بنفس تاريخ الدخول والخروج`);
+                    } else {
+                        dupNote.classList.add('hidden');
+                    }
+                }
+            } else {
+                singleBlock.classList.add('hidden');
+            }
+        }
+    }
+
     function icuRenderLog() {
         const tbody = document.getElementById('icuBillsLogBody');
         if (!tbody) return;
+        icuRenderLogSummary();
         const total = _logFiltered.length;
         const pages = Math.max(1, Math.ceil(total / LOG_PAGE_SIZE));
         _logPage    = Math.min(_logPage, pages);
