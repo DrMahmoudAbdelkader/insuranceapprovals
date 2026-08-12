@@ -203,6 +203,16 @@ ${!report.dryRun ? `<p class="text-sm text-emerald-700 mt-3"><i class="ri-checkb
     window.loadMrCodeImporter = function () {
         const section = document.getElementById('mrCodeImporterSection');
         if (!section) return;
+
+        if (!(window.isAppOwner && window.isAppOwner())) {
+            if (window.renderOwnerLockedNotice) {
+                window.renderOwnerLockedNotice('mrCodeImporterSection', 'ربط الأكواد الطبية بالأرقام القومية');
+            } else {
+                section.innerHTML = `<div class="bg-white rounded-xl shadow p-10 text-center text-gray-500">This module is a system asset currently under modification.</div>`;
+            }
+            return;
+        }
+
         section.innerHTML = `
 <div class="bg-white rounded-xl shadow-sm p-5 max-w-2xl">
     <h2 class="text-xl font-bold text-gray-800 mb-1">MR-Code ↔ National-ID Import</h2>

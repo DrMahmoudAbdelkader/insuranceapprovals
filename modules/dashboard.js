@@ -58,6 +58,16 @@
     // those rows, so it's always safe to leave in place).
     const PRE_MIGRATION_ECONOMY_DEPT_ID = 14;
 
+    // Arabic dept name -> admissions.js SUPPORTED_DEPTS key. Only ICU and
+    // BMT have check-in/check-out tracking today (see admissions.js) — this
+    // is what puts the small "Check in / out" button on their dashboard
+    // cards. Add an entry here (matching a new key in admissions.js'
+    // SUPPORTED_DEPTS) when economy-class inpatient tracking is built.
+    const ADMISSIONS_DEPT_KEYS = {
+        'العناية المركزة': 'ICU',
+        'زرع النخاع':      'BMT',
+    };
+
     // ── Working-day calendar: Fridays + hardcoded national holidays ────────
     // Used ONLY as the divisor when normalizing metrics for the period
     // comparison tool ("X per working day") — it never removes revenue,
@@ -73,25 +83,68 @@
     // day counts — send the exact dates and they'll be added here.
     const NATIONAL_HOLIDAYS = new Set([
         // 2026
-        '2026-01-07', // Coptic Christmas
-        '2026-01-25', // Revolution Day (Jan 25)
-        '2026-04-25', // Sinai Liberation Day
-        '2026-05-01', // Labour Day
-        '2026-06-30', // June 30 Revolution
-        '2026-07-23', // July 23 Revolution
-        '2026-10-06', // Armed Forces Day
+        '2026-01-07',
+        '2026-01-29',
+		'2026-03-19',
+		'2026-03-20',
+		'2026-03-21',
+		'2026-03-22',
+		'2026-03-23',
+		'2026-04-13',
+        '2026-04-25',
+        '2026-05-07',
+		'2026-05-26',
+		'2026-05-27',
+		'2026-05-28',
+		'2026-05-29',
+		'2026-05-30',
+		'2026-05-31',
+		'2026-06-18',
+        '2026-07-02',
+        '2026-07-23',
+		'2026-08-26',
+        '2026-10-06',
+		
         // 2027
-        '2027-01-07', // Coptic Christmas
-        '2027-01-25', // Revolution Day (Jan 25)
-        '2027-04-25', // Sinai Liberation Day
-        '2027-05-01', // Labour Day
-        '2027-06-30', // June 30 Revolution
-        '2027-07-23', // July 23 Revolution
-        '2027-10-06', // Armed Forces Day
-        // TODO: Eid al-Fitr, Eid al-Adha, Islamic New Year, Prophet's
-        // Birthday, Sham El Nessim, Coptic Christmas (if not fixed) — send
-        // exact dates for 2026 & 2027.
+        '2027-01-07',
+        '2027-01-25',
+		'2027-03-20',
+		'2027-03-21',
+		'2027-03-22',
+        '2027-04-25',
+		'2027-05-03',
+        '2027-05-06',
+		'2027-05-15',
+		'2027-05-16',
+		'2027-05-17',
+		'2027-05-18',
+		'2027-05-19',
+		'2027-06-10',
+        '2027-07-01',
+        '2027-07-23',
+		'2027-08-19',
+        '2027-10-06',
+        
     ]);
+    // Exposed globally so dept-normalization.js (loaded before this file —
+    // see that module's header comment) can read the same holiday list
+    // instead of keeping its own copy that could drift out of sync.
+    window.NATIONAL_HOLIDAYS = NATIONAL_HOLIDAYS;
+
+    // ── Local-date helper ────────────────────────────────────────────
+    // IMPORTANT: never format a Date built from local (y, m, d) components
+    // with `.toISOString().slice(0,10)` — toISOString() converts to UTC
+    // first, which silently rolls the date back by one day in any timezone
+    // ahead of UTC (Cairo included). That was the root cause of "current
+    // month" starting on the 31st/30th instead of the 1st. Use this helper
+    // (or window.DeptNormalization.localISODate) everywhere a Date needs
+    // to become a YYYY-MM-DD string.
+    function localISODate(d) {
+        if (window.DeptNormalization) return window.DeptNormalization.localISODate(d);
+        d = d || new Date();
+        const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
 
     function isFriday(dateStr) {
         // getDay(): Sunday=0 ... Friday=5 ... Saturday=6
@@ -105,12 +158,20 @@
     // Counts working days (excludes Fridays + NATIONAL_HOLIDAYS) in [from, to]
     // inclusive. Falls back to at least 1 to avoid divide-by-zero if a period
     // happens to consist entirely of Fridays/holidays.
+    //
+    // NOTE: this is the DEPARTMENT-AGNOSTIC / legacy rule, still used only
+    // for the page-wide overview KPIs (which blend every department
+    // together, so no single per-department rule applies there). For any
+    // PER-DEPARTMENT normalization use
+    // window.DeptNormalization.computeWorkingDays(deptName, from, to)
+    // instead — see dept-normalization.js — since departments like ICU,
+    // Interventional Radiology, Operations, etc. each have their own rule.
     function computeWorkingDays(from, to) {
         let count = 0;
         const cur = new Date(from + 'T00:00:00');
         const end = new Date(to   + 'T00:00:00');
         while (cur <= end) {
-            const iso = cur.toISOString().slice(0, 10);
+            const iso = localISODate(cur);
             if (isWorkingDay(iso)) count++;
             cur.setDate(cur.getDate() + 1);
         }
@@ -125,9 +186,19 @@
     function monthWorkingDays(dateStr) {
         const d     = new Date(dateStr + 'T00:00:00');
         const y     = d.getFullYear(), m = d.getMonth();
-        const first = new Date(y, m, 1).toISOString().slice(0, 10);
-        const last  = new Date(y, m + 1, 0).toISOString().slice(0, 10);
+        const first = localISODate(new Date(y, m, 1));
+        const last  = localISODate(new Date(y, m + 1, 0));
         return computeWorkingDays(first, last);
+    }
+
+    // year/month (1-12) of the calendar month a date string falls in — used
+    // to anchor ICU occupancy / BMT avg-stay lookups (admissions.js works in
+    // whole calendar months, same convention already used by monthWorkingDays
+    // above for the month-projection tooltips: anchored on the period's
+    // START date).
+    function monthOf(dateStr) {
+        const d = new Date(dateStr + 'T00:00:00');
+        return { year: d.getFullYear(), month: d.getMonth() + 1 };
     }
 
     const PALETTE = [
@@ -188,6 +259,11 @@
         compareMode: false,
         cmpA: { from: null, to: null },
         cmpB: { from: null, to: null },
+        // Top-of-compare-panel "adjust working-day divisor" control (see
+        // renderComparePanel / _db.applyDeptNorm). Persists the selected
+        // department + draft input values across re-renders so the picker
+        // doesn't reset itself every time you hit Apply.
+        deptNormUI: { dept: null },
         juneFix: {
             open: false,
             from: '2026-06-01', to: '2026-06-30',
@@ -221,9 +297,16 @@
         if (!wd) return '';
         return `<span class="text-[10px] text-gray-400 font-normal align-middle">(${fmtF((value || 0) / wd)}/wd)</span>`;
     }
-    function fmtDate(s)      { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }); }
-    function fmtDateFull(s)  { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }); }
-    function today()         { return new Date().toISOString().slice(0, 10); }
+    // Weekday abbreviation, appended AFTER the date (not the locale-default
+    // "Wed, 12 Aug" ordering) so every date in the dashboard reads
+    // "12 Aug (Wed)" consistently — chart labels, spark rows, best/worst
+    // day callouts, admissions breakdown, everywhere fmtDate/fmtDateFull
+    // is used.
+    const WEEKDAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    function dow(s) { return WEEKDAY_ABBR[new Date(s + 'T00:00:00').getDay()]; }
+    function fmtDate(s)      { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }) + ' (' + dow(s) + ')'; }
+    function fmtDateFull(s)  { return new Date(s + 'T00:00:00').toLocaleDateString('en-GB', { year: 'numeric', month: 'short', day: 'numeric' }) + ' (' + dow(s) + ')'; }
+    function today()         { return localISODate(new Date()); }
 
     /* window.currentUserRole is set by loader.js after sidebar renders, but
        code here can run before that, so fall back the same way everywhere
@@ -247,11 +330,18 @@
             case 'today':  return { from: t, to: t };
             case 'week': {
                 const f = new Date(now); f.setDate(now.getDate() - 6);
-                return { from: f.toISOString().slice(0, 10), to: t };
+                return { from: localISODate(f), to: t };
             }
             case 'month': {
+                // Bug fix: was `.toISOString().slice(0,10)`, which converts
+                // to UTC and rolled the 1st of the month back to the last
+                // day of the PREVIOUS month in any timezone ahead of UTC
+                // (Cairo included) — e.g. Aug 1 local midnight became
+                // "2026-07-31" once converted to UTC. localISODate() reads
+                // the local date fields directly instead, so "this month"
+                // now correctly starts on the 1st.
                 const f = new Date(now.getFullYear(), now.getMonth(), 1);
-                return { from: f.toISOString().slice(0, 10), to: t };
+                return { from: localISODate(f), to: t };
             }
             case 'custom': return { from: state.customFrom || t, to: state.customTo || t };
         }
@@ -709,7 +799,7 @@
             <span class="inline-block w-1 h-7 rounded-full bg-indigo-500"></span>
             Revenue Dashboard
         </h2>
-        <p class="text-xs text-gray-400 mt-1 ml-3">Period: <strong>${from}</strong> → <strong>${to}</strong></p>
+        <p class="text-xs text-gray-400 mt-1 ml-3">Period: <strong>${fmtDate(from)}</strong> → <strong>${fmtDate(to)}</strong></p>
     </div>
     <div class="flex flex-wrap gap-2 items-center">
         ${Object.entries(pLabels).map(([p, l]) => `
@@ -1371,6 +1461,11 @@ ${state.compareMode ? `
                 <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 mb-2 inline-block">
                     📍 includes ${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients)
                 </div>` : ''}
+                ${ADMISSIONS_DEPT_KEYS[dept.name] ? `
+                <button onclick="event.stopPropagation(); window._adm && window._adm.open('${ADMISSIONS_DEPT_KEYS[dept.name]}')"
+                        class="text-xs text-indigo-600 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 mb-2 inline-flex items-center gap-1 hover:bg-indigo-100">
+                    <i class="ri-hotel-bed-line"></i> Check in / out
+                </button>` : ''}
                 <div class="w-full bg-gray-200 rounded-full h-1.5">
                     <div class="h-1.5 rounded-full" style="width:${bar}%;background:${color}"></div>
                 </div>
@@ -1715,7 +1810,7 @@ ${state.compareMode ? `
     }
 
     /* ── Period comparison panel renderer ── */
-    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB) {
+    function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB, toA, toB) {
         const panel = document.getElementById('dbCompare');
         if (!panel) return;
 
@@ -1726,8 +1821,35 @@ ${state.compareMode ? `
         // Back-compat: if start dates weren't passed in (older call sites),
         // fall back to today so month-projection still renders something
         // sane instead of throwing.
-        fromA = fromA || new Date().toISOString().slice(0, 10);
-        fromB = fromB || new Date().toISOString().slice(0, 10);
+        fromA = fromA || localISODate();
+        fromB = fromB || localISODate();
+        // toA/toB back-compat: older call sites only passed fromA/fromB, so
+        // fall back to fromA/fromB themselves (single-day range) rather than
+        // throwing — per-department working-day lookups below need a full
+        // [from, to] range, not just a start date.
+        toA = toA || fromA;
+        toB = toB || fromB;
+
+        /* Per-department working-day divisor — each department can have its
+         * own rule (24/7 units, 4-day work weeks, alternating on/off
+         * schedules, manual overrides, etc.) instead of the single
+         * Fridays+holidays rule applied everywhere else on the page. See
+         * dept-normalization.js. Falls back to the page-wide wdA/wdB if
+         * that module isn't loaded, so nothing breaks if it's missing. */
+        function deptWdA(name) {
+            return window.DeptNormalization ? window.DeptNormalization.computeWorkingDays(name, fromA, toA) : wdA;
+        }
+        function deptWdB(name) {
+            return window.DeptNormalization ? window.DeptNormalization.computeWorkingDays(name, fromB, toB) : wdB;
+        }
+        // Per-department whole-month working days, for the month-projection
+        // hover tooltips (mirrors monthWdA/monthWdB below, but department-aware).
+        function deptMonthWdA(name) {
+            return window.DeptNormalization ? window.DeptNormalization.monthWorkingDays(name, fromA) : monthWorkingDays(fromA);
+        }
+        function deptMonthWdB(name) {
+            return window.DeptNormalization ? window.DeptNormalization.monthWorkingDays(name, fromB) : monthWorkingDays(fromB);
+        }
 
         const fmt  = n => (n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
         const fmtF = n => (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -1796,21 +1918,25 @@ ${state.compareMode ? `
         const deptMapB  = Object.fromEntries((mB.deptList || []).map(d => [d.id, d]));
         const deptCmp   = (mA.deptList || []).map(dA => {
             const dB = deptMapB[dA.id] || { revenue: 0, patients: 0, dailyPats: {} };
-            const aRev    = dA.revenue / wdA;
-            const bRev    = dB.revenue / wdB;
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
-            const aPats   = (dA.patients || 0) / wdA;
-            const bPats   = (dB.patients || 0) / wdB;
-            return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+            const nm = deptName(dA.id);
+            const wA = deptWdA(nm), wB = deptWdB(nm);
+            const aRev    = dA.revenue / wA;
+            const bRev    = dB.revenue / wB;
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const aPats   = (dA.patients || 0) / wA;
+            const bPats   = (dB.patients || 0) / wB;
+            return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
         });
         /* Add depts only in B */
         const deptIdsA = new Set((mA.deptList || []).map(d => d.id));
         (mB.deptList || []).filter(d => !deptIdsA.has(d.id)).forEach(dB => {
-            const bRev    = dB.revenue / wdB;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
-            const bPats   = (dB.patients || 0) / wdB;
-            deptCmp.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+            const nm = deptName(dB.id);
+            const wB = deptWdB(nm);
+            const bRev    = dB.revenue / wB;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const bPats   = (dB.patients || 0) / wB;
+            deptCmp.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
         });
         deptCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
@@ -1825,19 +1951,23 @@ ${state.compareMode ? `
          * in), same as elsewhere in this file (see computeMetrics). */
         const deptCmpEx = (mA.deptList || []).map(dA => {
             const dB = deptMapB[dA.id] || { directRevenue: 0, patients: 0, dailyPats: {} };
-            const aRev    = (dA.directRevenue || 0) / wdA;
-            const bRev    = (dB.directRevenue || 0) / wdB;
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
-            const aPats   = (dA.patients || 0) / wdA;
-            const bPats   = (dB.patients || 0) / wdB;
-            return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+            const nm = deptName(dA.id);
+            const wA = deptWdA(nm), wB = deptWdB(nm);
+            const aRev    = (dA.directRevenue || 0) / wA;
+            const bRev    = (dB.directRevenue || 0) / wB;
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const aPats   = (dA.patients || 0) / wA;
+            const bPats   = (dB.patients || 0) / wB;
+            return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
         });
         (mB.deptList || []).filter(d => !deptIdsA.has(d.id)).forEach(dB => {
-            const bRev    = (dB.directRevenue || 0) / wdB;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
-            const bPats   = (dB.patients || 0) / wdB;
-            deptCmpEx.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+            const nm = deptName(dB.id);
+            const wB = deptWdB(nm);
+            const bRev    = (dB.directRevenue || 0) / wB;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const bPats   = (dB.patients || 0) / wB;
+            deptCmpEx.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
         });
         deptCmpEx.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
@@ -1873,16 +2003,20 @@ ${state.compareMode ? `
         function buildDeptCatSplitCmp(group) {
             const list = (mA.deptCatSplitList || []).map(dA => {
                 const dB = splitMapB[dA.id] || { state: { revenue: 0, patients: 0, visits: 0 }, other: { revenue: 0, patients: 0, visits: 0 } };
+                const nm = deptName(dA.id);
+                const wA = deptWdA(nm), wB = deptWdB(nm);
                 const a = dA[group], b = dB[group];
-                const aRev    = a.revenue / wdA, bRev    = b.revenue / wdB;
-                const aVisits = a.visits  / wdA, bVisits = b.visits  / wdB;
-                const aPats   = a.patients / wdA, bPats  = b.patients / wdB;
-                return { id: dA.id, name: deptName(dA.id), aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev };
+                const aRev    = a.revenue / wA, bRev    = b.revenue / wB;
+                const aVisits = a.visits  / wA, bVisits = b.visits  / wB;
+                const aPats   = a.patients / wA, bPats  = b.patients / wB;
+                return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
             });
             (mB.deptCatSplitList || []).filter(d => !splitIdsA.has(d.id)).forEach(dB => {
+                const nm = deptName(dB.id);
+                const wB = deptWdB(nm);
                 const b = dB[group];
-                const bRev = b.revenue / wdB, bVisits = b.visits / wdB, bPats = b.patients / wdB;
-                list.push({ id: dB.id, name: deptName(dB.id), aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev });
+                const bRev = b.revenue / wB, bVisits = b.visits / wB, bPats = b.patients / wB;
+                list.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
             });
             const filtered = list.filter(d => d.aRev || d.bRev || d.aVisits || d.bVisits || d.aPats || d.bPats);
             filtered.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
@@ -2001,10 +2135,20 @@ ${state.compareMode ? `
                         const revCl  = d.aRev >= d.bRev ? 't-up' : 't-dn';
                         const revStr = typeof revChg === 'string' ? revChg : `${+revChg >= 0 ? '+' : ''}${revChg}%`;
                         const rowBg  = idx % 2 === 0 ? '' : 'bg-gray-50/50';
-                        const aRevCell = ttWrap(fmtF(d.aRev), monthProjTip(d.aRev, monthWdA, d.name));
-                        const bRevCell = ttWrap(fmtF(d.bRev), monthProjTip(d.bRev, monthWdB, d.name));
+                        const aRevCell = ttWrap(fmtF(d.aRev), monthProjTip(d.aRev, deptMonthWdA(d.name), d.name));
+                        const bRevCell = ttWrap(fmtF(d.bRev), monthProjTip(d.bRev, deptMonthWdB(d.name), d.name));
+                        // Each department can have its own working-day rule
+                        // (see dept-normalization.js) — surface the actual
+                        // divisor used for this row so it's never a mystery.
+                        const wdTitle = `${d.name} — normalized over ${d.wA ?? wdA} (A) vs ${d.wB ?? wdB} (B) working days`;
                         return `<tr class="hover:bg-indigo-50/30 ${rowBg}">
-                            <td class="py-2.5 px-3 font-medium text-gray-800" title="${d.name}">${d.name}</td>
+                            <td class="py-2.5 px-3 font-medium text-gray-800" title="${wdTitle}">
+                                ${d.name}
+                                <button onclick="window._db.promptDeptOverride('${d.name.replace(/'/g, "\\'")}')"
+                                    class="text-gray-300 hover:text-indigo-500 ml-1" title="Set a special-case number of off/holiday days for this department, for this exact date range">
+                                    <i class="ri-settings-3-line text-xs"></i>
+                                </button>
+                            </td>
                             <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${aRevCell}</td>
                             <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${bRevCell}</td>
                             <td class="py-2.5 px-3 text-right font-bold text-base ${d.aRev===d.bRev?'t-nt':revCl}">${revStr}</td>
@@ -2019,6 +2163,75 @@ ${state.compareMode ? `
                 </tbody>
             </table>
         </div>
+    </div>`;
+        }
+
+        /* ── Working-day divisor control — dept + period specific ─────────
+         * Lets you pick one department, see the working-day count each
+         * period is currently being normalized against (default rule or
+         * an existing override), edit that count for EITHER period
+         * independently, and Apply it. Reuses the same override storage
+         * as promptDeptOverride() below — this is just a friendlier UI
+         * over the same mechanism, so the row-level gear icon and this
+         * top control always agree and can both edit the same override. */
+        const normDeptNames = [...new Set(deptCmp.map(d => d.name))].sort((a, b) => a.localeCompare(b, 'ar'));
+        if (!state.deptNormUI.dept || !normDeptNames.includes(state.deptNormUI.dept)) {
+            state.deptNormUI.dept = normDeptNames[0] || null;
+        }
+        const normDept = state.deptNormUI.dept;
+        let normBlock = '';
+        if (window.DeptNormalization && normDept) {
+            const curWdA = deptWdA(normDept);
+            const curWdB = deptWdB(normDept);
+            const ovA = window.DeptNormalization.getOverride(normDept, fromA, toA);
+            const ovB = window.DeptNormalization.getOverride(normDept, fromB, toB);
+            const rule = window.DeptNormalization.ruleFor(normDept);
+            normBlock = `
+    <div class="p-4 border-t border-gray-100 bg-gray-50/60">
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">
+            <i class="ri-equalizer-line"></i> Working-day divisor — per department, per period
+        </p>
+        <div class="flex flex-wrap items-end gap-5">
+            <div>
+                <label class="block text-[11px] text-gray-400 mb-1">Department</label>
+                <select id="dbDeptNormSelect" onchange="window._db.selectDeptNorm(this.value)"
+                    class="border border-gray-200 rounded-lg px-3 py-1.5 text-sm min-w-[190px]">
+                    ${normDeptNames.map(n => `<option value="${n}" ${n === normDept ? 'selected' : ''}>${n}</option>`).join('')}
+                </select>
+                <div class="text-[11px] text-gray-400 mt-1">Default rule: ${rule.type}${rule.workingDaysPerMonth ? ` (${rule.workingDaysPerMonth}/mo)` : ''}</div>
+            </div>
+            <div>
+                <label class="block text-[11px] text-gray-400 mb-1">
+                    Period A working days ${ovA ? '<span class="text-indigo-500 font-semibold">(overridden)</span>' : ''}
+                </label>
+                <div class="flex items-center gap-1.5">
+                    <input id="dbDeptNormA" type="number" min="0" step="0.1" value="${curWdA}"
+                        class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-24">
+                    <button onclick="window._db.applyDeptNorm('A')"
+                        class="text-xs px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">Apply</button>
+                    ${ovA ? `<button onclick="window._db.clearDeptNorm('A')" class="text-xs px-2 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-100" title="Clear override, back to default rule">✕</button>` : ''}
+                </div>
+                <div class="text-[11px] text-gray-400 mt-1">${fromA} → ${toA}</div>
+            </div>
+            <div>
+                <label class="block text-[11px] text-gray-400 mb-1">
+                    Period B working days ${ovB ? '<span class="text-rose-500 font-semibold">(overridden)</span>' : ''}
+                </label>
+                <div class="flex items-center gap-1.5">
+                    <input id="dbDeptNormB" type="number" min="0" step="0.1" value="${curWdB}"
+                        class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-24">
+                    <button onclick="window._db.applyDeptNorm('B')"
+                        class="text-xs px-2.5 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-medium">Apply</button>
+                    ${ovB ? `<button onclick="window._db.clearDeptNorm('B')" class="text-xs px-2 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-100" title="Clear override, back to default rule">✕</button>` : ''}
+                </div>
+                <div class="text-[11px] text-gray-400 mt-1">${fromB} → ${toB}</div>
+            </div>
+        </div>
+        <p class="text-[11px] text-gray-400 mt-2">
+            Editing and applying one period's number recalculates every normalized value for
+            <strong>${normDept}</strong> across every table below, for that period only — the other
+            period keeps its own default (or override) unless you change it too.
+        </p>
     </div>`;
         }
 
@@ -2037,6 +2250,14 @@ ${state.compareMode ? `
             <button onclick="window._db.closeCompare()"
                 class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
         </div>
+    </div>
+    ${normBlock}
+
+    <!-- ICU / BMT admissions stats — filled async after render, see
+         renderAdmissionsCompareStats(). Separate data source (check-in/
+         check-out) from everything else in this panel (revenue entries). -->
+    <div class="p-4 border-t border-gray-100" id="admStatsPanel">
+        <div class="text-center text-gray-400 py-3 text-sm"><i class="ri-loader-4-line animate-spin"></i> Loading ICU/BMT admissions data...</div>
     </div>
 
     <!-- Summary table -->
@@ -2299,6 +2520,76 @@ ${state.compareMode ? `
 
         panel.classList.remove('hidden');
         panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+        // Fire-and-forget — fills #admStatsPanel above once the admissions
+        // data resolves; never blocks the rest of the (synchronous) render.
+        renderAdmissionsCompareStats(fromA, fromB, labelA, labelB);
+    }
+
+    // ICU (bed occupancy %) + BMT (avg length of stay) — pulled from
+    // admissions.js (check-in/check-out data), NOT from revenue entries,
+    // so it can't be derived from mA/mB like everything else in this
+    // panel. Anchored on each period's calendar month (see monthOf) since
+    // admissions.js's stats are whole-month figures. Fills the
+    // #admStatsPanel placeholder already in renderComparePanel's HTML
+    // once the async fetch resolves — called fire-and-forget right after
+    // panel.innerHTML is set, so it never blocks the rest of the (sync)
+    // comparison render.
+    async function renderAdmissionsCompareStats(fromA, fromB, labelA, labelB) {
+        const host = document.getElementById('admStatsPanel');
+        if (!host) return;
+        if (!window._adm) {
+            host.innerHTML = '<p class="text-xs text-gray-400">Admissions module not loaded — ICU occupancy / BMT avg-stay unavailable.</p>';
+            return;
+        }
+        try {
+            const [icuId, bmtId] = await Promise.all([window._adm.getDeptId('ICU'), window._adm.getDeptId('BMT')]);
+            const { year: yA, month: monA } = monthOf(fromA);
+            const { year: yB, month: monB } = monthOf(fromB);
+            const monthLabel = (y, m) => new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+            const [icuA, icuB, bmtA, bmtB] = await Promise.all([
+                icuId ? window._adm.monthlyOccupancy(icuId, yA, monA) : null,
+                icuId ? window._adm.monthlyOccupancy(icuId, yB, monB) : null,
+                bmtId ? window._adm.monthlyAvgStay(bmtId, yA, monA) : null,
+                bmtId ? window._adm.monthlyAvgStay(bmtId, yB, monB) : null,
+            ]);
+
+            const pctCell = (o) => o
+                ? `${o.pct.toFixed(1)}%${o.alert ? ` <i class="ri-alert-line text-amber-500" title="${o.alert.replace(/"/g, '&quot;')}"></i>` : ''}`
+                : '<span class="text-gray-300">—</span>';
+            const stayCell = (o) => o
+                ? `${o.avgStayDays.toFixed(1)} days <span class="text-gray-400">(${o.patientCount} pts)</span>`
+                : '<span class="text-gray-300">—</span>';
+
+            host.innerHTML = `
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-1">ICU Occupancy &amp; BMT Avg. Stay — admissions data (separate from revenue normalization above)</p>
+            <p class="text-xs text-gray-400 mb-3">Whole calendar month each period starts in — Period A: ${monthLabel(yA, monA)} · Period B: ${monthLabel(yB, monB)}. "—" = before admissions tracking began, or department not found.</p>
+            <table class="w-full text-sm max-w-xl">
+                <thead>
+                    <tr class="border-b border-gray-200">
+                        <th class="text-left py-2 px-2 font-semibold text-gray-600">Department</th>
+                        <th class="text-right py-2 px-3 font-semibold bg-indigo-50 text-indigo-700">${labelA}</th>
+                        <th class="text-right py-2 px-3 font-semibold bg-rose-50 text-rose-700">${labelB}</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-50">
+                    <tr>
+                        <td class="py-2 px-2 font-medium text-gray-800">ICU bed occupancy (13 beds)</td>
+                        <td class="py-2 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${pctCell(icuA)}</td>
+                        <td class="py-2 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${pctCell(icuB)}</td>
+                    </tr>
+                    <tr>
+                        <td class="py-2 px-2 font-medium text-gray-800">BMT avg. length of stay</td>
+                        <td class="py-2 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${stayCell(bmtA)}</td>
+                        <td class="py-2 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${stayCell(bmtB)}</td>
+                    </tr>
+                </tbody>
+            </table>`;
+        } catch (e) {
+            console.error('Admissions compare stats failed:', e);
+            host.innerHTML = '<p class="text-xs text-rose-500">Failed to load ICU/BMT admissions stats.</p>';
+        }
     }
 
     /* ── Window-exposed interactive handlers ── */
@@ -2451,15 +2742,21 @@ ${state.compareMode ? `
         );
 
         const buffer = await wb.xlsx.writeBuffer();
-        downloadWorkbookBuffer(buffer, `${filenamePrefix}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        downloadWorkbookBuffer(buffer, `${filenamePrefix}_${localISODate()}.xlsx`);
     }
 
     async function exportCompareWorkbook() {
         if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
         const ExcelJS = await ensureExcelJS();
         if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
-        const { mA, mB, daysA, daysB, wdA: wdA_, wdB: wdB_, labelA, labelB } = lastCompare;
+        const { mA, mB, daysA, daysB, wdA: wdA_, wdB: wdB_, labelA, labelB, fromA, fromB, toA: toA_, toB: toB_ } = lastCompare;
         const wdA = wdA_ || daysA, wdB = wdB_ || daysB;
+        const toA = toA_ || fromA, toB = toB_ || fromB;
+        // Per-department working-day divisor for the department sheets below
+        // (see dept-normalization.js) — falls back to the page-wide wdA/wdB
+        // if that module isn't loaded.
+        function deptWdA(name) { return window.DeptNormalization ? window.DeptNormalization.computeWorkingDays(name, fromA, toA) : wdA; }
+        function deptWdB(name) { return window.DeptNormalization ? window.DeptNormalization.computeWorkingDays(name, fromB, toB) : wdB; }
         const wb = new ExcelJS.Workbook();
         wb.creator = 'Revenue Dashboard';
         wb.created = new Date();
@@ -2501,15 +2798,17 @@ ${state.compareMode ? `
         (mA.deptList || []).forEach(dA => {
             const dB = deptMapB[dA.id] || { revenue: 0, patients: 0, dailyPats: {} };
             seen.add(dA.id);
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const wA = deptWdA(dA.name), wB = deptWdB(dA.name);
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
             ws2.addRow([dA.name, Math.round(dA.revenue), Math.round(dB.revenue), Math.round(dA.revenue - dB.revenue),
-                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wdA).toFixed(1), ((dB.patients||0)/wdB).toFixed(1)]);
+                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wA).toFixed(1), ((dB.patients||0)/wB).toFixed(1)]);
         });
         (mB.deptList || []).filter(d => !seen.has(d.id)).forEach(dB => {
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const wB = deptWdB(dB.name);
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
             ws2.addRow([dB.name, 0, Math.round(dB.revenue), Math.round(-dB.revenue),
-                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wdB).toFixed(1)]);
+                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wB).toFixed(1)]);
         });
         autoWidth(ws2, [34, 18, 18, 18, 14, 14, 14, 14]);
 
@@ -2524,15 +2823,17 @@ ${state.compareMode ? `
         (mA.deptList || []).forEach(dA => {
             const dB = deptMapB[dA.id] || { directRevenue: 0, patients: 0, dailyPats: {} };
             seenEx.add(dA.id);
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wdA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const wA = deptWdA(dA.name), wB = deptWdB(dA.name);
+            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
             ws2b.addRow([dA.name, Math.round(dA.directRevenue || 0), Math.round(dB.directRevenue || 0), Math.round((dA.directRevenue || 0) - (dB.directRevenue || 0)),
-                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wdA).toFixed(1), ((dB.patients||0)/wdB).toFixed(1)]);
+                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wA).toFixed(1), ((dB.patients||0)/wB).toFixed(1)]);
         });
         (mB.deptList || []).filter(d => !seenEx.has(d.id)).forEach(dB => {
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wdB;
+            const wB = deptWdB(dB.name);
+            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
             ws2b.addRow([dB.name, 0, Math.round(dB.directRevenue || 0), Math.round(-(dB.directRevenue || 0)),
-                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wdB).toFixed(1)]);
+                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wB).toFixed(1)]);
         });
         autoWidth(ws2b, [34, 20, 20, 18, 14, 14, 14, 14]);
 
@@ -2556,19 +2857,23 @@ ${state.compareMode ? `
             (mA.deptCatSplitList || []).forEach(dA => {
                 const dB = splitMapBx[dA.id] || { state: { revenue: 0, patients: 0, visits: 0 }, other: { revenue: 0, patients: 0, visits: 0 } };
                 seenSplit.add(dA.id);
+                const nm = deptName(dA.id);
+                const wA = deptWdA(nm), wB = deptWdB(nm);
                 const a = dA[group], b = dB[group];
-                const aRev = a.revenue / wdA, bRev = b.revenue / wdB;
-                const aVisits = a.visits / wdA, bVisits = b.visits / wdB;
-                const aPats = a.patients / wdA, bPats = b.patients / wdB;
+                const aRev = a.revenue / wA, bRev = b.revenue / wB;
+                const aVisits = a.visits / wA, bVisits = b.visits / wB;
+                const aPats = a.patients / wA, bPats = b.patients / wB;
                 if (!aRev && !bRev && !aVisits && !bVisits && !aPats && !bPats) return;
-                ws.addRow([deptName(dA.id), Math.round(aRev), Math.round(bRev), Math.round(aRev - bRev),
+                ws.addRow([nm, Math.round(aRev), Math.round(bRev), Math.round(aRev - bRev),
                     aVisits.toFixed(1), bVisits.toFixed(1), aPats.toFixed(1), bPats.toFixed(1)]);
             });
             (mB.deptCatSplitList || []).filter(d => !seenSplit.has(d.id)).forEach(dB => {
+                const nm = deptName(dB.id);
+                const wB = deptWdB(nm);
                 const b = dB[group];
-                const bRev = b.revenue / wdB, bVisits = b.visits / wdB, bPats = b.patients / wdB;
+                const bRev = b.revenue / wB, bVisits = b.visits / wB, bPats = b.patients / wB;
                 if (!bRev && !bVisits && !bPats) return;
-                ws.addRow([deptName(dB.id), 0, Math.round(bRev), Math.round(-bRev),
+                ws.addRow([nm, 0, Math.round(bRev), Math.round(-bRev),
                     '0.0', bVisits.toFixed(1), '0.0', bPats.toFixed(1)]);
             });
             autoWidth(ws, [34, 18, 18, 18, 14, 14, 14, 14]);
@@ -2587,7 +2892,7 @@ ${state.compareMode ? `
         }
 
         const buffer = await wb.xlsx.writeBuffer();
-        downloadWorkbookBuffer(buffer, `dashboard_comparison_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        downloadWorkbookBuffer(buffer, `dashboard_comparison_${localISODate()}.xlsx`);
     }
 
     /* ── June economy-attribution fix panel ──────────────────────────────
@@ -2851,6 +3156,101 @@ ${state.compareMode ? `
             window.loadDashboard();
         },
 
+        /* ── Special-case working-day overrides (per department, per exact
+         * date range) — see dept-normalization.js. This does NOT replace
+         * a department's normal rule; it only applies when you explicitly
+         * set one, for the exact [from,to] range currently on screen, and
+         * stays in effect until cleared. Lightweight prompt() UI on
+         * purpose — swap for a proper modal later if desired. */
+        promptDeptOverride(deptNameStr) {
+            if (!window.DeptNormalization) { alert('Normalization module not loaded.'); return; }
+            if (!lastCompare) { alert('Run a comparison first.'); return; }
+            const { fromA, toA, fromB, toB } = lastCompare;
+            const rule = window.DeptNormalization.ruleFor(deptNameStr);
+            const existingA = window.DeptNormalization.getOverride(deptNameStr, fromA, toA);
+            const existingB = window.DeptNormalization.getOverride(deptNameStr, fromB, toB);
+            const msg =
+                `${deptNameStr}\nDefault rule: ${rule.type}` +
+                (rule.workingDaysPerMonth ? ` (${rule.workingDaysPerMonth} days/month)` : '') +
+                `\n\nEnter the number of days off/holidays to exclude for Period A ` +
+                `(${fromA} → ${toA}), or leave blank to clear the override and use the default rule.` +
+                (existingA ? `\n[currently overridden: ${existingA.holidayDays} days off]` : '');
+            const inA = prompt(msg, existingA ? String(existingA.holidayDays) : '');
+            if (inA !== null) {
+                if (inA.trim() === '') window.DeptNormalization.clearOverride(deptNameStr, fromA, toA);
+                else window.DeptNormalization.setOverride(deptNameStr, fromA, toA, inA.trim());
+            }
+            const msgB =
+                `${deptNameStr}\n\nEnter the number of days off/holidays to exclude for Period B ` +
+                `(${fromB} → ${toB}), or leave blank to clear the override and use the default rule.` +
+                (existingB ? `\n[currently overridden: ${existingB.holidayDays} days off]` : '');
+            const inB = prompt(msgB, existingB ? String(existingB.holidayDays) : '');
+            if (inB !== null) {
+                if (inB.trim() === '') window.DeptNormalization.clearOverride(deptNameStr, fromB, toB);
+                else window.DeptNormalization.setOverride(deptNameStr, fromB, toB, inB.trim());
+            }
+            // Re-render with the same already-fetched data (no re-fetch needed)
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+        },
+
+        /* ── Top-of-panel working-day divisor control (department dropdown +
+         * per-period Apply). Same override storage as promptDeptOverride
+         * above, just entered as "target working days" instead of "days
+         * off" — this converts one to the other and re-renders. ── */
+        selectDeptNorm(deptNameStr) {
+            state.deptNormUI.dept = deptNameStr;
+            if (!lastCompare) return;
+            const { fromA, fromB, toA, toB } = lastCompare;
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+        },
+        applyDeptNorm(period) {
+            if (!window.DeptNormalization) { alert('Normalization module not loaded.'); return; }
+            if (!lastCompare) { alert('Run a comparison first.'); return; }
+            const dept = state.deptNormUI.dept;
+            if (!dept) return;
+            const { fromA, toA, fromB, toB } = lastCompare;
+            const from  = period === 'A' ? fromA : fromB;
+            const to    = period === 'A' ? toA   : toB;
+            const input = document.getElementById(period === 'A' ? 'dbDeptNormA' : 'dbDeptNormB');
+            const raw   = input ? input.value : '';
+            const newWd = Number(raw);
+            if (raw === '' || Number.isNaN(newWd) || newWd < 0) {
+                const msg = 'Enter a valid number of working days.';
+                window.showToast ? window.showToast(msg, 'error') : alert(msg);
+                return;
+            }
+            const calDays = window.DeptNormalization.calendarDays(from, to);
+            if (newWd > calDays) {
+                const msg = `Can't exceed ${calDays} calendar days in this period (${from} → ${to}).`;
+                window.showToast ? window.showToast(msg, 'error') : alert(msg);
+                return;
+            }
+            // The override store keeps "days off", not "target working
+            // days" — convert so the existing computeWorkingDays()/
+            // getOverride() machinery in dept-normalization.js (and the
+            // row-level gear-icon override) stays the single source of
+            // truth, instead of adding a second parallel storage scheme.
+            const holidayDays = Math.max(0, calDays - newWd);
+            window.DeptNormalization.setOverride(dept, from, to, holidayDays);
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+            const okMsg = `${dept} — Period ${period} normalized to ${newWd} working days.`;
+            window.showToast ? window.showToast(okMsg, 'success') : null;
+        },
+        clearDeptNorm(period) {
+            if (!window.DeptNormalization || !lastCompare) return;
+            const dept = state.deptNormUI.dept;
+            if (!dept) return;
+            const { fromA, toA, fromB, toB } = lastCompare;
+            const from = period === 'A' ? fromA : fromB;
+            const to   = period === 'A' ? toA   : toB;
+            window.DeptNormalization.clearOverride(dept, from, to);
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+        },
+
         async runCompare() {
             const fromA = document.getElementById('dbCmpFromA')?.value;
             const toA   = document.getElementById('dbCmpToA')?.value;
@@ -2871,7 +3271,7 @@ ${state.compareMode ? `
                     <div class="bg-white rounded-xl shadow-sm p-8 text-center text-gray-400 animate-pulse">
                         <i class="ri-loader-4-line text-3xl"></i>
                         <p class="mt-3 font-medium">Loading comparison data for both periods…</p>
-                        <p class="text-xs mt-1">${fromA} → ${toA} &nbsp;vs&nbsp; ${fromB} → ${toB}</p>
+                        <p class="text-xs mt-1">${fmtDate(fromA)} → ${fmtDate(toA)} &nbsp;vs&nbsp; ${fmtDate(fromB)} → ${fmtDate(toB)}</p>
                     </div>`;
                 panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
             }
@@ -2906,10 +3306,10 @@ ${state.compareMode ? `
                 const mA = computeMetrics(entA);
                 const mB = computeMetrics(entB);
                 lastCompare = {
-                    mA, mB, daysA, daysB, wdA, wdB, fromA, fromB,
+                    mA, mB, daysA, daysB, wdA, wdB, fromA, fromB, toA, toB,
                     labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
                 };
-                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB, wdA, wdB, fromA, fromB);
+                renderComparePanel(mA, mB, daysA, daysB, lastCompare.labelA, lastCompare.labelB, wdA, wdB, fromA, fromB, toA, toB);
             } catch (err) {
                 console.error('Comparison error:', err);
                 if (panel) panel.innerHTML = `

@@ -172,7 +172,7 @@
         <div class="flex gap-6" style="align-items:flex-start;">
 
             <!-- FORM PANEL -->
-            <div class="bg-white rounded-2xl shadow p-6 flex flex-col gap-5" style="width:480px;min-width:420px;">
+            <div class="bg-white rounded-2xl shadow p-6 flex flex-col gap-5" style="width:540px;min-width:460px;">
 
                 <div>
                     <label class="block text-sm font-semibold mb-1 text-gray-700">🔍 بحث عن مريض</label>
@@ -239,8 +239,15 @@
 
                 <div>
                     <div class="font-semibold text-sm text-gray-700 mb-3">📋 الخدمات المقدمة</div>
-                    <div id="icuServicesList" class="flex flex-col gap-2 max-h-[420px] overflow-y-auto pr-1">
+                    <input type="text" id="icuServiceFilter" placeholder="🔎 ابحث عن خدمة لسهولة الاختيار..."
+                           class="w-full p-2.5 mb-3 border rounded-lg text-sm focus:ring-2 focus:ring-indigo-400 outline-none"
+                           oninput="icuFilterServices()">
+                    <div id="icuServicesList" class="grid grid-cols-1 lg:grid-cols-2 gap-2 max-h-[60vh] min-h-[320px] overflow-y-auto pr-1">
                         ${buildServiceRows()}
+                    </div>
+                    <div id="icuZeroValueWarning" class="hidden mt-2 bg-red-50 border border-red-300 text-red-700 text-xs rounded-lg p-2.5 flex items-start gap-2">
+                        <i class="ri-alert-fill text-red-500 text-base flex-shrink-0"></i>
+                        <span id="icuZeroValueWarningText"></span>
                     </div>
                 </div>
 
@@ -426,8 +433,8 @@
                                class="w-28 p-1.5 border rounded-lg text-sm text-left"
                                oninput="icuUpdateTotals()">`;
             } else if (svc.type === 'per_day' && svc.customDays) {
-                // s16 / s17: user enters their own number of days (patient may use
-                // ventilator/O₂ for fewer days than their total ICU stay)
+                // s16 / s17 / s33 / s34 / s35: user enters their own number of days
+                // (patient may use ventilator/O₂ for fewer days than their total ICU stay)
                 inputHTML = `<div class="flex items-center gap-1">
                         <input type="number" id="days_${svc.id}" min="0" step="1"
                                placeholder="أيام"
@@ -453,18 +460,76 @@
                     </div>`;
             }
             const isAuto   = !!svc.auto;
-            const rowBg    = isAuto ? 'bg-green-50 border border-green-200' : 'border border-transparent hover:bg-gray-50 hover:border-gray-200';
+            const rowBg    = isAuto ? 'bg-green-50 border border-green-300' : 'border border-gray-200 bg-white hover:bg-indigo-50 hover:border-indigo-300';
             const autoTag  = isAuto ? ` <span class="text-xs bg-green-100 text-green-700 px-1.5 py-0.5 rounded font-semibold ml-1">تلقائي</span>` : '';
             const hideCls  = isAuto ? '' : ' hidden';
             return `
-            <div class="flex items-center gap-2 p-2 rounded-lg transition ${rowBg}">
-                <input type="checkbox" id="chk_${svc.id}" class="w-4 h-4 accent-indigo-600 cursor-pointer flex-shrink-0"
+            <label class="icu-svc-row flex flex-wrap items-center gap-2.5 p-2.5 rounded-lg transition-colors cursor-pointer select-none ${rowBg}" id="row_${svc.id}" data-name="${escQ(svc.name)}">
+                <input type="checkbox" id="chk_${svc.id}" class="w-5 h-5 accent-indigo-600 cursor-pointer flex-shrink-0 rounded"
                        onchange="icuToggleService('${svc.id}')"${isAuto ? ' checked' : ''}>
-                <label for="chk_${svc.id}" class="flex-1 text-sm font-medium text-gray-700 cursor-pointer">${svc.name}${autoTag}</label>
-                <div id="inp_${svc.id}"${hideCls ? ' class="hidden"' : ''}>${inputHTML}</div>
-            </div>`;
+                <span class="flex-1 min-w-[130px] text-sm font-semibold text-gray-800 leading-snug">${svc.name}${autoTag}</span>
+                <i class="ri-error-warning-fill text-red-500 text-lg hidden flex-shrink-0 animate-pulse" id="warn_${svc.id}" title="⚠️ الخدمة مختارة والقيمة صفر"></i>
+                <div id="inp_${svc.id}" class="w-full sm:w-auto"${hideCls ? ' class="hidden"' : ''}>${inputHTML}</div>
+            </label>`;
         }).join('');
     }
+
+    /* ─── Row visual state (checked highlight) ──────────────────────────────── */
+    function icuUpdateRowStyle(id) {
+        const row = document.getElementById('row_' + id);
+        const chk = document.getElementById('chk_' + id);
+        if (!row || !chk) return;
+        const svc = SERVICES.find(s => s.id === id);
+        if (svc && svc.auto) return; // auto rows keep their permanent green styling
+        if (chk.checked) {
+            row.classList.add('bg-indigo-50', 'border-indigo-300');
+            row.classList.remove('bg-white', 'border-gray-200');
+        } else {
+            row.classList.remove('bg-indigo-50', 'border-indigo-300');
+            row.classList.add('bg-white', 'border-gray-200');
+        }
+    }
+
+    /* ─── Zero-value validation (checked item saved with no price) ─────────── */
+    function icuCheckZeroValueItems() {
+        const zeroItems = [];
+        SERVICES.filter(s => s.type !== 'stay').forEach(s => {
+            const chk = document.getElementById('chk_' + s.id);
+            const row = document.getElementById('row_' + s.id);
+            const warn = document.getElementById('warn_' + s.id);
+            if (!chk) return;
+            const val = parseFloat(document.getElementById('val_' + s.id)?.value) || 0;
+            const isZero = chk.checked && val <= 0;
+            if (row) {
+                row.classList.toggle('ring-2', isZero);
+                row.classList.toggle('ring-red-400', isZero);
+                row.classList.toggle('bg-red-50', isZero);
+            }
+            if (warn) warn.classList.toggle('hidden', !isZero);
+            if (isZero) zeroItems.push(s.name);
+        });
+        customServices.forEach((cs, idx) => {
+            if (!cs) return;
+            const rowEl = document.getElementById('customRow_' + idx);
+            const isZero = !!cs.name && (!cs.value || cs.value <= 0);
+            if (rowEl) {
+                rowEl.classList.toggle('ring-2', isZero);
+                rowEl.classList.toggle('ring-red-400', isZero);
+                rowEl.classList.toggle('bg-red-50', isZero);
+            }
+            if (isZero) zeroItems.push(cs.name || `خدمة إضافية`);
+        });
+        return zeroItems;
+    }
+
+    /* ─── Services search/filter ────────────────────────────────────────────── */
+    window.icuFilterServices = function () {
+        const term = (document.getElementById('icuServiceFilter')?.value || '').trim();
+        document.querySelectorAll('#icuServicesList .icu-svc-row').forEach(row => {
+            const name = row.getAttribute('data-name') || '';
+            row.style.display = (!term || name.indexOf(term) !== -1) ? '' : 'none';
+        });
+    };
 
     /* ─── Event binding ─────────────────────────────────────────────────────── */
     function bindEvents() {
@@ -626,6 +691,7 @@ window.icuToggleService = function (id) {
         if (daysEl) daysEl.value = '';
         if (calcEl) calcEl.textContent = '0 ج.م';
     }
+    icuUpdateRowStyle(id);
     icuUpdateTotals(); icuRenderPreview();
 };
     /* ─── Custom services (add / update / remove) ──────────────────────────── */
@@ -706,6 +772,21 @@ window.icuToggleService = function (id) {
         const total = lines.reduce((s, l) => s + l.value, 0);
         const el    = document.getElementById('icuGrandTotal');
         if (el) el.textContent = total.toLocaleString('ar-EG') + ' ج.م';
+
+        // Live zero-value check: highlight any checked item whose value is
+        // still 0 and surface a visible banner so the mistake can't be
+        // saved silently.
+        const zeroItems = icuCheckZeroValueItems();
+        const banner    = document.getElementById('icuZeroValueWarning');
+        const bannerTxt = document.getElementById('icuZeroValueWarningText');
+        if (banner && bannerTxt) {
+            if (zeroItems.length) {
+                bannerTxt.textContent = `⚠️ تنبيه: العناصر التالية مختارة وقيمتها صفر ولن تُحسب ضمن الفاتورة — يرجى إدخال قيمة أو إلغاء اختيارها: ${zeroItems.join('، ')}`;
+                banner.classList.remove('hidden');
+            } else {
+                banner.classList.add('hidden');
+            }
+        }
     };
 
     /* ─── Bill HTML generator ───────────────────────────────────────────────── */
@@ -1231,6 +1312,19 @@ window.icuToggleService = function (id) {
             if (window.showToast) window.showToast('⚠️ يرجى اختيار مريض أولاً قبل الحفظ', 'warning');
             return;
         }
+        // Hard stop: never allow a bill to be saved while a checked item still
+        // has a zero value — this is exactly the scenario that used to save
+        // silently with a wrong (understated) total. Force the user to fix it.
+        const zeroItemsAtSave = icuCheckZeroValueItems();
+        if (zeroItemsAtSave.length) {
+            const msg = `⚠️ لا يمكن حفظ الفاتورة: يوجد ${zeroItemsAtSave.length} عنصر مختار بقيمة صفر:\n\n• ${zeroItemsAtSave.join('\n• ')}\n\nيرجى إدخال القيمة الصحيحة أو إلغاء اختيار هذه العناصر قبل الحفظ.`;
+            if (window.showToast) window.showToast('⚠️ يوجد عناصر مختارة بقيمة صفر — تم إيقاف الحفظ لمنع فاتورة خاطئة', 'error');
+            window.alert(msg);
+            const banner = document.getElementById('icuZeroValueWarning');
+            if (banner) banner.classList.remove('hidden');
+            return;
+        }
+
         const saveBtn  = document.getElementById('icuSaveBtn');
         const origHTML = saveBtn ? saveBtn.innerHTML : '';
         try {
@@ -1684,13 +1778,29 @@ window.icuToggleService = function (id) {
             if (inp) inp.classList.remove('hidden');
             if (svc && svc.type==='free' && val) val.value = data.value||'';
             if (svc && svc.type==='per_sess' && sess) { sess.value = data.sessions||''; icuCalcSessions(sid, svc.rate); }
-            // s16/s17: restore their custom day count (back-calculate from stored total value)
+            // s16/s17/s33/s34/s35: restore their custom day count (back-calculate from
+            // stored total value) AND recompute val_/val_calc immediately — previously
+            // the days input was restored but the underlying value was left at 0 until
+            // the user manually unchecked/rechecked the item. That was the root cause
+            // of items showing as checked with a ZERO value after loading a bill for edit.
             if (svc && svc.customDays) {
                 const daysEl = document.getElementById('days_'+sid);
                 const storedVal = parseFloat(data.value) || 0;
                 const restoredDays = svc.rate > 0 ? Math.round(storedVal / svc.rate) : 0;
                 if (daysEl) daysEl.value = restoredDays || '';
+                icuCalcCustomDays(sid, svc.rate);
             }
+            // Plain per_day items (e.g. أكسجين/جهاز مونيتور/مضخة محاليل) aren't touched
+            // by any branch above. Force the same recalculation here too so nothing is
+            // left at a stale/zero value regardless of call order relative to icuCalcDays().
+            if (svc && svc.type === 'per_day' && !svc.customDays) {
+                const daysCount = parseInt(document.getElementById('icuDaysCount')?.textContent) || 0;
+                const calc = document.getElementById('val_'+sid+'_calc');
+                const total = daysCount * svc.rate;
+                if (val)  val.value = total;
+                if (calc) calc.textContent = total.toLocaleString() + ' ج.م';
+            }
+            icuUpdateRowStyle(sid);
         });
         customServices = [];
         const ctr = document.getElementById('icuCustomServices');

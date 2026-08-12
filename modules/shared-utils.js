@@ -22,6 +22,42 @@
         return window.getHeaders ? window.getHeaders() : {};
     }
 
+    // ── 0. Owner-only lock ────────────────────────────────────────────────────
+    // Gates a small set of "system asset" modules (prescribing dashboard,
+    // decree renewal, needs-review, mr-code importer) so that ONLY the app
+    // owner can open them — not admins, not anyone else. Everyone with the
+    // normal role permission still SEES the tab in the sidebar; clicking it
+    // shows a "under modification" notice instead of the real content unless
+    // window.isAppOwner() returns true.
+    //
+    // >>> FILL THIS IN: paste your Supabase Auth user id below (Table Editor
+    //     → auth.users, or `select id from auth.users where email = '...'`).
+    //     The email is just a fallback in case the id isn't set yet — id is
+    //     the reliable check since emails can change.
+    const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
+    const OWNER_EMAIL   = 'PASTE-YOUR-LOGIN-EMAIL-HERE';
+
+    window.isAppOwner = function isAppOwner() {
+        const user = window.currentUser?.user;
+        if (!user) return false;
+        if (OWNER_USER_ID && !OWNER_USER_ID.startsWith('PASTE-') && user.id === OWNER_USER_ID) return true;
+        if (OWNER_EMAIL && !OWNER_EMAIL.startsWith('PASTE-') && user.email === OWNER_EMAIL) return true;
+        return false;
+    };
+
+    // Shared "locked" placeholder renderer so all 4 modules show the same
+    // message and don't each hand-roll their own markup.
+    window.renderOwnerLockedNotice = function renderOwnerLockedNotice(sectionId, title) {
+        const el = document.getElementById(sectionId);
+        if (!el) return;
+        el.innerHTML = `
+            <div class="bg-white rounded-xl shadow p-10 flex flex-col items-center justify-center text-center">
+                <i class="ri-tools-line text-5xl text-amber-500 mb-4"></i>
+                <p class="text-lg font-semibold text-gray-700">${title ? title + ' — ' : ''}This module is a system asset currently under modification.</p>
+                <p class="text-sm text-gray-400 mt-2">It is temporarily unavailable. Please check back later.</p>
+            </div>`;
+    };
+
     // ── 1. Unified patient search — ONE query with OR filter ─────────────────
     // Replaces the 3-parallel-call pattern used in purchases, monitor, refunds,
     // physician-prescription, and revenue modules.

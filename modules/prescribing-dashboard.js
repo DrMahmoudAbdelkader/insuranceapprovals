@@ -1725,6 +1725,15 @@
         const section = document.getElementById('prescribingDashboardSection');
         if (!section || section.classList.contains('hidden')) return;
 
+        if (!(window.isAppOwner && window.isAppOwner())) {
+            if (window.renderOwnerLockedNotice) {
+                window.renderOwnerLockedNotice('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
+            } else {
+                section.innerHTML = `<div class="bg-white rounded-xl shadow p-10 text-center text-gray-500">This module is a system asset currently under modification.</div>`;
+            }
+            return;
+        }
+
         const role = window.currentUserRole || window.currentUserProfile?.role || localStorage.getItem('_cachedUserRole') || '';
         if (!['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer'].includes(role)) {
             section.innerHTML = `

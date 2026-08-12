@@ -16,21 +16,12 @@
     let editingRevenueId = null;
 
     // ── Cross-revenue dept config ─────────────────────────────────────────────
-    // These 3 departments are the ONLY ones in the system where the department
-    // that physically provides a service can differ from the department that
-    // collects the revenue for it. For any OTHER department, main == sub is
-    // enforced automatically (see onMainDeptChange) — there is no manual
-    // cross-department entry left anywhere else in the system.
-    //
-    // Behavior for these 3 departments:
-    //   - Main dept = Sub dept = the special dept itself, locked, non-editable.
-    //   - User enters ONE revenue value + picks the REAL providing department
-    //     (the department that actually delivered the service) + a service type.
-    //   - On save, the system automatically creates TWO linked rows:
-    //       1) direct entry   : main = sub = special dept        → real collected revenue
-    //       2) cross entry    : main = providing dept, sub = special dept → tracking only
-    //     The two rows are linked via `linked_entry_id` so edit/delete always
-    //     keep them in sync.
+    // NOTE: this list is now used ONLY to decide whether to show the "patient
+    // cross-revenue balance" box (see updatePatientCrossBalance). It no longer
+    // controls whether the providing-department field appears — that is now
+    // driven entirely by the selected SERVICE TYPE (see SERVICE_TYPE_DEPT_ID_MAP
+    // and onServiceTypeChange below), so it applies uniformly to every
+    // service-type department, not just these 3.
     // Edit this list to match your actual department names (spelling variants
     // included, since ة/ه endings are used inconsistently in the DB).
     const CROSS_REVENUE_DEPT_KEYWORDS = [
@@ -39,6 +30,41 @@
         'العناية المركزة', 'العنايه المركزه',
         'الرعاية المركزة', 'الرعايه المركزه',
     ];
+
+    // ── Service type → providing department mapping ───────────────────────────
+    // The providing department (the dept that PHYSICALLY delivered the
+    // service) is now derived automatically from the chosen service type,
+    // instead of being freely picked by the user. This is what creates the
+    // linked direct+cross row pair (see _doSaveRevenueEntry) whenever the
+    // providing dept differs from the main dept the user selected.
+    //
+    //   - 'دواء' is special: the user must pick WHICH of the 3 pharmacies
+    //     actually dispensed the medication (a pharmacy dept can't be inferred
+    //     from the service type alone).
+    //   - Every other mapped service type auto-fills a single fixed dept —
+    //     no user choice, nothing to get wrong.
+    //   - Service types NOT in this map (مستلزمات / إقامة / رسوم مرافق /
+    //     أتعاب طبيب / رسوم خدمة تمريضية / رسوم إشراف طبي / أخرى) are fees
+    //     inherent to the treating department itself — there is no separate
+    //     physical department that "provides" them, so no cross-tracking row
+    //     is ever created for them.
+    //
+    // IDs below match your actual departments table (update if it changes):
+    //   2  = داي كير (Outpatient Daycare)     10 = المعمل (LAB)
+    //   13 = صيدلية الخارجي (Outpatient Pharmacy)  11 = الأشعه (SCAN)
+    //   15 = صيدلية الداخلي (Inpatient Pharmacy)   12 = الأشعه التداخليه (INTRV)
+    //                                          16 = بنك الدم (Blood Bank)
+    //                                          17 = باثولوجي (Pathology)
+    const PHARMACY_DEPT_IDS = [2, 13, 15];
+    const SERVICE_TYPE_DEPT_ID_MAP = {
+        'تحليل دم':      10, // المعمل / LAB
+        'أشعة':          11, // الأشعه / SCAN
+        'أشعه تداخليه':  12, // الأشعه التداخليه / INTRV
+        'باثولوجي':      17, // باثولوجي / PA
+        'بنك الدم':      16, // بنك الدم / BB
+        // 'دواء' handled separately in onServiceTypeChange — user picks
+        // among PHARMACY_DEPT_IDS rather than a single fixed value.
+    };
 
     // ── Service-type tracking config ──────────────────────────────────────────
     // These departments are the ones where a single submission can legitimately
@@ -289,9 +315,8 @@
                         <select id="revenueProvidingDept" class="w-full p-2 border rounded-lg">
                             <option value="">اختر القسم المقدِّم للخدمة</option>
                         </select>
-                        <p class="text-xs text-orange-600 mt-1">
-                            سيقوم النظام تلقائياً بإنشاء قيد إيراد مباشر لهذا القسم بكامل القيمة، وقيد تتبع متقاطع
-                            (خدمة متقاطعة) يُنسب للقسم الذي اخترته هنا — دون الحاجة لأي إدخال من هذا القسم بنفسه.
+                        <p id="providingDeptHint" class="text-xs text-orange-600 mt-1">
+                            يتم تحديد القسم المقدِّم للخدمة تلقائياً حسب نوع الخدمة المختارة أعلاه.
                         </p>
                     </div>
 
@@ -895,16 +920,14 @@
                 document.getElementById('revenueValue').value = entry.total_value;
                 document.getElementById('revenueNotes').value = entry.notes || '';
 
-                // Restore the providing department if this is a cross-revenue dept
-                if (linkedEntry && !document.getElementById('providingDepartmentSection').classList.contains('hidden')) {
-                    document.getElementById('revenueProvidingDept').value = linkedEntry.department_id;
-                }
-
                 // Restore service-type selection if this entry has one and the
-                // section is applicable for its department
+                // section is applicable for its department. This also derives
+                // the providing-department field (see onServiceTypeChange) —
+                // pass the linked entry's actual providing dept as a fallback
+                // so a legacy value outside the current mapping still shows.
                 if (entry.service_type && !document.getElementById('serviceTypeSection').classList.contains('hidden')) {
                     document.getElementById('revenueServiceType').value = entry.service_type;
-                    onServiceTypeChange();
+                    onServiceTypeChange(linkedEntry ? linkedEntry.department_id : undefined);
                     if (entry.service_type === 'أخرى') {
                         document.getElementById('revenueServiceTypeOther').value = entry.service_type_other || '';
                     }
@@ -1100,29 +1123,10 @@
         return CROSS_REVENUE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
-    // ── Populate the "providing department" dropdown, excluding the currently
-    //    selected cross-revenue dept itself (a dept can't provide a service to
-    //    itself in the cross sense — that's just a direct entry). ─────────────
-    function populateProvidingDeptOptions(excludeDeptId) {
-        const sel = document.getElementById('revenueProvidingDept');
-        if (!sel) return;
-        const prevValue = sel.value;
-        const options = departments
-            .filter(d => d.id !== parseInt(excludeDeptId))
-            .map(d => `<option value="${d.id}">${d.name_ar}</option>`)
-            .join('');
-        sel.innerHTML = '<option value="">اختر القسم المقدِّم للخدمة</option>' + options;
-        // Preserve previous selection if it's still a valid option (e.g. during edit)
-        if (prevValue && departments.some(d => d.id === parseInt(prevValue) && d.id !== parseInt(excludeDeptId))) {
-            sel.value = prevValue;
-        }
-    }
-
     // ── Called when main dept changes ─────────────────────────────────────────
     function onMainDeptChange() {
         const mainId  = document.getElementById('revenueDepartment').value;
         const dept    = departments.find(d => d.id === parseInt(mainId));
-        const isCross = dept ? isCrossRevenueDept(dept.name_ar) : false;
 
         // Sub department is ALWAYS locked to the main department — there is no
         // manual cross-department entry left anywhere in the system. For the 3
@@ -1139,17 +1143,16 @@
         const valueSection = document.getElementById('revenueValueContainer');
         valueSection.querySelector('label').textContent = 'قيمة الإيراد (ج.م) *';
 
-        // ── Providing-department section: only for the 3 cross-revenue depts ──
+        // ── Providing-department section: reset here on every main-dept change.
+        //    It is NOT tied to which main department was picked anymore — it's
+        //    re-derived from the selected service type below (onServiceTypeChange),
+        //    since a change of main dept can flip whether the mapped providing
+        //    dept counts as "the same" (direct) or "different" (cross-tracked).
         const providingSection = document.getElementById('providingDepartmentSection');
         if (providingSection) {
-            if (isCross) {
-                providingSection.classList.remove('hidden');
-                populateProvidingDeptOptions(mainId);
-            } else {
-                providingSection.classList.add('hidden');
-                const psel = document.getElementById('revenueProvidingDept');
-                if (psel) psel.value = '';
-            }
+            providingSection.classList.add('hidden');
+            const psel = document.getElementById('revenueProvidingDept');
+            if (psel) { psel.value = ''; psel.disabled = false; }
         }
 
         // ── Service-type dropdown: for all mixed-service departments,
@@ -1182,18 +1185,90 @@
         }
 
         updatePatientCrossBalance();
+
+        // Re-evaluate the providing department for whatever service type is
+        // (still) selected now that the main department may have changed.
+        onServiceTypeChange();
     }
 
     // ── Called when the service-type dropdown changes ─────────────────────────
-    function onServiceTypeChange() {
+    // Also drives the providing-department field: for 'دواء' the user picks
+    // one of the 3 pharmacies; for every other mapped service type the
+    // providing dept is filled in automatically and locked; for unmapped
+    // (fee-type) service types, no providing dept applies at all.
+    //
+    // `preserveDeptId`, when passed (used only by editRevenueEntry), keeps an
+    // existing entry's actual providing-department value visible even if it
+    // falls outside the current mapping (e.g. an older entry recorded before
+    // this mapping existed) — so editing it never silently blanks the field.
+    function onServiceTypeChange(preserveDeptId) {
         const val   = document.getElementById('revenueServiceType')?.value;
         const other = document.getElementById('revenueServiceTypeOther');
-        if (!other) return;
         if (val === 'أخرى') {
-            other.classList.remove('hidden');
-        } else {
+            other?.classList.remove('hidden');
+        } else if (other) {
             other.classList.add('hidden');
             other.value = '';
+        }
+
+        const providingSection = document.getElementById('providingDepartmentSection');
+        const psel = document.getElementById('revenueProvidingDept');
+        const hint = document.getElementById('providingDeptHint');
+        if (!providingSection || !psel) return;
+
+        const mainId = parseInt(document.getElementById('revenueDepartment').value) || null;
+
+        const showAuto = (deptId) => {
+            const d = departments.find(dep => dep.id === deptId);
+            providingSection.classList.remove('hidden');
+            psel.innerHTML = `<option value="${deptId}">${d ? d.name_ar : deptId}</option>`;
+            psel.value = String(deptId);
+            psel.disabled = true;
+            psel.classList.add('bg-gray-100', 'text-gray-500');
+            if (hint) hint.textContent = 'تم تحديد القسم المقدِّم تلقائياً حسب نوع الخدمة — لا يمكن تغييره يدوياً.';
+        };
+        const hideSection = () => {
+            providingSection.classList.add('hidden');
+            psel.value = '';
+            psel.disabled = false;
+            psel.classList.remove('bg-gray-100', 'text-gray-500');
+        };
+
+        if (val === 'دواء') {
+            let ids = PHARMACY_DEPT_IDS.filter(id => id !== mainId);
+            // Preserve a legacy providing-dept value that's no longer in the
+            // pharmacy list, so an old entry doesn't get silently blanked.
+            if (preserveDeptId && !ids.includes(preserveDeptId)) ids = [preserveDeptId, ...ids];
+
+            if (!preserveDeptId && PHARMACY_DEPT_IDS.includes(mainId)) {
+                // Main dept IS a pharmacy dispensing to itself — no cross needed.
+                hideSection();
+                return;
+            }
+
+            providingSection.classList.remove('hidden');
+            psel.disabled = false;
+            psel.classList.remove('bg-gray-100', 'text-gray-500');
+            psel.innerHTML = '<option value="">اختر الصيدلية</option>' + ids.map(id => {
+                const d = departments.find(dep => dep.id === id);
+                return `<option value="${id}">${d ? d.name_ar : id}</option>`;
+            }).join('');
+            if (preserveDeptId) psel.value = String(preserveDeptId);
+            if (hint) hint.textContent = 'اختر الصيدلية التي صرفت الدواء فعلياً.';
+        } else if (val && SERVICE_TYPE_DEPT_ID_MAP[val] != null) {
+            const mappedId = SERVICE_TYPE_DEPT_ID_MAP[val];
+            const finalId  = preserveDeptId || mappedId;
+            if (finalId === mainId) {
+                // The mapped providing dept IS the main dept — direct entry, no cross row.
+                hideSection();
+            } else {
+                showAuto(finalId);
+            }
+        } else {
+            // No service type selected, or a fee-type with no dedicated
+            // providing department (مستلزمات / إقامة / رسوم مرافق / أتعاب
+            // طبيب / رسوم خدمة تمريضية / رسوم إشراف طبي / أخرى).
+            hideSection();
         }
     }
 
@@ -1332,8 +1407,10 @@
         try {
             if (providingSectionVisible) {
                 // ══════════════════════════════════════════════════════════════
-                // CROSS-REVENUE DEPARTMENT FLOW (العمليات / زرع النخاع / الرعاية
-                // المركزة). A single user submission creates TWO linked rows:
+                // CROSS-REVENUE FLOW — triggered whenever the selected service
+                // type maps to a providing department different from the main
+                // department (see onServiceTypeChange). A single user submission
+                // creates TWO linked rows:
                 //   1) direct entry : main=sub=this dept  → real collected revenue
                 //   2) cross entry  : main=providing dept, sub=this dept → tracking
                 //      only (main≠sub — never double-counted as revenue)

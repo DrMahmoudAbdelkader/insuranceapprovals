@@ -27,6 +27,14 @@
         orBill: false,
         prescribingDashboard: false,
         mrCodeImporter: false,
+        decreeRenewal: false,
+        needsReview: false,
+        patientsDataCleanup: false,
+        deptNormalization: false,
+        admissions: false,
+        pharmacyMapping: false,
+        pharmacyDispensing: false,
+        dispensingReconciliation: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -329,9 +337,16 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer'] },
         { id: 'patientbilling',   title: 'فاتورة المريض النهائية',           icon: 'ri-bill-line',                allowedRoles: ['admin','manager','supervisor'] },
         { id: 'icubill',          title: 'فاتورة العناية المركزة',           icon: 'ri-file-paper-2-line',        allowedRoles: ['admin','manager','supervisor','staff'] },
+        { id: 'admissions',       title: 'تسجيل حالات الدخول والخروج',       icon: 'ri-hotel-bed-line',            allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'orbill',           title: 'فاتورة غرفة العمليات',             icon: 'ri-surgical-mask-line',       allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'prescribingdashboard', title: 'Prescriptions-Tracker-Dashboard',        icon: 'ri-flask-line',               allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer'] },
         { id: 'mrcodeimporter',   title: 'ربط الأكواد الطبية بالأرقام القومية', icon: 'ri-link',                allowedRoles: ['admin'] },
+        { id: 'decreerenewal',    title: 'تجديد القرارات العلاجية',          icon: 'ri-refresh-line',             allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'needsreview',      title: 'مراجعة الأدوية والقرارات',          icon: 'ri-alert-line',               allowedRoles: ['admin','manager','rcm_authorizer'] },
+        { id: 'patientscleanup',  title: 'تصحيح بيانات المرضى',              icon: 'ri-shield-check-line',        allowedRoles: ['admin'] },
+        { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
+        { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
+        { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
     ];
 
     /* ─── Navigation groups ─────────────────────────────────────────────────── */
@@ -340,7 +355,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'patients_care',
             label: 'المرضى والرعاية',
             icon: 'ri-heart-pulse-line',
-            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard'],
+            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard','admissions'],
         },
         {
             id: 'revenue_group',
@@ -352,7 +367,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'claims_group',
             label: 'المطالبات والمشتريات',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','refunds','claims','claimsreports'],
+            ids: ['approvals','purchases','refunds','claims','claimsreports','decreerenewal','needsreview',
+                  'pharmacymapping','pharmacydispensing','dispensingreconciliation'],
         },
         {
             id: 'archive_group',
@@ -364,7 +380,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'settings_group',
             label: 'الإعدادات والإدارة',
             icon: 'ri-settings-3-line',
-            ids: ['dashboard','admin','userManagement','changepassword','mrcodeimporter'],
+            ids: ['dashboard','admin','userManagement','changepassword','mrcodeimporter','patientscleanup'],
         },
     ];
 
@@ -381,6 +397,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icurevenuecycle:  'icuRevenueCycleSection',
             prescribingdashboard: 'prescribingDashboardSection',
             mrcodeimporter:   'mrCodeImporterSection',
+            decreerenewal:    'decreeRenewalSection',
+            needsreview:      'needsReviewSection',
+            patientscleanup:  'patientsCleanupSection',
+            pharmacymapping:          'pharmacyMappingSection',
+            pharmacydispensing:       'pharmacyDispensingSection',
+            dispensingreconciliation: 'dispensingReconciliationSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -453,6 +475,13 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
+        if (id === 'decreerenewal' && window.loadDecreeRenewal) window.loadDecreeRenewal();
+        if (id === 'needsreview' && window.loadNeedsReview) window.loadNeedsReview();
+        if (id === 'patientscleanup' && window.loadPatientsCleanup) window.loadPatientsCleanup();
+        if (id === 'admissions' && window.loadAdmissions) window.loadAdmissions();
+        if (id === 'pharmacymapping' && window.loadPharmacyMapping) window.loadPharmacyMapping();
+        if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
+        if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
     }
     window._rcmNavigate = navigateTo;
 
@@ -595,6 +624,15 @@ html, body { overflow: hidden !important; height: 100% !important; }
         try { loadCSS('modules/styles.css'); } catch (_) {}
 
         const mods = [
+            // Loaded first (by convention — see each file's header comment):
+            // dashboard.js, revenue.js and revenue-stats.js all read
+            // window.DeptNormalization / window._adm lazily (only inside
+            // functions triggered by user interaction, never at parse
+            // time), so load order here doesn't actually matter for
+            // correctness — Promise.all loads everything in parallel and
+            // by the time anyone clicks "Compare", all of it is ready.
+            ['deptNormalization',     'modules/dept-normalization.js'],
+            ['admissions',            'modules/admissions.js'],
             ['dashboard',             'modules/dashboard.js'],
             ['enhancedMonitor',       'modules/enhanced-monitor.js'],
             ['monitor',               'modules/monitor.js'],
@@ -618,6 +656,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['icuRevenueCycle',       'modules/icu-revenue-cycle.js'],
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
+            ['decreeRenewal',         'modules/decree-renewal.js'],
+            ['needsReview',           'modules/needs-review.js'],
+            ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
+            ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
+            ['pharmacyDispensing',         'modules/pharmacy-dispensing-upload.js'],
+            ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -642,6 +686,13 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.icuRevenueCycleReady)       ensureSection('icuRevenueCycleSection',   'دورة إيرادات العناية');
             if (window.prescribingDashboardReady)  ensureSection('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
             if (window.mrCodeImporterReady)        ensureSection('mrCodeImporterSection',     'ربط الأكواد الطبية بالأرقام القومية');
+            if (window.decreeRenewalReady)         ensureSection('decreeRenewalSection',      'تجديد القرارات العلاجية');
+            if (window.needsReviewReady)           ensureSection('needsReviewSection',        'مراجعة الأدوية والقرارات');
+            if (window.patientsCleanupReady)       ensureSection('patientsCleanupSection',    'تصحيح بيانات المرضى');
+            if (window.admissionsReady)            ensureSection('admissionsSection',         'تسجيل الدخول والخروج');
+            if (window.pharmacyMappingReady)          ensureSection('pharmacyMappingSection',          'ربط أكواد الصيدلية');
+            if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
+            if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
 
             await renderSidebar();
 
