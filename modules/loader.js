@@ -334,7 +334,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'userManagement',   title: 'إدارة المستخدمين',                 icon: 'ri-user-settings-line',       allowedRoles: ['admin'] },
         { id: 'changepassword',   title: 'تغيير كلمة المرور',                icon: 'ri-lock-password-line',       allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'prescription',     title: 'وصفة طبية',                        icon: 'ri-medicine-bottle-line',     allowedRoles: ['admin','manager','supervisor','staff'] },
-        { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer'] },
+        { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer','staff','viewer','dept_viewer'] },
         { id: 'patientbilling',   title: 'فاتورة المريض النهائية',           icon: 'ri-bill-line',                allowedRoles: ['admin','manager','supervisor'] },
         { id: 'icubill',          title: 'فاتورة العناية المركزة',           icon: 'ri-file-paper-2-line',        allowedRoles: ['admin','manager','supervisor','staff'] },
                 { id: 'admissions',       title: 'تسجيل حالات الدخول والخروج',       icon: 'ri-hotel-bed-line',          allowedRoles: ['admin','manager','supervisor','staff'] },
