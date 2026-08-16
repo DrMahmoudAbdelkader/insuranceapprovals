@@ -21,7 +21,7 @@
         purchasesEnhanced: false, financialClaims: false, refunds: false,
         claimsReports: false, revenue: false, revenueStats: false,
         archiveDecrees: false, archiveClaims: false, permissions: false,
-        userManagement: false, passwordChange: false, physicianPrescription: false,
+        userManagement: false, passwordChange: false, physicianPrescription: false, prescriptionImport: false,
         rcmAuthorization: false, patientBilling: false, icuBill: false,
         icuRevenueCycle: false,
         orBill: false,
@@ -337,7 +337,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer'] },
         { id: 'patientbilling',   title: 'فاتورة المريض النهائية',           icon: 'ri-bill-line',                allowedRoles: ['admin','manager','supervisor'] },
         { id: 'icubill',          title: 'فاتورة العناية المركزة',           icon: 'ri-file-paper-2-line',        allowedRoles: ['admin','manager','supervisor','staff'] },
-        { id: 'admissions',       title: 'تسجيل حالات الدخول والخروج',       icon: 'ri-hotel-bed-line',            allowedRoles: ['admin','manager','supervisor','staff'] },
+                { id: 'admissions',       title: 'تسجيل حالات الدخول والخروج',       icon: 'ri-hotel-bed-line',          allowedRoles: ['admin','manager','supervisor','staff'] },
+        { id: 'economyadmissions', title: 'تسجيل مرضى القسم الاقتصادي',     icon: 'ri-community-line',            allowedRoles: ['admin','manager','supervisor','staff'] },
+
         { id: 'orbill',           title: 'فاتورة غرفة العمليات',             icon: 'ri-surgical-mask-line',       allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'prescribingdashboard', title: 'Prescriptions-Tracker-Dashboard',        icon: 'ri-flask-line',               allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer'] },
         { id: 'mrcodeimporter',   title: 'ربط الأكواد الطبية بالأرقام القومية', icon: 'ri-link',                allowedRoles: ['admin'] },
@@ -355,7 +357,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'patients_care',
             label: 'المرضى والرعاية',
             icon: 'ri-heart-pulse-line',
-            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard','admissions'],
+            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard','admissions','economyadmissions'],
         },
         {
             id: 'revenue_group',
@@ -388,6 +390,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
     function getSectionId(id) {
         const MAP = {
             enhancedmonitor:  'enhancedMonitorSection',
+            economyadmissions: 'economyAdmissionsSection',
             revenuestats:     'revenueStatsSection',
             claimsreports:    'claimsreportsSection',
             rcmauthorization: 'rcmAuthSection',
@@ -466,6 +469,11 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
     /* ─── Navigate ──────────────────────────────────────────────────────────── */
     function navigateTo(id) {
+        // Create the economy section on demand in case the host page did not
+        // contain a static placeholder when modules were initialized.
+        if (id === 'economyadmissions' && !document.getElementById('economyAdmissionsSection')) {
+            ensureSection('economyAdmissionsSection', 'القسم الاقتصادي - تسجيل اليوم');
+        }
         document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
         const sec = document.getElementById(getSectionId(id));
         if (sec) sec.classList.remove('hidden');
@@ -479,6 +487,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'needsreview' && window.loadNeedsReview) window.loadNeedsReview();
         if (id === 'patientscleanup' && window.loadPatientsCleanup) window.loadPatientsCleanup();
         if (id === 'admissions' && window.loadAdmissions) window.loadAdmissions();
+        if (id === 'economyadmissions' && window.loadEconomyAdmissions) window.loadEconomyAdmissions();
         if (id === 'pharmacymapping' && window.loadPharmacyMapping) window.loadPharmacyMapping();
         if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
@@ -602,7 +611,11 @@ html, body { overflow: hidden !important; height: 100% !important; }
     /* ─── Section scaffolding ───────────────────────────────────────────────── */
     function ensureSection(id, title) {
         if (document.getElementById(id)) return;
-        const c = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
+        const c = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen')
+               || document.querySelector('main .flex-1')
+               || document.querySelector('main')
+               || document.querySelector('[role="main"]')
+               || document.body;
         if (!c) return;
         const div = document.createElement('div');
         div.id = id; div.className = 'section hidden';
@@ -623,16 +636,19 @@ html, body { overflow: hidden !important; height: 100% !important; }
         console.log('🚀 Loading modules...');
         try { loadCSS('modules/styles.css'); } catch (_) {}
 
+        // Shared normalization must be available before either comparison
+        // dashboard is initialized. This module now serves both the revenue
+        // dashboard's department-specific rules and the prescription
+        // dashboard's outpatient/daycare-only rules.
+        try {
+            await loadScript('modules/dept-normalization.js', 'deptNormalization');
+        } catch (_) {
+            console.warn('Module deptNormalization failed');
+        }
+
         const mods = [
-            // Loaded first (by convention — see each file's header comment):
-            // dashboard.js, revenue.js and revenue-stats.js all read
-            // window.DeptNormalization / window._adm lazily (only inside
-            // functions triggered by user interaction, never at parse
-            // time), so load order here doesn't actually matter for
-            // correctness — Promise.all loads everything in parallel and
-            // by the time anyone clicks "Compare", all of it is ready.
-            ['deptNormalization',     'modules/dept-normalization.js'],
             ['admissions',            'modules/admissions.js'],
+            ['economyAdmissions',    'modules/economy-admissions.js'],
             ['dashboard',             'modules/dashboard.js'],
             ['enhancedMonitor',       'modules/enhanced-monitor.js'],
             ['monitor',               'modules/monitor.js'],
@@ -649,6 +665,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['userManagement',        'modules/user-management.js'],
             ['passwordChange',        'modules/change-password.js'],
             ['physicianPrescription', 'modules/physician-prescription.js'],
+            ['prescriptionImport',     'modules/prescription-import-revenue.js'],
             ['rcmAuthorization',      'modules/rcm-authorization.js'],
             ['patientBilling',        'modules/patient-billing.js'],
             ['icuBill',               'modules/icu-bill.js'],
@@ -690,6 +707,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.needsReviewReady)           ensureSection('needsReviewSection',        'مراجعة الأدوية والقرارات');
             if (window.patientsCleanupReady)       ensureSection('patientsCleanupSection',    'تصحيح بيانات المرضى');
             if (window.admissionsReady)            ensureSection('admissionsSection',         'تسجيل الدخول والخروج');
+            if (window.economyAdmissionsReady)  ensureSection('economyAdmissionsSection',  'القسم الاقتصادي - تسجيل اليوم');
             if (window.pharmacyMappingReady)          ensureSection('pharmacyMappingSection',          'ربط أكواد الصيدلية');
             if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');

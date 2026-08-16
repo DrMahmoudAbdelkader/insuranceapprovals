@@ -258,7 +258,24 @@
                         <label class="block text-sm font-medium mb-2">رقم القرار (اختياري)</label>
                         <input type="text" id="revenueDecreeNumber" placeholder="مثال: 202536047230" 
                                class="w-full p-2 border rounded-lg">
-                        <p class="text-xs text-gray-500 mt-1">رقم القرار غير مطلوب - يمكن تركه فارغاً</p>
+                        <p class="text-xs text-gray-500 mt-1">رقم القرار غير مطلوب - يمكن تركه فارغاً. هذا الحقل منفصل تماماً عن رقم الوصفة أدناه.</p>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         PRESCRIPTION NUMBER — a separate box from "رقم القرار"
+                         above. Auto-populated (read-only) by
+                         prescription-import-revenue.js whenever a revenue
+                         entry is being registered for an imported/saved
+                         economy prescription, so it lands in the dedicated
+                         economy_prescription_number column, never mixed into
+                         decree_number. Hidden/empty for ordinary manual
+                         revenue entries not tied to a prescription.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="revenueEconomyPrescriptionNumberBox" class="mb-4 hidden p-3 bg-indigo-50 border border-indigo-200 rounded-xl">
+                        <label class="block text-sm font-bold mb-1 text-indigo-700">رقم الوصفة (تلقائي)</label>
+                        <input type="text" id="revenueEconomyPrescriptionNumber" readonly
+                               class="w-full p-2 border rounded-lg bg-white text-gray-700">
+                        <p class="text-xs text-indigo-600 mt-1">يُعبَّأ تلقائياً من صفحة استيراد الوصفة ولا يمكن تعديله يدوياً.</p>
                     </div>
 
                     <div class="mb-4">
@@ -913,6 +930,12 @@
                 document.getElementById('revenuePatientId').value = entry.patient_id;
                 document.getElementById('revenuePatientSearch').value = `${entry.patients?.name} (${entry.patients?.national_id})`;
                 document.getElementById('revenueDecreeNumber').value = entry.decree_number || '';
+                const editPrescriptionRef = document.getElementById('revenueEconomyPrescriptionNumber');
+                if (editPrescriptionRef) {
+                    editPrescriptionRef.value = entry.economy_prescription_number || '';
+                    document.getElementById('revenueEconomyPrescriptionNumberBox')
+                        ?.classList.toggle('hidden', !entry.economy_prescription_number);
+                }
                 document.getElementById('revenueDate').value = entry.revenue_date;
                 document.getElementById('revenueDepartment').value = entry.department_id;
                 onMainDeptChange(); // shows/hides providing-dept & service-type sections for this dept
@@ -1356,6 +1379,7 @@
         const economyActualDeptId   = document.getElementById('revenueEconomyActualDept')?.value || '';
         const providingSectionVisible = !document.getElementById('providingDepartmentSection').classList.contains('hidden');
         const providingDeptId       = document.getElementById('revenueProvidingDept')?.value || '';
+        const economyPrescriptionNumber = document.getElementById('revenueEconomyPrescriptionNumber')?.value.trim() || '';
 
         // Sub department is always locked to main department — no manual
         // cross-dept selection anywhere in the system anymore.
@@ -1397,6 +1421,7 @@
             created_by:           userId,
         };
         if (decreeNumber) baseData.decree_number = decreeNumber;
+        if (economyPrescriptionNumber) baseData.economy_prescription_number = economyPrescriptionNumber;
 
         const mainDeptId = parseInt(departmentId);
         const mainDeptNameStd = departments.find(d => d.id === mainDeptId)?.name_ar || '-';
@@ -1476,6 +1501,21 @@
                     clearRevenueForm();
                 }
 
+                // Lets prescription-import-revenue.js know this exact
+                // service-type group is now actually persisted, so it can
+                // lock that row instead of relying on a timing guess.
+                if (economyPrescriptionNumber) {
+                    window.dispatchEvent(new CustomEvent('revenue:entry-saved', {
+                        detail: {
+                            entryId: savedEntryId,
+                            economyPrescriptionNumber,
+                            serviceType: serviceType || null,
+                            totalValue: numericValue,
+                            decreeNumber: decreeNumber || null,
+                        }
+                    }));
+                }
+
                 const receiptData = {
                     type: 'cross',
                     entryId:           savedEntryId,
@@ -1532,6 +1572,21 @@
                     savedEntryId = revenueRes.data?.[0]?.id || null;
                     window.showToast('تم تسجيل الإيراد بنجاح', 'success');
                     clearRevenueForm();
+                }
+
+                // Lets prescription-import-revenue.js know this exact
+                // service-type group is now actually persisted, so it can
+                // lock that row instead of relying on a timing guess.
+                if (economyPrescriptionNumber) {
+                    window.dispatchEvent(new CustomEvent('revenue:entry-saved', {
+                        detail: {
+                            entryId: savedEntryId,
+                            economyPrescriptionNumber,
+                            serviceType: revenueData.service_type || null,
+                            totalValue: numericValue,
+                            decreeNumber: decreeNumber || null,
+                        }
+                    }));
                 }
 
                 const receiptData = {
