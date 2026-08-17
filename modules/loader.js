@@ -35,6 +35,7 @@
         pharmacyMapping: false,
         pharmacyDispensing: false,
         dispensingReconciliation: false,
+        hisMonthlyAudit: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -349,6 +350,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
         { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
+        { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
     ];
 
     /* ─── Navigation groups ─────────────────────────────────────────────────── */
@@ -370,7 +372,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             label: 'المطالبات والمشتريات',
             icon: 'ri-file-copy-2-line',
             ids: ['approvals','purchases','refunds','claims','claimsreports','decreerenewal','needsreview',
-                  'pharmacymapping','pharmacydispensing','dispensingreconciliation'],
+                  'pharmacymapping','pharmacydispensing','dispensingreconciliation','hisaudit'],
         },
         {
             id: 'archive_group',
@@ -406,6 +408,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             pharmacymapping:          'pharmacyMappingSection',
             pharmacydispensing:       'pharmacyDispensingSection',
             dispensingreconciliation: 'dispensingReconciliationSection',
+            hisaudit:         'hisMonthlyAuditSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -491,6 +494,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'pharmacymapping' && window.loadPharmacyMapping) window.loadPharmacyMapping();
         if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
+        if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
     }
     window._rcmNavigate = navigateTo;
 
@@ -679,6 +683,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
             ['pharmacyDispensing',         'modules/pharmacy-dispensing-upload.js'],
             ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
+            ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -711,6 +716,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.pharmacyMappingReady)          ensureSection('pharmacyMappingSection',          'ربط أكواد الصيدلية');
             if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
+            if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
 
             await renderSidebar();
 

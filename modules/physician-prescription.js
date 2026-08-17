@@ -479,7 +479,7 @@
                 <div id="rxItemSelected_${rid}" class="text-xs text-indigo-600 mt-1 hidden"></div>
             </td>
             <td class="p-2 border" style="min-width:80px;">
-                <input type="number" id="rxQty_${rid}" value="1" min="1"
+                <input type="number" id="rxQty_${rid}" value="1" min="0.01" step="0.01"
                     class="w-full p-2 border rounded-lg text-sm text-center"
                     oninput="rxCalcRow(${rid})">
             </td>
@@ -623,7 +623,7 @@
 
         const priceVal = parseFloat(price) || 0;
         document.getElementById(`rxPrice_${rid}`).value = priceVal.toFixed(2);
-        document.getElementById(`rxCostPct_${rid}`).textContent = costPct ? costPct + '%' : '-';
+        document.getElementById(`rxCostPct_${rid}`).textContent = costPct ? costPct : '-';
         rxCalcRow(rid);
     }
 
@@ -926,7 +926,7 @@
                 <td class="col-name">${item.item_name}</td>
                 <td class="col-qty">${item.quantity}</td>
                 <td class="col-price">${(item.public_price || 0).toLocaleString()} ج.م</td>
-                <td class="col-pct">${item.cost_percentage != null ? item.cost_percentage + '%' : '-'}</td>
+                <td class="col-pct">${item.cost_percentage != null ? item.cost_percentage : '-'}</td>
                 <td class="col-total" style="font-weight:bold;">${item.total.toLocaleString()} ج.م</td>
             </tr>
         `).join('');
@@ -1021,7 +1021,7 @@
                 <th class="col-name">اسم الصنف / Item Name</th>
                 <th class="col-qty">الكمية / Qty</th>
                 <th class="col-price">السعر العلني / Unit Price</th>
-                <th class="col-pct">النسبة %</th>
+                <th class="col-pct">النسبة</th>
                 <th class="col-total">الإجمالي / Total</th>
             </tr>
         </thead>

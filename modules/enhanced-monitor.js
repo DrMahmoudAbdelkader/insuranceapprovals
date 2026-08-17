@@ -258,6 +258,15 @@
                         <h3 class="font-bold text-lg">الخدمات المسجلة لقرارات مغلقة</h3>
                         <div class="flex flex-wrap items-center gap-2">
                             <div class="flex items-center gap-1">
+                                <label class="text-xs text-gray-500 whitespace-nowrap">عدد النتائج:</label>
+                                <select id="enhancedDecreePageSize" class="p-1.5 border rounded-lg text-sm" onchange="loadPendingDecreesEnhanced()">
+                                    <option value="10">آخر 10</option>
+                                    <option value="25">آخر 25</option>
+                                    <option value="50">آخر 50</option>
+                                    <option value="all">الكل</option>
+                                </select>
+                            </div>
+                            <div class="flex items-center gap-1">
                                 <label class="text-xs text-gray-500 whitespace-nowrap">من:</label>
                                 <input type="date" id="enhancedDecreeFilterFrom" class="p-1.5 border rounded-lg text-sm">
                             </div>
@@ -266,13 +275,13 @@
                                 <input type="date" id="enhancedDecreeFilterTo" class="p-1.5 border rounded-lg text-sm">
                             </div>
                             <button onclick="loadPendingDecreesEnhanced()" class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-indigo-700 flex items-center gap-1">
-                                <i class="ri-search-line"></i> تصفية
+                                <i class="ri-search-line"></i> بحث
                             </button>
                             <button onclick="exportEnhancedDecreesToExcel()" class="bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-emerald-700 flex items-center gap-1">
                                 <i class="ri-file-excel-line"></i> تصدير Excel
                             </button>
                             <button onclick="loadPendingDecreesEnhanced(true)" class="text-gray-500 hover:text-gray-700 px-2 py-1.5 rounded-lg text-sm border hover:bg-gray-100 flex items-center gap-1">
-                                <i class="ri-refresh-line"></i> الكل
+                                <i class="ri-refresh-line"></i> إعادة تعيين
                             </button>
                         </div>
                     </div>
@@ -626,7 +635,7 @@
             let allItems = [], offset = 0;
             while (true) {
                 const chunk = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/service_items?select=id,item_name,type_id&order=id.asc&limit=${PAGE}&offset=${offset}`,
+                    `${SUPABASE_URL}/rest/v1/service_items_backup?select=id,item_name,type_id,cost_percentage&is_active=eq.true&order=id.asc&limit=${PAGE}&offset=${offset}`,
                     { headers }
                 );
                 const rows = chunk.data || [];
@@ -694,6 +703,15 @@
         document.getElementById('cartServiceItemSearch').value = name;
         document.getElementById('cartSelectedServiceItemId').value = id;
         document.getElementById('cartServiceItemDropdown').classList.add('hidden');
+
+        // NOTE: service_items_backup has no reliable price data (cost_percentage
+        // is not populated for it), so unlike the old service_items-backed
+        // lookup, the unit price is intentionally left as-is here — always
+        // entered manually and validated (> 0) on add to cart.
+        const priceInput = document.getElementById('cartUnitPrice');
+        if (priceInput) {
+            priceInput.value = '';
+        }
     }
 
     function emAddItemToCart() {
@@ -841,8 +859,32 @@
 
             const userId = getCurrentUserId();
 
+            // Build the item rows once — used by both the create and edit
+            // paths below via a single atomic bulk insert (one INSERT with
+            // multiple rows). If ANY row violates a constraint (e.g. a
+            // service_item_id that no longer exists in service_items_backup),
+            // Postgres rejects the whole statement — nothing partial gets
+            // written, unlike the old per-item loop which could insert some
+            // items, then throw on a later one and silently stop.
+            const buildItemRows = (orderId) => cartItems.map(item => ({
+                order_id: orderId,
+                service_item_id: item.service_item_id,
+                service_item_name: item.service_item_name,
+                service_type_id: item.service_type_id,
+                service_type_name: item.service_type_name,
+                quantity: item.quantity,
+                unit_price: item.unit_price,
+                total_value: item.total_value
+            }));
+
+            const insertItems = (orderId) => axios.post(
+                `${SUPABASE_URL}/rest/v1/pending_decree_items`,
+                buildItemRows(orderId),
+                { headers: headers }
+            );
+
             if (editingOrderId) {
-                // Update existing order
+                // Update order metadata first (harmless on its own).
                 await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${editingOrderId}`, {
                     patient_id: parseInt(patientId),
                     decree_number: decreeNumber,
@@ -850,21 +892,25 @@
                     updated_at: new Date().toISOString()
                 }, { headers: headers });
 
-                // Delete existing items
-                await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_items?order_id=eq.${editingOrderId}`, { headers: headers });
+                // Remember the OLD item ids before touching anything, so we
+                // can remove them only after the new ones are confirmed saved.
+                const oldItemsRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/pending_decree_items?select=id&order_id=eq.${editingOrderId}`,
+                    { headers: headers }
+                );
+                const oldItemIds = (oldItemsRes.data || []).map(r => r.id);
 
-                // Add new items
-                for (const item of cartItems) {
-                    await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
-                        order_id: editingOrderId,
-                        service_item_id: item.service_item_id,
-                        service_item_name: item.service_item_name,
-                        service_type_id: item.service_type_id,
-                        service_type_name: item.service_type_name,
-                        quantity: item.quantity,
-                        unit_price: item.unit_price,
-                        total_value: item.total_value
-                    }, { headers: headers });
+                // Insert the NEW items first. If this throws, we stop here —
+                // the old items are still intact and the decree is never
+                // left blank.
+                await insertItems(editingOrderId);
+
+                // Only now remove the old rows.
+                if (oldItemIds.length) {
+                    await axios.delete(
+                        `${SUPABASE_URL}/rest/v1/pending_decree_items?id=in.(${oldItemIds.join(',')})`,
+                        { headers: headers }
+                    );
                 }
 
                 window.showToast('تم تحديث القرار بنجاح', 'success');
@@ -917,18 +963,19 @@
 
                 console.log('Created order with ID:', orderId);
 
-                // Add items with the correct order_id
-                for (const item of cartItems) {
-                    await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_items`, {
-                        order_id: orderId,
-                        service_item_id: item.service_item_id,
-                        service_item_name: item.service_item_name,
-                        service_type_id: item.service_type_id,
-                        service_type_name: item.service_type_name,
-                        quantity: item.quantity,
-                        unit_price: item.unit_price,
-                        total_value: item.total_value
-                    }, { headers: headers });
+                // Insert all items in one atomic request. If it fails, roll
+                // back the order we just created instead of leaving a blank,
+                // zero-value entry sitting in the list.
+                try {
+                    await insertItems(orderId);
+                } catch (itemsError) {
+                    console.error('Item insert failed — rolling back order:', itemsError);
+                    try {
+                        await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${orderId}`, { headers: headers });
+                    } catch (rollbackError) {
+                        console.error('Rollback of empty order also failed:', rollbackError);
+                    }
+                    throw itemsError;
                 }
 
                 window.showToast(`تم تسجيل ${cartItems.length} خدمة للمتابعة`, 'success');
@@ -940,7 +987,8 @@
 
         } catch(e) {
             console.error('Save error:', e);
-            window.showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
+            const serverMessage = e.response?.data?.message || e.response?.data?.hint || e.response?.data?.details;
+            window.showToast('خطأ في حفظ الخدمات: ' + (serverMessage || e.message) + ' — لم يتم تسجيل قرار فارغ.', 'error');
         }
     }
 
@@ -1007,11 +1055,15 @@
         if (clearFilters) {
             const fromEl = document.getElementById('enhancedDecreeFilterFrom');
             const toEl   = document.getElementById('enhancedDecreeFilterTo');
+            const pageSizeEl = document.getElementById('enhancedDecreePageSize');
             if (fromEl) fromEl.value = '';
             if (toEl)   toEl.value   = '';
+            if (pageSizeEl) pageSizeEl.value = '10';
         }
         const fromDate = document.getElementById('enhancedDecreeFilterFrom')?.value || '';
         const toDate   = document.getElementById('enhancedDecreeFilterTo')?.value   || '';
+        const hasPeriodFilter = !!(fromDate || toDate);
+        const pageSizeValue = document.getElementById('enhancedDecreePageSize')?.value || '10';
 
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
@@ -1020,18 +1072,30 @@
 
         try {
             // ── Paginated orders fetch (bypasses Supabase 1000-row default cap) ──
+            // Default view: only the last N entries (per enhancedDecreePageSize).
+            // If a from/to period filter is active and the user hits "بحث",
+            // that takes priority and returns every entry in the period,
+            // regardless of the page-size dropdown.
             const PAGE = 1000;
             let orders = [];
             let ordersOffset = 0;
-            while (true) {
-                let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
-                if (fromDate) q += `&created_at=gte.${fromDate}T00:00:00`;
-                if (toDate)   q += `&created_at=lte.${toDate}T23:59:59`;
+
+            if (!hasPeriodFilter && pageSizeValue !== 'all') {
+                // Simple "last N" view — single request, no need to paginate.
+                const q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${parseInt(pageSizeValue, 10)}`;
                 const chunk = await axios.get(q, { headers });
-                const rows = chunk.data || [];
-                orders = orders.concat(rows);
-                if (rows.length < PAGE) break;
-                ordersOffset += PAGE;
+                orders = chunk.data || [];
+            } else {
+                while (true) {
+                    let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
+                    if (fromDate) q += `&created_at=gte.${fromDate}T00:00:00`;
+                    if (toDate)   q += `&created_at=lte.${toDate}T23:59:59`;
+                    const chunk = await axios.get(q, { headers });
+                    const rows = chunk.data || [];
+                    orders = orders.concat(rows);
+                    if (rows.length < PAGE) break;
+                    ordersOffset += PAGE;
+                }
             }
 
             if (orders.length === 0) {
@@ -1089,7 +1153,11 @@
 
             // Display table with YOUR permission logic for edit buttons
             const container = document.getElementById('pendingDecreesListEnhanced');
+            const scopeLabel = hasPeriodFilter
+                ? `كل النتائج ضمن الفترة المحددة`
+                : (pageSizeValue === 'all' ? 'كل النتائج' : `آخر ${pageSizeValue}`);
             container.innerHTML = `
+                <div class="text-xs text-gray-500 mb-2">${scopeLabel} — ${orders.length} قرار</div>
                 <div class="overflow-x-auto">
                     <table class="w-full text-sm">
                         <thead class="bg-gray-100">
@@ -1125,13 +1193,16 @@
                                         </button>
                                         ${(viewAll || order.created_by === userId) ? (
                                             order.current_status === 'open' ? 
-                                            `<button onclick="markDecreeCompletedEnhanced(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs">
+                                            `<button onclick="markDecreeCompletedEnhanced(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs ml-1">
                                                 تنفيذ
                                             </button>` :
-                                            `<button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm">
+                                            `<button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm ml-1">
                                                 <i class="ri-edit-line"></i> تعديل
                                             </button>`
                                         ) : ''}
+                                        ${viewAll ? `<button onclick="openDeleteOrderDialog(${order.id})" class="text-red-500 hover:text-red-700 text-sm">
+                                                <i class="ri-delete-bin-line"></i> حذف
+                                            </button>` : ''}
                                     </td>
                             `).join('')}
                         </tbody>
@@ -1296,6 +1367,172 @@
         }
     }
 
+    // ============ DELETE ORDER (ADMIN/MANAGER ONLY) ============
+
+    let pendingDeleteOrderId = null;
+    const DELETE_REASONS = [
+        'تم تسجيلها بالخطأ (تكرار خدمة)',
+        'تم إلغاء القرار من الجهة المختصة',
+        'بيانات خاطئة تم إدخالها (مريض / قرار / خدمة)',
+        'تم تنفيذ القرار ونسي حذفه من القائمة',
+        'تسجيل مكرر لنفس القرار على أكثر من صف',
+        'أخرى'
+    ];
+
+    function ensureDeleteOrderModal() {
+        if (document.getElementById('emDeleteOrderModal')) return;
+        const modal = document.createElement('div');
+        modal.id = 'emDeleteOrderModal';
+        modal.className = 'hidden fixed inset-0 bg-black bg-opacity-50 z-50 items-center justify-center';
+        modal.innerHTML = `
+            <div class="bg-white rounded-xl p-6 max-w-md w-full mx-4">
+                <div class="flex justify-between items-center mb-4">
+                    <h3 class="text-lg font-bold text-red-600"><i class="ri-error-warning-line"></i> حذف القرار</h3>
+                    <button onclick="closeDeleteOrderDialog()" class="text-gray-500 hover:text-gray-700">
+                        <i class="ri-close-line text-2xl"></i>
+                    </button>
+                </div>
+                <p class="text-sm text-gray-600 mb-3">سيتم نقل هذا القرار وكل الخدمات المسجلة عليه إلى سجل المراجعة، ثم حذفه من القائمة الحالية. هذا الإجراء متاح للمشرفين فقط ولا يمكن التراجع عنه من هنا.</p>
+                <label class="block text-sm font-medium mb-1">سبب الحذف *</label>
+                <select id="emDeleteReasonSelect" class="w-full p-2 border rounded-lg mb-2" onchange="toggleDeleteReasonOther()">
+                    <option value="">اختر السبب</option>
+                    ${DELETE_REASONS.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`).join('')}
+                </select>
+                <textarea id="emDeleteReasonOther" rows="2" class="w-full p-2 border rounded-lg hidden" placeholder="يرجى كتابة السبب..."></textarea>
+                <div class="flex gap-2 mt-4">
+                    <button onclick="confirmDeleteOrder()" class="bg-red-600 text-white px-4 py-2 rounded-lg flex-1 hover:bg-red-700">
+                        <i class="ri-delete-bin-line"></i> تأكيد الحذف
+                    </button>
+                    <button onclick="closeDeleteOrderDialog()" class="bg-gray-300 text-gray-700 px-4 py-2 rounded-lg flex-1 hover:bg-gray-400">
+                        إلغاء
+                    </button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+    }
+
+    function toggleDeleteReasonOther() {
+        const select = document.getElementById('emDeleteReasonSelect');
+        const other = document.getElementById('emDeleteReasonOther');
+        if (!select || !other) return;
+        if (select.value === 'أخرى') {
+            other.classList.remove('hidden');
+        } else {
+            other.classList.add('hidden');
+            other.value = '';
+        }
+    }
+
+    async function openDeleteOrderDialog(orderId) {
+        // Guard again here, in case a stale button somehow rendered for a non-admin.
+        const viewAll = await canViewAllData();
+        if (!viewAll) {
+            window.showToast('هذا الإجراء متاح للمشرفين فقط', 'error');
+            return;
+        }
+        pendingDeleteOrderId = orderId;
+        ensureDeleteOrderModal();
+        document.getElementById('emDeleteReasonSelect').value = '';
+        document.getElementById('emDeleteReasonOther').value = '';
+        document.getElementById('emDeleteReasonOther').classList.add('hidden');
+        document.getElementById('emDeleteOrderModal').classList.remove('hidden');
+        document.getElementById('emDeleteOrderModal').classList.add('flex');
+    }
+
+    function closeDeleteOrderDialog() {
+        pendingDeleteOrderId = null;
+        const modal = document.getElementById('emDeleteOrderModal');
+        if (modal) {
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+    }
+
+    async function confirmDeleteOrder() {
+        if (!pendingDeleteOrderId) return;
+
+        const select = document.getElementById('emDeleteReasonSelect');
+        const otherText = document.getElementById('emDeleteReasonOther').value.trim();
+        const selectedReason = select.value;
+
+        if (!selectedReason) {
+            window.showToast('الرجاء اختيار سبب الحذف', 'error');
+            return;
+        }
+        if (selectedReason === 'أخرى' && !otherText) {
+            window.showToast('الرجاء كتابة سبب الحذف', 'error');
+            return;
+        }
+        const reason = selectedReason === 'أخرى' ? otherText : selectedReason;
+
+        const viewAll = await canViewAllData();
+        if (!viewAll) {
+            window.showToast('هذا الإجراء متاح للمشرفين فقط', 'error');
+            closeDeleteOrderDialog();
+            return;
+        }
+
+        const orderId = pendingDeleteOrderId;
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            const orderRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&id=eq.${orderId}`,
+                { headers }
+            );
+            if (!orderRes.data || orderRes.data.length === 0) {
+                window.showToast('لم يتم العثور على القرار', 'error');
+                closeDeleteOrderDialog();
+                return;
+            }
+            const order = orderRes.data[0];
+
+            const itemsRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=eq.${orderId}`,
+                { headers }
+            );
+            const items = itemsRes.data || [];
+            const totalValue = items.reduce((sum, i) => sum + (i.total_value || 0), 0);
+            const deletedByUserId = getCurrentUserId();
+
+            // 1) Archive a full copy to the review table FIRST. Only delete
+            //    from the live tables once the archive write is confirmed,
+            //    so a failed archive never results in silently lost data.
+            await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_deletions`, {
+                original_order_id: order.id,
+                patient_id: order.patient_id,
+                patient_name: order.patients?.name || null,
+                patient_national_id: order.patients?.national_id || null,
+                decree_number: order.decree_number,
+                notes: order.notes || null,
+                current_status: order.current_status,
+                status: order.status,
+                total_value: totalValue,
+                items: items,
+                original_created_by: order.created_by,
+                original_created_at: order.created_at,
+                deletion_reason: reason,
+                deleted_by: deletedByUserId
+            }, { headers });
+
+            // 2) Now remove the live rows — items first, then the order.
+            if (items.length > 0) {
+                await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_items?order_id=eq.${orderId}`, { headers });
+            }
+            await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${orderId}`, { headers });
+
+            window.showToast('تم حذف القرار ونقله لسجل المراجعة', 'success');
+            closeDeleteOrderDialog();
+            loadPendingDecreesEnhanced();
+        } catch(e) {
+            console.error('Delete order error:', e);
+            const serverMessage = e.response?.data?.message || e.response?.data?.hint || e.response?.data?.details;
+            window.showToast('خطأ أثناء الحذف: ' + (serverMessage || e.message), 'error');
+        }
+    }
+
     function cancelEdit() {
         editingOrderId = null;
         document.getElementById('emEditModeIndicator').classList.add('hidden');
@@ -1374,6 +1611,10 @@
             window.clearMonitorFormEnhanced = clearMonitorFormEnhanced;
             window.checkExistingServicesForDecree = checkExistingServicesForDecree;
             window.searchExistingSubmissions = searchExistingSubmissions;
+            window.openDeleteOrderDialog = openDeleteOrderDialog;
+            window.closeDeleteOrderDialog = closeDeleteOrderDialog;
+            window.confirmDeleteOrder = confirmDeleteOrder;
+            window.toggleDeleteReasonOther = toggleDeleteReasonOther;
 
             await loadServiceData();
             attachEventListeners();

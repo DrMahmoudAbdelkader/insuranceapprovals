@@ -76,7 +76,12 @@
 
     async function fetchHIS(mr, date) {
         const url = HIS_API_BASE.replace(/\/$/, '');
-        const response = await axios.post(url, { mr, date }, {
+        // Explicitly request the ApprovalTracking path — it's the one that
+        // recomputes quantity as (Total amount / Price) / UOMConversionFactor
+        // instead of trusting the HIS's own (unreliable) "Total Quantity"
+        // cell. Sending this here means the correct source no longer depends
+        // on a HIS_SOURCE env var being set correctly on the edge function.
+        const response = await axios.post(url, { mr, date, source: 'approval_tracking' }, {
             headers: { ...headers(), 'Content-Type': 'application/json' },
             timeout: 120000,
         });
