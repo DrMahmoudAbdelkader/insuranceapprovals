@@ -98,6 +98,62 @@
         return SERVICE_TYPE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
+    // ── Decree-renewal tracking config ────────────────────────────────────────
+    // These 4 departments are the ones where a patient may need an existing
+    // government decree ("قرار") renewed. When one of them is picked as the
+    // MAIN department, an extra mandatory question appears asking whether the
+    // patient needs a decree renewal, and — if so — which decree.
+    // IDs are matched directly against the departments table (not name text),
+    // consistent with PHARMACY_DEPT_IDS / SERVICE_TYPE_DEPT_ID_MAP above — this
+    // is immune to spelling variants and safe even if a department is renamed.
+    //   2  = داي كير (Outpatient Daycare)
+    //   7  = الطوارئ (Emergency Department)
+    //   10 = المعمل (LAB)
+    //   13 = صيدلية الخارجي (Outpatient Pharmacy)
+    // Update this list if these departments are ever removed/re-created with
+    // new IDs in your departments table.
+    const DECREE_RENEWAL_DEPT_IDS = [2, 7, 10, 13];
+    function isDecreeRenewalDept(deptId) {
+        if (deptId === null || deptId === undefined || deptId === '') return false;
+        return DECREE_RENEWAL_DEPT_IDS.includes(Number(deptId));
+    }
+
+    // Most-common decree names — shown as searchable suggestions. The field
+    // is NOT restricted to this list: the user can always type a different
+    // name if the one they need isn't here.
+    const DECREE_RENEWAL_NAMES = [
+        'علاج هرموني',
+        'هرموني + زولادكس',
+        'تاموكسفين',
+        'تاموكسفين + زولادكس',
+        'ارومازين',
+        'ارومازين + زولادكس',
+        'موجه ايبرانس',
+        'موجه تايكرب',
+        'زيلودا',
+        'زيلودا + تايكرب',
+        'موجه فيسجو',
+        'موجه كادسيلا',
+        'موجه هيرسبتن وريدي',
+        'موجه هيرسبتن تحت الجلد',
+        'كيماوي تاكسول',
+        'كيماوي تاكسول+كاربوبلاتين',
+        'كيماوي ادريا+اندوكسان',
+        'ايبرانس + فولفسترانت',
+        'فولفسترانت',
+        'زولادكس',
+        'اليمتا + كاربوبلاتين',
+        'فلكيد',
+        'R-CHOP',
+        'FOLFOX',
+        'FOLFRINOX',
+        'VDR',
+        'ABVD',
+        'كيماوي امراض دم',
+        'مناعي كيترودا',
+        'موجه فيكتيبكس',
+    ];
+
     // ── Economy ("الاقتصادي") tracking config ─────────────────────────────────
     // Economy patients are recorded with main=sub="الاقتصادي" on purpose (that's
     // the workflow staff already know, and it's what makes the entry count as
@@ -373,6 +429,32 @@
                         <p class="text-xs text-sky-600 mt-1">
                                                             اختر قسم الداخلي اورام في حالة تلقي  المريض للخدمه بالدور الرابع V.I.P
                         </p>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         DECREE-RENEWAL QUESTION — appears only when main dept is
+                         one of: داي كير / صيدلية الخارجي / الطوارئ / المعمل.
+                         Mandatory. If "نعم" is chosen, the decree-name box below
+                         also becomes mandatory before the entry can be saved.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="revenueDecreeRenewalSection" class="hidden mb-4 p-3 bg-rose-50 border border-rose-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-rose-700">هل يحتاج المريض الي تجديد قرار؟ *</label>
+                        <select id="revenueNeedsDecreeRenewal" class="w-full p-2 border rounded-lg" onchange="onNeedsDecreeRenewalChange()">
+                            <option value="">اختر</option>
+                            <option value="نعم">نعم</option>
+                            <option value="لا">لا</option>
+                        </select>
+
+                        <div id="revenueDecreeRenewalNameBox" class="hidden mt-3 relative">
+                            <label class="block text-sm font-bold mb-2 text-rose-700">اسم القرار المطلوب تجديده *</label>
+                            <input type="text" id="revenueDecreeRenewalName" placeholder="اكتب اسم القرار أو ابحث عنه في القائمة..."
+                                   class="w-full p-2 border rounded-lg" autocomplete="off"
+                                   oninput="filterDecreeRenewalNames()" onfocus="filterDecreeRenewalNames()">
+                            <div id="revenueDecreeRenewalNameDropdown"
+                                 class="absolute z-50 w-full bg-white border rounded-lg shadow-lg max-h-60 overflow-y-auto hidden"
+                                 style="top: 100%; left: 0; right: 0;"></div>
+                            <p class="text-xs text-rose-600 mt-1">اختر من القائمة أو اكتب اسماً غير موجود بها.</p>
+                        </div>
                     </div>
 
                     <div class="mb-4">
@@ -962,6 +1044,16 @@
                     document.getElementById('revenueEconomyActualDept').value = entry.economy_actual_department_id;
                 }
 
+                // Restore decree-renewal answer if this entry's dept requires it
+                if (!document.getElementById('revenueDecreeRenewalSection').classList.contains('hidden') && entry.needs_decree_renewal !== null && entry.needs_decree_renewal !== undefined) {
+                    const needSel = document.getElementById('revenueNeedsDecreeRenewal');
+                    if (needSel) needSel.value = entry.needs_decree_renewal ? 'نعم' : 'لا';
+                    onNeedsDecreeRenewalChange();
+                    if (entry.needs_decree_renewal && entry.decree_renewal_name) {
+                        document.getElementById('revenueDecreeRenewalName').value = entry.decree_renewal_name;
+                    }
+                }
+
                 document.getElementById('editModeIndicator').classList.remove('hidden');
                 document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تحديث الإيراد';
                 document.getElementById('cancelEditBtn').classList.remove('hidden');
@@ -1207,11 +1299,76 @@
             }
         }
 
+        // ── Decree-renewal question: only for داي كير / صيدلية الخارجي /
+        //    الطوارئ / المعمل (matched by department ID, see DECREE_RENEWAL_DEPT_IDS). ──
+        const revenueDecreeRenewalQuestion = document.getElementById('revenueDecreeRenewalSection');
+        const needsDecreeRenewalQuestion = dept && isDecreeRenewalDept(dept.id);
+        if (revenueDecreeRenewalQuestion) {
+            if (needsDecreeRenewalQuestion) {
+                revenueDecreeRenewalQuestion.classList.remove('hidden');
+            } else {
+                revenueDecreeRenewalQuestion.classList.add('hidden');
+                const needSel = document.getElementById('revenueNeedsDecreeRenewal');
+                if (needSel) needSel.value = '';
+                document.getElementById('revenueDecreeRenewalNameBox')?.classList.add('hidden');
+                const nameInput = document.getElementById('revenueDecreeRenewalName');
+                if (nameInput) nameInput.value = '';
+                document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+            }
+        }
+
         updatePatientCrossBalance();
 
         // Re-evaluate the providing department for whatever service type is
         // (still) selected now that the main department may have changed.
         onServiceTypeChange();
+    }
+
+    // ── Called when the "needs decree renewal?" dropdown changes ──────────────
+    function onNeedsDecreeRenewalChange() {
+        const val = document.getElementById('revenueNeedsDecreeRenewal')?.value;
+        const nameBox = document.getElementById('revenueDecreeRenewalNameBox');
+        if (!nameBox) return;
+        if (val === 'نعم') {
+            nameBox.classList.remove('hidden');
+        } else {
+            nameBox.classList.add('hidden');
+            const nameInput = document.getElementById('revenueDecreeRenewalName');
+            if (nameInput) nameInput.value = '';
+            document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+        }
+    }
+
+    // ── Searchable decree-name combobox ────────────────────────────────────────
+    // Filters DECREE_RENEWAL_NAMES against whatever the user has typed so far
+    // and renders the matches as clickable suggestions. The input's own text
+    // is always what actually gets saved, so typing a name not in the list is
+    // perfectly valid — the dropdown is purely a convenience.
+    function filterDecreeRenewalNames() {
+        const input    = document.getElementById('revenueDecreeRenewalName');
+        const dropdown = document.getElementById('revenueDecreeRenewalNameDropdown');
+        if (!input || !dropdown) return;
+
+        const query = input.value.trim().toLowerCase();
+        const matches = query
+            ? DECREE_RENEWAL_NAMES.filter(n => n.toLowerCase().includes(query))
+            : DECREE_RENEWAL_NAMES;
+
+        if (matches.length === 0) {
+            dropdown.innerHTML = `<div class="p-2 text-sm text-gray-400">لا توجد نتائج مطابقة — يمكنك كتابة الاسم يدوياً</div>`;
+        } else {
+            dropdown.innerHTML = matches.map(n => `
+                <div class="p-2 text-sm hover:bg-rose-50 cursor-pointer border-b last:border-b-0"
+                     onclick="selectDecreeRenewalName('${n.replace(/'/g, "\\'")}')">${n}</div>
+            `).join('');
+        }
+        dropdown.classList.remove('hidden');
+    }
+
+    function selectDecreeRenewalName(name) {
+        const input = document.getElementById('revenueDecreeRenewalName');
+        if (input) input.value = name;
+        document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
     }
 
     // ── Called when the service-type dropdown changes ─────────────────────────
@@ -1380,6 +1537,9 @@
         const providingSectionVisible = !document.getElementById('providingDepartmentSection').classList.contains('hidden');
         const providingDeptId       = document.getElementById('revenueProvidingDept')?.value || '';
         const economyPrescriptionNumber = document.getElementById('revenueEconomyPrescriptionNumber')?.value.trim() || '';
+        const revenueDecreeRenewalQuestionVisible = !document.getElementById('revenueDecreeRenewalSection').classList.contains('hidden');
+        const needsDecreeRenewal   = document.getElementById('revenueNeedsDecreeRenewal')?.value || '';
+        const decreeRenewalName    = document.getElementById('revenueDecreeRenewalName')?.value.trim() || '';
 
         // Sub department is always locked to main department — no manual
         // cross-dept selection anywhere in the system anymore.
@@ -1402,6 +1562,16 @@
             window.showToast('الرجاء اختيار القسم الذي قدّم الخدمة فعلياً', 'error');
             return;
         }
+        if (revenueDecreeRenewalQuestionVisible) {
+            if (!needsDecreeRenewal) {
+                window.showToast('الرجاء تحديد ما إذا كان المريض يحتاج الي تجديد قرار', 'error');
+                return;
+            }
+            if (needsDecreeRenewal === 'نعم' && !decreeRenewalName) {
+                window.showToast('الرجاء اختيار أو كتابة اسم القرار المطلوب تجديده', 'error');
+                return;
+            }
+        }
 
         const numericValue = parseFloat(totalValue);
         if (!totalValue || numericValue <= 0) {
@@ -1422,6 +1592,19 @@
         };
         if (decreeNumber) baseData.decree_number = decreeNumber;
         if (economyPrescriptionNumber) baseData.economy_prescription_number = economyPrescriptionNumber;
+
+        // ── Decree-renewal columns ───────────────────────────────────────────
+        // needs_decree_renewal: true/false when the question applied to this
+        // dept, null otherwise. decree_renewal_name is only ever set when the
+        // answer was "نعم". decree_renewal_processed defaults to false on
+        // every new "نعم" entry so it shows up as pending in the tracker
+        // module below; left untouched on edits so a previously-processed
+        // renewal doesn't silently reset to pending.
+        baseData.needs_decree_renewal = revenueDecreeRenewalQuestionVisible ? (needsDecreeRenewal === 'نعم') : null;
+        baseData.decree_renewal_name  = (revenueDecreeRenewalQuestionVisible && needsDecreeRenewal === 'نعم') ? decreeRenewalName : null;
+        if (!editingRevenueId && baseData.needs_decree_renewal) {
+            baseData.decree_renewal_processed = false;
+        }
 
         const mainDeptId = parseInt(departmentId);
         const mainDeptNameStd = departments.find(d => d.id === mainDeptId)?.name_ar || '-';
@@ -1964,6 +2147,15 @@
         const econSel = document.getElementById('revenueEconomyActualDept');
         if (econSel) econSel.value = '';
 
+        // Reset decree-renewal section
+        document.getElementById('revenueDecreeRenewalSection')?.classList.add('hidden');
+        const needSel = document.getElementById('revenueNeedsDecreeRenewal');
+        if (needSel) needSel.value = '';
+        document.getElementById('revenueDecreeRenewalNameBox')?.classList.add('hidden');
+        const decreeNameInput = document.getElementById('revenueDecreeRenewalName');
+        if (decreeNameInput) decreeNameInput.value = '';
+        document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+
         // Re-enable save button
         const saveBtn = document.getElementById('saveRevenueBtn');
         if (saveBtn) { saveBtn.disabled = false; saveBtn.classList.remove('opacity-50', 'cursor-not-allowed'); }
@@ -2319,6 +2511,8 @@
             'الفئة المالية': r.financial_categories?.category_name || '-',
             'نوع الخدمة': r.service_type ? (r.service_type === 'أخرى' ? `أخرى - ${r.service_type_other || ''}` : r.service_type) : '-',
             'القسم الفعلي (اقتصادي)': r.economy_actual_department_name || '-',
+            'يحتاج تجديد قرار': r.needs_decree_renewal === true ? 'نعم' : (r.needs_decree_renewal === false ? 'لا' : '-'),
+            'اسم القرار المطلوب تجديده': r.decree_renewal_name || '-',
             'القيمة (ج.م)': r.total_value,
             'تم بواسطة': r.created_by_name || '-',
             'ملاحظات': r.notes || '-'
@@ -2388,6 +2582,14 @@
                     dropdown.classList.add('hidden');
                 }
             }
+
+            const decreeDropdown = document.getElementById('revenueDecreeRenewalNameDropdown');
+            const decreeInput = document.getElementById('revenueDecreeRenewalName');
+            if (decreeDropdown && decreeInput) {
+                if (!decreeInput.contains(e.target) && !decreeDropdown.contains(e.target)) {
+                    decreeDropdown.classList.add('hidden');
+                }
+            }
         });
     }
 
@@ -2439,6 +2641,9 @@
             window.printRevenueReport = printRevenueReport;
             window.onMainDeptChange = onMainDeptChange;
             window.onServiceTypeChange = onServiceTypeChange;
+            window.onNeedsDecreeRenewalChange = onNeedsDecreeRenewalChange;
+            window.filterDecreeRenewalNames = filterDecreeRenewalNames;
+            window.selectDecreeRenewalName = selectDecreeRenewalName;
             window.printRevenueReceipt = printRevenueReceipt;
             window.filterRevenueEntries = filterRevenueEntries;
 

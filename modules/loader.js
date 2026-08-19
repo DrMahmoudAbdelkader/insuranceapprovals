@@ -28,6 +28,7 @@
         prescribingDashboard: false,
         mrCodeImporter: false,
         decreeRenewal: false,
+        decreeRenewalPatientTracker: false,
         needsReview: false,
         patientsDataCleanup: false,
         deptNormalization: false,
@@ -345,6 +346,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'prescribingdashboard', title: 'Prescriptions-Tracker-Dashboard',        icon: 'ri-flask-line',               allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer'] },
         { id: 'mrcodeimporter',   title: 'ربط الأكواد الطبية بالأرقام القومية', icon: 'ri-link',                allowedRoles: ['admin'] },
         { id: 'decreerenewal',    title: 'تجديد القرارات العلاجية',          icon: 'ri-refresh-line',             allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreerenewaltracker', title: 'متابعة مرضى تجديد القرارات', icon: 'ri-user-search-line', allowedRoles: ['admin'] },
         { id: 'needsreview',      title: 'مراجعة الأدوية والقرارات',          icon: 'ri-alert-line',               allowedRoles: ['admin','manager','rcm_authorizer'] },
         { id: 'patientscleanup',  title: 'تصحيح بيانات المرضى',              icon: 'ri-shield-check-line',        allowedRoles: ['admin'] },
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
@@ -371,7 +373,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'claims_group',
             label: 'المطالبات والمشتريات',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','refunds','claims','claimsreports','decreerenewal','needsreview',
+            ids: ['approvals','purchases','refunds','claims','claimsreports','decreerenewal','decreerenewaltracker','needsreview',
                   'pharmacymapping','pharmacydispensing','dispensingreconciliation','hisaudit'],
         },
         {
@@ -403,6 +405,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             prescribingdashboard: 'prescribingDashboardSection',
             mrcodeimporter:   'mrCodeImporterSection',
             decreerenewal:    'decreeRenewalSection',
+            decreerenewaltracker: 'decreeRenewalPatientTrackerSection',
             needsreview:      'needsReviewSection',
             patientscleanup:  'patientsCleanupSection',
             pharmacymapping:          'pharmacyMappingSection',
@@ -487,6 +490,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
         if (id === 'decreerenewal' && window.loadDecreeRenewal) window.loadDecreeRenewal();
+        if (id === 'decreerenewaltracker' && window.loadDecreeRenewalPatientTracker) window.loadDecreeRenewalPatientTracker();
         if (id === 'needsreview' && window.loadNeedsReview) window.loadNeedsReview();
         if (id === 'patientscleanup' && window.loadPatientsCleanup) window.loadPatientsCleanup();
         if (id === 'admissions' && window.loadAdmissions) window.loadAdmissions();
@@ -678,6 +682,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
             ['decreeRenewal',         'modules/decree-renewal.js'],
+            ['decreeRenewalPatientTracker', 'modules/decree-renewal-patient-tracker.js'],
             ['needsReview',           'modules/needs-review.js'],
             ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
@@ -709,6 +714,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.prescribingDashboardReady)  ensureSection('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
             if (window.mrCodeImporterReady)        ensureSection('mrCodeImporterSection',     'ربط الأكواد الطبية بالأرقام القومية');
             if (window.decreeRenewalReady)         ensureSection('decreeRenewalSection',      'تجديد القرارات العلاجية');
+            if (window.decreeRenewalPatientTrackerReady) ensureSection('decreeRenewalPatientTrackerSection', 'متابعة مرضى تجديد القرارات');
             if (window.needsReviewReady)           ensureSection('needsReviewSection',        'مراجعة الأدوية والقرارات');
             if (window.patientsCleanupReady)       ensureSection('patientsCleanupSection',    'تصحيح بيانات المرضى');
             if (window.admissionsReady)            ensureSection('admissionsSection',         'تسجيل الدخول والخروج');
