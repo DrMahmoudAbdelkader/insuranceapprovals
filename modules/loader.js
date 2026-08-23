@@ -3,7 +3,8 @@
  *
  * Navigation design:
  *   • Light white sidebar, no dark theme
- *   • 5 colour-coded collapsible groups (accordion)
+ *   • 7 colour-coded collapsible groups (accordion), grouped by actual
+ *     module purpose rather than by page-creation order
  *   • Toggle button injected into top nav bar — always visible
  *   • 18px icons, 13.5px item text, comfortable 40px item rows
  *   • Collapsed = 68px icon-only mode with hover tooltips
@@ -28,6 +29,7 @@
         prescribingDashboard: false,
         mrCodeImporter: false,
         decreeRenewal: false,
+        decreeRequestEntry: false,
         decreeRenewalPatientTracker: false,
         needsReview: false,
         patientsDataCleanup: false,
@@ -37,6 +39,7 @@
         pharmacyDispensing: false,
         dispensingReconciliation: false,
         hisMonthlyAudit: false,
+        revenueCycleClosing: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -140,9 +143,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group-header:hover { background: #f8fafc; }
 
 /* Per-group accent colours */
+.rcm-group[data-g="overview_group"] .rcm-group-header { border-right-color: #2563eb; }
 .rcm-group[data-g="patients_care"] .rcm-group-header { border-right-color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-header { border-right-color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-header { border-right-color: #d97706; }
+.rcm-group[data-g="decrees_group"] .rcm-group-header { border-right-color: #7c3aed; }
+.rcm-group[data-g="pharmacy_group"] .rcm-group-header { border-right-color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-header { border-right-color: #475569; }
 .rcm-group[data-g="settings_group"].rcm-group-header,
 .rcm-group[data-g="settings_group"] .rcm-group-header { border-right-color: #db2777; }
@@ -153,9 +159,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
     width: 22px;
     text-align: center;
 }
+.rcm-group[data-g="overview_group"] .rcm-group-icon { color: #2563eb; }
 .rcm-group[data-g="patients_care"] .rcm-group-icon { color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-icon { color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-icon { color: #d97706; }
+.rcm-group[data-g="decrees_group"] .rcm-group-icon { color: #7c3aed; }
+.rcm-group[data-g="pharmacy_group"] .rcm-group-icon { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-icon { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-icon { color: #db2777; }
 
@@ -168,9 +177,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
     white-space: nowrap;
     overflow: hidden;
 }
+.rcm-group[data-g="overview_group"] .rcm-group-label { color: #2563eb; }
 .rcm-group[data-g="patients_care"] .rcm-group-label { color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-label { color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-label { color: #d97706; }
+.rcm-group[data-g="decrees_group"] .rcm-group-label { color: #7c3aed; }
+.rcm-group[data-g="pharmacy_group"] .rcm-group-label { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-label { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-label { color: #db2777; }
 
@@ -213,9 +225,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-item:hover { background: #f1f5f9; color: #0f172a; }
 
 /* Active item inherits group accent colour */
+.rcm-group[data-g="overview_group"] .rcm-item.active { background:#dbeafe; color:#1d4ed8; border-right-color:#2563eb; font-weight:600; }
 .rcm-group[data-g="patients_care"] .rcm-item.active { background:#ede9fe; color:#4f46e5; border-right-color:#4f46e5; font-weight:600; }
 .rcm-group[data-g="revenue_group"] .rcm-item.active  { background:#d1fae5; color:#065f46; border-right-color:#059669; font-weight:600; }
 .rcm-group[data-g="claims_group"]  .rcm-item.active  { background:#fef3c7; color:#92400e; border-right-color:#d97706; font-weight:600; }
+.rcm-group[data-g="decrees_group"] .rcm-item.active  { background:#ede9fe; color:#6d28d9; border-right-color:#7c3aed; font-weight:600; }
+.rcm-group[data-g="pharmacy_group"] .rcm-item.active  { background:#ccfbf1; color:#0f766e; border-right-color:#0d9488; font-weight:600; }
 .rcm-group[data-g="archive_group"] .rcm-item.active  { background:#f1f5f9; color:#1e293b; border-right-color:#475569; font-weight:600; }
 .rcm-group[data-g="settings_group"] .rcm-item.active { background:#fce7f3; color:#9d174d; border-right-color:#db2777; font-weight:600; }
 
@@ -328,6 +343,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
         { id: 'icurevenuecycle',  title: 'دورة إيرادات العناية المركزة',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'revenuecycleledger', title: 'دورة الإيراد الشهرية الكاملة',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
         { id: 'patientBalances',  title: 'أرصدة المرضى المتقاطعة',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
@@ -346,6 +362,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'prescribingdashboard', title: 'Prescriptions-Tracker-Dashboard',        icon: 'ri-flask-line',               allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer'] },
         { id: 'mrcodeimporter',   title: 'ربط الأكواد الطبية بالأرقام القومية', icon: 'ri-link',                allowedRoles: ['admin'] },
         { id: 'decreerenewal',    title: 'تجديد القرارات العلاجية',          icon: 'ri-refresh-line',             allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreerequestentry', title: 'تسجيل طلبات القرارات',            icon: 'ri-file-list-3-line',          allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'decreerenewaltracker', title: 'متابعة مرضى تجديد القرارات', icon: 'ri-user-search-line', allowedRoles: ['admin'] },
         { id: 'needsreview',      title: 'مراجعة الأدوية والقرارات',          icon: 'ri-alert-line',               allowedRoles: ['admin','manager','rcm_authorizer'] },
         { id: 'patientscleanup',  title: 'تصحيح بيانات المرضى',              icon: 'ri-shield-check-line',        allowedRoles: ['admin'] },
@@ -355,38 +372,73 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
     ];
 
-    /* ─── Navigation groups ─────────────────────────────────────────────────── */
+    /* ─── Navigation groups ──────────────────────────────────────────────────
+     * Regrouped so each label actually matches the pages filed under it.
+     * Second pass fixes three leftover mismatches from the first regroup:
+     *   1. 'dashboard' was sitting under "Settings & Management" even though
+     *      it's an overview/analytics landing page, not a settings screen.
+     *      It now gets its own "Overview" group at the top of the sidebar,
+     *      which is also the conventional spot for a dashboard entry.
+     *   2. 'admin' (title: "إضافة وصف موافقة جديد" — add a new approval
+     *      description/template) was also filed under "Settings" but is
+     *      really approvals master-data — it shares its exact role list
+     *      with 'approvals' ("إضافة موافقة جديدة"), so it now lives next
+     *      to it in claims_group.
+     *   3. 'mrcodeimporter' (linking medical codes to national IDs) was
+     *      filed under the clinical "decrees_group" workflow, but it's an
+     *      admin-only data-mapping utility like patientscleanup/pharmacy
+     *      mapping, not a step in the decree lifecycle — moved to settings.
+     * Every module id below still maps 1:1 to an entry in SIDEBAR_BUTTONS —
+     * only the grouping and labels changed.
+     * ────────────────────────────────────────────────────────────────────── */
     const NAV_GROUPS = [
         {
+            id: 'overview_group',
+            label: 'الرئيسية',
+            icon: 'ri-dashboard-line',
+            ids: ['dashboard'],
+        },
+        {
             id: 'patients_care',
-            label: 'المرضى والرعاية',
+            label: 'المرضى والفواتير الطبية',
             icon: 'ri-heart-pulse-line',
-            ids: ['patients','enhancedmonitor','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard','admissions','economyadmissions'],
+            ids: ['patients','admissions','economyadmissions','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard'],
+        },
+        {
+            id: 'decrees_group',
+            label: 'القرارات العلاجية',
+            icon: 'ri-file-list-3-line',
+            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','needsreview'],
+        },
+        {
+            id: 'pharmacy_group',
+            label: 'الصيدلة',
+            icon: 'ri-capsule-line',
+            ids: ['pharmacymapping','pharmacydispensing','dispensingreconciliation'],
+        },
+        {
+            id: 'claims_group',
+            label: 'المشتريات والمطالبات',
+            icon: 'ri-file-copy-2-line',
+            ids: ['approvals','admin','purchases','refunds','claims','claimsreports'],
         },
         {
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
-            ids: ['revenue','revenuestats','icurevenuecycle','patientBalances'],
-        },
-        {
-            id: 'claims_group',
-            label: 'المطالبات والمشتريات',
-            icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','refunds','claims','claimsreports','decreerenewal','decreerenewaltracker','needsreview',
-                  'pharmacymapping','pharmacydispensing','dispensingreconciliation','hisaudit'],
+            ids: ['revenue','revenuestats','icurevenuecycle','patientBalances','revenuecycleledger'],
         },
         {
             id: 'archive_group',
-            label: 'الأرشيف والتقارير',
+            label: 'الأرشيف والتقارير والتدقيق',
             icon: 'ri-archive-line',
-            ids: ['reports','archiveDecrees','archiveClaims'],
+            ids: ['reports','archiveDecrees','archiveClaims','hisaudit'],
         },
         {
             id: 'settings_group',
             label: 'الإعدادات والإدارة',
             icon: 'ri-settings-3-line',
-            ids: ['dashboard','admin','userManagement','changepassword','mrcodeimporter','patientscleanup'],
+            ids: ['userManagement','changepassword','patientscleanup','mrcodeimporter'],
         },
     ];
 
@@ -402,9 +454,11 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icubill:          'icuBillSection',
             orbill:           'orBillSection',
             icurevenuecycle:  'icuRevenueCycleSection',
+            revenuecycleledger: 'revenueCycleLedgerSection',
             prescribingdashboard: 'prescribingDashboardSection',
             mrcodeimporter:   'mrCodeImporterSection',
             decreerenewal:    'decreeRenewalSection',
+            decreerequestentry: 'decreeRequestEntrySection',
             decreerenewaltracker: 'decreeRenewalPatientTrackerSection',
             needsreview:      'needsReviewSection',
             patientscleanup:  'patientsCleanupSection',
@@ -490,6 +544,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
         if (id === 'decreerenewal' && window.loadDecreeRenewal) window.loadDecreeRenewal();
+        if (id === 'decreerequestentry' && window.loadDecreeRequestEntry) window.loadDecreeRequestEntry();
         if (id === 'decreerenewaltracker' && window.loadDecreeRenewalPatientTracker) window.loadDecreeRenewalPatientTracker();
         if (id === 'needsreview' && window.loadNeedsReview) window.loadNeedsReview();
         if (id === 'patientscleanup' && window.loadPatientsCleanup) window.loadPatientsCleanup();
@@ -499,6 +554,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
         if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
+        if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
     }
     window._rcmNavigate = navigateTo;
 
@@ -682,6 +738,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
             ['decreeRenewal',         'modules/decree-renewal.js'],
+            ['decreeRequestEntry',    'modules/decree-request-entry.js'],
             ['decreeRenewalPatientTracker', 'modules/decree-renewal-patient-tracker.js'],
             ['needsReview',           'modules/needs-review.js'],
             ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
@@ -689,6 +746,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pharmacyDispensing',         'modules/pharmacy-dispensing-upload.js'],
             ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
             ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
+            ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -714,6 +772,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.prescribingDashboardReady)  ensureSection('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
             if (window.mrCodeImporterReady)        ensureSection('mrCodeImporterSection',     'ربط الأكواد الطبية بالأرقام القومية');
             if (window.decreeRenewalReady)         ensureSection('decreeRenewalSection',      'تجديد القرارات العلاجية');
+            if (window.decreeRequestEntryReady)    ensureSection('decreeRequestEntrySection', 'تسجيل طلبات القرارات');
             if (window.decreeRenewalPatientTrackerReady) ensureSection('decreeRenewalPatientTrackerSection', 'متابعة مرضى تجديد القرارات');
             if (window.needsReviewReady)           ensureSection('needsReviewSection',        'مراجعة الأدوية والقرارات');
             if (window.patientsCleanupReady)       ensureSection('patientsCleanupSection',    'تصحيح بيانات المرضى');
@@ -723,6 +782,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
             if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
+            if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
 
             await renderSidebar();
 
