@@ -31,8 +31,47 @@
  * p_tumor_type_custom, p_diagnosis_code, p_notes, p_website_request_id,
  * p_custom_plan_name, p_custom_website_plan_name,
  * p_custom_website_protocol_code, p_custom_full_value,
- * p_custom_cycle_category — returning at least case_id, attempt_id, and a
- * boolean duplicate flag (this file already handles that shape below).
+ * p_custom_cycle_category, p_needs_document_update, p_submitted_by —
+ * returning at least case_id, attempt_id, and a boolean duplicate flag
+ * (this file already handles that shape below).
+ *
+ * NOTE ON p_submitted_by: captures the logged-in user's display name at the
+ * moment they create a case (see getUsername()/currentUsername below),
+ * resolved via shared-utils.js's window.fetchUserNamesBatch() against
+ * profiles.full_name for the current session's user id, falling back to
+ * the auth email if full_name is empty. Like p_needs_document_update, this
+ * needs matching SQL support that is NOT in this file:
+ *   1. add a `submitted_by text` column to the underlying request table
+ *      (populated once, at creation — not overwritten on later edits),
+ *   2. accept `p_submitted_by text default null` in
+ *      create_decree_request_case_v2(...), and
+ *   3. expose it as `submitted_by` in the decree_request_case_export view.
+ * Until that migration is run, this extra parameter will make PostgREST
+ * reject the whole call with "Could not find the function..." (see the
+ * IMPORTANT note at the very top of this file — PostgREST matches on the
+ * FULL parameter list, so one unrecognized p_* argument breaks the call
+ * for everyone, not just this field). Ship the SQL migration BEFORE or
+ * IN THE SAME DEPLOY as this JS change, not after.
+ *
+ * NOTE ON p_needs_document_update: this boolean answers "هل يوجد للمريض
+ * مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟". It was added on the JS
+ * side only (see NEEDS_DOC_UPDATE_YES/NO below) — for it to actually
+ * persist and come back in exports, the SQL side needs matching changes
+ * that are NOT in this file:
+ *   1. add a `needs_document_update boolean not null default false` column
+ *      to the underlying request table,
+ *   2. accept `p_needs_document_update boolean default false` in both
+ *      create_decree_request_case_v2(...) and
+ *      update_decree_request_case_details(...), and
+ *   3. expose it as `needs_document_update` in the decree_request_case_export
+ *      view, since that view is what populates caseRows/exportCases() below.
+ * Until that migration is run, this extra parameter will make PostgREST
+ * reject EVERY create_decree_request_case_v2 call outright with "Could not
+ * find the function..." (see the IMPORTANT note at the very top of this
+ * file — PostgREST matches on the FULL parameter list, so this is not a
+ * "degrades gracefully" situation). Ship the SQL migration BEFORE or IN
+ * THE SAME DEPLOY as this JS change, not after, or case creation breaks
+ * for all users until you do.
  */
 (function (global) {
     'use strict';
@@ -77,6 +116,27 @@
     ];
 
     const TUMOR_TYPE_LABELS = new Map(TUMOR_TYPES);
+
+    // English label used ONLY in the Excel export (exportCases() below) —
+    // the dropdown itself stays Arabic-only for ease of picking. Derived
+    // automatically from each tumor type's existing snake_case code, e.g.
+    // BREAST_CANCER -> "BreastCancer", LYMPHOMA -> "Lymphoma", so it never
+    // drifts out of sync with TUMOR_TYPES above.
+    function toPascalCase(code) {
+        return String(code)
+            .split('_')
+            .filter(Boolean)
+            .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+            .join('');
+    }
+    const TUMOR_TYPE_EXPORT_LABELS = new Map(TUMOR_TYPES.map(([code]) => [code, toPascalCase(code)]));
+
+    // "هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟" — the
+    // dropdown always opens on NO/"لا" unless the user explicitly changes
+    // it. Values are the literal strings that also end up in the Excel
+    // export column (see exportCases()), so no extra translation step.
+    const NEEDS_DOC_UPDATE_NO = 'NO';
+    const NEEDS_DOC_UPDATE_YES = 'YES';
 
     let initialized = false;
     let catalog = [];
@@ -306,6 +366,13 @@
                         <span class="dre-muted">اختياري</span>
                     </div>
                     <textarea id="dreNotes" class="dre-input" rows="2" placeholder="ملاحظات تشغيلية، سبب التجديد، أو معلومات يحتاجها المراجع..."></textarea>
+                    <div class="mt-4">
+                        <label class="dre-label" for="dreNeedsDocUpdate">هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟</label>
+                        <select id="dreNeedsDocUpdate" class="dre-input">
+                            <option value="${NEEDS_DOC_UPDATE_NO}" selected>لا</option>
+                            <option value="${NEEDS_DOC_UPDATE_YES}">نعم</option>
+                        </select>
+                    </div>
                 </div>
 
                 <div class="dre-card p-5 border-r-4 border-indigo-300">
@@ -381,6 +448,13 @@
                         </div>
                         <div id="dreEditCustomTumorBox" class="hidden mt-3"><label class="dre-label" for="dreEditCustomTumor">اكتب نوع الورم *</label><input id="dreEditCustomTumor" class="dre-input" placeholder="النوع غير الموجود بالقائمة"></div>
                         <div class="mt-3"><label class="dre-label" for="dreEditNotes">ملاحظات</label><textarea id="dreEditNotes" class="dre-input" rows="3"></textarea></div>
+                        <div class="mt-3">
+                            <label class="dre-label" for="dreEditNeedsDocUpdate">هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟</label>
+                            <select id="dreEditNeedsDocUpdate" class="dre-input">
+                                <option value="${NEEDS_DOC_UPDATE_NO}">لا</option>
+                                <option value="${NEEDS_DOC_UPDATE_YES}">نعم</option>
+                            </select>
+                        </div>
                         <p class="dre-muted mt-2">لتغيير المريض نفسه، يُفضّل حذف هذا الطلب وإنشاء طلب جديد بدلاً من التعديل، حفاظاً على سجل الطلبات المكررة. تغيير الخطة العلاجية هنا متاح ومسموح.</p>
                         <div class="flex gap-2 mt-3"><button id="dreSaveCaseEditBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700">حفظ التعديل</button><button data-action="cancel-case-edit" class="px-4 py-2 rounded-lg bg-white border text-slate-600">إلغاء</button></div>
                     </div>
@@ -498,8 +572,44 @@
         return global.currentUserRole || localStorage.getItem('_cachedUserRole') || '';
     }
 
+    // Resolves the logged-in user's display name, so it can be stamped onto
+    // every submitted entry as p_submitted_by (see buildPayloadFromCurrentForm
+    // below). shared-utils.js has no dedicated "get current username" call,
+    // but it does expose fetchUserNamesBatch() (profiles.full_name lookup,
+    // shared cache) — so we resolve the current user's id the same way
+    // getSharedRole() does internally, then reuse that existing batch lookup
+    // for a single id. Falls back to the auth email if profiles.full_name is
+    // empty/'غير معروف', and to '' only if there's no session at all.
+    function getCurrentUserId() {
+        if (global.currentUser?.user?.id) return global.currentUser.user.id;
+        const token = localStorage.getItem('access_token');
+        if (token) {
+            try { return JSON.parse(atob(token.split('.')[1])).sub; } catch (_) {}
+        }
+        return null;
+    }
+
+    async function getUsername() {
+        try {
+            const userId = getCurrentUserId();
+            if (userId && typeof global.fetchUserNamesBatch === 'function') {
+                const names = await global.fetchUserNamesBatch([userId]);
+                const name = names?.[userId];
+                if (name && name !== 'غير معروف') return name;
+            }
+        } catch (_) {}
+        return global.currentUser?.user?.email || '';
+    }
+
+    // Cached once per page load (see requireAllowedRole()) rather than
+    // re-resolved on every submit, so a slow/failed getSharedUser() call
+    // can't delay or block case creation — submission still proceeds with
+    // whatever username was resolved at load time (possibly '').
+    let currentUsername = '';
+
     async function requireAllowedRole() {
         const role = await getRoleName();
+        currentUsername = await getUsername();
         if (!ALLOWED_ROLES.includes(role)) {
             const notice = getSection()?.querySelector('#dreAccessNotice');
             if (notice) {
@@ -995,7 +1105,7 @@
         </tr></thead><tbody>${data.map(r => `<tr>
             <td>${statusBadge(r.case_status)}</td>
             <td>${escapeHtml(formatDateTime(r.created_at))}</td>
-            <td><strong>${escapeHtml(r.patient_name || '-')}</strong><div class="dre-muted">ملف ${escapeHtml(r.patient_file_number || '-')}</div></td>
+            <td><strong>${escapeHtml(r.patient_name || '-')}</strong><div class="dre-muted">ملف ${escapeHtml(r.patient_file_number || '-')}${r.submitted_by ? ' · بواسطة ' + escapeHtml(r.submitted_by) : ''}</div></td>
             <td>${escapeHtml(r.reception_display_name || '-')}</td>
             <td class="font-mono">${escapeHtml(r.website_request_id || '-')}</td>
             <td>${statusBadge(r.attempt_status || r.case_status)}</td>
@@ -1080,6 +1190,7 @@
         section.querySelector('#dreEditCustomTumor').value = row.tumor_type_custom || '';
         section.querySelector('#dreEditDiagnosisCode').value = row.diagnosis_code || '';
         section.querySelector('#dreEditNotes').value = row.notes || '';
+        section.querySelector('#dreEditNeedsDocUpdate').value = row.needs_document_update ? NEEDS_DOC_UPDATE_YES : NEEDS_DOC_UPDATE_NO;
         toggleEditCustomTumor();
 
         // Try to resolve the case's current plan against the loaded catalog
@@ -1154,6 +1265,7 @@
         const customTumor = section.querySelector('#dreEditCustomTumor').value.trim();
         const diagnosisCode = section.querySelector('#dreEditDiagnosisCode').value.trim() || null;
         const notes = section.querySelector('#dreEditNotes').value.trim() || null;
+        const needsDocUpdate = section.querySelector('#dreEditNeedsDocUpdate').value === NEEDS_DOC_UPDATE_YES;
         if (!editingCasePlan) return toast('اختر الخطة العلاجية من نتائج البحث أولاً', 'error');
         if (!tumorType) return toast('اختر نوع الورم أولاً', 'error');
         if (tumorType === 'OTHER_CUSTOM' && !customTumor) return toast('اكتب نوع الورم المخصص', 'error');
@@ -1169,6 +1281,7 @@
                 p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
                 p_diagnosis_code: diagnosisCode,
                 p_notes: notes,
+                p_needs_document_update: needsDocUpdate,
             }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
             const result = Array.isArray(response.data) ? response.data[0] : response.data;
             if (result?.duplicate) {
@@ -1243,6 +1356,7 @@
         const customTumor = section?.querySelector('#dreCustomTumor')?.value.trim() || '';
         const notes = section?.querySelector('#dreNotes')?.value.trim() || '';
         const diagnosisCode = section?.querySelector('#dreDiagnosisCode')?.value || null;
+        const needsDocUpdate = (section?.querySelector('#dreNeedsDocUpdate')?.value || NEEDS_DOC_UPDATE_NO) === NEEDS_DOC_UPDATE_YES;
         if (!selectedPlan && !selectedCustomPlan) { if (!silent) showSubmitError('اختر خطة علاجية أو أضف خطة مخصصة أولاً'); return null; }
         if (!tumorType) { if (!silent) showSubmitError('اختر نوع الورم أولاً'); return null; }
         if (tumorType === 'OTHER_CUSTOM' && !customTumor) { if (!silent) showSubmitError('اكتب نوع الورم المخصص'); return null; }
@@ -1261,6 +1375,8 @@
             p_custom_website_protocol_code: selectedCustomPlan.websiteCode,
             p_custom_full_value: selectedCustomPlan.value,
             p_custom_cycle_category: selectedCustomPlan.cycle,
+            p_needs_document_update: needsDocUpdate,
+            p_submitted_by: currentUsername || null,
         } : {
             p_patient_id: null,
             p_treatment_plan_id: Number(selectedPlan.id),
@@ -1274,6 +1390,8 @@
             p_custom_website_protocol_code: null,
             p_custom_full_value: null,
             p_custom_cycle_category: null,
+            p_needs_document_update: needsDocUpdate,
+            p_submitted_by: currentUsername || null,
         };
         return { label, rpcBody };
     }
@@ -1292,6 +1410,8 @@
         clearSelectedPlan();
         if (!section) return;
         section.querySelector('#dreNotes').value = '';
+        const needsDocUpdateSelect = section.querySelector('#dreNeedsDocUpdate');
+        if (needsDocUpdateSelect) needsDocUpdateSelect.value = NEEDS_DOC_UPDATE_NO;
         section.querySelector('#dreDiagnosisCode')?.remove();
         // Don't touch #dreTumorType / #dreCustomTumor — leave whatever the
         // user already picked in place, and just re-sync the custom-tumor
@@ -1355,7 +1475,7 @@
             <div class="flex items-center justify-between gap-3 p-3 rounded-lg bg-indigo-50 border border-indigo-200">
                 <div>
                     <div class="font-semibold text-indigo-900">${i + 1}. ${escapeHtml(q.label)}</div>
-                    <div class="dre-muted">${escapeHtml(TUMOR_TYPE_LABELS.get(q.rpcBody.p_tumor_type) || q.rpcBody.p_tumor_type_custom || '-')}${q.rpcBody.p_diagnosis_code ? ' · كود التشخيص: ' + escapeHtml(q.rpcBody.p_diagnosis_code) : ''}</div>
+                    <div class="dre-muted">${escapeHtml(TUMOR_TYPE_LABELS.get(q.rpcBody.p_tumor_type) || q.rpcBody.p_tumor_type_custom || '-')}${q.rpcBody.p_diagnosis_code ? ' · كود التشخيص: ' + escapeHtml(q.rpcBody.p_diagnosis_code) : ''}${q.rpcBody.p_needs_document_update ? ' · <span class="text-amber-700 font-semibold">يوجد مستندات تحتاج تحديث/إضافة</span>' : ''}</div>
                 </div>
                 <button type="button" data-action="remove-queue-item" data-queue-index="${i}" class="text-slate-500 hover:text-rose-600" title="إزالة من القائمة"><i class="ri-close-line text-xl"></i></button>
             </div>`).join('');
@@ -1482,6 +1602,8 @@
         section.querySelector('#dreTumorType').value = '';
         section.querySelector('#dreCustomTumor').value = '';
         section.querySelector('#dreNotes').value = '';
+        const needsDocUpdateSelectClear = section.querySelector('#dreNeedsDocUpdate');
+        if (needsDocUpdateSelectClear) needsDocUpdateSelectClear.value = NEEDS_DOC_UPDATE_NO;
         section.querySelector('#dreCustomPlanName').value = '';
         section.querySelector('#dreCustomWebsitePlanName').value = '';
         section.querySelector('#dreCustomWebsiteCode').value = '';
@@ -1516,9 +1638,11 @@
             'اسم المريض': r.patient_name,
             'الرقم القومي': r.national_id,
             'رقم الملف': r.patient_file_number,
-            'نوع الورم': TUMOR_TYPE_LABELS.get(r.tumor_type) || r.tumor_type,
+            'تم الإنشاء بواسطة': r.submitted_by || '',
+            'نوع الورم': TUMOR_TYPE_EXPORT_LABELS.get(r.tumor_type) || r.tumor_type,
             'نوع الورم المخصص': r.tumor_type_custom || '',
             'كود التشخيص': r.diagnosis_code || '',
+            'هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي': r.needs_document_update ? 'YES' : 'NO',
             'نوع الدورة': r.cycle_category,
             'مصدر الخطة': r.plan_source || 'OFFICIAL',
             'اسم الخطة المختصر': r.reception_display_name,
