@@ -24,6 +24,39 @@
  *
  * REQUIRES the 01_migration.sql tables (monthly_revenue_periods,
  * monthly_revenue_line_items) to already exist.
+ *
+ * REQUIRES (new) two extra columns on monthly_revenue_periods for the
+ * audit-recovery feature below — run this once in the Supabase SQL editor
+ * before using rccSaveAuditRecovery() / the "Audit-Recovered" field:
+ *
+ *   ALTER TABLE monthly_revenue_periods
+ *     ADD COLUMN IF NOT EXISTS audit_recovered_amount numeric DEFAULT 0,
+ *     ADD COLUMN IF NOT EXISTS audit_recovered_note text;
+ *
+ * ── What's new in this revision ─────────────────────────────────────────
+ * 1. Category totals + cross-month history: the Accrued Breakdown table
+ *    now shows a live per-category total (sum across every origin month
+ *    held in the CURRENT period) that recalculates automatically every
+ *    time an accrued row is saved/edited — no separate refresh needed,
+ *    because renderPeriodBody() already re-fetches line items on every
+ *    save and this total is derived from that same fetch. A new
+ *    "Category History" panel lets you pick one category and see its
+ *    balance month-by-month back through every existing period, with the
+ *    month-over-month movement (new accrual / claimed-from-old / delta)
+ *    and any reconciliation discrepancy flagged inline.
+ * 2. Audit-recovered claims: some months include claims for services that
+ *    were originally dropped from billing and only surfaced later via an
+ *    audit, then submitted in a specific month. That value is NOT part of
+ *    that month's normal billing activity, so it is entered separately
+ *    (audit_recovered_amount + a free-text note) and SUBTRACTED from
+ *    Claimed before every downstream calculation (month-consistency check,
+ *    Month Total, closure report) — "Adjusted Claimed" = Claimed - Audit
+ *    Recovered is the number that flows through the rest of the ledger.
+ * 3. The closure report and the reconciliation panel are both more
+ *    detailed now — see rccShowClosureReport() and the new
+ *    buildMonthAnalysis()/renderMonthAnalysis() for a full written
+ *    breakdown per month (claimed vs. adjusted vs. revenue vs. accrual
+ *    movement, per-category deltas, audit note, and flags).
  */
 (function (global) {
     'use strict';
@@ -39,7 +72,20 @@
     window.revenueCycleClosingReady = false;
 
     let _currentPeriod = null;      // period object currently loaded in the UI
-    let _financialCategories = [];  // cached financial_categories.category_name list
+    let _accruedCategories = [];    // cached list of known accrued-revenue category names
+
+    /* Seed list — the accrued-revenue categories, NOT financial_categories
+     * (that table is payer-type billing categories: State Fund/HIO/etc,
+     * used only for CATEGORY_TO_BUCKET below). Casing matches what's
+     * already stored in monthly_revenue_line_items from the legacy import.
+     * This is only a fallback for an empty/fresh table — loadAccruedCategories()
+     * below always prefers whatever category_name values already exist in
+     * the database, so a category typed once shows up in the dropdown for
+     * every month after that. */
+    const DEFAULT_ACCRUED_CATEGORIES = [
+        'BMT', 'icu SF', 'Private Cash', 'Mersal',
+        'HIO Out/InPatient', 'inpatient SF', 'Invoices on dashboard',
+    ];
 
     /* ── Config you need to fill in ──────────────────────────────────────
      * financial_categories.category_name -> which legacy bucket it rolls
@@ -89,17 +135,40 @@
             { period_month: periodMonth, data_source: dataSource, status: 'open' },
             { headers: { ...headers(), Prefer: 'return=representation' } }
         );
-        const period = res.data[0];
+        return res.data[0];
+    }
 
-        // Seed this period's accrued starting point from the prior CLOSED
-        // period's ending balances, so the person closing the month only
-        // has to edit what actually moved instead of retyping every bucket.
-        const priorMonth = addMonths(periodMonth, -1);
-        const prior = await getPeriod(priorMonth);
-        if (prior && prior.status === 'closed') {
-            await carryForwardAccruals(prior.id, period.id);
-        }
-        return period;
+    async function getLatestClosedPriorPeriod(periodMonth) {
+        // Most recent CLOSED period strictly before this one — not just
+        // periodMonth - 1, so a gap (a month that was never created, or
+        // was skipped) doesn't silently break the carry-forward chain.
+        const res = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?period_month=lt.${periodMonth}&status=eq.closed` +
+            `&order=period_month.desc&limit=1&select=*`,
+            { headers: headers() }
+        );
+        return res.data?.[0] || null;
+    }
+
+    async function ensureAccrualsCarriedForward(period) {
+        // Idempotent by construction: only acts when this period has ZERO
+        // accrued_category rows yet, so calling it every time a period is
+        // opened for editing is always safe — it's a no-op once the month
+        // has any accrued data of its own (typed, edited, or previously
+        // carried forward). This is what makes carry-forward work equally
+        // for a brand-new period AND for a period row that already existed
+        // as an empty shell (e.g. seeded ahead of time with no accrued
+        // rows) — openPeriod() alone can't tell those two cases apart,
+        // this check can.
+        if (period.status !== 'open') return; // don't touch closed history
+        const existing = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${period.id}&line_type=eq.accrued_category&select=id&limit=1`,
+            { headers: headers() }
+        );
+        if (existing.data && existing.data.length) return; // already has accrued data — don't overwrite edits
+
+        const prior = await getLatestClosedPriorPeriod(period.period_month);
+        if (prior) await carryForwardAccruals(prior.id, period.id);
     }
 
     async function carryForwardAccruals(fromPeriodId, toPeriodId) {
@@ -131,19 +200,44 @@
      * revenue_entries only tells you the total value of activity that
      * happened, which is Revenue.
      */
+    async function fetchAllRevenueEntries(from, to) {
+        // PostgREST/Supabase caps a single response at its configured
+        // max-rows (1000 by default). A full month of daily entries blows
+        // past that easily, so a single unpaginated request here silently
+        // truncates to whatever the server returns first — in practice
+        // the earliest rows by insertion order, i.e. roughly the first
+        // day or two of the month. That's why the total came back as ~2M
+        // instead of ~49M. Loop with limit/offset (and an explicit order,
+        // since offset pagination is only reliably stable with one) until
+        // a page comes back shorter than the page size.
+        const pageSize = 1000;
+        const maxPages = 500; // safety cap — 500k rows/month would indicate something else is wrong
+        let offset = 0;
+        let all = [];
+        for (let page = 0; page < maxPages; page++) {
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value,department_id,sub_department_id,financial_categories(category_name)` +
+                `&revenue_date=gte.${from}&revenue_date=lte.${to}` +
+                `&order=id.asc&limit=${pageSize}&offset=${offset}`,
+                { headers: headers() }
+            );
+            const rows = res.data || [];
+            all = all.concat(rows);
+            if (rows.length < pageSize) break; // last page reached
+            offset += pageSize;
+        }
+        return all;
+    }
+
     async function computeLiveActualRevenue(periodMonth) {
         const from = periodMonth, to = monthEnd(periodMonth);
-        const res = await axios.get(
-            `${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value,department_id,sub_department_id,financial_categories(category_name)` +
-            `&revenue_date=gte.${from}&revenue_date=lte.${to}`,
-            { headers: headers() }
-        );
+        const entries = await fetchAllRevenueEntries(from, to);
         // Cross-department rows (department_id !== sub_department_id) are the
         // tracking-only duplicate of a direct row with the SAME total_value
         // (see revenue.js _doSaveRevenueEntry, direct+cross linked pair).
         // Counting them here double-counts every cross-tracked transaction,
         // so only direct rows go into the monthly total.
-        const rows = (res.data || []).filter(r => r.department_id === r.sub_department_id);
+        const rows = entries.filter(r => r.department_id === r.sub_department_id);
         const byBucket = { 'State Fund': 0, HIO: 0, 'Waiting List': 0, Private: 0, Others: 0, Unmapped: 0 };
         let total = 0;
         for (const r of rows) {
@@ -218,6 +312,34 @@
             { headers: headers() }
         );
         return res.data?.[0] || null;
+    }
+
+    /* ── Audit-recovered claims ───────────────────────────────────────────
+     * A month's Claimed figure can include money for services that were
+     * originally dropped from billing (missed at the time) and only got
+     * submitted once an audit caught them, in some later month. That part
+     * isn't this month's real billing activity — it's old work surfacing
+     * late — so it's tracked separately and subtracted out before anything
+     * downstream (month-consistency check, Month Total, closure report)
+     * treats Claimed as "what this month actually billed."
+     * adjustedClaimed(period) = billed_total - audit_recovered_amount,
+     * floored at the raw claimed value never going negative from a bad
+     * entry (an audit amount larger than Claimed is a data-entry error,
+     * not something to silently clip — callers should surface that as a
+     * warning rather than hide it).
+     */
+    async function setAuditRecovery(periodId, amount, note) {
+        await axios.patch(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?id=eq.${periodId}`,
+            { audit_recovered_amount: amount, audit_recovered_note: note || null },
+            { headers: headers() }
+        );
+    }
+
+    function getAdjustedClaimed(period) {
+        const claimed = Number(period.billed_total) || 0;
+        const audit = Number(period.audit_recovered_amount) || 0;
+        return claimed - audit;
     }
 
     async function setAccruedCategory(periodId, categoryName, originMonth, amount) {
@@ -297,6 +419,89 @@
         return { perCategory, mismatches, totalNewAccrual, totalClaimedFromOld };
     }
 
+    /* ── Per-category totals (current period, live) ─────────────────────
+     * Sum of every origin-month bucket a category holds WITHIN one period
+     * — i.e. that category's total outstanding accrued balance as of this
+     * period, regardless of which month each slice of it originated in.
+     * Called fresh off whatever getLineItems() just returned, so it's
+     * automatically correct the moment renderPeriodBody() re-renders after
+     * any save/edit — there's no separate cache to keep in sync.
+     */
+    function computeCategoryTotals(items) {
+        const accrued = items.filter(r => r.line_type === 'accrued_category');
+        const totals = {};
+        for (const r of accrued) {
+            totals[r.category_name] = (totals[r.category_name] || 0) + (Number(r.amount) || 0);
+        }
+        return totals; // { categoryName: totalAmount }
+    }
+
+    /* ── Cross-month category history ────────────────────────────────────
+     * Walks every existing period up to (and including) `uptoPeriodId`, in
+     * chronological order, and for one category builds a month-by-month
+     * timeline: that category's total balance in each period, how much of
+     * it was newly accrued that month, how much got claimed out of older
+     * months, the net change vs. the prior month, and whether the
+     * prior->current step reconciles (reuses the same identity as
+     * validateReconciliation, just scoped to one category and surfaced
+     * per-month instead of only as a pass/fail).
+     * Only periods that actually exist are included — a month that was
+     * never opened simply doesn't appear, same as everywhere else in this
+     * module (see getLatestClosedPriorPeriod's comment on gaps).
+     */
+    async function computeCategoryHistory(categoryName, uptoPeriodId) {
+        const target = await getPeriodById(uptoPeriodId);
+        if (!target) return [];
+
+        const periodsRes = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?period_month=lte.${target.period_month}` +
+            `&select=id,period_month,status&order=period_month.asc`,
+            { headers: headers() }
+        );
+        const periods = periodsRes.data || [];
+        if (!periods.length) return [];
+
+        const itemsByPeriod = {};
+        await Promise.all(periods.map(async p => {
+            itemsByPeriod[p.id] = await getLineItems(p.id);
+        }));
+
+        const timeline = [];
+        let prevTotal = null;
+        for (let i = 0; i < periods.length; i++) {
+            const p = periods[i];
+            const totals = computeCategoryTotals(itemsByPeriod[p.id]);
+            const currentTotal = totals[categoryName] || 0;
+            const newAccrual = (itemsByPeriod[p.id] || [])
+                .filter(r => r.line_type === 'accrued_category' && r.category_name === categoryName && r.origin_month === p.period_month)
+                .reduce((s, r) => s + (Number(r.amount) || 0), 0);
+
+            let claimedFromOld = null, discrepancy = null, flagged = false;
+            if (i > 0) {
+                const prior = periods[i - 1];
+                const { perCategory, mismatches } = await computeAccrualFlow(prior.id, p.id);
+                const catFlow = perCategory.find(c => c.category === categoryName);
+                claimedFromOld = catFlow ? catFlow.claimed : 0;
+                const predicted = (catFlow ? catFlow.priorTotal : prevTotal || 0) + newAccrual - (claimedFromOld || 0);
+                discrepancy = currentTotal - predicted;
+                flagged = mismatches.some(m => m.startsWith(categoryName + ' ') || m.startsWith(categoryName + ':'));
+            }
+
+            timeline.push({
+                periodMonth: p.period_month,
+                status: p.status,
+                total: currentTotal,
+                newAccrual,
+                claimedFromOld,
+                delta: prevTotal == null ? null : currentTotal - prevTotal,
+                discrepancy,
+                flagged,
+            });
+            prevTotal = currentTotal;
+        }
+        return timeline;
+    }
+
     /* ── Reconciliation check ────────────────────────────────────────────
      * For every category, over consecutive closed periods:
      *   accrued_end(t) == accrued_end(t-1) + new_accrual(t) - claimed(t)
@@ -351,19 +556,30 @@
             hadPrior = false;
         }
 
+        // Audit-recovered claims (old dropped services, billed this month)
+        // are pulled out of Claimed before this identity runs — they are
+        // not this month's real billing activity, they're old activity
+        // surfacing late. See setAuditRecovery()/getAdjustedClaimed().
         const claimed = Number(period.billed_total) || 0;
+        const auditRecovered = Number(period.audit_recovered_amount) || 0;
+        const adjustedClaimed = getAdjustedClaimed(period);
         const actualRevenue = Number(period.actual_revenue_total) || 0;
-        const predicted = claimed - totalClaimedFromOld + totalNewAccrual;
+        const predicted = adjustedClaimed - totalClaimedFromOld + totalNewAccrual;
         const diff = predicted - actualRevenue;
         const ok = Math.abs(diff) <= 1;
+        const auditWarning = auditRecovered > claimed
+            ? ` — WARNING: audit-recovered amount (${auditRecovered.toLocaleString()}) exceeds Claimed (${claimed.toLocaleString()}); check that entry.`
+            : '';
 
         return {
-            ok, claimed, totalClaimedFromOld, totalNewAccrual, actualRevenue, predicted, diff, hadPrior,
-            message: ok
-                ? 'Claimed - claimed-from-old-accruals + new-accrual matches the entered actual revenue.'
-                : `Claimed ${claimed.toLocaleString()} - claimed-from-old ${totalClaimedFromOld.toLocaleString()} + new accrual ${totalNewAccrual.toLocaleString()}` +
+            ok, claimed, auditRecovered, adjustedClaimed, totalClaimedFromOld, totalNewAccrual, actualRevenue, predicted, diff, hadPrior,
+            message: (ok
+                ? 'Adjusted Claimed - claimed-from-old-accruals + new-accrual matches the entered actual revenue.'
+                : `Adjusted Claimed ${adjustedClaimed.toLocaleString()} (Claimed ${claimed.toLocaleString()} - Audit Recovered ${auditRecovered.toLocaleString()})` +
+                  ` - claimed-from-old ${totalClaimedFromOld.toLocaleString()} + new accrual ${totalNewAccrual.toLocaleString()}` +
                   ` = ${predicted.toLocaleString()}, but actual revenue entered is ${actualRevenue.toLocaleString()} (diff ${diff.toFixed(2)})` +
-                  (hadPrior ? '' : ' — NOTE: no closed prior period found, so claimed-from-old-accruals is assumed 0; this result may be understated.'),
+                  (hadPrior ? '' : ' — NOTE: no closed prior period found, so claimed-from-old-accruals is assumed 0; this result may be understated.')
+              ) + auditWarning,
         };
     }
 
@@ -385,27 +601,41 @@
             period.actual_revenue_total = total; // keep the in-memory copy consistent for the checks below
         }
 
+        // Validation no longer blocks the close — it closes either way, and
+        // whatever it found gets frozen onto the period row as a warning
+        // for the closed-periods report, instead of forcing a fix before
+        // month-end can happen.
+        const mismatches = [];
+        const auditAmt = Number(period.audit_recovered_amount) || 0;
+        const claimedAmt = Number(period.billed_total) || 0;
+        if (auditAmt > claimedAmt) {
+            mismatches.push(`Audit-recovered amount (${auditAmt.toLocaleString()}) exceeds Claimed (${claimedAmt.toLocaleString()}) — check that entry.`);
+        }
         if (!skipValidation) {
             const priorMonth = addMonths(period.period_month, -1);
             const prior = await getPeriod(priorMonth);
             if (prior && prior.status === 'closed') {
-                const { ok, mismatches } = await validateReconciliation(prior.id, periodId);
-                if (!ok) {
-                    return { closed: false, mismatches };
-                }
+                const { ok, mismatches: m } = await validateReconciliation(prior.id, periodId);
+                if (!ok) mismatches.push(...m);
             }
             const consistency = await validateMonthConsistency(periodId);
             if (consistency && !consistency.ok) {
-                return { closed: false, mismatches: [consistency.message] };
+                mismatches.push(consistency.message);
             }
         }
 
         await axios.patch(
             `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?id=eq.${periodId}`,
-            { status: 'closed', closed_at: new Date().toISOString(), closed_by: window.getCurrentUserId ? window.getCurrentUserId() : null },
+            {
+                status: 'closed',
+                closed_at: new Date().toISOString(),
+                closed_by: window.getCurrentUserId ? window.getCurrentUserId() : null,
+                closed_with_warnings: mismatches.length > 0,
+                close_warnings: mismatches.length > 0 ? mismatches : null,
+            },
             { headers: headers() }
         );
-        return { closed: true, mismatches: [] };
+        return { closed: true, mismatches };
     }
 
     /* ── Reopen a closed period for editing ──────────────────────────────
@@ -437,10 +667,11 @@
             .filter(r => r.line_type === 'manual_extra')
             .reduce((s, r) => s + Number(r.amount), 0);
         const period = await axios.get(
-            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?id=eq.${periodId}&select=billed_total,actual_revenue_total,period_month`,
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?id=eq.${periodId}&select=billed_total,actual_revenue_total,period_month,audit_recovered_amount,audit_recovered_note`,
             { headers: headers() }
         ).then(r => r.data[0]);
         const newAccrual = newAccrualOnly(period.period_month);
+        const categoryTotals = computeCategoryTotals(items);
         // "Grand Total" is Revenue + manual extras, NOT Claimed + manual
         // extras — Claimed already double-counts whatever portion of it
         // came from old accrued buckets (see validateMonthConsistency),
@@ -449,17 +680,22 @@
         // billable that happened this month."
         return {
             claimed: Number(period.billed_total) || 0,
+            auditRecovered: Number(period.audit_recovered_amount) || 0,
+            auditNote: period.audit_recovered_note || '',
+            adjustedClaimed: getAdjustedClaimed(period),
             actualRevenue: Number(period.actual_revenue_total) || 0,
             newAccrual,
             manualExtra,
+            categoryTotals,
             combinedTotal: (Number(period.actual_revenue_total) || 0) + manualExtra,
         };
     }
 
     global.RevenueCycleClosing = {
-        openPeriod, getPeriod, carryForwardAccruals,
+        openPeriod, getPeriod, carryForwardAccruals, ensureAccrualsCarriedForward, getLatestClosedPriorPeriod,
         computeLiveActualRevenue,
         setAccruedCategory, setManualExtra, setBilledTotal, getLineItems,
+        setAuditRecovery, getAdjustedClaimed, computeCategoryTotals, computeCategoryHistory,
         validateReconciliation, closePeriod, getMonthTotal, reopenPeriod,
         MANUAL_EXTRA_CATEGORIES, LIVE_CUTOFF,
     };
@@ -478,16 +714,22 @@
         return (Number(n) || 0).toLocaleString('en-US') + ' EGP';
     }
 
-    async function loadFinancialCategories() {
+    async function loadAccruedCategories() {
         try {
+            // Pull whatever category names are already in use across every
+            // period, not just this one — so a category typed once (via the
+            // "+ Add new category" flow below) is available for every month
+            // from then on, not just the month it was first entered in.
             const res = await axios.get(
-                `${SUPABASE_URL}/rest/v1/financial_categories?select=category_name&order=category_name.asc`,
+                `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?line_type=eq.accrued_category&select=category_name`,
                 { headers: headers() }
             );
-            _financialCategories = (res.data || []).map(r => r.category_name).filter(Boolean);
+            const seen = new Set((res.data || []).map(r => r.category_name).filter(Boolean));
+            DEFAULT_ACCRUED_CATEGORIES.forEach(c => seen.add(c));
+            _accruedCategories = [...seen].sort((a, b) => a.localeCompare(b));
         } catch (e) {
-            console.warn('[revenue-cycle-closing] failed to load financial_categories', e);
-            _financialCategories = [];
+            console.warn('[revenue-cycle-closing] failed to load accrued categories', e);
+            _accruedCategories = [...DEFAULT_ACCRUED_CATEGORIES];
         }
     }
 
@@ -515,6 +757,9 @@
                     <button onclick="window.rccLoadPeriod()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">
                         <i class="ri-folder-open-line"></i> Open / Load Period
                     </button>
+                    <button onclick="window.rccShowClosureReport()" class="bg-gray-100 text-gray-700 px-4 py-2 rounded-lg">
+                        <i class="ri-file-list-3-line"></i> Closure Report (All Months)
+                    </button>
                     <span id="rccPeriodStatusBadge"></span>
                 </div>
                 <p class="text-xs text-gray-500 mt-2">
@@ -523,6 +768,7 @@
                     manual extras (Satellite Daycare / Cash On Hand) must still be entered manually each month.
                 </p>
             </div>
+            <div id="rccClosureReport"></div>
             <div id="rccPeriodBody">
                 <div class="bg-white rounded-xl shadow p-6 text-center text-gray-400 py-8">Select a month and click "Open / Load Period"</div>
             </div>
@@ -543,17 +789,28 @@
 
         if (badge) {
             badge.innerHTML = isClosed
-                ? `<span class="text-emerald-600 bg-emerald-50 px-3 py-1 rounded-lg text-sm"><i class="ri-lock-line"></i> Closed</span>`
+                ? (period.closed_with_warnings
+                    ? `<span class="text-amber-700 bg-amber-50 px-3 py-1 rounded-lg text-sm"><i class="ri-error-warning-line"></i> Closed with warnings</span>`
+                    : `<span class="text-emerald-600 bg-emerald-50 px-3 py-1 rounded-lg text-sm"><i class="ri-lock-line"></i> Closed</span>`)
                 : `<span class="text-amber-600 bg-amber-50 px-3 py-1 rounded-lg text-sm"><i class="ri-lock-unlock-line"></i> Open (${isLive ? 'Auto' : 'Manual'})</span>`;
         }
+
+        const closeWarningsBanner = (isClosed && period.closed_with_warnings && Array.isArray(period.close_warnings) && period.close_warnings.length)
+            ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4 text-sm text-amber-800">
+                 <div class="font-semibold mb-1"><i class="ri-error-warning-fill"></i> This month was closed with ${period.close_warnings.length} unresolved warning(s) (frozen at close time):</div>
+                 <ul class="list-disc pr-5 space-y-0.5">${period.close_warnings.map(m => `<li>${m}</li>`).join('')}</ul>
+               </div>`
+            : '';
 
         const [items, monthTotal] = await Promise.all([getLineItems(period.id), getMonthTotal(period.id)]);
         const accrued = items.filter(r => r.line_type === 'accrued_category');
         const manualExtras = items.filter(r => r.line_type === 'manual_extra');
         const disabledAttr = isClosed ? 'disabled' : '';
 
+        const adjustedClaimedNow = getAdjustedClaimed(period);
+        const auditAmount = Number(period.audit_recovered_amount) || 0;
         const claimedBox = `
-            <div class="flex items-end gap-3">
+            <div class="flex items-end gap-3 mb-3">
                 <div class="flex-1">
                     <label class="block text-sm font-medium mb-1">Claimed This Month (what was actually submitted/collected — always typed in)</label>
                     <input type="number" id="rccBilledTotalInput" ${disabledAttr}
@@ -561,6 +818,32 @@
                            class="w-full p-2 border rounded-lg" placeholder="0">
                 </div>
                 ${!isClosed ? `<button onclick="window.rccSaveBilledTotal()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">Save</button>` : ''}
+            </div>
+            <div class="p-3 bg-amber-50 rounded-lg border border-amber-100">
+                <label class="block text-xs font-medium mb-1 text-amber-800">
+                    Audit-Recovered Amount — services an audit revealed were dropped from billing earlier, then submitted THIS month
+                </label>
+                <p class="text-xs text-amber-700 mb-2">This amount is subtracted from Claimed before any reconciliation/consistency math runs, since it's old activity surfacing late, not this month's real billing.</p>
+                <div class="flex flex-wrap items-end gap-3">
+                    <div class="w-40">
+                        <label class="block text-xs font-medium mb-1">Amount</label>
+                        <input type="number" id="rccAuditRecoveredAmount" ${disabledAttr}
+                               value="${period.audit_recovered_amount != null ? period.audit_recovered_amount : ''}"
+                               class="w-full p-2 border rounded-lg" placeholder="0">
+                    </div>
+                    <div class="flex-1 min-w-[200px]">
+                        <label class="block text-xs font-medium mb-1">Note (which services / which month they belong to)</label>
+                        <input type="text" id="rccAuditRecoveredNote" ${disabledAttr}
+                               value="${period.audit_recovered_note ? String(period.audit_recovered_note).replace(/"/g, '&quot;') : ''}"
+                               class="w-full p-2 border rounded-lg" placeholder="e.g. Radiology claims from Nov 2025, found in Q1 audit">
+                    </div>
+                    ${!isClosed ? `<button onclick="window.rccSaveAuditRecovery()" class="bg-amber-600 text-white px-4 py-2 rounded-lg">Save</button>` : ''}
+                </div>
+                <div class="text-xs text-gray-600 mt-2">
+                    Adjusted Claimed (used in all calculations below) =
+                    <span class="font-semibold">${formatMoney(period.billed_total)} - ${formatMoney(auditAmount)} = ${formatMoney(adjustedClaimedNow)}</span>
+                    ${auditAmount > (Number(period.billed_total) || 0) ? '<span class="text-red-600 font-semibold"> — Audit amount exceeds Claimed, check entry</span>' : ''}
+                </div>
             </div>
         `;
 
@@ -595,7 +878,25 @@
             </tr>
         `).join('') || `<tr><td colspan="5" class="p-4 text-center text-gray-400">No accrued items yet</td></tr>`;
 
-        const categoryOptions = _financialCategories.map(c => `<option value="${c}">${c}</option>`).join('');
+        const categoryOptions = _accruedCategories.map(c => `<option value="${c}">${c}</option>`).join('');
+
+        // Live per-category totals — derived fresh from `items` (just
+        // re-fetched above), so this is automatically correct on every
+        // render: save/edit an accrued row -> renderPeriodBody() re-runs ->
+        // items is re-fetched -> this total is recomputed. No caching, no
+        // separate refresh step, no way for it to go stale.
+        const categoryTotals = computeCategoryTotals(items);
+        const categoryTotalRows = Object.keys(categoryTotals).sort((a, b) => a.localeCompare(b)).map(cat => `
+            <tr class="bg-indigo-50/50">
+                <td class="p-2 border text-sm font-semibold text-indigo-800">${cat}</td>
+                <td class="p-2 border text-xs text-indigo-400">all origin months</td>
+                <td class="p-2 border text-sm font-bold text-indigo-800">${formatMoney(categoryTotals[cat])}</td>
+                <td class="p-2 border text-xs text-indigo-400">Category Total</td>
+                <td class="p-2 border text-xs">
+                    <button onclick="window.rccShowCategoryHistory('${cat.replace(/'/g, "\\'")}')" class="text-indigo-600 underline">History</button>
+                </td>
+            </tr>
+        `).join('');
 
         const manualExtraRows = MANUAL_EXTRA_CATEGORIES.map(cat => {
             const row = manualExtras.find(m => m.category_name === cat);
@@ -613,6 +914,7 @@
         }).join('');
 
         body.innerHTML = `
+            ${closeWarningsBanner}
             <div class="bg-white rounded-xl shadow p-6 mb-6">
                 <h3 class="font-bold mb-3">Claimed (Billed) This Month</h3>
                 ${claimedBox}
@@ -635,17 +937,22 @@
                             <th class="p-2 border text-sm">Source</th>
                             <th class="p-2 border text-sm"></th>
                         </tr></thead>
-                        <tbody>${accruedRows}</tbody>
+                        <tbody>${accruedRows}${categoryTotalRows}</tbody>
                     </table>
                 </div>
+                <div id="rccCategoryHistoryPanel" class="mb-4"></div>
                 ${!isClosed ? `
                 <div class="grid md:grid-cols-4 gap-3 items-end p-3 bg-gray-50 rounded-lg">
                     <div>
                         <label class="block text-xs font-medium mb-1">Category</label>
-                        <select id="rccAccruedCategory" class="w-full p-2 border rounded-lg">
+                        <select id="rccAccruedCategory" class="w-full p-2 border rounded-lg" onchange="window.rccToggleCustomCategory()">
                             <option value="">Select Category</option>
                             ${categoryOptions}
+                            <option value="__custom__">+ Add new category…</option>
                         </select>
+                        <input type="text" id="rccAccruedCategoryCustom"
+                               class="w-full p-2 border rounded-lg mt-2 hidden"
+                               placeholder="New category name">
                     </div>
                     <div>
                         <label class="block text-xs font-medium mb-1">Created In</label>
@@ -668,14 +975,20 @@
 
             <div class="bg-white rounded-xl shadow p-6 mb-6">
                 <h3 class="font-bold mb-3">Month Total</h3>
-                <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
                     <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Claimed</div><div class="font-bold">${formatMoney(monthTotal.claimed)}</div></div>
+                    <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Audit Recovered</div><div class="font-bold">${formatMoney(monthTotal.auditRecovered)}</div></div>
+                    <div class="p-3 border rounded-lg text-center bg-amber-50"><div class="text-xs text-amber-700">Adjusted Claimed</div><div class="font-bold text-amber-800">${formatMoney(monthTotal.adjustedClaimed)}</div></div>
                     <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Actual Revenue</div><div class="font-bold">${formatMoney(monthTotal.actualRevenue)}</div></div>
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-3 gap-3">
                     <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">New Accrual This Month</div><div class="font-bold">${formatMoney(monthTotal.newAccrual)}</div></div>
                     <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Manual Items</div><div class="font-bold">${formatMoney(monthTotal.manualExtra)}</div></div>
                     <div class="p-3 border rounded-lg text-center bg-indigo-50"><div class="text-xs text-indigo-600">Grand Total (Revenue + Manual)</div><div class="font-bold text-indigo-700">${formatMoney(monthTotal.combinedTotal)}</div></div>
                 </div>
             </div>
+
+            <div id="rccMonthAnalysis" class="mb-6"></div>
 
             <div class="bg-white rounded-xl shadow p-6">
                 <h3 class="font-bold mb-3">Reconciliation Check & Period Closing</h3>
@@ -699,6 +1012,121 @@
                 ${isClosed ? `<p class="text-xs text-amber-600 mt-2"><i class="ri-alert-line"></i> If a later month already exists, reopening and editing this one will NOT update that later month's carried-forward accrued balances automatically — re-check them after you re-close this period.</p>` : ''}
             </div>
         `;
+
+        // Fired after the DOM above is in place; fills #rccMonthAnalysis
+        // asynchronously so the rest of the page doesn't wait on it.
+        renderMonthAnalysis(period.id);
+    }
+
+    /* ── Detailed month analysis — a written, sophisticated breakdown of
+     * this month against the prior one, not just a pass/fail check. Built
+     * from the same primitives as the reconciliation check and the
+     * closure report so all three always agree with each other. ────── */
+    async function buildMonthAnalysis(periodId) {
+        const period = await getPeriodById(periodId);
+        if (!period) return null;
+        const monthTotal = await getMonthTotal(periodId);
+        const priorMonth = addMonths(period.period_month, -1);
+        const prior = await getPeriod(priorMonth);
+        const categoryFlow = prior ? await computeAccrualFlow(prior.id, periodId) : null;
+        const consistency = await validateMonthConsistency(periodId);
+        return { period, monthTotal, prior, categoryFlow, consistency };
+    }
+
+    function renderMonthAnalysisHtml(analysis) {
+        if (!analysis) return '';
+        const { period, monthTotal, prior, categoryFlow, consistency } = analysis;
+
+        const categoryRows = (categoryFlow ? categoryFlow.perCategory : [])
+            .slice()
+            .sort((a, b) => Math.abs(b.newAccrual - b.claimed) - Math.abs(a.newAccrual - a.claimed))
+            .map(c => {
+                const net = c.newAccrual - c.claimed;
+                const movement = net > 0
+                    ? `<span class="text-red-600">+${formatMoney(net)} growing</span>`
+                    : net < 0
+                        ? `<span class="text-emerald-600">${formatMoney(net)} shrinking</span>`
+                        : `<span class="text-gray-500">Flat</span>`;
+                return `
+                    <tr>
+                        <td class="p-2 border text-sm">${c.category}</td>
+                        <td class="p-2 border text-sm">${formatMoney(c.priorTotal)}</td>
+                        <td class="p-2 border text-sm">${formatMoney(c.newAccrual)}</td>
+                        <td class="p-2 border text-sm">${formatMoney(c.claimed)}</td>
+                        <td class="p-2 border text-sm font-medium">${formatMoney(c.currentTotal)}</td>
+                        <td class="p-2 border text-sm">${movement}</td>
+                    </tr>
+                `;
+            }).join('') || `<tr><td colspan="6" class="p-3 text-center text-gray-400 text-sm">No prior-month data to compare category movement against yet.</td></tr>`;
+
+        const narrative = [];
+        narrative.push(`<strong>${period.period_month}</strong> claimed ${formatMoney(monthTotal.claimed)}` +
+            (monthTotal.auditRecovered > 0
+                ? `, of which ${formatMoney(monthTotal.auditRecovered)} was audit-recovered from previously dropped billing` +
+                  (monthTotal.auditNote ? ` (${monthTotal.auditNote})` : '') +
+                  `, leaving ${formatMoney(monthTotal.adjustedClaimed)} as this month's real billing activity.`
+                : `, with no audit-recovered amount entered this month — the full claimed figure is treated as this month's own billing activity.`));
+
+        if (categoryFlow) {
+            narrative.push(`Against ${prior.period_month}, ${categoryFlow.totalNewAccrual > 0 ? formatMoney(categoryFlow.totalNewAccrual) + ' newly accrued' : 'no new accrual'} was added across all categories while ${formatMoney(categoryFlow.totalClaimedFromOld)} of older accrued balances was claimed out — a net accrual-balance change of ${formatMoney(categoryFlow.totalNewAccrual - categoryFlow.totalClaimedFromOld)}.`);
+            if (categoryFlow.mismatches.length) {
+                narrative.push(`<span class="text-red-600 font-semibold">${categoryFlow.mismatches.length} category-level reconciliation mismatch(es) were found this step</span> — see the list below.`);
+            } else {
+                narrative.push(`Every category reconciled cleanly against ${prior.period_month} — prior balance + new accrual − claimed matches the entered total in every case.`);
+            }
+        } else {
+            narrative.push(`No prior period exists yet for ${addMonths(period.period_month, -1)}, so month-over-month category movement can't be computed for this month.`);
+        }
+
+        if (consistency) {
+            narrative.push(consistency.ok
+                ? `Revenue consistency holds: Adjusted Claimed minus what was claimed from old accruals plus this month's new accrual matches the entered Actual Revenue.`
+                : `<span class="text-red-600 font-semibold">Revenue consistency check failed</span> — ${consistency.message}`);
+        } else {
+            narrative.push(`Actual Revenue hasn't been entered for this month yet, so the revenue-consistency identity can't be evaluated.`);
+        }
+
+        const mismatchList = (categoryFlow && categoryFlow.mismatches.length)
+            ? `<ul class="list-disc pr-5 text-red-600 text-sm mt-2 space-y-0.5">${categoryFlow.mismatches.map(m => `<li>${m}</li>`).join('')}</ul>`
+            : '';
+
+        return `
+            <div class="bg-white rounded-xl shadow p-6">
+                <h3 class="font-bold mb-1">Month Analysis — ${period.period_month}</h3>
+                <p class="text-xs text-gray-400 mb-3">Auto-generated from Claimed, Audit Recovery, Accrued Breakdown, and Actual Revenue entered for this month and the prior month.</p>
+                <div class="text-sm text-gray-700 space-y-2 mb-4">
+                    ${narrative.map(n => `<p>${n}</p>`).join('')}
+                </div>
+                ${mismatchList}
+                <h4 class="font-semibold text-sm mt-4 mb-2">Per-category movement vs. ${prior ? prior.period_month : 'prior month'}</h4>
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse text-sm">
+                        <thead><tr class="bg-gray-50">
+                            <th class="p-2 border text-xs">Category</th>
+                            <th class="p-2 border text-xs">Prior Balance</th>
+                            <th class="p-2 border text-xs">New Accrual</th>
+                            <th class="p-2 border text-xs">Claimed From Old</th>
+                            <th class="p-2 border text-xs">Current Balance</th>
+                            <th class="p-2 border text-xs">Net Movement</th>
+                        </tr></thead>
+                        <tbody>${categoryRows}</tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+    }
+
+    async function renderMonthAnalysis(periodId) {
+        const container = document.getElementById('rccMonthAnalysis');
+        if (!container) return;
+        container.innerHTML = `<div class="bg-white rounded-xl shadow p-6 text-center text-gray-400 text-sm">Building month analysis...</div>`;
+        try {
+            const analysis = await buildMonthAnalysis(periodId);
+            container.innerHTML = renderMonthAnalysisHtml(analysis);
+        } catch (e) {
+            console.error('[revenue-cycle-closing] failed to build month analysis', e);
+            container.innerHTML = `<div class="bg-white rounded-xl shadow p-6 text-center text-red-500 text-sm">Failed to build month analysis.</div>`;
+        }
     }
 
     /* ── Button handlers (exposed on window so inline onclick= can reach them) ── */
@@ -711,6 +1139,7 @@
         if (badge) badge.innerHTML = '<span class="text-gray-400 text-sm">Loading...</span>';
         try {
             _currentPeriod = await openPeriod(periodMonth);
+            await ensureAccrualsCarriedForward(_currentPeriod);
             await renderPeriodBody();
         } catch (e) {
             console.error('[revenue-cycle-closing] failed to open period', e);
@@ -728,6 +1157,16 @@
         window.showToast && window.showToast('Claimed amount saved successfully', 'success');
     };
 
+    window.rccSaveAuditRecovery = async function () {
+        const amountInput = document.getElementById('rccAuditRecoveredAmount');
+        const noteInput = document.getElementById('rccAuditRecoveredNote');
+        if (!amountInput || !_currentPeriod) return;
+        await setAuditRecovery(_currentPeriod.id, Number(amountInput.value) || 0, noteInput ? noteInput.value.trim() : '');
+        _currentPeriod = await getPeriodById(_currentPeriod.id);
+        await renderPeriodBody();
+        window.showToast && window.showToast('Audit-recovered amount saved — Adjusted Claimed updated', 'success');
+    };
+
     window.rccSaveActualRevenueTotal = async function () {
         const input = document.getElementById('rccActualRevenueInput');
         if (!input || !_currentPeriod) return;
@@ -742,6 +1181,15 @@
         const { total } = await computeLiveActualRevenue(_currentPeriod.period_month);
         const msg = `Current actual revenue: ${formatMoney(total)} (not saved yet — will be saved automatically on close)`;
         window.showToast ? window.showToast(msg, 'success') : alert(msg);
+    };
+
+    window.rccToggleCustomCategory = function () {
+        const select = document.getElementById('rccAccruedCategory');
+        const custom = document.getElementById('rccAccruedCategoryCustom');
+        if (!select || !custom) return;
+        const isCustom = select.value === '__custom__';
+        custom.classList.toggle('hidden', !isCustom);
+        if (isCustom) { custom.value = ''; custom.focus(); }
     };
 
     window.rccEditAccrued = function ({ category, originMonth }) {
@@ -763,17 +1211,92 @@
 
     window.rccSaveAccrued = async function () {
         if (!_currentPeriod) return;
-        const category = document.getElementById('rccAccruedCategory')?.value;
+        const selectVal = document.getElementById('rccAccruedCategory')?.value;
+        const customVal = document.getElementById('rccAccruedCategoryCustom')?.value?.trim();
+        const category = selectVal === '__custom__' ? customVal : selectVal;
         const originMonthVal = document.getElementById('rccAccruedOriginMonth')?.value; // "YYYY-MM"
         const amount = Number(document.getElementById('rccAccruedAmount')?.value) || 0;
         if (!category) {
-            window.showToast ? window.showToast('Please select a category', 'error') : alert('Please select a category');
+            window.showToast ? window.showToast('Please select or type a category', 'error') : alert('Please select or type a category');
             return;
         }
         const originMonth = originMonthVal ? `${originMonthVal}-01` : null;
         await setAccruedCategory(_currentPeriod.id, category, originMonth, amount);
+        if (!_accruedCategories.includes(category)) await loadAccruedCategories(); // new custom category becomes selectable right away
         await renderPeriodBody();
         window.showToast && window.showToast('Accrued item saved successfully', 'success');
+    };
+
+    /* ── Category History panel — month-by-month balance + discrepancies ── */
+    window.rccShowCategoryHistory = async function (categoryName) {
+        const panel = document.getElementById('rccCategoryHistoryPanel');
+        if (!panel || !_currentPeriod) return;
+        panel.innerHTML = `<div class="text-center text-gray-400 py-4 text-sm">Loading history for ${categoryName}...</div>`;
+
+        const timeline = await computeCategoryHistory(categoryName, _currentPeriod.id);
+        if (!timeline.length) {
+            panel.innerHTML = `<div class="text-center text-gray-400 py-4 text-sm">No history found for ${categoryName}.</div>`;
+            return;
+        }
+
+        const rows = timeline.map(t => {
+            const deltaCell = t.delta == null
+                ? '<span class="text-gray-400">—</span>'
+                : (t.delta > 0
+                    ? `<span class="text-red-600">+${formatMoney(t.delta)} (grew)</span>`
+                    : t.delta < 0
+                        ? `<span class="text-emerald-600">${formatMoney(t.delta)} (shrank)</span>`
+                        : `<span class="text-gray-500">No change</span>`);
+            const discrepancyCell = t.discrepancy == null
+                ? '<span class="text-gray-400">—</span>'
+                : Math.abs(t.discrepancy) > 1
+                    ? `<span class="text-red-600 font-semibold">${formatMoney(t.discrepancy)} mismatch</span>`
+                    : `<span class="text-emerald-600">Balanced</span>`;
+            return `
+                <tr class="${t.flagged ? 'bg-red-50' : ''}">
+                    <td class="p-2 border text-sm font-medium">${t.periodMonth}</td>
+                    <td class="p-2 border text-xs">${t.status === 'closed' ? 'Closed' : 'Open'}</td>
+                    <td class="p-2 border text-sm">${formatMoney(t.total)}</td>
+                    <td class="p-2 border text-sm">${formatMoney(t.newAccrual)}</td>
+                    <td class="p-2 border text-sm">${t.claimedFromOld == null ? '—' : formatMoney(t.claimedFromOld)}</td>
+                    <td class="p-2 border text-sm">${deltaCell}</td>
+                    <td class="p-2 border text-sm">${discrepancyCell}</td>
+                </tr>
+            `;
+        }).join('');
+
+        panel.innerHTML = `
+            <div class="border rounded-lg p-4 bg-gray-50">
+                <div class="flex items-center justify-between mb-2">
+                    <h4 class="font-semibold text-sm">Category History — ${categoryName}</h4>
+                    <button onclick="window.rccCloseCategoryHistory()" class="text-gray-400 hover:text-gray-600 text-sm"><i class="ri-close-line"></i></button>
+                </div>
+                <p class="text-xs text-gray-500 mb-3">
+                    Balance carried by this category at the close of each existing month, what portion was newly
+                    accrued that month, how much of the older balance got claimed, the month-over-month change, and
+                    whether prior + new − claimed actually equals the entered total for that step.
+                </p>
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse text-sm">
+                        <thead><tr class="bg-white">
+                            <th class="p-2 border text-xs">Month</th>
+                            <th class="p-2 border text-xs">Status</th>
+                            <th class="p-2 border text-xs">Total Balance</th>
+                            <th class="p-2 border text-xs">New Accrual</th>
+                            <th class="p-2 border text-xs">Claimed From Old</th>
+                            <th class="p-2 border text-xs">Change vs Prior Month</th>
+                            <th class="p-2 border text-xs">Reconciliation</th>
+                        </tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+    };
+
+    window.rccCloseCategoryHistory = function () {
+        const panel = document.getElementById('rccCategoryHistoryPanel');
+        if (panel) panel.innerHTML = '';
     };
 
     window.rccSaveManualExtra = async function (cat) {
@@ -819,18 +1342,18 @@
         const skipValidation = document.getElementById('rccSkipValidation')?.checked || false;
         if (!confirm('Are you sure you want to close this period? This action cannot be easily undone.')) return;
         const result = await closePeriod(_currentPeriod.id, { skipValidation });
-        if (!result.closed) {
-            const resultBox = document.getElementById('rccReconciliationResult');
-            if (resultBox) {
-                resultBox.innerHTML = `<div class="text-red-600"><i class="ri-error-warning-fill"></i> Cannot close — mismatch(es):</div>
-                   <ul class="list-disc pr-5 text-red-500 mt-1">${result.mismatches.map(m => `<li>${m}</li>`).join('')}</ul>`;
-            }
-            window.showToast && window.showToast('Cannot close period due to mismatch(es)', 'error');
-            return;
-        }
         _currentPeriod = await getPeriodById(_currentPeriod.id);
         await renderPeriodBody();
-        window.showToast && window.showToast('Period closed successfully', 'success');
+        if (result.mismatches.length) {
+            const resultBox = document.getElementById('rccReconciliationResult');
+            if (resultBox) {
+                resultBox.innerHTML = `<div class="text-amber-600"><i class="ri-error-warning-fill"></i> Closed with ${result.mismatches.length} warning(s) — saved for the closure report:</div>
+                   <ul class="list-disc pr-5 text-amber-600 mt-1">${result.mismatches.map(m => `<li>${m}</li>`).join('')}</ul>`;
+            }
+            window.showToast && window.showToast(`Period closed with ${result.mismatches.length} warning(s) — see closure report`, 'warning');
+        } else {
+            window.showToast && window.showToast('Period closed successfully — fully reconciled', 'success');
+        }
     };
 
     window.rccReopenPeriod = async function () {
@@ -842,14 +1365,137 @@
         if (!confirm(`Reopen this period for editing?${warn}`)) return;
         await reopenPeriod(_currentPeriod.id);
         _currentPeriod = await getPeriodById(_currentPeriod.id);
+        await ensureAccrualsCarriedForward(_currentPeriod);
         await renderPeriodBody();
         window.showToast && window.showToast('Period reopened — you can edit it now', 'success');
+    };
+
+    /* ─── Closure report: every closed period, warnings surfaced up front ─── */
+    window.rccShowClosureReport = async function () {
+        const reportBox = document.getElementById('rccClosureReport');
+        const body = document.getElementById('rccPeriodBody');
+        if (!reportBox) return;
+        reportBox.innerHTML = `<div class="bg-white rounded-xl shadow p-6 text-center text-gray-400 py-6">Loading closure report...</div>`;
+        if (body) body.innerHTML = '';
+
+        const res = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?status=eq.closed&select=*&order=period_month.asc`,
+            { headers: headers() }
+        );
+        const periods = res.data || [];
+        const warnedCount = periods.filter(p => p.closed_with_warnings).length;
+
+        // Running totals give the report a sophistication a flat table
+        // doesn't: total claimed, total audit-recovered, and net accrued
+        // balance movement across the whole closed history, not just per
+        // row.
+        let sumClaimed = 0, sumAudit = 0, sumAdjusted = 0, sumRevenue = 0;
+        const monthlyItems = await Promise.all(periods.map(p => getLineItems(p.id)));
+
+        const rows = periods.map((p, idx) => {
+            const warned = !!p.closed_with_warnings;
+            const warnCount = Array.isArray(p.close_warnings) ? p.close_warnings.length : 0;
+            const claimed = Number(p.billed_total) || 0;
+            const audit = Number(p.audit_recovered_amount) || 0;
+            const adjusted = getAdjustedClaimed(p);
+            const revenue = Number(p.actual_revenue_total) || 0;
+            sumClaimed += claimed; sumAudit += audit; sumAdjusted += adjusted; sumRevenue += revenue;
+            const catTotals = computeCategoryTotals(monthlyItems[idx]);
+            const accruedBalance = Object.values(catTotals).reduce((s, v) => s + v, 0);
+
+            return `
+                <tr class="border-b">
+                    <td class="p-2 border text-sm font-medium">${p.period_month}</td>
+                    <td class="p-2 border text-sm">${p.data_source === 'live_auto' ? 'Auto' : 'Manual'}</td>
+                    <td class="p-2 border text-sm">${formatMoney(claimed)}</td>
+                    <td class="p-2 border text-sm">${audit > 0 ? formatMoney(audit) : '—'}</td>
+                    <td class="p-2 border text-sm font-medium">${formatMoney(adjusted)}</td>
+                    <td class="p-2 border text-sm">${p.actual_revenue_total != null ? formatMoney(revenue) : '—'}</td>
+                    <td class="p-2 border text-sm">${formatMoney(accruedBalance)}</td>
+                    <td class="p-2 border text-sm">
+                        ${warned
+                            ? `<span class="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full text-xs"><i class="ri-error-warning-line"></i> ${warnCount} warning(s)</span>`
+                            : `<span class="text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full text-xs"><i class="ri-checkbox-circle-line"></i> Clean</span>`}
+                    </td>
+                    <td class="p-2 border text-xs">
+                        <button onclick="window.rccOpenFromReport('${p.period_month}')" class="text-indigo-600 underline">Open</button>
+                        ${warned ? `<button onclick="window.rccToggleReportDetail(${p.id})" class="text-amber-700 underline mr-2">Details</button>` : ''}
+                    </td>
+                </tr>
+                ${warned ? `
+                <tr id="rccReportDetail_${p.id}" class="hidden">
+                    <td colspan="8" class="p-3 bg-amber-50 border-b border-amber-100">
+                        <ul class="list-disc pr-5 text-sm text-amber-800 space-y-0.5">
+                            ${(p.close_warnings || []).map(m => `<li>${m}</li>`).join('')}
+                        </ul>
+                    </td>
+                </tr>` : ''}
+                ${p.audit_recovered_note ? `
+                <tr class="border-b">
+                    <td colspan="8" class="p-2 border-b text-xs text-gray-500 italic">Audit note (${p.period_month}): ${p.audit_recovered_note}</td>
+                </tr>` : ''}
+            `;
+        }).join('') || `<tr><td colspan="8" class="p-4 text-center text-gray-400">No closed periods yet</td></tr>`;
+
+        reportBox.innerHTML = `
+            <div class="bg-white rounded-xl shadow p-6 mb-6">
+                <div class="flex items-center justify-between mb-3">
+                    <h3 class="font-bold">Closure Report — All Closed Months</h3>
+                    <button onclick="window.rccCloseClosureReport()" class="text-gray-400 hover:text-gray-600"><i class="ri-close-line"></i></button>
+                </div>
+                <p class="text-xs text-gray-500 mb-3">
+                    ${periods.length} closed month(s), ${warnedCount} with unresolved warnings at close time.
+                    Warnings are frozen at the moment a period was closed — fixing an earlier month doesn't retroactively clear a later month's warning; reopen and re-close that month after fixing the source to clear it.
+                </p>
+                ${periods.length ? `
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+                    <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Total Claimed</div><div class="font-bold">${formatMoney(sumClaimed)}</div></div>
+                    <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Total Audit Recovered</div><div class="font-bold">${formatMoney(sumAudit)}</div></div>
+                    <div class="p-3 border rounded-lg text-center bg-amber-50"><div class="text-xs text-amber-700">Total Adjusted Claimed</div><div class="font-bold text-amber-800">${formatMoney(sumAdjusted)}</div></div>
+                    <div class="p-3 border rounded-lg text-center"><div class="text-xs text-gray-500">Total Actual Revenue</div><div class="font-bold">${formatMoney(sumRevenue)}</div></div>
+                </div>
+                ` : ''}
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse">
+                        <thead><tr class="bg-gray-50">
+                            <th class="p-2 border text-sm">Month</th>
+                            <th class="p-2 border text-sm">Source</th>
+                            <th class="p-2 border text-sm">Claimed</th>
+                            <th class="p-2 border text-sm">Audit Recovered</th>
+                            <th class="p-2 border text-sm">Adjusted Claimed</th>
+                            <th class="p-2 border text-sm">Actual Revenue</th>
+                            <th class="p-2 border text-sm">Accrued Balance (end of month)</th>
+                            <th class="p-2 border text-sm">Status</th>
+                            <th class="p-2 border text-sm"></th>
+                        </tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+    };
+
+    window.rccToggleReportDetail = function (periodId) {
+        const row = document.getElementById(`rccReportDetail_${periodId}`);
+        if (row) row.classList.toggle('hidden');
+    };
+
+    window.rccCloseClosureReport = function () {
+        const reportBox = document.getElementById('rccClosureReport');
+        if (reportBox) reportBox.innerHTML = '';
+    };
+
+    window.rccOpenFromReport = async function (periodMonth) {
+        window.rccCloseClosureReport();
+        const input = document.getElementById('rccPeriodMonth');
+        if (input) input.value = periodMonth.slice(0, 7);
+        await window.rccLoadPeriod();
     };
 
     /* ─── Public hook loader.js calls on every navigate to this section ─── */
     window.loadRevenueCycleLedger = async function () {
         ensureCycleClosingSection();
-        if (!_financialCategories.length) await loadFinancialCategories();
+        if (!_accruedCategories.length) await loadAccruedCategories();
         if (!_currentPeriod) {
             await window.rccLoadPeriod();
         } else {
@@ -861,7 +1507,7 @@
     function init() {
         try {
             ensureCycleClosingSection();
-            loadFinancialCategories();
+            loadAccruedCategories();
             window.revenueCycleClosingReady = true;
             console.log('✅ Revenue Cycle Closing Module ready');
         } catch (e) {

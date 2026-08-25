@@ -6,8 +6,33 @@
  * decree_request_schema_and_seed.sql.
  *
  * The browser never writes directly to the request tables. It calls the
- * SECURITY DEFINER RPC create_decree_request_case(), which validates the patient,
- * catalog plan, review requirement, and active duplicate rule atomically.
+ * SECURITY DEFINER RPC create_decree_request_case_v2(), which validates the
+ * patient, catalog plan (or custom-plan draft), review requirement, and
+ * active duplicate rule atomically.
+ *
+ * IMPORTANT — "Could not find the function public.create_decree_request_case_v2(...)
+ * in the schema cache": this is NOT a bug in this file. PostgREST (Supabase's
+ * REST layer) only lets you call a Postgres function by name when a function
+ * with EXACTLY that name and EXACTLY those parameter names already exists in
+ * the `public` schema and PostgREST's cached view of the schema is aware of
+ * it. That error means one of:
+ *   1. create_decree_request_case_v2 was never created in the database
+ *      (e.g. this JS was updated to call the "v2" custom-plan-aware RPC but
+ *      the matching SQL migration was never run), or
+ *   2. it exists but with different/misspelled parameter names than the
+ *      p_* names sent below, or
+ *   3. it was just created/altered and PostgREST's schema cache hasn't
+ *      refreshed yet — in Supabase, run `NOTIFY pgrst, 'reload schema';` in
+ *      the SQL editor (or Project Settings → API → "Reload schema") after
+ *      creating/changing any RPC function.
+ * Fix this from decree_request_schema_and_seed.sql (or the Supabase SQL
+ * editor) by creating/replacing a function whose signature matches these
+ * parameter names exactly: p_patient_id, p_treatment_plan_id, p_tumor_type,
+ * p_tumor_type_custom, p_diagnosis_code, p_notes, p_website_request_id,
+ * p_custom_plan_name, p_custom_website_plan_name,
+ * p_custom_website_protocol_code, p_custom_full_value,
+ * p_custom_cycle_category — returning at least case_id, attempt_id, and a
+ * boolean duplicate flag (this file already handles that shape below).
  */
 (function (global) {
     'use strict';
@@ -25,6 +50,15 @@
     const CATALOG_LIMIT = 1000;
     const CASE_LIMIT = 500;
     const SEARCH_DEBOUNCE_MS = 220;
+    // Custom plans typed in by staff (via "أضف خطة مخصصة") aren't real rows
+    // in decree_treatment_plans yet — they only become real catalog entries
+    // once someone reviews/approves them server-side. Until then they used
+    // to vanish the moment the form was cleared, so the exact same custom
+    // plan had to be re-typed from scratch every single time. They're now
+    // cached here (via localStorage, per browser/device) and merged into the
+    // plan dropdown/search results, so a custom plan added once shows up
+    // again for reuse without waiting for a DB migration/admin approval.
+    const LOCAL_CUSTOM_PLANS_KEY = 'dre_local_custom_plans_v1';
 
     const TUMOR_TYPES = [
         ['BREAST_CANCER', 'سرطان الثدي'],
@@ -47,6 +81,9 @@
     let initialized = false;
     let catalog = [];
     let aliases = [];
+    // Locally-cached custom plans (see LOCAL_CUSTOM_PLANS_KEY above),
+    // loaded once at module init and kept in sync with localStorage.
+    let localCustomPlans = [];
     let selectedPatient = null;
     let selectedPlan = null;
     let selectedCustomPlan = null;
@@ -58,6 +95,16 @@
     let currentPatientSearchToken = 0;
     let patientSearchTimer = null;
     let submitting = false;
+    // Queue of extra decree requests for the SAME patient, staged locally in
+    // the browser and only sent to the server when "إنشاء الطلب/الطلبات" is
+    // clicked. Each is submitted as its own create_decree_request_case_v2
+    // call, so each becomes its own case_id / row in the export — this is
+    // what lets one visit to the module produce several Excel lines.
+    let queuedRequests = [];
+    // Tracks the currently keyboard-highlighted row (by index) for each
+    // search dropdown, so ArrowUp/ArrowDown/Enter work the same way across
+    // the patient, plan, and edit-plan search boxes.
+    const dropdownActiveIndex = new Map();
 
     global[READY_FLAG] = true;
 
@@ -132,9 +179,25 @@
                 #${SECTION_ID} .dre-label { display:block; font-size:.82rem; font-weight:700; color:#334155; margin-bottom:.35rem; }
                 #${SECTION_ID} .dre-input { width:100%; padding:.65rem .75rem; border:1px solid #cbd5e1; border-radius:.65rem; outline:none; background:#fff; }
                 #${SECTION_ID} .dre-input:focus { border-color:#6366f1; box-shadow:0 0 0 3px rgba(99,102,241,.12); }
-                #${SECTION_ID} .dre-dropdown { position:absolute; inset-inline:0; top:calc(100% + .25rem); z-index:70; max-height:260px; overflow:auto; background:#fff; border:1px solid #cbd5e1; border-radius:.65rem; box-shadow:0 12px 24px rgba(15,23,42,.14); }
-                #${SECTION_ID} .dre-result { padding:.65rem .75rem; cursor:pointer; border-bottom:1px solid #f1f5f9; }
+                #${SECTION_ID} .dre-dropdown {
+                    position:absolute; inset-inline-end:0; top:calc(100% + .25rem); z-index:80;
+                    width:320%; min-width:100%; max-width:min(1100px, 95vw);
+                    max-height:520px;
+                    overflow:auto; background:#fff; border:1px solid #cbd5e1; border-radius:.65rem; box-shadow:0 16px 32px rgba(15,23,42,.18);
+                }
+                /* Patient dropdown only: the shared 320% width above pushes
+                   it past the page edge on this narrower (half-width) card,
+                   clipping the first letters of patient names. Kept as its
+                   own ID rule (higher specificity than .dre-dropdown) so
+                   the plan/edit-plan dropdowns keep their original width. */
+                #${SECTION_ID} #drePatientDropdown {
+                    width:100%; min-width:100%; max-width:min(480px, 92vw);
+                }
+                #${SECTION_ID} .dre-result { padding:.65rem .75rem; cursor:pointer; border-bottom:1px solid #f1f5f9; scroll-margin:.5rem; }
                 #${SECTION_ID} .dre-result:hover { background:#eef2ff; }
+                #${SECTION_ID} .dre-result.dre-result-active { background:#c7d2fe; box-shadow:inset 3px 0 0 #4f46e5; }
+                #${SECTION_ID} .dre-dropdown-hint { padding:.4rem .75rem; font-size:.72rem; color:#94a3b8; border-bottom:1px solid #f1f5f9; background:#f8fafc; position:sticky; top:0; }
+                #${SECTION_ID} .dre-review-badge { display:inline-block; font-size:.68rem; font-weight:700; color:#92400e; background:#fef3c7; border:1px solid #fde68a; border-radius:999px; padding:.05rem .5rem; margin-inline-start:.4rem; }
                 #${SECTION_ID} .dre-plan-chip { position:relative; border:1px solid #c7d2fe; background:#eef2ff; color:#3730a3; border-radius:.65rem; padding:.45rem .65rem; cursor:pointer; text-align:right; }
                 #${SECTION_ID} .dre-plan-chip:hover { background:#e0e7ff; }
                 #${SECTION_ID} .dre-plan-usage { position:absolute; top:-8px; right:-8px; background:#4f46e5; color:#fff; font-size:.65rem; font-weight:700; border-radius:999px; min-width:20px; height:20px; display:flex; align-items:center; justify-content:center; padding:0 5px; box-shadow:0 1px 3px rgba(0,0,0,.25); }
@@ -245,14 +308,26 @@
                     <textarea id="dreNotes" class="dre-input" rows="2" placeholder="ملاحظات تشغيلية، سبب التجديد، أو معلومات يحتاجها المراجع..."></textarea>
                 </div>
 
+                <div class="dre-card p-5 border-r-4 border-indigo-300">
+                    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+                        <div>
+                            <h3 class="font-bold text-slate-700">5. طلبات إضافية لنفس المريض (اختياري)</h3>
+                            <p class="dre-muted mt-1">لديك أكثر من خطة/طلب لهذا المريض؟ اختر نوع الورم مرة واحدة، ثم اختر الخطة الأولى — تُضاف تلقائياً للقائمة بالأسفل بمجرد اكتمالها، ثم اختر الخطة التالية وهكذا (زر "إضافة للقائمة" اختياري وللاستخدام اليدوي فقط). كل طلب في القائمة يُنشأ كسطر منفصل بالسجل والتصدير عند الضغط على "إنشاء الطلب" بالأسفل.</p>
+                        </div>
+                        <button id="dreAddToQueueBtn" type="button" class="shrink-0 px-4 py-2 rounded-lg bg-indigo-100 text-indigo-800 font-semibold hover:bg-indigo-200"><i class="ri-add-line"></i> إضافة للقائمة</button>
+                    </div>
+                    <div id="dreQueueList" class="space-y-2"></div>
+                </div>
+
                 <div class="dre-card p-5">
                     <div class="flex items-center justify-between gap-3 mb-3">
                         <div>
-                            <h3 class="font-bold text-slate-700">5. تأكيد وإنشاء الطلب</h3>
+                            <h3 class="font-bold text-slate-700">6. تأكيد وإنشاء الطلب</h3>
                             <p class="dre-muted">سيتم منع الطلب المكرر المفتوح لنفس المريض والخطة وحالة الدورة.</p>
                         </div>
                         <button id="dreSubmitBtn" class="px-6 py-3 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"><i class="ri-send-plane-line"></i> إنشاء الطلب</button>
                     </div>
+                    <p id="dreSubmitHint" class="hidden dre-muted mb-2">سيتم إنشاء جميع الطلبات المضافة للقائمة أعلاه، بالإضافة إلى طلب النموذج الحالي (الخطة المختارة الآن) إن كان مكتملاً — كل طلب كسطر مستقل في السجل والتصدير.</p>
                     <div id="dreSubmitMessage" class="hidden p-3 rounded-lg"></div>
                 </div>
 
@@ -316,6 +391,57 @@
         return section;
     }
 
+    // ─── Keyboard navigation for search dropdowns (patient / plan / edit-plan) ──
+    // Shared by every dropdown built from a list of `.dre-result` rows (plus
+    // the optional "add custom plan" row). ArrowDown/ArrowUp move a highlight,
+    // Enter picks the highlighted row (or the first row if nothing has been
+    // highlighted yet, so a fast typist can just type + Enter), Escape closes
+    // the dropdown without picking anything.
+    function getDropdownItems(dropdownEl) {
+        return Array.from(dropdownEl.querySelectorAll('.dre-result[data-patient-id], .dre-result[data-plan-id], .dre-result[data-edit-plan-id], [data-action="show-custom-plan"]'));
+    }
+
+    function highlightDropdownItem(dropdownEl, index) {
+        const items = getDropdownItems(dropdownEl);
+        items.forEach(el => el.classList.remove('dre-result-active'));
+        if (index >= 0 && index < items.length) {
+            items[index].classList.add('dre-result-active');
+            items[index].scrollIntoView({ block: 'nearest' });
+        }
+        dropdownActiveIndex.set(dropdownEl, index);
+    }
+
+    function resetDropdownHighlight(dropdownEl) {
+        if (dropdownEl) dropdownActiveIndex.set(dropdownEl, -1);
+    }
+
+    function handleDropdownKeydown(event, dropdownEl) {
+        if (!dropdownEl || dropdownEl.classList.contains('hidden')) return;
+        const items = getDropdownItems(dropdownEl);
+        if (!items.length) return;
+        let index = dropdownActiveIndex.has(dropdownEl) ? dropdownActiveIndex.get(dropdownEl) : -1;
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            index = (index + 1) % items.length;
+            highlightDropdownItem(dropdownEl, index);
+        } else if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            index = index <= 0 ? items.length - 1 : index - 1;
+            highlightDropdownItem(dropdownEl, index);
+        } else if (event.key === 'Enter') {
+            event.preventDefault();
+            const target = items[index >= 0 ? index : 0];
+            target?.click();
+        } else if (event.key === 'Escape') {
+            dropdownEl.classList.add('hidden');
+            resetDropdownHighlight(dropdownEl);
+        }
+    }
+
+    function dropdownHintHtml() {
+        return '<div class="dre-dropdown-hint">استخدم الأسهم ↑ ↓ للتنقل، واضغط Enter للاختيار، أو Esc للإغلاق</div>';
+    }
+
     function wireEvents(section) {
         const patientInput = section.querySelector('#drePatientSearch');
         const planInput = section.querySelector('#drePlanSearch');
@@ -323,26 +449,43 @@
         const caseSearch = section.querySelector('#dreCaseSearch');
         const status = section.querySelector('#dreCaseStatus');
 
+        const patientDropdown = section.querySelector('#drePatientDropdown');
+        const planDropdown = section.querySelector('#drePlanDropdown');
+        const editPlanInput = section.querySelector('#dreEditPlanSearch');
+        const editPlanDropdown = section.querySelector('#dreEditPlanDropdown');
+
         patientInput.addEventListener('input', () => {
             clearTimeout(patientSearchTimer);
             patientSearchTimer = setTimeout(searchPatientsUI, SEARCH_DEBOUNCE_MS);
         });
         patientInput.addEventListener('focus', searchPatientsUI);
+        patientInput.addEventListener('keydown', (e) => handleDropdownKeydown(e, patientDropdown));
         planInput.addEventListener('input', filterPlansUI);
         planInput.addEventListener('focus', filterPlansUI);
-        tumorSelect.addEventListener('change', toggleCustomTumor);
+        planInput.addEventListener('keydown', (e) => handleDropdownKeydown(e, planDropdown));
+        tumorSelect.addEventListener('change', () => { toggleCustomTumor(); maybeAutoQueueCurrentSelection(); });
+        section.querySelector('#dreCustomTumor')?.addEventListener('change', maybeAutoQueueCurrentSelection);
+        // The diagnosis-code <select> only exists in the DOM once a plan
+        // that requires one has been picked (it's injected by selectPlan),
+        // so it's wired via delegation instead of a direct listener.
+        section.addEventListener('change', (event) => {
+            if (event.target.id === 'dreDiagnosisCode') maybeAutoQueueCurrentSelection();
+        });
         caseSearch.addEventListener('input', renderCases);
         status.addEventListener('change', renderCases);
         section.querySelector('#dreSubmitBtn').addEventListener('click', submitCase);
+        section.querySelector('#dreAddToQueueBtn').addEventListener('click', addCurrentFormToQueue);
         section.querySelector('#dreClearBtn').addEventListener('click', clearForm);
         section.querySelector('#dreRefreshBtn').addEventListener('click', refreshAll);
         section.querySelector('#dreExportBtn').addEventListener('click', exportCases);
         section.querySelector('#dreSaveCaseUpdateBtn').addEventListener('click', saveCaseUpdate);
         section.querySelector('#dreSaveCaseEditBtn').addEventListener('click', saveCaseEdit);
         section.querySelector('#dreEditTumorType').addEventListener('change', toggleEditCustomTumor);
-        section.querySelector('#dreEditPlanSearch').addEventListener('input', filterEditPlansUI);
-        section.querySelector('#dreEditPlanSearch').addEventListener('focus', filterEditPlansUI);
+        editPlanInput.addEventListener('input', filterEditPlansUI);
+        editPlanInput.addEventListener('focus', filterEditPlansUI);
+        editPlanInput.addEventListener('keydown', (e) => handleDropdownKeydown(e, editPlanDropdown));
         section.addEventListener('click', handleClick);
+        renderQueueList();
     }
 
     async function getRoleName() {
@@ -390,14 +533,91 @@
             if (found) selectEditPlan(found);
             return;
         }
+        const localPlan = event.target.closest('[data-local-plan-id]');
+        if (localPlan) {
+            const found = localCustomPlans.find(x => Number(x.id) === Number(localPlan.dataset.localPlanId));
+            if (found) applyLocalCustomPlan(found);
+            return;
+        }
         const action = event.target.closest('[data-action]')?.dataset.action;
         if (action === 'show-new-patient') showNewPatientPanel();
         if (action === 'cancel-new-patient') hideNewPatientPanel();
         if (action === 'create-patient') createPatient();
     }
 
+    // ---- Locally-cached custom plans ---------------------------------
+    // See LOCAL_CUSTOM_PLANS_KEY comment above for why these exist.
+
+    function loadLocalCustomPlans() {
+        try {
+            const raw = localStorage.getItem(LOCAL_CUSTOM_PLANS_KEY);
+            const parsed = raw ? JSON.parse(raw) : [];
+            localCustomPlans = Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            localCustomPlans = [];
+        }
+    }
+
+    function persistLocalCustomPlans() {
+        try {
+            localStorage.setItem(LOCAL_CUSTOM_PLANS_KEY, JSON.stringify(localCustomPlans));
+        } catch (_) {
+            // localStorage can throw (private mode, quota, etc.) — the
+            // current-session draft still works via selectedCustomPlan,
+            // it just won't be remembered for next time.
+        }
+    }
+
+    // Adds (or updates, if the name already matches) a custom plan to the
+    // local cache so it appears in the dropdown next time, without needing
+    // a server round-trip or admin approval.
+    function rememberLocalCustomPlan(plan) {
+        const key = plan.name.trim().toLowerCase();
+        const idx = localCustomPlans.findIndex(p => p.name.trim().toLowerCase() === key);
+        const record = {
+            id: idx >= 0 ? localCustomPlans[idx].id : Date.now(),
+            name: plan.name,
+            websiteName: plan.websiteName,
+            websiteCode: plan.websiteCode,
+            value: plan.value,
+            cycle: plan.cycle,
+            savedAt: new Date().toISOString(),
+        };
+        if (idx >= 0) localCustomPlans[idx] = record;
+        else localCustomPlans.unshift(record);
+        persistLocalCustomPlans();
+    }
+
+    function localCustomPlanMatches(plan, query) {
+        if (!query) return true;
+        const q = query.toLowerCase();
+        return [plan.name, plan.websiteName, plan.websiteCode].filter(Boolean).join(' ').toLowerCase().includes(q);
+    }
+
+    // Re-selects a previously-saved local custom plan the same way
+    // saveCustomPlanDraft() applies a brand-new one, so it can be reused
+    // with one click instead of re-typing everything.
+    function applyLocalCustomPlan(plan) {
+        selectedPlan = null;
+        selectedCustomPlan = { name: plan.name, websiteName: plan.websiteName, websiteCode: plan.websiteCode, value: plan.value, cycle: plan.cycle };
+        renderSelectedCustomPlanCard(selectedCustomPlan);
+        const section = getSection();
+        if (section) section.querySelector('#drePlanSearch').value = plan.name;
+        getSection()?.querySelector('#drePlanDropdown')?.classList.add('hidden');
+        toast('تم استخدام الخطة المخصصة المحفوظة مسبقاً', 'info');
+        maybeAutoQueueCurrentSelection();
+    }
+
     async function loadCatalog() {
-        const base = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=*&is_active=eq.true&approved_for_automatic_use=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=${CATALOG_LIMIT}`;
+        // Load every ACTIVE plan, not just the ones flagged
+        // approved_for_automatic_use — that flag turned out to be the exact
+        // inverse of review_required (i.e. it silently excluded every plan
+        // that needs review from search entirely, ~387 of 500 rows,
+        // including almost all "هرموني" plans). Search should surface every
+        // active plan; review_required is now shown as a badge on the
+        // result instead of being a hidden gate. See renderPlanResults()
+        // and selectPlan() for where that badge is rendered.
+        const base = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=*&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=${CATALOG_LIMIT}`;
         const aliasUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plan_aliases?select=treatment_plan_id,alias_text,normalized_alias&approved=eq.true&limit=${CATALOG_LIMIT}`;
         const [planResponse, aliasResponse] = await Promise.all([
             axios.get(base, { headers: getHeaders() }),
@@ -470,7 +690,7 @@
             return `
             <button class="dre-plan-chip ${selectedPlan?.id === p.id ? 'dre-selected' : ''}" data-plan-id="${Number(p.id)}">
                 ${badge}
-                <div class="font-semibold text-sm">${escapeHtml(p.reception_display_name)}</div>
+                <div class="font-semibold text-sm">${escapeHtml(p.reception_display_name)}${p.review_required ? '<span class="dre-review-badge">تحتاج مراجعة</span>' : ''}</div>
                 <div class="text-xs opacity-70 mt-1">${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
             </button>`;
         }).join('') : '<div class="dre-muted">لا توجد خطط معتمدة محملة.</div>';
@@ -479,7 +699,13 @@
     function renderPlanResults(query) {
         const root = getSection()?.querySelector('#drePlanDropdown');
         if (!root) return;
-        const results = catalog.filter(p => planMatches(p, query)).slice(0, 80);
+        // Ready-to-submit plans (no review needed) surface first so the
+        // fastest path stays fast, but plans that need review are still
+        // shown right below — never hidden — since search must find every
+        // active plan, not just the pre-approved subset.
+        const results = catalog.filter(p => planMatches(p, query))
+            .sort((a, b) => Number(!!a.review_required) - Number(!!b.review_required))
+            .slice(0, 80);
         // The "add custom plan" affordance used to appear only when the
         // search returned zero matches. That left staff stuck whenever the
         // list showed a few near-misses but nothing that actually fit the
@@ -489,16 +715,28 @@
         const resultsHtml = results.length
             ? results.map(p => `
             <div class="dre-result" data-plan-id="${Number(p.id)}">
-                <div class="font-semibold text-slate-700">${escapeHtml(p.reception_display_name)}</div>
+                <div class="font-semibold text-slate-700">${escapeHtml(p.reception_display_name)}${p.review_required ? '<span class="dre-review-badge">تحتاج مراجعة</span>' : ''}</div>
                 <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
                 ${p.aliases?.length ? `<div class="text-xs text-indigo-500 mt-1">اختصار: ${escapeHtml(p.aliases.slice(0, 2).join(' / '))}</div>` : ''}
             </div>`).join('')
             : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة معتمدة لهذه العبارة.</div>';
+        // Custom plans staff have added before (cached locally — see
+        // LOCAL_CUSTOM_PLANS_KEY) so they can be reused with one click
+        // instead of retyping them, without waiting on catalog approval.
+        const localResults = localCustomPlans.filter(p => localCustomPlanMatches(p, query)).slice(0, 20);
+        const localResultsHtml = localResults.length
+            ? `<div class="dre-dropdown-hint">خطط مخصصة محفوظة سابقاً على هذا الجهاز</div>` + localResults.map(p => `
+            <div class="dre-result" data-local-plan-id="${Number(p.id)}">
+                <div class="font-semibold text-amber-700">${escapeHtml(p.name)}<span class="dre-review-badge">مخصصة محلياً</span></div>
+                <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle))}</div>
+            </div>`).join('')
+            : '';
         const customButtonHtml = query
             ? `<div class="p-3 border-t"><button data-action="show-custom-plan" class="w-full px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700"><i class="ri-add-line"></i> ${results.length ? 'لم تجد الخطة المطلوبة؟ أضف خطة مخصصة ومراجعتها' : 'إضافة خطة مخصصة ومراجعتها'}</button></div>`
             : '';
-        root.innerHTML = resultsHtml + customButtonHtml;
+        root.innerHTML = (query && results.length ? dropdownHintHtml() : '') + resultsHtml + localResultsHtml + customButtonHtml;
         root.classList.toggle('hidden', !query);
+        resetDropdownHighlight(root);
     }
 
     function showCustomPlanPanel() {
@@ -527,12 +765,27 @@
         if (websiteCode && !/^\d+$/.test(websiteCode)) return toast('كود الموقع يجب أن يكون رقمياً أو اتركه فارغاً للمراجعة', 'error');
         selectedPlan = null;
         selectedCustomPlan = { name, websiteName, websiteCode, value, cycle };
-        const root = section.querySelector('#dreSelectedPlan');
-        root.className = 'p-4 rounded-xl border-2 border-amber-500 bg-amber-50';
-        root.innerHTML = `<div class="flex items-start justify-between gap-3"><div><div class="text-lg font-bold text-amber-900">${escapeHtml(name)}</div><div class="text-sm text-amber-800 mt-1">خطة مخصصة — تحتاج مراجعة قبل التقديم</div></div><button data-action="clear-plan" class="text-slate-500 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button></div><div class="grid grid-cols-2 md:grid-cols-3 gap-2 mt-3 text-sm"><div class="bg-white rounded-lg p-2"><div class="dre-muted">اسم الموقع</div><strong>${escapeHtml(websiteName)}</strong></div><div class="bg-white rounded-lg p-2"><div class="dre-muted">كود الموقع</div><strong>${escapeHtml(websiteCode || 'مراجعة يدوية')}</strong></div><div class="bg-white rounded-lg p-2"><div class="dre-muted">نوع الدورة</div><strong>${escapeHtml(cycleCategoryLabel(cycle))}</strong></div></div>`;
+        renderSelectedCustomPlanCard(selectedCustomPlan);
         section.querySelector('#drePlanSearch').value = name;
         hideCustomPlanPanel();
-        toast('تم تجهيز الخطة المخصصة لهذه الحالة، وستُحفظ كمراجعة يدوية', 'info');
+        // Remember it locally so it appears in the plan dropdown for future
+        // requests — this is what makes a custom plan "stick" instead of
+        // only existing for this one submission.
+        rememberLocalCustomPlan(selectedCustomPlan);
+        renderPlanResults(section.querySelector('#drePlanSearch').value);
+        section.querySelector('#drePlanDropdown')?.classList.add('hidden');
+        toast('تم تجهيز الخطة المخصصة وحفظها في القائمة لاستخدامها لاحقاً (ستحتاج مراجعة قبل التقديم النهائي)', 'info');
+        maybeAutoQueueCurrentSelection();
+    }
+
+    // Shared by saveCustomPlanDraft() (brand-new custom plan) and
+    // applyLocalCustomPlan() (re-selecting a previously-saved one) so both
+    // paths render an identical "custom plan" summary card.
+    function renderSelectedCustomPlanCard(plan) {
+        const root = getSection()?.querySelector('#dreSelectedPlan');
+        if (!root) return;
+        root.className = 'p-4 rounded-xl border-2 border-amber-500 bg-amber-50';
+        root.innerHTML = `<div class="flex items-start justify-between gap-3"><div><div class="text-lg font-bold text-amber-900">${escapeHtml(plan.name)}</div><div class="text-sm text-amber-800 mt-1">خطة مخصصة — تحتاج مراجعة قبل التقديم</div></div><button data-action="clear-plan" class="text-slate-500 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button></div><div class="grid grid-cols-2 md:grid-cols-3 gap-2 mt-3 text-sm"><div class="bg-white rounded-lg p-2"><div class="dre-muted">اسم الموقع</div><strong>${escapeHtml(plan.websiteName)}</strong></div><div class="bg-white rounded-lg p-2"><div class="dre-muted">كود الموقع</div><strong>${escapeHtml(plan.websiteCode || 'مراجعة يدوية')}</strong></div><div class="bg-white rounded-lg p-2"><div class="dre-muted">نوع الدورة</div><strong>${escapeHtml(cycleCategoryLabel(plan.cycle))}</strong></div></div>`;
     }
 
     function selectPlan(plan) {
@@ -543,15 +796,16 @@
         if (search) search.value = plan.reception_display_name || '';
         if (root) {
             const diagnoses = plan.diagnosis_codes?.length ? plan.diagnosis_codes.map((code, i) => `${code}${plan.diagnosis_names?.[i] ? ` — ${plan.diagnosis_names[i]}` : ''}`).join(' | ') : 'غير محدد';
-            root.className = 'p-4 rounded-xl border-2 border-indigo-500 bg-indigo-50';
+            root.className = `p-4 rounded-xl border-2 ${plan.review_required ? 'border-amber-400 bg-amber-50' : 'border-indigo-500 bg-indigo-50'}`;
             root.innerHTML = `
                 <div class="flex flex-wrap items-start justify-between gap-3">
                     <div>
-                        <div class="text-lg font-bold text-indigo-900">${escapeHtml(plan.reception_display_name)}</div>
-                        <div class="text-sm text-indigo-700 mt-1">${escapeHtml(cycleCategoryLabel(plan.cycle_category))}</div>
+                        <div class="text-lg font-bold ${plan.review_required ? 'text-amber-900' : 'text-indigo-900'}">${escapeHtml(plan.reception_display_name)}${plan.review_required ? '<span class="dre-review-badge">تحتاج مراجعة</span>' : ''}</div>
+                        <div class="text-sm ${plan.review_required ? 'text-amber-800' : 'text-indigo-700'} mt-1">${escapeHtml(cycleCategoryLabel(plan.cycle_category))}</div>
                     </div>
                     <button data-action="clear-plan" class="text-slate-500 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button>
                 </div>
+                ${plan.review_required ? '<div class="mt-2 text-xs text-amber-800">هذه الخطة غير مُعتمدة تلقائياً في النظام (تحتاج مراجعة). إذا رفض النظام إنشاء الطلب بها، راجع مسؤول قائمة الخطط لاعتمادها.</div>' : ''}
                 <div class="mt-3 text-sm">
                     <div class="bg-white rounded-lg p-2 inline-block"><span class="dre-muted">التشخيص:</span> <strong>${plan.diagnosis_required ? 'يلزم تأكيد كود' : 'لا يلزم'}</strong></div>
                 </div>
@@ -561,6 +815,11 @@
         }
         getSection()?.querySelector('#drePlanDropdown')?.classList.add('hidden');
         renderPopularPlans();
+        // Complete already (no diagnosis code needed)? Queues immediately.
+        // Otherwise waits for the diagnosis-code <select> above to be
+        // filled in (see the #dreDiagnosisCode change listener in
+        // wireEvents), so nothing gets queued half-finished.
+        maybeAutoQueueCurrentSelection();
     }
 
     function clearSelectedPlan() {
@@ -596,6 +855,9 @@
         section?.querySelector('#drePatientSearch')?.classList.add('hidden');
         section?.querySelector('#drePatientDropdown')?.classList.add('hidden');
         hideNewPatientPanel();
+        // Handles picking a treatment plan before picking the patient —
+        // now that a patient is selected, a plan chosen earlier can queue.
+        maybeAutoQueueCurrentSelection();
     }
 
     function clearSelectedPatient() {
@@ -630,7 +892,7 @@
             return;
         }
         if (token !== currentPatientSearchToken) return;
-        dropdown.innerHTML = results.length ? results.map((p, i) => `
+        dropdown.innerHTML = results.length ? dropdownHintHtml() + results.map((p, i) => `
             <div class="dre-result" data-patient-id="${Number(p.id)}" data-name="${escapeHtml(p.name)}" data-national-id="${escapeHtml(p.national_id || '')}" data-file-number="${escapeHtml(p.patient_file_number || '')}">
                 <div class="font-semibold text-slate-700">${escapeHtml(p.name)}</div>
                 <div class="dre-muted">${escapeHtml(p.national_id || '-')} · ملف ${escapeHtml(p.patient_file_number || '-')}</div>
@@ -638,6 +900,7 @@
             <div class="p-3 text-sm text-slate-500">لم يتم العثور على مريض بهذا البحث.</div>
             <div class="p-3 border-t"><button data-action="show-new-patient" class="w-full px-3 py-2 rounded-lg bg-sky-600 text-white hover:bg-sky-700"><i class="ri-user-add-line"></i> إضافة مريض جديد</button></div>`;
         dropdown.classList.remove('hidden');
+        resetDropdownHighlight(dropdown);
     }
 
     function showNewPatientPanel() {
@@ -862,13 +1125,16 @@
         const query = section?.querySelector('#dreEditPlanSearch')?.value?.trim() || '';
         const root = section?.querySelector('#dreEditPlanDropdown');
         if (!root) return;
-        const results = catalog.filter(p => planMatches(p, query)).slice(0, 80);
-        root.innerHTML = results.length ? results.map(p => `
+        const results = catalog.filter(p => planMatches(p, query))
+            .sort((a, b) => Number(!!a.review_required) - Number(!!b.review_required))
+            .slice(0, 80);
+        root.innerHTML = (results.length ? dropdownHintHtml() : '') + (results.length ? results.map(p => `
             <div class="dre-result" data-edit-plan-id="${Number(p.id)}">
-                <div class="font-semibold text-slate-700">${escapeHtml(p.reception_display_name)}</div>
+                <div class="font-semibold text-slate-700">${escapeHtml(p.reception_display_name)}${p.review_required ? '<span class="dre-review-badge">تحتاج مراجعة</span>' : ''}</div>
                 <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
-            </div>`).join('') : '<div class="p-3 text-sm text-slate-400">لا توجد نتيجة معتمدة.</div>';
+            </div>`).join('') : '<div class="p-3 text-sm text-slate-400">لا توجد نتيجة معتمدة.</div>');
         root.classList.remove('hidden');
+        resetDropdownHighlight(root);
     }
 
     function selectEditPlan(plan) {
@@ -951,80 +1217,239 @@
         }
     }
 
-    async function submitCase() {
-        if (submitting) return;
+    // Error codes the create_decree_request_case_v2 RPC is expected to raise,
+    // mapped to Arabic messages. Reused for every item in a batch submit.
+    const CREATE_ERROR_MAP = {
+        NOT_AUTHORIZED: 'ليس لديك صلاحية إنشاء طلبات القرارات.',
+        PATIENT_NOT_FOUND: 'المريض غير موجود.',
+        PLAN_NOT_FOUND: 'الخطة غير موجودة أو غير مفعلة.',
+        DIAGNOSIS_CONFIRMATION_REQUIRED: 'يجب تأكيد كود التشخيص لهذه الخطة.',
+        DIAGNOSIS_CODE_NOT_ALLOWED: 'كود التشخيص المختار لا ينتمي إلى هذه الخطة؛ اختر كوداً من القائمة.',
+        CUSTOM_TUMOR_TYPE_REQUIRED: 'نوع الورم المخصص مطلوب.',
+        CUSTOM_PLAN_NAME_REQUIRED: 'اسم الخطة المخصصة مطلوب.',
+        CUSTOM_PLAN_REVIEW_REQUIRED: 'الخطة المخصصة تحتاج مراجعة قبل التقديم.',
+    };
+
+    // Builds one RPC-ready payload from whatever is currently filled in the
+    // plan/tumor/diagnosis/notes part of the form (patient is deliberately
+    // left out — it's filled in at submit time so a queued item always uses
+    // whichever patient is selected when the batch is actually sent).
+    // Returns { label, rpcBody } or null if the form isn't valid yet.
+    // `silent: true` skips the on-screen error message — used when this is
+    // just an optional extra item being folded into a bigger batch.
+    function buildPayloadFromCurrentForm({ silent = false } = {}) {
         const section = getSection();
-        const message = section?.querySelector('#dreSubmitMessage');
         const tumorType = section?.querySelector('#dreTumorType')?.value || '';
         const customTumor = section?.querySelector('#dreCustomTumor')?.value.trim() || '';
         const notes = section?.querySelector('#dreNotes')?.value.trim() || '';
         const diagnosisCode = section?.querySelector('#dreDiagnosisCode')?.value || null;
+        if (!selectedPlan && !selectedCustomPlan) { if (!silent) showSubmitError('اختر خطة علاجية أو أضف خطة مخصصة أولاً'); return null; }
+        if (!tumorType) { if (!silent) showSubmitError('اختر نوع الورم أولاً'); return null; }
+        if (tumorType === 'OTHER_CUSTOM' && !customTumor) { if (!silent) showSubmitError('اكتب نوع الورم المخصص'); return null; }
+        if (selectedPlan?.diagnosis_required && !diagnosisCode) { if (!silent) showSubmitError('هذه الخطة تحتاج تأكيد كود التشخيص قبل الإرسال'); return null; }
+        const label = selectedPlan ? selectedPlan.reception_display_name : (selectedCustomPlan?.name || 'خطة مخصصة');
+        const rpcBody = selectedCustomPlan ? {
+            p_patient_id: null,
+            p_treatment_plan_id: null,
+            p_tumor_type: tumorType,
+            p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
+            p_diagnosis_code: diagnosisCode,
+            p_notes: notes || null,
+            p_website_request_id: null,
+            p_custom_plan_name: selectedCustomPlan.name,
+            p_custom_website_plan_name: selectedCustomPlan.websiteName,
+            p_custom_website_protocol_code: selectedCustomPlan.websiteCode,
+            p_custom_full_value: selectedCustomPlan.value,
+            p_custom_cycle_category: selectedCustomPlan.cycle,
+        } : {
+            p_patient_id: null,
+            p_treatment_plan_id: Number(selectedPlan.id),
+            p_tumor_type: tumorType,
+            p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
+            p_diagnosis_code: diagnosisCode,
+            p_notes: notes || null,
+            p_website_request_id: null,
+            p_custom_plan_name: null,
+            p_custom_website_plan_name: null,
+            p_custom_website_protocol_code: null,
+            p_custom_full_value: null,
+            p_custom_cycle_category: null,
+        };
+        return { label, rpcBody };
+    }
+
+    // Resets only the plan/tumor/diagnosis/notes fields so the patient stays
+    // selected — used after adding an item to the queue, so the next request
+    // for the same patient can be filled in immediately without re-searching
+    // the patient.
+    // Resets only the plan/diagnosis/notes fields so the patient AND tumor
+    // type stay selected — the tumor type is chosen once per visit and
+    // applies to every treatment plan added to the queue afterwards; only
+    // the plan itself (and its diagnosis code / notes, which are
+    // plan-specific) need to be re-picked for each additional request.
+    function resetPlanAndClinicalFieldsOnly() {
+        const section = getSection();
+        clearSelectedPlan();
+        if (!section) return;
+        section.querySelector('#dreNotes').value = '';
+        section.querySelector('#dreDiagnosisCode')?.remove();
+        // Don't touch #dreTumorType / #dreCustomTumor — leave whatever the
+        // user already picked in place, and just re-sync the custom-tumor
+        // box's visibility to match it (instead of force-hiding it, which
+        // would hide the still-filled-in custom tumor name).
+        toggleCustomTumor();
+        section.querySelector('#dreSubmitMessage').classList.add('hidden');
+    }
+
+    function addCurrentFormToQueue() {
+        if (!selectedPatient) return showSubmitError('اختر المريض أولاً قبل إضافة طلبات للقائمة');
+        const payload = buildPayloadFromCurrentForm();
+        if (!payload) return;
+        queuedRequests.push(payload);
+        renderQueueList();
+        resetPlanAndClinicalFieldsOnly();
+        toast('تمت إضافة الطلب للقائمة — يمكنك إضافة طلب آخر أو الضغط على "إنشاء الطلب"', 'success');
+        getSection()?.querySelector('#drePlanSearch')?.focus();
+    }
+
+    // Auto-queues the currently selected treatment plan the moment its
+    // selection is actually complete (patient + tumor type + plan, plus
+    // diagnosis code / custom tumor name if that plan needs one) — so
+    // picking a plan is enough by itself; there's no separate "add to
+    // queue" button to press. Called after every action that could
+    // complete a selection: choosing a catalog plan, saving/reusing a
+    // custom plan, and changing tumor type / custom tumor / diagnosis code
+    // for a plan that was picked before those were filled in.
+    // Silently does nothing if the selection isn't complete yet (e.g. the
+    // plan needs a diagnosis code and none is chosen yet) or if a plan was
+    // already queued — buildPayloadFromCurrentForm's own validation is
+    // reused here so "complete" means exactly what submission requires.
+    function maybeAutoQueueCurrentSelection() {
+        if (!selectedPlan && !selectedCustomPlan) return;
+        if (!selectedPatient) return;
+        const payload = buildPayloadFromCurrentForm({ silent: true });
+        if (!payload) return;
+        queuedRequests.push(payload);
+        renderQueueList();
+        resetPlanAndClinicalFieldsOnly();
+        toast(`تمت إضافة "${payload.label}" تلقائياً للقائمة — اختر العلاج التالي، أو اضغط "إنشاء الطلب" للإنهاء`, 'success');
+        getSection()?.querySelector('#drePlanSearch')?.focus();
+    }
+
+    function removeQueuedRequest(index) {
+        if (index < 0 || index >= queuedRequests.length) return;
+        queuedRequests.splice(index, 1);
+        renderQueueList();
+    }
+
+    function renderQueueList() {
+        const section = getSection();
+        const root = section?.querySelector('#dreQueueList');
+        updateSubmitButtonLabel();
+        if (!root) return;
+        if (!queuedRequests.length) {
+            root.innerHTML = '<div class="dre-muted">لا توجد طلبات مضافة للقائمة بعد. اختياري — يمكنك الضغط على "إنشاء الطلب" بالأسفل لإرسال طلب واحد فقط دون استخدام هذه القائمة.</div>';
+            return;
+        }
+        root.innerHTML = queuedRequests.map((q, i) => `
+            <div class="flex items-center justify-between gap-3 p-3 rounded-lg bg-indigo-50 border border-indigo-200">
+                <div>
+                    <div class="font-semibold text-indigo-900">${i + 1}. ${escapeHtml(q.label)}</div>
+                    <div class="dre-muted">${escapeHtml(TUMOR_TYPE_LABELS.get(q.rpcBody.p_tumor_type) || q.rpcBody.p_tumor_type_custom || '-')}${q.rpcBody.p_diagnosis_code ? ' · كود التشخيص: ' + escapeHtml(q.rpcBody.p_diagnosis_code) : ''}</div>
+                </div>
+                <button type="button" data-action="remove-queue-item" data-queue-index="${i}" class="text-slate-500 hover:text-rose-600" title="إزالة من القائمة"><i class="ri-close-line text-xl"></i></button>
+            </div>`).join('');
+    }
+
+    function updateSubmitButtonLabel() {
+        if (submitting) return;
+        const section = getSection();
+        const btn = section?.querySelector('#dreSubmitBtn');
+        const hint = section?.querySelector('#dreSubmitHint');
+        if (!btn) return;
+        const n = queuedRequests.length;
+        btn.innerHTML = n
+            ? `<i class="ri-send-plane-line"></i> إنشاء الطلبات (${n} بالقائمة + طلب النموذج الحالي إن اكتمل)`
+            : '<i class="ri-send-plane-line"></i> إنشاء الطلب';
+        hint?.classList.toggle('hidden', !n);
+    }
+
+    async function submitCase() {
+        if (submitting) return;
+        const section = getSection();
+        const message = section?.querySelector('#dreSubmitMessage');
         if (!selectedPatient) return showSubmitError('اختر المريض أولاً');
-        if (!selectedPlan && !selectedCustomPlan) return showSubmitError('اختر خطة علاجية أو أضف خطة مخصصة أولاً');
-        if (!tumorType) return showSubmitError('اختر نوع الورم أولاً');
-        if (tumorType === 'OTHER_CUSTOM' && !customTumor) return showSubmitError('اكتب نوع الورم المخصص');
-        if (selectedPlan?.diagnosis_required && !diagnosisCode) return showSubmitError('هذه الخطة تحتاج تأكيد كود التشخيص قبل الإرسال');
+
+        // The current form is folded silently into the batch — if it's
+        // empty/incomplete and there's already at least one queued item that
+        // is fine (the queued items alone are still a valid batch); if it's
+        // the ONLY thing being submitted, show the normal validation errors.
+        const hasQueue = queuedRequests.length > 0;
+        const currentPayload = buildPayloadFromCurrentForm({ silent: hasQueue });
+        if (!currentPayload && !hasQueue) return;
+        const batch = currentPayload ? [...queuedRequests, currentPayload] : [...queuedRequests];
+        if (!batch.length) return showSubmitError('أضف طلباً واحداً على الأقل قبل الإنشاء');
 
         submitting = true;
         const button = section.querySelector('#dreSubmitBtn');
         button.disabled = true;
-        button.innerHTML = '<i class="ri-loader-4-line ri-spin"></i> جارٍ الإنشاء...';
         if (message) message.classList.add('hidden');
-        try {
-            const rpcBody = selectedCustomPlan ? {
-                p_patient_id: Number(selectedPatient.id),
-                p_treatment_plan_id: null,
-                p_tumor_type: tumorType,
-                p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
-                p_diagnosis_code: diagnosisCode,
-                p_notes: notes || null,
-                p_website_request_id: null,
-                p_custom_plan_name: selectedCustomPlan.name,
-                p_custom_website_plan_name: selectedCustomPlan.websiteName,
-                p_custom_website_protocol_code: selectedCustomPlan.websiteCode,
-                p_custom_full_value: selectedCustomPlan.value,
-                p_custom_cycle_category: selectedCustomPlan.cycle,
-            } : {
-                p_patient_id: Number(selectedPatient.id),
-                p_treatment_plan_id: Number(selectedPlan.id),
-                p_tumor_type: tumorType,
-                p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
-                p_diagnosis_code: diagnosisCode,
-                p_notes: notes || null,
-                p_website_request_id: null,
-                p_custom_plan_name: null,
-                p_custom_website_plan_name: null,
-                p_custom_website_protocol_code: null,
-                p_custom_full_value: null,
-                p_custom_cycle_category: null,
-            };
-            const response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
-            const result = Array.isArray(response.data) ? response.data[0] : response.data;
-            if (result?.duplicate) {
-                showSubmitError(`يوجد طلب مفتوح بالفعل لنفس المريض والخطة. رقم الحالة الحالي: ${result.case_id}`, 'warning');
-            } else {
-                showSubmitSuccess(`تم إنشاء الطلب بنجاح. رقم الحالة الداخلي: ${result?.case_id || '-'}، ورقم محاولة التقديم: ${result?.attempt_id || '-'}.`);
-                clearForm(false);
-                await loadCases();
+
+        const outcomes = [];
+        for (let i = 0; i < batch.length; i++) {
+            const item = batch[i];
+            button.innerHTML = batch.length > 1
+                ? `<i class="ri-loader-4-line ri-spin"></i> جارٍ إنشاء الطلب ${i + 1} من ${batch.length}...`
+                : '<i class="ri-loader-4-line ri-spin"></i> جارٍ الإنشاء...';
+            try {
+                const rpcBody = { ...item.rpcBody, p_patient_id: Number(selectedPatient.id) };
+                const response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+                const result = Array.isArray(response.data) ? response.data[0] : response.data;
+                if (result?.duplicate) {
+                    outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
+                } else {
+                    outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}` });
+                }
+            } catch (error) {
+                const raw = error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر إنشاء الطلب';
+                outcomes.push({ item, ok: false, text: CREATE_ERROR_MAP[raw] || raw });
             }
-        } catch (error) {
-            const raw = error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر إنشاء الطلب';
-            const map = {
-                NOT_AUTHORIZED: 'ليس لديك صلاحية إنشاء طلبات القرارات.',
-                PATIENT_NOT_FOUND: 'المريض غير موجود.',
-                PLAN_NOT_FOUND: 'الخطة غير موجودة أو غير مفعلة.',
-                DIAGNOSIS_CONFIRMATION_REQUIRED: 'يجب تأكيد كود التشخيص لهذه الخطة.',
-                DIAGNOSIS_CODE_NOT_ALLOWED: 'كود التشخيص المختار لا ينتمي إلى هذه الخطة؛ اختر كوداً من القائمة.',
-                CUSTOM_TUMOR_TYPE_REQUIRED: 'نوع الورم المخصص مطلوب.',
-                CUSTOM_PLAN_NAME_REQUIRED: 'اسم الخطة المخصصة مطلوب.',
-                CUSTOM_PLAN_REVIEW_REQUIRED: 'الخطة المخصصة تحتاج مراجعة قبل التقديم.',
-            };
-            showSubmitError(map[raw] || raw);
-        } finally {
-            submitting = false;
-            button.disabled = false;
-            button.innerHTML = '<i class="ri-send-plane-line"></i> إنشاء الطلب';
         }
+
+        const successCount = outcomes.filter(o => o.ok).length;
+        const summary = outcomes.map((o, i) => `${i + 1}. ${escapeHtmlPlain(o.item.label)}: ${o.text}`).join(' | ');
+        if (successCount === outcomes.length) {
+            showSubmitSuccess(outcomes.length > 1
+                ? `تم إنشاء ${successCount} طلبات بنجاح كسطور منفصلة. ${summary}`
+                : `تم إنشاء الطلب بنجاح. ${summary}`);
+            queuedRequests = [];
+            clearForm(false);
+        } else {
+            // Keep the failed items queued for a quick retry instead of
+            // losing the work; successful ones are done and left out.
+            queuedRequests = outcomes.filter(o => !o.ok).map(o => o.item);
+            resetPlanAndClinicalFieldsOnly();
+            renderQueueList();
+            showSubmitError(successCount
+                ? `تم إنشاء ${successCount} من ${outcomes.length} طلبات. الطلبات غير الناجحة أُعيدت إلى القائمة لإعادة المحاولة. التفاصيل: ${summary}`
+                : `تعذر إنشاء الطلبات. التفاصيل: ${summary}`,
+                successCount ? 'warning' : 'error');
+        }
+        // Refresh both the case list and the plan catalog — a submitted
+        // custom plan may since have been reviewed/approved server-side
+        // into a real catalog row, and this is what makes that show up in
+        // the dropdown without the user having to hit "تحديث" by hand.
+        await Promise.all([loadCases(), loadCatalog()]);
+        submitting = false;
+        button.disabled = false;
+        updateSubmitButtonLabel();
+    }
+
+    // showSubmitError/showSubmitSuccess set textContent (not innerHTML), so
+    // the batch summary text doesn't need HTML-escaping for safety — but it
+    // does get read back into that same summary string, so keep it plain.
+    function escapeHtmlPlain(value) {
+        return String(value ?? '');
     }
 
     function showSubmitError(text, kind = 'error') {
@@ -1049,7 +1474,8 @@
         const section = getSection();
         clearSelectedPatient();
         clearSelectedPlan();
-        if (!section) return;
+        queuedRequests = [];
+        if (!section) { renderQueueList(); return; }
         section.querySelector('#drePatientSearch').value = '';
         section.querySelector('#dreNewPatientNationalId').value = '';
         section.querySelector('#dreNewPatientName').value = '';
@@ -1065,7 +1491,8 @@
         section.querySelector('#dreCustomTumorBox').classList.add('hidden');
         section.querySelector('#dreSubmitMessage').classList.add('hidden');
         hideNewPatientPanel();
-        if (showMessage) toast('تم مسح نموذج طلب القرار', 'info');
+        renderQueueList();
+        if (showMessage) toast('تم مسح نموذج طلب القرار والقائمة', 'info');
     }
 
     async function refreshAll() {
@@ -1129,10 +1556,15 @@
             deleteCase(Number(btn?.dataset.caseId), btn?.dataset.caseLabel || '');
             return;
         }
+        if (action === 'remove-queue-item') {
+            removeQueuedRequest(Number(event.target.closest('[data-queue-index]')?.dataset.queueIndex));
+            return;
+        }
         originalHandleClick(event);
     };
 
     global.loadDecreeRequestEntry = async function () {
+        loadLocalCustomPlans();
         const section = renderShell();
         if (section) section.classList.remove('hidden');
         await requireAllowedRole();
