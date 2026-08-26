@@ -81,12 +81,19 @@
     function parseLocal(dateStr) { return new Date(dateStr + 'T00:00:00'); }
     function isFriday(dateStr)   { return parseLocal(dateStr).getDay() === 5; }
 
-    /* Reads the host page's holiday list if present (dashboard.js exposes
-     * its NATIONAL_HOLIDAYS as window.NATIONAL_HOLIDAYS — see the small
-     * one-line patch in dashboard.js). Falls back to an empty set so this
-     * module still works standalone. */
+    /* Reads the host page's holiday list when dashboard.js is present. The
+     * local fallback keeps the shared module accurate for pages that load only
+     * prescribing-dashboard.js and dept-normalization.js. */
+    const FALLBACK_NATIONAL_HOLIDAYS = new Set([
+        '2026-01-07', '2026-01-29', '2026-03-19', '2026-03-20', '2026-03-21', '2026-03-22', '2026-03-23',
+        '2026-04-13', '2026-04-25', '2026-05-07', '2026-05-26', '2026-05-27', '2026-05-28', '2026-05-29',
+        '2026-05-30', '2026-05-31', '2026-06-18', '2026-07-02', '2026-07-23', '2026-08-26', '2026-10-06',
+        '2027-01-07', '2027-01-25', '2027-03-20', '2027-03-21', '2027-03-22', '2027-04-25', '2027-05-03',
+        '2027-05-06', '2027-05-15', '2027-05-16', '2027-05-17', '2027-05-18', '2027-05-19', '2027-06-10',
+        '2027-07-01', '2027-07-23', '2027-08-19', '2027-10-06',
+    ]);
     function holidaySet() {
-        return (global.NATIONAL_HOLIDAYS instanceof Set) ? global.NATIONAL_HOLIDAYS : new Set();
+        return (global.NATIONAL_HOLIDAYS instanceof Set) ? global.NATIONAL_HOLIDAYS : FALLBACK_NATIONAL_HOLIDAYS;
     }
     function isHoliday(dateStr) { return holidaySet().has(dateStr); }
 
@@ -123,6 +130,7 @@
         'الأشعه التداخليه':             { type: 'ratioPerMonth', workingDaysPerMonth: 17 }, // Interventional Radiology — ~4 days/week
         'الأشعة التداخلية':             { type: 'ratioPerMonth', workingDaysPerMonth: 17 }, // spelling variant
         'داي كير':                      { type: 'fridaysOnly' },                            // Day Care (dept code 2)
+        'Satellite Daycare':            { type: 'fridaysOnly' },                            // Satellite Daycare — same rule as Daycare
         'العمليات':                     { type: 'ratioPerMonth', workingDaysPerMonth: 15 }, // Operations — alternating on/off
         'المعمل':                       { type: 'fridaysOnly' },                            // Lab
         'الأشعة':                       { type: 'fridaysOnly' },                            // Radiology
@@ -173,7 +181,40 @@
     }
     function listOverrides() { return loadOverrides(); }
 
-    /* ── Core entry point ──────────────────────────────────────────── */
+    /* ── Prescription-dashboard normalization ─────────────────────────
+     * Investigation records are extracted from daily outpatient prescriptions.
+     * The prescribing dashboard deliberately has only two source rules:
+     * Outpatient excludes Fridays and national holidays; Daycare excludes only
+     * Fridays. It never inherits the revenue module's inpatient/ICU/theatre
+     * department rules.
+     */
+    const PRESCRIBING_SOURCE_RULES = {
+        outpatient:                    { type: 'standard',    label: 'Outpatient' },
+        'outpatient-and daycare':      { type: 'standard',    label: 'Outpatient' },
+        'outpatient-and-daycare':      { type: 'standard',    label: 'Outpatient' },
+        'outpatient & daycare':        { type: 'standard',    label: 'Outpatient' },
+        'outpatient and daycare':      { type: 'standard',    label: 'Outpatient' },
+        'العيادات الخارجية':           { type: 'standard',    label: 'Outpatient' },
+        'رسوم كشف بالعيادات الخارجيه': { type: 'standard',    label: 'Outpatient' },
+        'رسوم كشف بالعيادات الخارجية': { type: 'standard',    label: 'Outpatient' },
+        daycare:                       { type: 'fridaysOnly', label: 'Daycare' },
+        'day care':                    { type: 'fridaysOnly', label: 'Daycare' },
+        'داي كير':                     { type: 'fridaysOnly', label: 'Daycare' },
+    };
+
+    function prescribingRuleFor(source) {
+        const key = String(source || 'outpatient').trim().toLowerCase();
+        return PRESCRIBING_SOURCE_RULES[key] || PRESCRIBING_SOURCE_RULES.outpatient;
+    }
+
+    function computePrescribingWorkingDays(source, from, to) {
+        const rule = prescribingRuleFor(source);
+        return rule.type === 'fridaysOnly'
+            ? Math.max(1, countByPredicate(from, to, d => !isFriday(d)))
+            : Math.max(1, countByPredicate(from, to, d => !isFriday(d) && !isHoliday(d)));
+    }
+
+    /* ── Revenue-dashboard core entry point ─────────────────────────── */
     function computeWorkingDays(deptName, from, to) {
         const calDays = calendarDays(from, to);
 
@@ -214,8 +255,11 @@
     global.DeptNormalization = {
         // date helpers (exported so callers don't reintroduce the toISOString bug)
         localISODate, calendarDays, daysInMonthOf, monthBoundsOf,
-        // core
+        // revenue-dashboard core
         computeWorkingDays, monthWorkingDays, ruleFor,
+        // prescribing-dashboard core: restricted to outpatient/daycare rules
+        computePrescribingWorkingDays, prescribingRuleFor,
+        listPrescribingSourceRules: () => JSON.parse(JSON.stringify(PRESCRIBING_SOURCE_RULES)),
         // overrides
         setOverride, clearOverride, getOverride, listOverrides,
         // introspection

@@ -118,6 +118,21 @@
         return DECREE_RENEWAL_DEPT_IDS.includes(Number(deptId));
     }
 
+    // ── Satellite Daycare tracking config ───────────────────────────────────
+    // "Satellite Daycare" is a plain department that behaves EXACTLY like the
+    // داي كير (Daycare Pharmacy) direct-submission logic: no service type,
+    // no providing department, no decree-renewal question (its dept id is
+    // simply never added to DECREE_RENEWAL_DEPT_IDS above). The one extra
+    // thing it needs is a mandatory "contractor" field, since this
+    // department dispenses medications to OTHER centers on behalf of one of
+    // a small set of external contractors. Matched by name (not id) since
+    // the department id is only known once it's created in the DB.
+    const SATELLITE_DAYCARE_DEPT_NAME = 'Satellite Daycare';
+    const CONTRACTOR_OPTIONS = ['Avicenna', 'Sphinex', 'New Giza Hospital'];
+    function isSatelliteDaycareDept(dept) {
+        return !!dept && dept.name_ar === SATELLITE_DAYCARE_DEPT_NAME;
+    }
+
     // Most-common decree names — shown as searchable suggestions. The field
     // is NOT restricted to this list: the user can always type a different
     // name if the one they need isn't here.
@@ -170,6 +185,52 @@
     let _lastReceiptData = null;  // stores last saved receipt so the print button can re-use it
     let _isSavingRevenue = false; // guards saveRevenueEntry() against double-submit (slow-network double-clicks)
     let editingLinkedCrossId = null; // when editing a cross-revenue dept entry, the id of its linked pair row
+    let editingOriginalRevenueDate = null; // the revenue_date this entry had BEFORE editing started (see validateRevenueDate)
+
+    // ── Revenue-date guardrails ────────────────────────────────────────────────
+    // Three rules, enforced on every save (new entry AND edit):
+    //   1. Must be a real, complete calendar date (catches things like
+    //      "01-08-0026" or "01-00-2026" that a browser date-picker normally
+    //      can't produce, but that have slipped in before via manual typing
+    //      or other entry points).
+    //   2. Must not fall in a month before the current month (closed months
+    //      shouldn't receive new/changed entries).
+    //   3. Must not be later than today (can't log revenue for the future).
+    // EXCEPTION: when editing an existing entry and the date field hasn't
+    // been changed from what it already was, rule 2 is skipped — otherwise
+    // no one could ever fix a typo in an old (but correctly-dated) entry
+    // from a prior month. Rules 1 and 3 still always apply.
+    function todayISO() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+    function currentMonthStartISO() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+    }
+    // Confirms the string is not just well-formed but an actual calendar
+    // date (rejects "2026-00-01", "2026-02-30", "0026-08-01", etc.).
+    function isRealCalendarDate(dateStr) {
+        if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+        const [y, m, d] = dateStr.split('-').map(Number);
+        if (y < 2000 || y > 2100) return false; // guards against typos like 0026
+        if (m < 1 || m > 12) return false;
+        const dt = new Date(y, m - 1, d);
+        return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+    }
+    // Returns null if valid, or an Arabic error message if not.
+    function validateRevenueDate(dateStr, { isEdit = false, unchanged = false } = {}) {
+        if (!isRealCalendarDate(dateStr)) {
+            return 'تاريخ الإيراد غير صالح — الرجاء التأكد من اليوم والشهر والسنة كاملين وبشكل صحيح';
+        }
+        if (dateStr > todayISO()) {
+            return 'لا يمكن تسجيل إيراد بتاريخ في المستقبل — التاريخ المدخل بعد تاريخ اليوم';
+        }
+        if (!(isEdit && unchanged) && dateStr < currentMonthStartISO()) {
+            return 'لا يمكن تسجيل إيراد بتاريخ يقع في شهر سابق — الشهور السابقة مقفلة، الرجاء اختيار تاريخ ضمن الشهر الحالي';
+        }
+        return null;
+    }
 
     // ── PATCH A: Role loading — delegate to shared-utils.js (single cache, zero extra API calls) ──
     async function _loadRole() {
@@ -420,13 +481,19 @@
                          (so it still counts as direct revenue) — this field only
                          adds WHERE the economy patient was actually served, so
                          it can be broken down by real department later.
+                         Now driven automatically by the selected service type
+                         (see onServiceTypeChange) — only shown at all when it
+                         needs a value from staff (دواء: pick the pharmacy) or
+                         to confirm an auto-filled mapped department. For
+                         fee-type service types it stays hidden and is set to
+                         Economy's own id automatically at save time.
                     ═══════════════════════════════════════════════════════════ -->
                     <div id="economyActualDeptSection" class="hidden mb-4 p-3 bg-sky-50 border border-sky-300 rounded-xl">
                         <label class="block text-sm font-bold mb-2 text-sky-700">القسم الذي تلقى فيه المريض الخدمة فعلياً *</label>
                         <select id="revenueEconomyActualDept" class="w-full p-2 border rounded-lg">
                             <option value="">اختر القسم الفعلي</option>
                         </select>
-                        <p class="text-xs text-sky-600 mt-1">
+                        <p id="economyActualDeptHint" class="text-xs text-sky-600 mt-1">
                                                             اختر قسم الداخلي اورام في حالة تلقي  المريض للخدمه بالدور الرابع V.I.P
                         </p>
                     </div>
@@ -455,6 +522,19 @@
                                  style="top: 100%; left: 0; right: 0;"></div>
                             <p class="text-xs text-rose-600 mt-1">اختر من القائمة أو اكتب اسماً غير موجود بها.</p>
                         </div>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         CONTRACTOR — appears only when main dept = "Satellite
+                         Daycare". Mandatory. Records which external contractor
+                         the dispensed medication was for.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="revenueContractorSection" class="hidden mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-amber-700">اسم المتعاقد *</label>
+                        <select id="revenueContractorName" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر المتعاقد</option>
+                            ${CONTRACTOR_OPTIONS.map(c => `<option value="${c}">${c}</option>`).join('')}
+                        </select>
                     </div>
 
                     <div class="mb-4">
@@ -864,6 +944,7 @@
                         <th class="p-2 border">القسم الفرعي</th>
                         <th class="p-2 border">الفئة المالية</th>
                         <th class="p-2 border">نوع الخدمة</th>
+                        <th class="p-2 border">المتعاقد</th>
                         <th class="p-2 border">القيمة</th>
                         ${viewAll ? '<th class="p-2 border">تم بواسطة</th>' : ''}
                         <th class="p-2 border">إجراءات</th>
@@ -874,7 +955,7 @@
                 </tbody>
                 <tfoot class="bg-gray-100 font-bold">
                     <tr>
-                        <td colspan="8" class="p-2 border text-right">الإجمالي</td>
+                        <td colspan="9" class="p-2 border text-right">الإجمالي</td>
                         <td class="p-2 border">${totalRevenue.toLocaleString()} ج.م</td>
                         ${viewAll ? '<td class="p-2 border"></td>' : ''}
                         <td class="p-2 border"></td>
@@ -887,7 +968,7 @@
 
     function renderRevenueRows(data, viewAll, userId, adminUser) {
         if (data.length === 0) {
-            const cols = 10 + (viewAll ? 1 : 0);
+            const cols = 11 + (viewAll ? 1 : 0);
             return `<tr><td colspan="${cols}" class="p-4 text-center text-gray-400">لا توجد نتائج تطابق البحث</td></tr>`;
         }
         return data.map(r => {
@@ -909,6 +990,7 @@
                 <td class="p-2 border text-xs ${isCross ? 'text-orange-700 font-semibold' : ''}">${r.sub_department?.name_ar || '-'}</td>
                 <td class="p-2 border text-xs">${r.financial_categories?.category_name || '-'}</td>
                 <td class="p-2 border text-xs ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}</td>
+                <td class="p-2 border text-xs">${r.contractor_name || '-'}</td>
                 <td class="p-2 border font-semibold ${(r.total_value || 0) === 0 ? 'text-purple-600' : ''}">${(r.total_value || 0).toLocaleString()} ج.م</td>
                 ${viewAll ? `<td class="p-2 border text-xs">${r.created_by_name || 'غير معروف'}</td>` : ''}
                 <td class="p-2 border whitespace-nowrap">
@@ -1008,6 +1090,7 @@
 
                 editingRevenueId = entry.id;
                 editingLinkedCrossId = linkedEntry ? linkedEntry.id : null;
+                editingOriginalRevenueDate = entry.revenue_date; // baseline for the "unchanged old date" exception in validateRevenueDate
 
                 document.getElementById('revenuePatientId').value = entry.patient_id;
                 document.getElementById('revenuePatientSearch').value = `${entry.patients?.name} (${entry.patients?.national_id})`;
@@ -1019,6 +1102,18 @@
                         ?.classList.toggle('hidden', !entry.economy_prescription_number);
                 }
                 document.getElementById('revenueDate').value = entry.revenue_date;
+                // Editing an older (but legitimately-dated) entry: relax the
+                // picker's min so its existing date doesn't show as
+                // out-of-range. validateRevenueDate() still allows this only
+                // because the date is unchanged; picking a NEW past-month
+                // date is still rejected on save.
+                {
+                    const dInput = document.getElementById('revenueDate');
+                    if (dInput) {
+                        dInput.min = entry.revenue_date < currentMonthStartISO() ? entry.revenue_date : currentMonthStartISO();
+                        dInput.max = todayISO();
+                    }
+                }
                 document.getElementById('revenueDepartment').value = entry.department_id;
                 onMainDeptChange(); // shows/hides providing-dept & service-type sections for this dept
                 document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
@@ -1027,21 +1122,29 @@
 
                 // Restore service-type selection if this entry has one and the
                 // section is applicable for its department. This also derives
-                // the providing-department field (see onServiceTypeChange) —
-                // pass the linked entry's actual providing dept as a fallback
-                // so a legacy value outside the current mapping still shows.
+                // the providing-department field for normal cross-revenue
+                // departments, AND the economy actual-department field for
+                // Economy (see onServiceTypeChange) — prefer the entry's own
+                // economy_actual_department_id as the fallback source of
+                // truth (falling back to a legacy linked entry's department
+                // only if that's absent), so a value outside the current
+                // mapping still displays correctly instead of showing blank.
                 if (entry.service_type && !document.getElementById('serviceTypeSection').classList.contains('hidden')) {
                     document.getElementById('revenueServiceType').value = entry.service_type;
-                    onServiceTypeChange(linkedEntry ? linkedEntry.department_id : undefined);
+                    onServiceTypeChange(entry.economy_actual_department_id || (linkedEntry ? linkedEntry.department_id : undefined));
                     if (entry.service_type === 'أخرى') {
                         document.getElementById('revenueServiceTypeOther').value = entry.service_type_other || '';
                     }
                 }
 
-                // Restore economy actual-department selection if this entry has
-                // one and the section is applicable (main dept = "الاقتصادي")
-                if (entry.economy_actual_department_id && !document.getElementById('economyActualDeptSection').classList.contains('hidden')) {
-                    document.getElementById('revenueEconomyActualDept').value = entry.economy_actual_department_id;
+                // Fee-type Economy entries (إقامة / أتعاب طبيب / etc.) have no
+                // service_type mapping and no visible dropdown — but if this
+                // legacy entry was tagged to a REAL department (not Economy
+                // itself) despite being a fee-type, still surface it so it's
+                // not silently lost on save.
+                if (!entry.service_type && entry.economy_actual_department_id
+                    && entry.economy_actual_department_id !== entry.department_id) {
+                    onServiceTypeChange(entry.economy_actual_department_id);
                 }
 
                 // Restore decree-renewal answer if this entry's dept requires it
@@ -1052,6 +1155,12 @@
                     if (entry.needs_decree_renewal && entry.decree_renewal_name) {
                         document.getElementById('revenueDecreeRenewalName').value = entry.decree_renewal_name;
                     }
+                }
+
+                // Restore contractor selection for Satellite Daycare entries
+                if (!document.getElementById('revenueContractorSection').classList.contains('hidden') && entry.contractor_name) {
+                    const contractorSel = document.getElementById('revenueContractorName');
+                    if (contractorSel) contractorSel.value = entry.contractor_name;
                 }
 
                 document.getElementById('editModeIndicator').classList.remove('hidden');
@@ -1225,6 +1334,7 @@
     function cancelEditRevenue() {
         editingRevenueId = null;
         editingLinkedCrossId = null;
+        editingOriginalRevenueDate = null;
         clearRevenueForm();
         document.getElementById('editModeIndicator').classList.add('hidden');
         document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تسجيل الإيراد';
@@ -1286,17 +1396,16 @@
             }
         }
 
-        // ── Economy actual-department tracker: only for "الاقتصادي". ──────────
+        // ── Economy actual-department tracker: visibility & content are now
+        //    driven entirely by the selected SERVICE TYPE, exactly like
+        //    providingDepartmentSection (see onServiceTypeChange, called at
+        //    the bottom of this function). Just reset it here on every
+        //    main-dept change.
         const economySection = document.getElementById('economyActualDeptSection');
-        const needsEconomyDept = dept && isEconomyDept(dept.name_ar);
         if (economySection) {
-            if (needsEconomyDept) {
-                economySection.classList.remove('hidden');
-            } else {
-                economySection.classList.add('hidden');
-                const econSel = document.getElementById('revenueEconomyActualDept');
-                if (econSel) econSel.value = '';
-            }
+            economySection.classList.add('hidden');
+            const econSel = document.getElementById('revenueEconomyActualDept');
+            if (econSel) { econSel.value = ''; econSel.disabled = false; econSel.classList.remove('bg-gray-100', 'text-gray-500'); }
         }
 
         // ── Decree-renewal question: only for داي كير / صيدلية الخارجي /
@@ -1314,6 +1423,19 @@
                 const nameInput = document.getElementById('revenueDecreeRenewalName');
                 if (nameInput) nameInput.value = '';
                 document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+            }
+        }
+
+        // ── Contractor field: only for Satellite Daycare. ────────────────────
+        const contractorSection = document.getElementById('revenueContractorSection');
+        const needsContractor   = isSatelliteDaycareDept(dept);
+        if (contractorSection) {
+            if (needsContractor) {
+                contractorSection.classList.remove('hidden');
+            } else {
+                contractorSection.classList.add('hidden');
+                const cSel = document.getElementById('revenueContractorName');
+                if (cSel) cSel.value = '';
             }
         }
 
@@ -1397,6 +1519,79 @@
         if (!providingSection || !psel) return;
 
         const mainId = parseInt(document.getElementById('revenueDepartment').value) || null;
+        const mainDept = departments.find(d => d.id === mainId);
+
+        // ── Economy department: unified handling ────────────────────────────
+        // Economy never uses providingDepartmentSection / the generic
+        // cross-revenue mechanism (that's what caused the earlier attribution
+        // bug — it force-nulled economy_actual_department_id). Instead, the
+        // SAME service-type → department mapping that would normally drive
+        // providingDepartmentSection is applied directly to
+        // economyActualDeptSection, so staff set service type ONCE and the
+        // "actual department" is derived automatically — no second manual
+        // step, and no separate providing-department row is ever created.
+        //   - Mapped service types (تحليل دم/أشعة/أشعه تداخليه/باثولوجي/بنك
+        //     الدم): auto-filled and locked, same as the old providing-dept
+        //     auto-fill used to do.
+        //   - 'دواء': the one genuinely ambiguous case (3 pharmacies) — shown
+        //     as an editable dropdown restricted to just the pharmacies.
+        //   - Everything else (إقامة / مستلزمات / رسوم مرافق / أتعاب طبيب /
+        //     رسوم خدمة تمريضية / رسوم إشراف طبي / أخرى — fees intrinsic to
+        //     Economy admission itself, not delivered by another physical
+        //     department): section stays hidden; economy_actual_department_id
+        //     defaults to Economy's own id at save time (see
+        //     _doSaveRevenueEntry) — correct and expected, no user input
+        //     needed.
+        if (mainDept && isEconomyDept(mainDept.name_ar)) {
+            providingSection.classList.add('hidden');
+            psel.value = '';
+            psel.disabled = false;
+            psel.classList.remove('bg-gray-100', 'text-gray-500');
+
+            const econSection = document.getElementById('economyActualDeptSection');
+            const econSel     = document.getElementById('revenueEconomyActualDept');
+            const econHint    = document.getElementById('economyActualDeptHint');
+            if (!econSection || !econSel) return;
+
+            const lockEcon = (deptId) => {
+                const d = departments.find(dep => dep.id === deptId);
+                econSection.classList.remove('hidden');
+                econSel.innerHTML = `<option value="${deptId}">${d ? d.name_ar : deptId}</option>`;
+                econSel.value = String(deptId);
+                econSel.disabled = true;
+                econSel.classList.add('bg-gray-100', 'text-gray-500');
+                if (econHint) econHint.textContent = 'تم تحديد القسم الفعلي تلقائياً حسب نوع الخدمة — لا يمكن تغييره يدوياً.';
+            };
+            const hideEcon = () => {
+                econSection.classList.add('hidden');
+                econSel.value = '';
+                econSel.disabled = false;
+                econSel.classList.remove('bg-gray-100', 'text-gray-500');
+            };
+
+            if (val === 'دواء') {
+                let ids = PHARMACY_DEPT_IDS;
+                if (preserveDeptId && !ids.includes(preserveDeptId)) ids = [preserveDeptId, ...ids];
+                econSection.classList.remove('hidden');
+                econSel.disabled = false;
+                econSel.classList.remove('bg-gray-100', 'text-gray-500');
+                econSel.innerHTML = '<option value="">اختر الصيدلية</option>' + ids.map(id => {
+                    const d = departments.find(dep => dep.id === id);
+                    return `<option value="${id}">${d ? d.name_ar : id}</option>`;
+                }).join('');
+                if (preserveDeptId) econSel.value = String(preserveDeptId);
+                if (econHint) econHint.textContent = 'اختر الصيدلية التي صرفت الدواء فعلياً.';
+            } else if (val && SERVICE_TYPE_DEPT_ID_MAP[val] != null) {
+                lockEcon(preserveDeptId || SERVICE_TYPE_DEPT_ID_MAP[val]);
+            } else if (preserveDeptId) {
+                // Editing a legacy entry whose economy_actual_department_id
+                // doesn't match any current mapping — still show it.
+                lockEcon(preserveDeptId);
+            } else {
+                hideEcon();
+            }
+            return;
+        }
 
         const showAuto = (deptId) => {
             const d = departments.find(dep => dep.id === deptId);
@@ -1540,6 +1735,8 @@
         const revenueDecreeRenewalQuestionVisible = !document.getElementById('revenueDecreeRenewalSection').classList.contains('hidden');
         const needsDecreeRenewal   = document.getElementById('revenueNeedsDecreeRenewal')?.value || '';
         const decreeRenewalName    = document.getElementById('revenueDecreeRenewalName')?.value.trim() || '';
+        const contractorSectionVisible = !document.getElementById('revenueContractorSection').classList.contains('hidden');
+        const contractorName       = document.getElementById('revenueContractorName')?.value || '';
 
         // Sub department is always locked to main department — no manual
         // cross-dept selection anywhere in the system anymore.
@@ -1548,6 +1745,12 @@
         // ── Validation ────────────────────────────────────────────────────────
         if (!patientId)    { window.showToast('الرجاء اختيار مريض', 'error'); return; }
         if (!revenueDate)  { window.showToast('الرجاء اختيار تاريخ الخدمة', 'error'); return; }
+        {
+            const isEdit    = !!editingRevenueId;
+            const unchanged = isEdit && revenueDate === editingOriginalRevenueDate;
+            const dateError = validateRevenueDate(revenueDate, { isEdit, unchanged });
+            if (dateError) { window.showToast(dateError, 'error'); return; }
+        }
         if (!departmentId) { window.showToast('الرجاء اختيار القسم الرئيسي', 'error'); return; }
         if (!financialCategoryId) { window.showToast('الرجاء اختيار الفئة المالية', 'error'); return; }
         if (serviceTypeVisible) {
@@ -1571,6 +1774,10 @@
                 window.showToast('الرجاء اختيار أو كتابة اسم القرار المطلوب تجديده', 'error');
                 return;
             }
+        }
+        if (contractorSectionVisible && !contractorName) {
+            window.showToast('الرجاء اختيار اسم المتعاقد', 'error');
+            return;
         }
 
         const numericValue = parseFloat(totalValue);
@@ -1605,6 +1812,12 @@
         if (!editingRevenueId && baseData.needs_decree_renewal) {
             baseData.decree_renewal_processed = false;
         }
+
+        // ── Contractor column ────────────────────────────────────────────────
+        // Only set for Satellite Daycare entries; null for every other
+        // department (matches the null-when-not-applicable pattern used above
+        // for the decree-renewal columns).
+        baseData.contractor_name = contractorSectionVisible ? contractorName : null;
 
         const mainDeptId = parseInt(departmentId);
         const mainDeptNameStd = departments.find(d => d.id === mainDeptId)?.name_ar || '-';
@@ -1740,9 +1953,24 @@
                     revenueData.service_type_other = null;
                 }
 
-                revenueData.economy_actual_department_id = economySectionVisible && economyActualDeptId
-                    ? parseInt(economyActualDeptId)
-                    : null;
+                // Economy: auto-derive the "actually served by" department.
+                //   - Mapped/دواء case: economySectionVisible is true, the
+                //     dropdown holds the (auto-filled-and-locked, or
+                //     staff-picked pharmacy) department — use it.
+                //   - Fee-type case (إقامة / أتعاب طبيب / etc.): no dedicated
+                //     providing department exists — these charges belong to
+                //     Economy admission itself, so default to Economy's own
+                //     id. This keeps economy_actual_department_id populated
+                //     for every Economy entry with no exceptions, which is
+                //     what makes the dashboard's per-real-department
+                //     breakdown sum back exactly to Economy's total revenue.
+                if (economySectionVisible && economyActualDeptId) {
+                    revenueData.economy_actual_department_id = parseInt(economyActualDeptId);
+                } else if (isEconomyDept(mainDeptNameStd)) {
+                    revenueData.economy_actual_department_id = mainDeptId;
+                } else {
+                    revenueData.economy_actual_department_id = null;
+                }
 
                 let savedEntryId = editingRevenueId || null;
 
@@ -1783,6 +2011,7 @@
                     mainDept:          mainDeptNameStd,
                     subDept:           mainDeptNameStd,
                     financialCategory: catNameStd,
+                    contractorName:    contractorSectionVisible ? contractorName : null,
                     totalValue:        numericValue,
                     notes,
                     bundleRows:        [],
@@ -2037,6 +2266,7 @@
     <div class="row"><span class="label">القسم المقدِّم</span><span class="value">${data.mainDept || '-'}</span></div>
     <div class="row"><span class="label">القسم المحصِّل</span><span class="value">${data.subDept || '-'}</span></div>
     <div class="row"><span class="label">الفئة المالية</span><span class="value">${data.financialCategory || '-'}</span></div>
+    ${data.contractorName ? `<div class="row"><span class="label">اسم المتعاقد</span><span class="value">${data.contractorName}</span></div>` : ''}
 
     ${data.notes ? `<div class="row"><span class="label">ملاحظات</span><span class="value">${data.notes}</span></div>` : ''}
 
@@ -2117,7 +2347,15 @@
         document.getElementById('revenuePatientSearch').value = '';
         document.getElementById('revenuePatientId').value = '';
         document.getElementById('revenueDecreeNumber').value = '';
-        document.getElementById('revenueDate').value = new Date().toISOString().split('T')[0];
+        document.getElementById('revenueDate').value = todayISO();
+        // Constrain the native date picker to the current month → today.
+        // (This is a UX aid only — validateRevenueDate() in _doSaveRevenueEntry
+        // is what actually enforces the rule, so it can't be bypassed by typing
+        // a date directly or editing the DOM.)
+        {
+            const dInput = document.getElementById('revenueDate');
+            if (dInput) { dInput.min = currentMonthStartISO(); dInput.max = todayISO(); }
+        }
         document.getElementById('revenueDepartment').value = '';
         document.getElementById('revenueSubDepartment').innerHTML = '<option value="">اختر القسم الرئيسي أولاً</option>';
         document.getElementById('revenueFinancialCategory').value = '';
@@ -2145,7 +2383,7 @@
         // Reset economy actual-department section
         document.getElementById('economyActualDeptSection')?.classList.add('hidden');
         const econSel = document.getElementById('revenueEconomyActualDept');
-        if (econSel) econSel.value = '';
+        if (econSel) { econSel.value = ''; econSel.disabled = false; econSel.classList.remove('bg-gray-100', 'text-gray-500'); }
 
         // Reset decree-renewal section
         document.getElementById('revenueDecreeRenewalSection')?.classList.add('hidden');
@@ -2155,6 +2393,11 @@
         const decreeNameInput = document.getElementById('revenueDecreeRenewalName');
         if (decreeNameInput) decreeNameInput.value = '';
         document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+
+        // Reset contractor section
+        document.getElementById('revenueContractorSection')?.classList.add('hidden');
+        const contractorSel = document.getElementById('revenueContractorName');
+        if (contractorSel) contractorSel.value = '';
 
         // Re-enable save button
         const saveBtn = document.getElementById('saveRevenueBtn');
@@ -2276,7 +2519,7 @@
     function buildRevenueTableModule(rows, viewAll, adminUser) {
         if (rows.length === 0) return '<div class="text-center text-gray-400 py-4">لا توجد إدخالات</div>';
         const subTotal = rows.reduce((s, r) => s + (r.total_value || 0), 0);
-        const colSpanBase = viewAll ? 10 : 9;
+        const colSpanBase = viewAll ? 11 : 10;
         return `
         <div class="overflow-x-auto">
         <table class="w-full text-sm border">
@@ -2290,6 +2533,7 @@
                     <th class="p-2 border">القسم المحصل للإيراد</th>
                     <th class="p-2 border">الفئة المالية</th>
                     <th class="p-2 border">نوع الخدمة</th>
+                    <th class="p-2 border">المتعاقد</th>
                     <th class="p-2 border">القيمة (ج.م)</th>
                     ${viewAll ? '<th class="p-2 border">تم بواسطة</th>' : ''}
                     <th class="p-2 border">ملاحظات</th>
@@ -2310,6 +2554,7 @@
                         <td class="p-2 border">${r.sub_department?.name_ar || '-'}<\/td>
                         <td class="p-2 border">${r.financial_categories?.category_name || '-'}<\/td>
                         <td class="p-2 border ${r.service_type === 'دواء' ? 'text-teal-700 font-semibold' : ''}">${svcType}<\/td>
+                        <td class="p-2 border">${r.contractor_name || '-'}<\/td>
                         <td class="p-2 border font-bold">${(r.total_value || 0).toLocaleString()} ج.م<\/td>
                         ${viewAll ? `<td class="p-2 border">${r.created_by_name || '-'}<\/td>` : ''}
                         <td class="p-2 border">${r.notes || '-'}<\/td>
@@ -2511,6 +2756,7 @@
             'الفئة المالية': r.financial_categories?.category_name || '-',
             'نوع الخدمة': r.service_type ? (r.service_type === 'أخرى' ? `أخرى - ${r.service_type_other || ''}` : r.service_type) : '-',
             'القسم الفعلي (اقتصادي)': r.economy_actual_department_name || '-',
+            'اسم المتعاقد': r.contractor_name || '-',
             'يحتاج تجديد قرار': r.needs_decree_renewal === true ? 'نعم' : (r.needs_decree_renewal === false ? 'لا' : '-'),
             'اسم القرار المطلوب تجديده': r.decree_renewal_name || '-',
             'القيمة (ج.م)': r.total_value,
@@ -2600,9 +2846,14 @@
             searchInput.addEventListener('input', searchPatientsForRevenue);
         }
 
-        const today = new Date().toISOString().split('T')[0];
+        const today = todayISO();
         const dateInput = document.getElementById('revenueDate');
-        if (dateInput) dateInput.value = today;
+        if (dateInput) {
+            dateInput.value = today;
+            // Same current-month → today constraint as clearRevenueForm().
+            dateInput.min = currentMonthStartISO();
+            dateInput.max = today;
+        }
 
         const now = new Date();
         const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];

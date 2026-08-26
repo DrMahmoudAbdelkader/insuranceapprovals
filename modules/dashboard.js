@@ -15,15 +15,16 @@
  *   6. SECTION ORGANISATION — clear gradient headers on every section so users
  *      know where to look.
  *   7. MEDICATION BY DEPARTMENT — new section breaking out medication revenue
- *      per department: the 3 ordinary pharmacy departments (outpatient,
- *      inpatient, daycare) at full revenue, plus each of the 8 mixed-service
- *      departments' entries explicitly tagged service_type = 'دواء'.
+ *      per department: the 4 ordinary pharmacy departments (outpatient,
+ *      inpatient, daycare, Satellite Daycare) at full revenue, plus each of
+ *      the 8 mixed-service departments' entries explicitly tagged
+ *      service_type = 'دواء'.
  */
 (function () {
     'use strict';
 
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-    const MED_KEYWORDS = ['داي كير', 'صيدلية الخارجي', 'صيدلية الداخلي'];
+    const MED_KEYWORDS = ['داي كير', 'صيدلية الخارجي', 'صيدلية الداخلي', 'Satellite Daycare'];
     // Any entry tagged with this service_type (from the 8 mixed-service depts —
     // ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology, Outpatient
     // Clinics — see revenue.js) is ALSO medication spend, on top of the pharmacy
@@ -45,6 +46,7 @@
         { key: 'صيدلية الخارجي', label: 'Outpatient Pharmacy' },
         { key: 'صيدلية الداخلي', label: 'Inpatient Pharmacy'  },
         { key: 'داي كير',        label: 'Daycare Pharmacy'    },
+        { key: 'Satellite Daycare', label: 'Satellite Daycare Pharmacy' },
     ];
 
     // ── Economy department: pre-migration fallback ─────────────────────────
@@ -695,8 +697,9 @@
 
         /* ── Medication breakdown by department ──────────────────────────────
          * One row per source of medication revenue:
-         *   · The 3 ordinary pharmacy departments (outpatient / inpatient /
-         *     daycare) — their ENTIRE revenue counts as medication.
+         *   · The 4 ordinary pharmacy departments (outpatient / inpatient /
+         *     daycare / Satellite Daycare) — their ENTIRE revenue counts as
+         *     medication.
          *   · Each of the 8 mixed-service departments (ICU, BMT, ER, Economic,
          *     Surgery, Pediatrics, Inpatient Oncology, Outpatient Clinics) —
          *     ONLY the portion of their entries explicitly tagged
@@ -1922,11 +1925,15 @@ ${state.compareMode ? `
             const wA = deptWdA(nm), wB = deptWdB(nm);
             const aRev    = dA.revenue / wA;
             const bRev    = dB.revenue / wB;
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
-            const aPats   = (dA.patients || 0) / wA;
-            const bPats   = (dB.patients || 0) / wB;
-            return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
+            const aVisitsRaw = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const aPatsRaw   = dA.patients || 0;
+            const bPatsRaw   = dB.patients || 0;
+            const aVisits = aVisitsRaw / wA;
+            const bVisits = bVisitsRaw / wB;
+            const aPats   = aPatsRaw / wA;
+            const bPats   = bPatsRaw / wB;
+            return { id: dA.id, name: nm, aRev, bRev, aVisitsRaw, bVisitsRaw, aPatsRaw, bPatsRaw, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
         });
         /* Add depts only in B */
         const deptIdsA = new Set((mA.deptList || []).map(d => d.id));
@@ -1934,9 +1941,11 @@ ${state.compareMode ? `
             const nm = deptName(dB.id);
             const wB = deptWdB(nm);
             const bRev    = dB.revenue / wB;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
-            const bPats   = (dB.patients || 0) / wB;
-            deptCmp.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bPatsRaw   = dB.patients || 0;
+            const bVisits = bVisitsRaw / wB;
+            const bPats   = bPatsRaw / wB;
+            deptCmp.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisitsRaw: 0, bVisitsRaw, aPatsRaw: 0, bPatsRaw, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
         });
         deptCmp.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
@@ -1955,19 +1964,25 @@ ${state.compareMode ? `
             const wA = deptWdA(nm), wB = deptWdB(nm);
             const aRev    = (dA.directRevenue || 0) / wA;
             const bRev    = (dB.directRevenue || 0) / wB;
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
-            const aPats   = (dA.patients || 0) / wA;
-            const bPats   = (dB.patients || 0) / wB;
-            return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
+            const aVisitsRaw = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const aPatsRaw   = dA.patients || 0;
+            const bPatsRaw   = dB.patients || 0;
+            const aVisits = aVisitsRaw / wA;
+            const bVisits = bVisitsRaw / wB;
+            const aPats   = aPatsRaw / wA;
+            const bPats   = bPatsRaw / wB;
+            return { id: dA.id, name: nm, aRev, bRev, aVisitsRaw, bVisitsRaw, aPatsRaw, bPatsRaw, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
         });
         (mB.deptList || []).filter(d => !deptIdsA.has(d.id)).forEach(dB => {
             const nm = deptName(dB.id);
             const wB = deptWdB(nm);
             const bRev    = (dB.directRevenue || 0) / wB;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
-            const bPats   = (dB.patients || 0) / wB;
-            deptCmpEx.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bPatsRaw   = dB.patients || 0;
+            const bVisits = bVisitsRaw / wB;
+            const bPats   = bPatsRaw / wB;
+            deptCmpEx.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisitsRaw: 0, bVisitsRaw, aPatsRaw: 0, bPatsRaw, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
         });
         deptCmpEx.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
 
@@ -2007,16 +2022,20 @@ ${state.compareMode ? `
                 const wA = deptWdA(nm), wB = deptWdB(nm);
                 const a = dA[group], b = dB[group];
                 const aRev    = a.revenue / wA, bRev    = b.revenue / wB;
-                const aVisits = a.visits  / wA, bVisits = b.visits  / wB;
-                const aPats   = a.patients / wA, bPats  = b.patients / wB;
-                return { id: dA.id, name: nm, aRev, bRev, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
+                const aVisitsRaw = a.visits || 0, bVisitsRaw = b.visits || 0;
+                const aPatsRaw   = a.patients || 0, bPatsRaw = b.patients || 0;
+                const aVisits = aVisitsRaw / wA, bVisits = bVisitsRaw / wB;
+                const aPats   = aPatsRaw / wA, bPats  = bPatsRaw / wB;
+                return { id: dA.id, name: nm, aRev, bRev, aVisitsRaw, bVisitsRaw, aPatsRaw, bPatsRaw, aVisits, bVisits, aPats, bPats, diff: aRev - bRev, wA, wB };
             });
             (mB.deptCatSplitList || []).filter(d => !splitIdsA.has(d.id)).forEach(dB => {
                 const nm = deptName(dB.id);
                 const wB = deptWdB(nm);
                 const b = dB[group];
-                const bRev = b.revenue / wB, bVisits = b.visits / wB, bPats = b.patients / wB;
-                list.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
+                const bRev = b.revenue / wB;
+                const bVisitsRaw = b.visits || 0, bPatsRaw = b.patients || 0;
+                const bVisits = bVisitsRaw / wB, bPats = bPatsRaw / wB;
+                list.push({ id: dB.id, name: nm, aRev: 0, bRev, aVisitsRaw: 0, bVisitsRaw, aPatsRaw: 0, bPatsRaw, aVisits: 0, bVisits, aPats: 0, bPats, diff: -bRev, wA: deptWdA(nm), wB });
             });
             const filtered = list.filter(d => d.aRev || d.bRev || d.aVisits || d.bVisits || d.aPats || d.bPats);
             filtered.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
@@ -2119,11 +2138,11 @@ ${state.compareMode ? `
                         <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Rev/wd (EGP)</th>
                         <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Rev/wd (EGP)</th>
                         <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Rev %</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits/wd</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Visits<br><span class="font-normal text-[10px]">actual · /wd</span></th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Visits<br><span class="font-normal text-[10px]">actual · /wd</span></th>
                         <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Visits %</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Pats/wd</th>
-                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Pats/wd</th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-indigo-50 text-indigo-700">A Unique Pats<br><span class="font-normal text-[10px]">actual · /wd</span></th>
+                        <th class="text-right py-2.5 px-3 font-semibold bg-rose-50 text-rose-700">B Unique Pats<br><span class="font-normal text-[10px]">actual · /wd</span></th>
                         <th class="text-right py-2.5 px-3 font-semibold text-gray-500">Δ Pats %</th>
                     </tr>
                 </thead>
@@ -2152,11 +2171,11 @@ ${state.compareMode ? `
                             <td class="py-2.5 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${aRevCell}</td>
                             <td class="py-2.5 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${bRevCell}</td>
                             <td class="py-2.5 px-3 text-right font-bold text-base ${d.aRev===d.bRev?'t-nt':revCl}">${revStr}</td>
-                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aVisits)}</td>
-                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bVisits)}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700" title="Actual visits in Period A; normalized over ${d.wA ?? wdA} working days"><div class="font-semibold">${fmt(d.aVisitsRaw || 0)}</div><div class="text-[10px] text-indigo-500">${fmtF(d.aVisits)} /wd</div></td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700" title="Actual visits in Period B; normalized over ${d.wB ?? wdB} working days"><div class="font-semibold">${fmt(d.bVisitsRaw || 0)}</div><div class="text-[10px] text-rose-500">${fmtF(d.bVisits)} /wd</div></td>
                             <td class="py-2.5 px-3 text-right">${pctChangeHtml(d.aVisits, d.bVisits)}</td>
-                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700">${fmtF(d.aPats)}</td>
-                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700">${fmtF(d.bPats)}</td>
+                            <td class="py-2.5 px-3 text-right bg-indigo-50/50 text-indigo-700" title="Actual unique patients in Period A; normalized over ${d.wA ?? wdA} working days"><div class="font-semibold">${fmt(d.aPatsRaw || 0)}</div><div class="text-[10px] text-indigo-500">${fmtF(d.aPats)} /wd</div></td>
+                            <td class="py-2.5 px-3 text-right bg-rose-50/50 text-rose-700" title="Actual unique patients in Period B; normalized over ${d.wB ?? wdB} working days"><div class="font-semibold">${fmt(d.bPatsRaw || 0)}</div><div class="text-[10px] text-rose-500">${fmtF(d.bPats)} /wd</div></td>
                             <td class="py-2.5 px-3 text-right">${pctChangeHtml(d.aPats, d.bPats)}</td>
                         </tr>`;
                     }).join('')}
@@ -2791,7 +2810,7 @@ ${state.compareMode ? `
          * shown for reference — it is a breakdown source, not additional
          * money on top of the other rows. */
         const ws2 = wb.addWorksheet('Departments A vs B');
-        const hdr2 = ws2.addRow(['Department', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)', 'Visits A/wd', 'Visits B/wd', 'Patients A/wd', 'Patients B/wd']);
+        const hdr2 = ws2.addRow(['Department', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)', 'Visits A (actual)', 'Visits A/wd', 'Visits B (actual)', 'Visits B/wd', 'Unique Patients A (actual)', 'Patients A/wd', 'Unique Patients B (actual)', 'Patients B/wd']);
         styleHeaderRow(hdr2);
         const deptMapB = Object.fromEntries((mB.deptList || []).map(d => [d.id, d]));
         const seen = new Set();
@@ -2799,43 +2818,53 @@ ${state.compareMode ? `
             const dB = deptMapB[dA.id] || { revenue: 0, patients: 0, dailyPats: {} };
             seen.add(dA.id);
             const wA = deptWdA(dA.name), wB = deptWdB(dA.name);
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const aVisitsRaw = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const aVisits = aVisitsRaw / wA;
+            const bVisits = bVisitsRaw / wB;
+            const aPatsRaw = dA.patients || 0, bPatsRaw = dB.patients || 0;
             ws2.addRow([dA.name, Math.round(dA.revenue), Math.round(dB.revenue), Math.round(dA.revenue - dB.revenue),
-                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wA).toFixed(1), ((dB.patients||0)/wB).toFixed(1)]);
+                aVisitsRaw, aVisits.toFixed(1), bVisitsRaw, bVisits.toFixed(1), aPatsRaw, (aPatsRaw / wA).toFixed(1), bPatsRaw, (bPatsRaw / wB).toFixed(1)]);
         });
         (mB.deptList || []).filter(d => !seen.has(d.id)).forEach(dB => {
             const wB = deptWdB(dB.name);
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisits = bVisitsRaw / wB;
+            const bPatsRaw = dB.patients || 0;
             ws2.addRow([dB.name, 0, Math.round(dB.revenue), Math.round(-dB.revenue),
-                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wB).toFixed(1)]);
+                0, '0.0', bVisitsRaw, bVisits.toFixed(1), 0, '0.0', bPatsRaw, (bPatsRaw / wB).toFixed(1)]);
         });
-        autoWidth(ws2, [34, 18, 18, 18, 14, 14, 14, 14]);
+        autoWidth(ws2, [34, 18, 18, 18, 16, 14, 16, 14, 22, 16, 22, 16]);
 
         /* Same per-department comparison, but revenue excludes each
          * department's Economy-attributed share (directRevenue only) —
          * mirrors the "excluding Economy revenue attribution" table on
          * the dashboard. Visits/patients are unchanged from ws2. */
         const ws2b = wb.addWorksheet('Departments A vs B (excl Economy)');
-        const hdr2b = ws2b.addRow(['Department', 'Direct Revenue A (EGP)', 'Direct Revenue B (EGP)', 'Diff (EGP)', 'Visits A/wd', 'Visits B/wd', 'Patients A/wd', 'Patients B/wd']);
+        const hdr2b = ws2b.addRow(['Department', 'Direct Revenue A (EGP)', 'Direct Revenue B (EGP)', 'Diff (EGP)', 'Visits A (actual)', 'Visits A/wd', 'Visits B (actual)', 'Visits B/wd', 'Unique Patients A (actual)', 'Patients A/wd', 'Unique Patients B (actual)', 'Patients B/wd']);
         styleHeaderRow(hdr2b);
         const seenEx = new Set();
         (mA.deptList || []).forEach(dA => {
             const dB = deptMapB[dA.id] || { directRevenue: 0, patients: 0, dailyPats: {} };
             seenEx.add(dA.id);
             const wA = deptWdA(dA.name), wB = deptWdB(dA.name);
-            const aVisits = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0) / wA;
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const aVisitsRaw = Object.values(dA.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const aVisits = aVisitsRaw / wA;
+            const bVisits = bVisitsRaw / wB;
+            const aPatsRaw = dA.patients || 0, bPatsRaw = dB.patients || 0;
             ws2b.addRow([dA.name, Math.round(dA.directRevenue || 0), Math.round(dB.directRevenue || 0), Math.round((dA.directRevenue || 0) - (dB.directRevenue || 0)),
-                aVisits.toFixed(1), bVisits.toFixed(1), ((dA.patients||0)/wA).toFixed(1), ((dB.patients||0)/wB).toFixed(1)]);
+                aVisitsRaw, aVisits.toFixed(1), bVisitsRaw, bVisits.toFixed(1), aPatsRaw, (aPatsRaw / wA).toFixed(1), bPatsRaw, (bPatsRaw / wB).toFixed(1)]);
         });
         (mB.deptList || []).filter(d => !seenEx.has(d.id)).forEach(dB => {
             const wB = deptWdB(dB.name);
-            const bVisits = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0) / wB;
+            const bVisitsRaw = Object.values(dB.dailyPats || {}).reduce((s, v) => s + v, 0);
+            const bVisits = bVisitsRaw / wB;
+            const bPatsRaw = dB.patients || 0;
             ws2b.addRow([dB.name, 0, Math.round(dB.directRevenue || 0), Math.round(-(dB.directRevenue || 0)),
-                '0.0', bVisits.toFixed(1), '0.0', ((dB.patients||0)/wB).toFixed(1)]);
+                0, '0.0', bVisitsRaw, bVisits.toFixed(1), 0, '0.0', bPatsRaw, (bPatsRaw / wB).toFixed(1)]);
         });
-        autoWidth(ws2b, [34, 20, 20, 18, 14, 14, 14, 14]);
+        autoWidth(ws2b, [34, 20, 20, 18, 16, 14, 16, 14, 22, 16, 22, 16]);
 
         /* Per-department comparison split by financial category group —
          * "state" = financial_category_id 1/4/6 (STATE_FUNDED_CAT_IDS),

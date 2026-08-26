@@ -110,7 +110,7 @@
         'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
     ];
     const MED_SERVICE_TYPE  = 'دواء';
-    const PHARMACY_KEYWORDS = ['صيدلية الخارجي', 'صيدلية الداخلي', 'داي كير'];
+    const PHARMACY_KEYWORDS = ['صيدلية الخارجي', 'صيدلية الداخلي', 'داي كير', 'Satellite Daycare'];
     function svcType(r)      { return (r.service_type || '').trim(); }
     function isPharmacyDept(name) { return PHARMACY_KEYWORDS.some(k => (name || '').includes(k)); }
 
