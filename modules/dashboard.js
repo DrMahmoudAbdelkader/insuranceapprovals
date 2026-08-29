@@ -38,7 +38,13 @@
     const SERVICE_TYPE_DEPTS = [
         'العناية المركزة', 'زرع النخاع', 'العمليات',
         'الطوارئ', 'الاقتصادي',
-        'الجراحة', 'الأطفال', 'قسم الداخلي أورام',
+        // ⚠ 2026-08-29 FIX: 'الأطفال' was silently matching nothing — the
+        // real departments.name_ar value is 'طب الأطفال' (confirmed against
+        // exported entries). Any name in this array that doesn't exactly
+        // match departments.name_ar resolves to id=null and its whole row
+        // reports 0 revenue with NO error — see the console.warn added
+        // below, which now catches this class of bug automatically.
+        'الجراحة', 'طب الأطفال', 'قسم الداخلي أورام',
     ];
     // Ordinary pharmacy departments, labeled individually (not lumped together)
     // so the new breakdown table can show each one on its own row.
@@ -712,6 +718,13 @@
         PHARMACY_DEPTS.forEach(pd => {
             const deptObj = depts.find(d => d.name_ar === pd.key);
             const id   = deptObj ? deptObj.id : null;
+            if (!deptObj) {
+                console.warn(
+                    `[Medication by Department] No department matches configured pharmacy key "${pd.key}" ` +
+                    `(label "${pd.label}") — this row will show 0 revenue. Known department names: ` +
+                    `${depts.map(d => d.name_ar).join(' | ')}`
+                );
+            }
             const rec  = id !== null ? deptMap[id] : null;
             medByDept.push({
                 id, name: pd.label, source: 'pharmacy',
@@ -723,11 +736,24 @@
         SERVICE_TYPE_DEPTS.forEach(deptNameAr => {
             const deptObj = depts.find(d => d.name_ar === deptNameAr);
             const id   = deptObj ? deptObj.id : null;
+            // Guard: a name in SERVICE_TYPE_DEPTS that doesn't exactly match
+            // departments.name_ar used to fail silently and just report 0
+            // revenue for that whole department (this is exactly what
+            // happened with 'الأطفال' vs the real 'طب الأطفال'). Warn loudly
+            // instead so a future rename/typo is caught immediately instead
+            // of quietly under-reporting medication revenue.
+            if (!deptObj) {
+                console.warn(
+                    `[Medication by Department] No department matches configured name "${deptNameAr}" — ` +
+                    `this row will show 0 revenue. Check departments.name_ar for the correct spelling. ` +
+                    `Known department names: ${depts.map(d => d.name_ar).join(' | ')}`
+                );
+            }
             const rev  = (id !== null && svcTypeByDept[id]) ? (svcTypeByDept[id][MED_SERVICE_TYPE] || 0) : 0;
             const pats = (id !== null && svcTypeByDeptPats[id] && svcTypeByDeptPats[id][MED_SERVICE_TYPE])
                 ? svcTypeByDeptPats[id][MED_SERVICE_TYPE].size : 0;
             medByDept.push({
-                id, name: deptNameAr, source: 'tagged',
+                id, name: deptObj ? deptObj.name_ar : deptNameAr, source: 'tagged',
                 revenue: rev, patients: pats,
             });
         });
