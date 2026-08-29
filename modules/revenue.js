@@ -133,10 +133,11 @@
         return !!dept && dept.name_ar === SATELLITE_DAYCARE_DEPT_NAME;
     }
 
-    // Most-common decree names — shown as searchable suggestions. The field
-    // is NOT restricted to this list: the user can always type a different
-    // name if the one they need isn't here.
-    const DECREE_RENEWAL_NAMES = [
+    // Most-common decree names — used ONLY as an offline fallback if the
+    // live catalog fetch below fails (e.g. network hiccup on load). The
+    // field is NOT restricted to these either way: the user can always
+    // type a different name if the one they need isn't suggested.
+    const DECREE_RENEWAL_NAMES_FALLBACK = [
         'علاج هرموني',
         'هرموني + زولادكس',
         'تاموكسفين',
@@ -168,6 +169,53 @@
         'مناعي كيترودا',
         'موجه فيكتيبكس',
     ];
+
+    // Live suggestion list for the "اسم القرار المطلوب تجديده" combobox —
+    // loaded from decree_treatment_plans (same table/column the decree
+    // request-entry module's plan catalog reads: reception_display_name,
+    // is_active=true), so both modules suggest the exact same set of
+    // treatment plan names. This keeps the free-typed text on this field
+    // consistent with what decree-request-entry.js stores, which matters
+    // for the "التكرارات المحتملة" cross-module matching (it matches on
+    // reception_display_name equality via decree_tracker_plan_mapping).
+    // Populated by loadDecreeTreatmentPlanNames() (see loadRevenueData()
+    // below); starts out as the static fallback so the field still works
+    // if that fetch hasn't completed yet or fails.
+    let DECREE_RENEWAL_NAMES = [...DECREE_RENEWAL_NAMES_FALLBACK];
+
+    async function loadDecreeTreatmentPlanNames() {
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        // Pulls from BOTH sources the decree-request-entry.js catalog does:
+        // the official catalog (decree_treatment_plans) AND custom plans
+        // added from that module (decree_custom_treatment_plans, is_active
+        // = true means "not yet promoted into the official catalog" — see
+        // promoteCustomPlan() in decree-request-entry.js). Without the
+        // second query, any custom plan typed in over there never appeared
+        // as a suggestion here, so the two modules drifted out of sync on
+        // exactly the plans that need it most (brand-new/unreviewed ones).
+        const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=reception_display_name&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=1000`;
+        const customUrl = `${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=reception_display_name&is_active=eq.true&order=reception_display_name.asc&limit=1000`;
+        try {
+            const [catalogRes, customRes] = await Promise.all([
+                axios.get(catalogUrl, { headers }),
+                axios.get(customUrl, { headers }).catch(e => {
+                    // Non-fatal: the field still works with just the
+                    // official catalog if this fails (e.g. an RLS policy
+                    // blocking read access on decree_custom_treatment_plans).
+                    console.error('Error loading custom decree treatment plan names:', e);
+                    return { data: [] };
+                }),
+            ]);
+            const names = [...new Set([
+                ...(catalogRes.data || []).map(p => p.reception_display_name),
+                ...(customRes.data || []).map(p => p.reception_display_name),
+            ].filter(Boolean))];
+            if (names.length) DECREE_RENEWAL_NAMES = names;
+        } catch (e) {
+            console.error('Error loading decree treatment plan names (using fallback list):', e);
+        }
+    }
 
     // ── Economy ("الاقتصادي") tracking config ─────────────────────────────────
     // Economy patients are recorded with main=sub="الاقتصادي" on purpose (that's
@@ -703,6 +751,11 @@
     async function loadRevenueData() {
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
+
+        // Fired in parallel with the rest of this function — it only
+        // touches DECREE_RENEWAL_NAMES (used by filterDecreeRenewalNames()
+        // on demand), so it doesn't need to block anything below.
+        loadDecreeTreatmentPlanNames();
 
         try {
             console.log('Loading departments...');

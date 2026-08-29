@@ -86,8 +86,19 @@
     // pattern as create_decree_request_case) since a hidden button never
     // stops a direct API call.
     const DELETE_ALLOWED_ROLES = ['admin', 'manager'];
+    // Who can promote a custom plan into the official catalog (see the
+    // "خطط مخصصة تنتظر الاعتماد" admin panel and promoteCustomPlan() below).
+    // Mirrors delete rights — same trust level.
+    const PROMOTE_ALLOWED_ROLES = ['admin', 'manager'];
     const CATALOG_LIMIT = 1000;
     const CASE_LIMIT = 500;
+    const DUP_LIMIT = 2000;
+    // Cross-module duplicate detection reads directly from the tracker
+    // module's source table (decree-renewal-patient-tracker.js does the
+    // same, and only needs SELECT — no RPC involved).
+    const TRACKER_TABLE = 'revenue_entries';
+    const PLAN_MAPPING_TABLE = 'decree_tracker_plan_mapping';
+    const DUP_OVERRIDE_TABLE = 'decree_duplicate_overrides';
     const SEARCH_DEBOUNCE_MS = 220;
     // Custom plans typed in by staff (via "أضف خطة مخصصة") aren't real rows
     // in decree_treatment_plans yet — they only become real catalog entries
@@ -111,6 +122,52 @@
         ['BRAIN_CNS', 'أورام المخ والجهاز العصبي المركزي'],
         ['GYNECOLOGICAL_CANCER', 'أورام النساء'],
         ['BONE_SOFT_TISSUE', 'أورام العظام والأنسجة الرخوة'],
+
+        // --- Added from the new cancer-type list (ICD-11 code kept only as a
+        // trailing comment for reference — this module has no ICD-code field
+        // on tumor_type itself; diagnosis_code is a separate, plan-level
+        // field, see p_diagnosis_code elsewhere in this file). Entries whose
+        // English name already matched an existing row above (Breast, Lung,
+        // Liver, Bladder Cancer) were skipped, not duplicated. The items
+        // below overlap in scope with an existing umbrella row (Bone and
+        // Soft Tissue / Colorectal / Gynecological) but were kept as their
+        // own specific entries per explicit confirmation.
+        ['BONE_CANCER', 'سرطان بالعظام'], // C40.9
+        ['SOFT_TISSUE_SARCOMA', 'سرطان بالانسجه الرخوه'], // C49.9
+        ['COLON_CANCER', 'سرطان القولون'], // C18.9
+        ['RECTAL_CANCER_WITH_COLONIC_STRICTURE', 'سرطان مستقيم + ضيق بالقولون'], // AB31.5
+        ['CERVICAL_CANCER', 'سرطان بعنق الرحم'], // C53.9
+        ['CLITORAL_CANCER', 'سرطان بالبظر'], // AA93.6
+        ['LIP_CANCER', 'سرطان الشفه'], // C44.0
+        ['PELVIC_CANCER', 'سرطان بالحوض'], // U55.5
+        ['PHARYNGEAL_CANCER', 'سرطان بالبلعوم'], // C13.9
+        ['NASAL_CAVITY_CANCER', 'سرطان بداخل الانف'], // C30.0
+        ['PARANASAL_SINUS_CANCER', 'سرطان بالجيوب الانفيه'], // C31.9
+        ['LARYNGEAL_CANCER', 'سرطان بالحنجره'], // C32.9
+        ['HEAD_AND_NECK_CANCER', 'سرطان بالرأس والرقبه'], // C76.0
+        ['KIDNEY_CANCER', 'سرطان الكلي'], // C64.9
+        ['ESOPHAGEAL_CANCER', 'سرطان المرىء'], // C15.9
+        ['ANAL_CANCER', 'سرطان بالشرج'], // C21.0
+        ['BILE_DUCT_CANCER', 'سرطان القنوات المراريه'], // C24.9
+        ['ADRENAL_GLAND_CANCER', 'سرطان بالغده الكظريه'], // C74.9
+        ['PLEURAL_MESOTHELIOMA', 'سرطان بالغشاء البللوري'], // C38.4
+        ['SKIN_CANCER', 'سرطان بالجلد'], // C44.9
+        ['TONGUE_CANCER', 'سرطان باللسان'], // C02.9
+        ['ORAL_CAVITY_CANCER', 'سرطان بالفم'], // C04.9
+        ['PALATE_CANCER', 'سرطان سقف الفم'], // C05.9
+        ['SALIVARY_GLAND_CANCER', 'سرطان بالغده اللعابيه'], // C08.9
+        ['URETERAL_CANCER', 'سرطان بالحالب'], // AA51.9
+        ['NEUROBLASTOMA', 'سرطان بالعقد العصبيه'], // AB10.8
+        ['HEPATITIS_C_WITH_SUSPECTED_HEPATIC_FOCAL_LESION', 'التهاب كبدي سي واشتباه بؤره سرطانيه بالكبد'], // AA59.2
+        ['LIVER_CIRRHOSIS_WITH_SUSPECTED_HEPATIC_FOCAL_LESION', 'تليف كبدي وسكر بالدم وتضخم بالطحال واشتباه بؤره سرطانيه بالكبد'], // U94.4
+        ['PLASMA_CELL_CANCER', 'سرطان بالخلايا البلازميه'], // AB23.9
+        ['BLADDER_CANCER_STATUS_POST_RESECTION', 'ما بعد استئصال ورم سرطاني بالمثانه'], // AB12.8
+        ['CANCER_REQUIRING_BLOOD_TRANSFUSION', 'مريض سرطان يحتاج نقل دم ومشتقاته'], // AB18.9
+        ['MYCOSIS_FUNGOIDES', 'سرطان بالجلد (M.F)'], // U86.9
+        ['NEURAL_CELL_CANCER', 'سرطان بالخلايا العصبيه'], // AB27.6
+        ['JAW_TUMOR_STATUS_POST_RESECTION_WITH_BONE_DEFORMITY', 'ما بعد استئصال ورم سرطاني بالفك مع تشوه بعظام الفك'], // AB30.0
+        ['RECURRENT_TREATMENT_RESISTANT_NEUROENDOCRINE_TUMOR', 'ورم سرطاني بالغدد العصبيه مرتجع غير مستجيب للعلاج'], // AB45.1
+
         ['OTHER_ONCOLOGY', 'ورم أخر بالأورام'],
         ['OTHER_CUSTOM', 'أخرى / مخصص'],
     ];
@@ -141,8 +198,17 @@
     let initialized = false;
     let catalog = [];
     let aliases = [];
-    // Locally-cached custom plans (see LOCAL_CUSTOM_PLANS_KEY above),
-    // loaded once at module init and kept in sync with localStorage.
+    // Server-side custom plans (decree_custom_treatment_plans, is_active=
+    // true) — the shared, cross-user/cross-device source of truth for
+    // custom plans anyone has added before. Loaded in loadCatalog() so it
+    // always reflects the same server state the "التكرارات المحتملة"
+    // matching and the revenue module's dropdown both read from.
+    let serverCustomPlans = [];
+    // Locally-cached custom plans (see LOCAL_CUSTOM_PLANS_KEY above) — now
+    // only a fallback for the brief window between saving a brand-new
+    // custom plan and the next loadCatalog() refresh; serverCustomPlans is
+    // the canonical list once it's loaded. Loaded once at module init and
+    // kept in sync with localStorage.
     let localCustomPlans = [];
     let selectedPatient = null;
     let selectedPlan = null;
@@ -152,6 +218,30 @@
     let editingCase = null;
     let editingCasePlan = null;
     let canDeleteCases = false;
+    // Whether the logged-in user can promote a custom plan into the
+    // official catalog (see PROMOTE_ALLOWED_ROLES / requireAllowedRole()).
+    let canPromoteCustomPlans = false;
+    // Ids ticked in the requests table, for the bulk "mark selected as
+    // done" toolbar. This is a lightweight, separate marker
+    // (marked_done_at) from the formal case_status/attempt_status
+    // workflow above — no request id or response text required, just a
+    // timestamp of when it was marked.
+    let selectedCaseIds = new Set();
+    // Which sub-tab of the cases card is showing: the normal requests
+    // list, or the cross-module duplicates view.
+    let activeCasesTab = 'requests';
+    // Duplicates tab state — loaded lazily the first time that tab is
+    // opened (see loadDuplicatesData()).
+    let dupDataLoaded = false;
+    let dupTrackerRows = [];       // rows from revenue_entries (the tracker module's source table)
+    let dupMappings = [];          // decree_tracker_plan_mapping rows
+    let dupOverrides = [];         // decree_duplicate_overrides rows (confirmed "not a duplicate")
+    let dupShowConfirmed = false;  // toggle: include already-confirmed-not-duplicate pairs in the list
+    // Unified tab state — combines this module's requests with the
+    // revenue module's renewal entries via decree_all_requests_export
+    // (see SQL migration). Loaded lazily the first time that tab opens.
+    let uniDataLoaded = false;
+    let uniRows = [];
     let currentPatientSearchToken = 0;
     let patientSearchTimer = null;
     let submitting = false;
@@ -206,6 +296,24 @@
         if (!value) return '-';
         const d = new Date(value);
         return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('en-GB');
+    }
+
+    // Splits a timestamptz value (e.g. "2026-08-27T12:43:06.33737+00:00")
+    // into a plain dd-mm-yyyy date string and a plain hh:mm:ss time string,
+    // for Excel exports. Excel treats a single cell holding the raw ISO
+    // string with fractional seconds/offset as TEXT, so it can't sort it
+    // chronologically — splitting into two plainly-formatted columns lets
+    // Excel recognize and sort each correctly. Uses the browser's local
+    // timezone, same as formatDateTime()/toLocaleString() above.
+    function splitDateTimeParts(value) {
+        if (!value) return { date: '', time: '' };
+        const d = new Date(value);
+        if (Number.isNaN(d.getTime())) return { date: String(value), time: '' };
+        const pad = n => String(n).padStart(2, '0');
+        return {
+            date: `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}`,
+            time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+        };
     }
 
     function getSection() {
@@ -360,6 +468,8 @@
                     </div>
                 </div>
 
+                <div id="dreCustomPlanAdminPanel" class="hidden dre-card p-5"></div>
+
                 <div class="dre-card p-5">
                     <div class="flex items-center justify-between mb-3">
                         <h3 class="font-bold text-slate-700">4. ملاحظات</h3>
@@ -404,13 +514,77 @@
                             <h3 class="font-bold text-slate-700">الطلبات المسجلة حديثاً</h3>
                             <p class="dre-muted">للتأكد من رقم الحالة والطلب قبل التصدير.</p>
                         </div>
-                        <div class="flex flex-wrap gap-2 items-end">
-                            <div><label class="dre-label" for="dreCaseStatus">الحالة</label><select id="dreCaseStatus" class="dre-input"><option value="all">الكل</option><option value="READY_TO_SUBMIT">جاهز للتقديم</option><option value="PENDING">معلق</option><option value="ADMIN_LETTER">خطاب إداري</option><option value="FINAL_APPROVED">مقبول نهائي</option><option value="FINAL_DECLINED">مرفوض نهائي</option><option value="CLOSED">مغلق</option></select></div>
-                            <div><label class="dre-label" for="dreCaseSearch">بحث</label><input id="dreCaseSearch" class="dre-input" placeholder="المريض أو الخطة أو الرقم"></div>
-                            <button id="dreExportBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>
+                        <div class="flex gap-2">
+                            <button data-action="switch-cases-tab" data-tab="requests" id="dreTabRequestsBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white">الطلبات</button>
+                            <button data-action="switch-cases-tab" data-tab="unified" id="dreTabUnifiedBtn" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200">كل الطلبات (طلبات القرارات + الإيرادات)</button>
+                            <button data-action="switch-cases-tab" data-tab="duplicates" id="dreTabDuplicatesBtn" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200">التكرارات المحتملة</button>
                         </div>
                     </div>
-                    <div id="dreCasesResults" class="overflow-x-auto"></div>
+
+                    <div id="dreCasesTabRequests">
+                        <div class="flex flex-wrap items-end justify-between gap-3 mb-4">
+                            <div class="flex flex-wrap gap-2 items-end">
+                                <div><label class="dre-label" for="dreCaseStatus">الحالة</label><select id="dreCaseStatus" class="dre-input"><option value="all">الكل</option><option value="READY_TO_SUBMIT">جاهز للتقديم</option><option value="PENDING">معلق</option><option value="ADMIN_LETTER">خطاب إداري</option><option value="FINAL_APPROVED">مقبول نهائي</option><option value="FINAL_DECLINED">مرفوض نهائي</option><option value="CLOSED">مغلق</option></select></div>
+                                <div><label class="dre-label" for="dreCaseTumorType">نوع الورم</label><select id="dreCaseTumorType" class="dre-input"><option value="all">الكل</option>${TUMOR_TYPES.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select></div>
+                                <div><label class="dre-label" for="dreCaseSubmittedBy">تم الإنشاء بواسطة</label><select id="dreCaseSubmittedBy" class="dre-input"><option value="all">الكل</option></select></div>
+                                <div><label class="dre-label" for="dreCaseDateFrom">من تاريخ</label><input id="dreCaseDateFrom" type="date" class="dre-input"></div>
+                                <div><label class="dre-label" for="dreCaseDateTo">إلى تاريخ</label><input id="dreCaseDateTo" type="date" class="dre-input"></div>
+                                <div><label class="dre-label" for="dreCaseSearch">بحث</label><input id="dreCaseSearch" class="dre-input" placeholder="المريض أو الخطة أو الرقم"></div>
+                                <div><label class="dre-label" for="dreCasesPageSize">عدد الصفوف المعروضة</label><select id="dreCasesPageSize" class="dre-input">
+                                    <option value="25" selected>آخر 25 طلب</option>
+                                    <option value="50">آخر 50 طلب</option>
+                                    <option value="100">آخر 100 طلب</option>
+                                    <option value="all">كل الطلبات</option>
+                                </select></div>
+                            </div>
+                            <button id="dreExportBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-file-excel-2-line"></i> تصدير Excel (الطلبات المعروضة فقط)</button>
+                        </div>
+                        <div id="dreCasesResultCount" class="dre-muted mb-2"></div>
+                        <div id="dreCasesBulkBar" class="flex items-center justify-between mb-2 p-2 rounded-lg flex-wrap gap-2"></div>
+                        <div id="dreCasesResults" class="overflow-x-auto"></div>
+                    </div>
+
+                    <div id="dreCasesTabUnified" class="hidden">
+                        <div class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sm text-sky-800">
+                            هذا التبويب يجمع طلبات القرارات (هذه الوحدة) وطلبات تجديد القرارات المسجلة من وحدة الإيرادات في جدول واحد، مع عمود "المصدر" لمعرفة من أين جاء كل سطر. هذا للعرض والتصدير فقط — التعديل والحذف يتمّان من التبويب الخاص بكل وحدة.
+                        </div>
+                        <div class="flex flex-wrap items-end justify-between gap-3 mb-4">
+                            <div class="flex flex-wrap gap-2 items-end">
+                                <div><label class="dre-label" for="dreUniSource">المصدر</label><select id="dreUniSource" class="dre-input">
+                                    <option value="all">الكل</option>
+                                    <option value="DECREE_REQUEST">طلبات القرارات</option>
+                                    <option value="REVENUE">وحدة الإيرادات (التجديد)</option>
+                                </select></div>
+                                <div><label class="dre-label" for="dreUniDateFrom">من تاريخ</label><input id="dreUniDateFrom" type="date" class="dre-input"></div>
+                                <div><label class="dre-label" for="dreUniDateTo">إلى تاريخ</label><input id="dreUniDateTo" type="date" class="dre-input"></div>
+                                <div><label class="dre-label" for="dreUniSearch">بحث</label><input id="dreUniSearch" class="dre-input" placeholder="المريض أو الخطة أو الرقم القومي"></div>
+                                <div><label class="dre-label" for="dreUniPageSize">عدد الصفوف المعروضة</label><select id="dreUniPageSize" class="dre-input">
+                                    <option value="25" selected>آخر 25</option>
+                                    <option value="50">آخر 50</option>
+                                    <option value="100">آخر 100</option>
+                                    <option value="all">الكل</option>
+                                </select></div>
+                            </div>
+                            <button id="dreUniExportBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-file-excel-2-line"></i> تصدير Excel (المعروض فقط)</button>
+                        </div>
+                        <div id="dreUniResultCount" class="dre-muted mb-2"></div>
+                        <div id="dreUniResults" class="overflow-x-auto"></div>
+                    </div>
+
+                    <div id="dreCasesTabDuplicates" class="hidden">
+                        <div class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sm text-sky-800">
+                            يقارن هذا التبويب طلبات التجديد المسجلة من صفحة الإيرادات (وحدة المتابعة) بطلبات القرارات المسجلة هنا، بناءً على نفس المريض ونفس الخطة العلاجية (بعد الربط أدناه)، لاكتشاف التكرار المحتمل بين الوحدتين.
+                        </div>
+                        <div id="dreMappingPanel" class="mb-5"></div>
+                        <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+                            <h4 class="font-bold text-slate-700">التكرارات المحتملة</h4>
+                            <label class="flex items-center gap-2 text-sm text-slate-600">
+                                <input type="checkbox" id="dreDupShowConfirmed"> إظهار المؤكد أنها ليست تكراراً أيضاً
+                            </label>
+                        </div>
+                        <div id="dreDuplicatesResults" class="overflow-x-auto"></div>
+                    </div>
+
                     <div id="dreCaseUpdatePanel" class="hidden mt-5 p-4 rounded-xl bg-amber-50 border border-amber-200">
                         <div class="flex items-center justify-between gap-3 mb-3"><h4 class="font-bold text-amber-900">تحديث حالة محاولة التقديم</h4><button data-action="cancel-case-update" class="text-amber-700 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button></div>
                         <input type="hidden" id="dreUpdateAttemptId">
@@ -547,6 +721,26 @@
         });
         caseSearch.addEventListener('input', renderCases);
         status.addEventListener('change', renderCases);
+        section.querySelector('#dreCaseTumorType').addEventListener('change', renderCases);
+        section.querySelector('#dreCaseSubmittedBy').addEventListener('change', renderCases);
+        section.querySelector('#dreCaseDateFrom').addEventListener('change', renderCases);
+        section.querySelector('#dreCaseDateTo').addEventListener('change', renderCases);
+        section.querySelector('#dreCasesPageSize').addEventListener('change', renderCases);
+        section.querySelector('#dreUniSource').addEventListener('change', renderUnified);
+        section.querySelector('#dreUniDateFrom').addEventListener('change', renderUnified);
+        section.querySelector('#dreUniDateTo').addEventListener('change', renderUnified);
+        section.querySelector('#dreUniSearch').addEventListener('input', renderUnified);
+        section.querySelector('#dreUniPageSize').addEventListener('change', renderUnified);
+        section.querySelector('#dreUniExportBtn').addEventListener('click', exportUnified);
+        section.querySelector('#dreDupShowConfirmed').addEventListener('change', (e) => {
+            dupShowConfirmed = e.target.checked;
+            renderDuplicates();
+        });
+        // Delegated: the bulk toolbar and cases table are rebuilt on
+        // every renderCases() call, so their checkboxes/buttons are
+        // wired here once instead of per-render.
+        section.querySelector('#dreCasesBulkBar').addEventListener('click', handleCasesBulkBarClick);
+        section.querySelector('#dreCasesResults').addEventListener('change', handleCasesResultsChange);
         section.querySelector('#dreSubmitBtn').addEventListener('click', submitCase);
         section.querySelector('#dreAddToQueueBtn').addEventListener('click', addCurrentFormToQueue);
         section.querySelector('#dreClearBtn').addEventListener('click', clearForm);
@@ -619,6 +813,7 @@
             throw new Error('غير مصرح باستخدام وحدة تسجيل طلبات القرارات');
         }
         canDeleteCases = DELETE_ALLOWED_ROLES.includes(role);
+        canPromoteCustomPlans = PROMOTE_ALLOWED_ROLES.includes(role);
         return role;
     }
 
@@ -647,6 +842,11 @@
         if (localPlan) {
             const found = localCustomPlans.find(x => Number(x.id) === Number(localPlan.dataset.localPlanId));
             if (found) applyLocalCustomPlan(found);
+            return;
+        }
+        const serverPlan = event.target.closest('[data-server-custom-plan-id]');
+        if (serverPlan) {
+            applyServerCustomPlan(Number(serverPlan.dataset.serverCustomPlanId));
             return;
         }
         const action = event.target.closest('[data-action]')?.dataset.action;
@@ -718,6 +918,35 @@
         maybeAutoQueueCurrentSelection();
     }
 
+    // ---- Server-shared custom plans (decree_custom_treatment_plans) ---
+    // Selects a custom plan that was previously added by ANY user/device
+    // (loaded into serverCustomPlans by loadCatalog()) — the cross-device
+    // counterpart to applyLocalCustomPlan(). This is what lets someone
+    // reuse a custom plan a colleague already added instead of re-typing
+    // the same name/code/value from scratch.
+    function applyServerCustomPlan(id) {
+        const plan = serverCustomPlans.find(p => Number(p.id) === Number(id));
+        if (!plan) return;
+        selectedPlan = null;
+        selectedCustomPlan = {
+            name: plan.reception_display_name,
+            websiteName: plan.website_submission_treatment_plan || plan.reception_display_name,
+            websiteCode: plan.website_protocol_code || null,
+            value: plan.full_value ?? null,
+            cycle: plan.cycle_category || 'NON_CYCLE',
+            // Kept so submitCase() can tell the RPC this draft already has a
+            // matching server-side row instead of letting it create a
+            // second, near-duplicate decree_custom_treatment_plans entry.
+            serverCustomPlanId: plan.id,
+        };
+        renderSelectedCustomPlanCard(selectedCustomPlan);
+        const section = getSection();
+        if (section) section.querySelector('#drePlanSearch').value = plan.reception_display_name;
+        getSection()?.querySelector('#drePlanDropdown')?.classList.add('hidden');
+        toast('تم استخدام خطة مخصصة مضافة سابقاً (متاحة لكل المستخدمين)', 'info');
+        maybeAutoQueueCurrentSelection();
+    }
+
     async function loadCatalog() {
         // Load every ACTIVE plan, not just the ones flagged
         // approved_for_automatic_use — that flag turned out to be the exact
@@ -729,9 +958,23 @@
         // and selectPlan() for where that badge is rendered.
         const base = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=*&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=${CATALOG_LIMIT}`;
         const aliasUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plan_aliases?select=treatment_plan_id,alias_text,normalized_alias&approved=eq.true&limit=${CATALOG_LIMIT}`;
-        const [planResponse, aliasResponse] = await Promise.all([
+        // Custom plans previously added by ANY user (this module or the
+        // revenue module reads the same table) — is_active=false means
+        // it's either been promoted into the official catalog already
+        // (see promoteCustomPlan()) or manually retired, so it's excluded
+        // from search either way.
+        const customUrl = `${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=*&is_active=eq.true&order=reception_display_name.asc&limit=${CATALOG_LIMIT}`;
+        const [planResponse, aliasResponse, customResponse] = await Promise.all([
             axios.get(base, { headers: getHeaders() }),
             axios.get(aliasUrl, { headers: getHeaders() }),
+            axios.get(customUrl, { headers: getHeaders() }).catch(error => {
+                // Non-fatal: search still works with just the official
+                // catalog + this browser's local cache if this fails (e.g.
+                // an RLS policy blocking read access — see notes on the
+                // table). Log it so it's discoverable, don't block loading.
+                console.error('Error loading server custom treatment plans:', error);
+                return { data: [] };
+            }),
         ]);
         catalog = (planResponse.data || []).map(p => ({
             ...p,
@@ -740,10 +983,12 @@
             aliases: [],
         }));
         aliases = aliasResponse.data || [];
+        serverCustomPlans = customResponse.data || [];
         const byId = new Map(catalog.map(p => [String(p.id), p]));
         aliases.forEach(a => byId.get(String(a.treatment_plan_id))?.aliases.push(a.alias_text));
         renderPopularPlans();
         renderPlanResults('');
+        renderCustomPlanAdminPanel();
     }
 
     function planMatches(plan, query) {
@@ -751,6 +996,100 @@
         const q = query.toLowerCase();
         return [plan.reception_display_name, plan.website_submission_treatment_plan, plan.website_protocol_code, plan.plan_group_id, ...(plan.aliases || [])]
             .filter(Boolean).join(' ').toLowerCase().includes(q);
+    }
+
+    // Same normalization the server-side RPC uses for its own dedup check
+    // (see v_normalized in create_decree_request_case_v2): trim, lowercase,
+    // collapse internal whitespace. Used here purely to decide whether the
+    // "add custom plan" panel should open, or whether we should just
+    // reuse an existing plan instead — see showCustomPlanPanel().
+    function normalizePlanName(name) {
+        return (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    }
+
+    // Looks for an existing plan — official catalog, server-shared custom
+    // plan, or this-browser-only draft — whose name normalizes to the
+    // same thing as the given name. Used to stop staff from re-creating a
+    // custom plan that (functionally) already exists, so the plan list
+    // doesn't accumulate near-duplicate spellings of the same plan.
+    function findExistingPlanMatch(name) {
+        const target = normalizePlanName(name);
+        if (!target) return null;
+        const catalogHit = catalog.find(p => normalizePlanName(p.reception_display_name) === target);
+        if (catalogHit) return { type: 'catalog', plan: catalogHit };
+        const serverHit = serverCustomPlans.find(p => normalizePlanName(p.reception_display_name) === target);
+        if (serverHit) return { type: 'server-custom', plan: serverHit };
+        const localHit = localCustomPlans.find(p => normalizePlanName(p.name) === target);
+        if (localHit) return { type: 'local-custom', plan: localHit };
+        return null;
+    }
+
+    // ---- Admin: promote a custom plan into the official catalog -------
+    // "خطط مخصصة تنتظر الاعتماد" — every row currently in serverCustomPlans
+    // IS the pending-approval queue (loadCatalog() only fetches
+    // is_active=eq.true, and promotion flips a plan to is_active=false —
+    // see promoteCustomPlan() below), so this panel doesn't need its own
+    // query. Hidden entirely for anyone without canPromoteCustomPlans.
+    function renderCustomPlanAdminPanel() {
+        const root = getSection()?.querySelector('#dreCustomPlanAdminPanel');
+        if (!root) return;
+        if (!canPromoteCustomPlans) { root.classList.add('hidden'); root.innerHTML = ''; return; }
+        root.classList.remove('hidden');
+        if (!serverCustomPlans.length) {
+            root.innerHTML = `
+                <div class="flex items-center justify-between mb-3"><h3 class="font-bold text-slate-700">خطط مخصصة تنتظر الاعتماد</h3></div>
+                <div class="dre-muted">لا توجد خطط مخصصة تنتظر الاعتماد حالياً.</div>`;
+            return;
+        }
+        root.innerHTML = `
+            <div class="flex items-center justify-between mb-3">
+                <h3 class="font-bold text-slate-700">خطط مخصصة تنتظر الاعتماد</h3>
+                <span class="dre-muted">${serverCustomPlans.length} خطة — اعتمادها ينقلها فوراً لقائمة الخطط الرسمية لكل المستخدمين</span>
+            </div>
+            <div class="space-y-2">
+                ${serverCustomPlans.map(p => `
+                <div class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-amber-50 border border-amber-200">
+                    <div>
+                        <div class="font-semibold text-amber-900">${escapeHtml(p.reception_display_name)}</div>
+                        <div class="dre-muted">${escapeHtml(p.website_submission_treatment_plan || '')}${p.website_protocol_code ? ' · كود: ' + escapeHtml(p.website_protocol_code) : ' · بدون كود موقع'}${p.full_value != null ? ' · القيمة: ' + escapeHtml(String(p.full_value)) : ''} · ${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
+                    </div>
+                    <button data-action="promote-custom-plan" data-custom-plan-id="${Number(p.id)}" data-custom-plan-name="${escapeHtml(p.reception_display_name)}" class="px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-sm"><i class="ri-check-line"></i> اعتماد كخطة رسمية</button>
+                </div>`).join('')}
+            </div>`;
+    }
+
+    // Promotes one custom plan into the real catalog (decree_treatment_plans)
+    // via a SECURITY DEFINER RPC — NOT a direct client-side insert/update,
+    // matching this module's rule that the browser never writes to the
+    // request/catalog tables directly (see the "browser never writes
+    // directly" note in the file header). The RPC is expected to, in one
+    // transaction:
+    //   1. insert a new decree_treatment_plans row copied from the custom
+    //      plan's fields (review_required defaulting to true, since a
+    //      website_protocol_code may still be missing/unverified), and
+    //   2. set decree_custom_treatment_plans.is_active = false on the
+    //      promoted row, so loadCatalog()'s is_active=eq.true filters stop
+    //      returning it as "pending" and it now only ever loads through
+    //      the official catalog going forward — for every module that
+    //      reads decree_treatment_plans (this one, revenue.js's dropdown,
+    //      and decree-renewal-patient-tracker.js).
+    // This RPC does NOT exist yet — see promote_custom_treatment_plan in
+    // the SQL migration notes bundled with this change; until it's created
+    // in Supabase this will fail the same way create_decree_request_case_v2
+    // does when its SQL hasn't shipped (see file header).
+    async function promoteCustomPlan(id, name) {
+        if (!canPromoteCustomPlans) return;
+        const confirmed = global.confirm(`اعتماد "${name}" كخطة علاجية رسمية؟\nستظهر بعد ذلك كخطة عادية في كل الوحدات ولن تُعرض كخطة مخصصة بعد الآن.`);
+        if (!confirmed) return;
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/promote_custom_treatment_plan`, {
+                p_custom_plan_id: Number(id),
+            }, { headers: getHeaders() });
+            toast(`تم اعتماد "${name}" كخطة رسمية`, 'success');
+            await loadCatalog();
+        } catch (error) {
+            toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر اعتماد الخطة المخصصة', 'error');
+        }
     }
 
     function filterPlansUI() {
@@ -830,12 +1169,27 @@
                 ${p.aliases?.length ? `<div class="text-xs text-indigo-500 mt-1">اختصار: ${escapeHtml(p.aliases.slice(0, 2).join(' / '))}</div>` : ''}
             </div>`).join('')
             : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة معتمدة لهذه العبارة.</div>';
-        // Custom plans staff have added before (cached locally — see
-        // LOCAL_CUSTOM_PLANS_KEY) so they can be reused with one click
-        // instead of retyping them, without waiting on catalog approval.
-        const localResults = localCustomPlans.filter(p => localCustomPlanMatches(p, query)).slice(0, 20);
+        // Custom plans anyone has added before — server-shared ones first
+        // (decree_custom_treatment_plans, visible to every user/device),
+        // then any local-only drafts not yet reflected there (see
+        // serverCustomPlans / localCustomPlans comments above). Deduped by
+        // normalized name so a plan doesn't show up twice while its local
+        // draft and server copy both exist.
+        const serverResults = serverCustomPlans.filter(p => planMatches({ reception_display_name: p.reception_display_name, website_submission_treatment_plan: p.website_submission_treatment_plan, website_protocol_code: p.website_protocol_code }, query)).slice(0, 20);
+        const serverNormalizedNames = new Set(serverResults.map(p => normalizePlanName(p.reception_display_name)));
+        const localResults = localCustomPlans
+            .filter(p => localCustomPlanMatches(p, query))
+            .filter(p => !serverNormalizedNames.has(normalizePlanName(p.name)))
+            .slice(0, 20);
+        const serverResultsHtml = serverResults.length
+            ? `<div class="dre-dropdown-hint">خطط مخصصة مضافة سابقاً (متاحة لكل المستخدمين)</div>` + serverResults.map(p => `
+            <div class="dre-result" data-server-custom-plan-id="${Number(p.id)}">
+                <div class="font-semibold text-amber-700">${escapeHtml(p.reception_display_name)}<span class="dre-review-badge">مخصصة — تحتاج مراجعة</span></div>
+                <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
+            </div>`).join('')
+            : '';
         const localResultsHtml = localResults.length
-            ? `<div class="dre-dropdown-hint">خطط مخصصة محفوظة سابقاً على هذا الجهاز</div>` + localResults.map(p => `
+            ? `<div class="dre-dropdown-hint">خطط مخصصة محفوظة سابقاً على هذا الجهاز فقط</div>` + localResults.map(p => `
             <div class="dre-result" data-local-plan-id="${Number(p.id)}">
                 <div class="font-semibold text-amber-700">${escapeHtml(p.name)}<span class="dre-review-badge">مخصصة محلياً</span></div>
                 <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle))}</div>
@@ -844,14 +1198,28 @@
         const customButtonHtml = query
             ? `<div class="p-3 border-t"><button data-action="show-custom-plan" class="w-full px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700"><i class="ri-add-line"></i> ${results.length ? 'لم تجد الخطة المطلوبة؟ أضف خطة مخصصة ومراجعتها' : 'إضافة خطة مخصصة ومراجعتها'}</button></div>`
             : '';
-        root.innerHTML = (query && results.length ? dropdownHintHtml() : '') + resultsHtml + localResultsHtml + customButtonHtml;
+        root.innerHTML = (query && results.length ? dropdownHintHtml() : '') + resultsHtml + serverResultsHtml + localResultsHtml + customButtonHtml;
         root.classList.toggle('hidden', !query);
         resetDropdownHighlight(root);
     }
 
+    // Opens the blank "add custom plan" form — but only when the typed
+    // name genuinely doesn't match anything already on file (official
+    // catalog, a shared custom plan, or a local draft). If it matches, we
+    // select that existing plan instead of letting a near-duplicate
+    // custom plan get created. This is what keeps the custom-plan list
+    // from accumulating multiple entries for what's really the same plan.
     function showCustomPlanPanel() {
         const section = getSection();
         const query = section?.querySelector('#drePlanSearch')?.value.trim() || '';
+        const existing = query ? findExistingPlanMatch(query) : null;
+        if (existing) {
+            if (existing.type === 'catalog') selectPlan(existing.plan);
+            else if (existing.type === 'server-custom') applyServerCustomPlan(existing.plan.id);
+            else applyLocalCustomPlan(existing.plan);
+            toast('توجد بالفعل خطة بنفس هذا الاسم — تم اختيارها بدلاً من إنشاء خطة مخصصة جديدة', 'info');
+            return;
+        }
         section?.querySelector('#dreCustomPlanPanel')?.classList.remove('hidden');
         if (query && !section.querySelector('#dreCustomPlanName').value) section.querySelector('#dreCustomPlanName').value = query;
         section?.querySelector('#drePlanDropdown')?.classList.add('hidden');
@@ -1074,22 +1442,141 @@
         return `<span class="dre-status ${cls}">${escapeHtml(s || '-')}</span>`;
     }
 
-    function getVisibleCases() {
+    // Single source of truth for "what's currently on screen" — used by
+    // both renderCases() and exportCases(), so the export always matches
+    // exactly what the user is looking at (same filters + same row cap).
+    // getFilteredCases() applies every filter but NOT the row-count cap —
+    // it's split out so the result count shown to the user (see
+    // renderCases()) can say "X من Y طلب مطابق" instead of just X.
+    function getFilteredCases() {
         const section = getSection();
         const query = section?.querySelector('#dreCaseSearch')?.value.trim().toLowerCase() || '';
         const status = section?.querySelector('#dreCaseStatus')?.value || 'all';
+        const tumorType = section?.querySelector('#dreCaseTumorType')?.value || 'all';
+        const submittedBy = section?.querySelector('#dreCaseSubmittedBy')?.value || 'all';
+        const dateFrom = section?.querySelector('#dreCaseDateFrom')?.value || '';
+        const dateTo = section?.querySelector('#dreCaseDateTo')?.value || '';
         return caseRows.filter(r => {
             if (status !== 'all' && r.case_status !== status) return false;
+            if (tumorType !== 'all' && r.tumor_type !== tumorType) return false;
+            if (submittedBy !== 'all' && (r.submitted_by || '') !== submittedBy) return false;
+            if (dateFrom) {
+                const created = r.created_at ? new Date(r.created_at) : null;
+                if (!created || Number.isNaN(created.getTime()) || created < new Date(`${dateFrom}T00:00:00`)) return false;
+            }
+            if (dateTo) {
+                const created = r.created_at ? new Date(r.created_at) : null;
+                if (!created || Number.isNaN(created.getTime()) || created > new Date(`${dateTo}T23:59:59.999`)) return false;
+            }
             if (!query) return true;
             return [r.patient_name, r.national_id, r.patient_file_number, r.reception_display_name, r.website_protocol_code, r.website_request_id, r.case_id]
                 .filter(Boolean).join(' ').toLowerCase().includes(query);
         });
     }
 
+    // Applies the row-count cap (25/50/100/all) on top of getFilteredCases().
+    // caseRows is already ordered newest-first (loadCases() sorts by
+    // created_at.desc server-side), so slicing the first N here is exactly
+    // "last N submitted requests matching the current filters".
+    function getVisibleCases() {
+        const filtered = getFilteredCases();
+        const section = getSection();
+        const pageSize = section?.querySelector('#dreCasesPageSize')?.value || '25';
+        if (pageSize === 'all') return filtered;
+        const n = Number(pageSize) || 25;
+        return filtered.slice(0, n);
+    }
+
+    // Rebuilds the "تم الإنشاء بواسطة" filter dropdown from whatever
+    // submitted_by values actually exist in the loaded data, preserving
+    // the currently-selected value if it's still present. Called after
+    // every loadCases() so newly-seen submitters show up automatically.
+    function populateSubmittedByFilter() {
+        const select = getSection()?.querySelector('#dreCaseSubmittedBy');
+        if (!select) return;
+        const previous = select.value;
+        const names = [...new Set(caseRows.map(r => r.submitted_by).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
+        select.innerHTML = '<option value="all">الكل</option>' + names.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+        if (names.includes(previous)) select.value = previous;
+    }
+
+    function renderCasesBulkBar() {
+        const bar = getSection()?.querySelector('#dreCasesBulkBar');
+        if (!bar) return;
+        const n = selectedCaseIds.size;
+        bar.className = `flex items-center justify-between mb-2 p-2 rounded-lg flex-wrap gap-2 ${n ? 'bg-indigo-50 border border-indigo-200' : ''}`;
+        bar.innerHTML = `
+            <span class="text-sm ${n ? 'text-indigo-800 font-semibold' : 'text-gray-400'}">${n ? `تم تحديد ${n} طلب` : 'لم يتم تحديد أي طلب'}</span>
+            <div class="flex gap-2">
+                <button data-action="bulk-mark-cases-done" ${n ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed"><i class="ri-check-double-line"></i> تحديد المحدد كمنتهي</button>
+                <button data-action="bulk-unmark-cases-done" ${n ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg text-sm bg-amber-100 text-amber-700 hover:bg-amber-200 disabled:opacity-40 disabled:cursor-not-allowed"><i class="ri-arrow-go-back-line"></i> إلغاء التحديد كمنتهي</button>
+                <button data-action="bulk-clear-case-selection" ${n ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg text-sm bg-gray-100 text-gray-600 hover:bg-gray-200 disabled:opacity-40 disabled:cursor-not-allowed">إلغاء التحديد</button>
+            </div>`;
+    }
+
+    function handleCasesBulkBarClick(event) {
+        const action = event.target.closest('[data-action]')?.dataset.action;
+        if (action === 'bulk-mark-cases-done') bulkSetCasesMarkedDone(true);
+        if (action === 'bulk-unmark-cases-done') bulkSetCasesMarkedDone(false);
+        if (action === 'bulk-clear-case-selection') { selectedCaseIds.clear(); renderCases(); }
+    }
+
+    function handleCasesResultsChange(event) {
+        const rowCheckbox = event.target.closest('[data-case-row-id]');
+        if (rowCheckbox) {
+            const id = Number(rowCheckbox.dataset.caseRowId);
+            if (rowCheckbox.checked) selectedCaseIds.add(id); else selectedCaseIds.delete(id);
+            renderCases();
+            return;
+        }
+        if (event.target.id === 'dreCasesSelectAll') {
+            const data = getVisibleCases();
+            if (event.target.checked) data.forEach(r => selectedCaseIds.add(Number(r.case_id)));
+            else data.forEach(r => selectedCaseIds.delete(Number(r.case_id)));
+            renderCases();
+        }
+    }
+
+    // Bulk, lightweight "mark done" — separate from the formal
+    // case_status/attempt_status workflow above. Only stamps/clears
+    // marked_done_at; no request id or response text required.
+    async function bulkSetCasesMarkedDone(markedDone) {
+        if (!selectedCaseIds.size) return;
+        try {
+            const ids = [...selectedCaseIds];
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/bulk_set_decree_request_cases_marked_done`, {
+                p_case_ids: ids,
+                p_marked_done: Boolean(markedDone),
+            }, { headers: getHeaders() });
+            const markedAt = markedDone ? new Date().toISOString() : null;
+            const idSet = new Set(ids);
+            caseRows.forEach(r => { if (idSet.has(Number(r.case_id))) r.marked_done_at = markedAt; });
+            toast(markedDone ? `تم تحديد ${ids.length} طلب كمنتهي` : `تم إلغاء تحديد ${ids.length} طلب كمنتهي`, 'success');
+            renderCases();
+            uniDataLoaded = false;
+            if (activeCasesTab === 'unified') await loadUnifiedData();
+        } catch (error) {
+            toast(error.response?.data?.message || error.message, 'error');
+        }
+    }
+
     function renderCases() {
         const root = getSection()?.querySelector('#dreCasesResults');
         if (!root) return;
         const data = getVisibleCases();
+        const totalMatching = getFilteredCases().length;
+        const countEl = getSection()?.querySelector('#dreCasesResultCount');
+        if (countEl) {
+            countEl.textContent = totalMatching === 0
+                ? 'لا توجد طلبات مطابقة'
+                : (data.length < totalMatching
+                    ? `عرض ${data.length} من ${totalMatching} طلب مطابق للفلاتر الحالية`
+                    : `${totalMatching} طلب مطابق للفلاتر الحالية`);
+        }
+        renderCasesBulkBar();
+        // Drop selected ids that fell out of the current search/filter.
+        const visibleIdSet = new Set(data.map(r => Number(r.case_id)));
+        [...selectedCaseIds].forEach(id => { if (!visibleIdSet.has(id)) selectedCaseIds.delete(id); });
         if (!data.length) {
             root.innerHTML = '<div class="text-center text-slate-400 py-10">لا توجد طلبات في الفلتر الحالي</div>';
             return;
@@ -1100,23 +1587,30 @@
         // remain fully available — along with every other stored column —
         // in the Excel export via exportCases(). Search still matches
         // against code/national ID even though those columns aren't shown.
+        const allSelected = data.length > 0 && data.every(r => selectedCaseIds.has(Number(r.case_id)));
         root.innerHTML = `<table class="dre-table w-full text-sm"><thead><tr>
-            <th>الحالة</th><th>التاريخ</th><th>المريض</th><th>الخطة المختصرة</th><th>رقم طلب الموقع</th><th>الحالة التفصيلية</th><th>إجراءات</th>
-        </tr></thead><tbody>${data.map(r => `<tr>
+            <th><input type="checkbox" id="dreCasesSelectAll" ${allSelected ? 'checked' : ''}></th>
+            <th>الحالة</th><th>التاريخ</th><th>المريض</th><th>الخطة المختصرة</th><th>رقم طلب الموقع</th><th>الحالة التفصيلية</th><th>منتهي</th><th>إجراءات</th>
+        </tr></thead><tbody>${data.map(r => {
+            const caseId = Number(r.case_id || 0);
+            return `<tr>
+            <td><input type="checkbox" data-case-row-id="${caseId}" ${selectedCaseIds.has(caseId) ? 'checked' : ''}></td>
             <td>${statusBadge(r.case_status)}</td>
             <td>${escapeHtml(formatDateTime(r.created_at))}</td>
             <td><strong>${escapeHtml(r.patient_name || '-')}</strong><div class="dre-muted">ملف ${escapeHtml(r.patient_file_number || '-')}${r.submitted_by ? ' · بواسطة ' + escapeHtml(r.submitted_by) : ''}</div></td>
             <td>${escapeHtml(r.reception_display_name || '-')}</td>
             <td class="font-mono">${escapeHtml(r.website_request_id || '-')}</td>
             <td>${statusBadge(r.attempt_status || r.case_status)}</td>
+            <td>${r.marked_done_at ? `<span class="dre-status dre-status-final" title="${escapeHtml(formatDateTime(r.marked_done_at))}"><i class="ri-check-line"></i> ${escapeHtml(formatDateTime(r.marked_done_at))}</span>` : '<span class="dre-muted">-</span>'}</td>
             <td>
                 <div class="flex flex-wrap gap-1">
                     <button data-action="edit-case" data-attempt-id="${Number(r.attempt_id || 0)}" class="px-2 py-1 rounded-lg bg-amber-100 text-amber-800 hover:bg-amber-200" title="تحديث حالة محاولة التقديم">تحديث الحالة</button>
-                    <button data-action="edit-case-details" data-case-id="${Number(r.case_id || 0)}" class="px-2 py-1 rounded-lg bg-indigo-100 text-indigo-800 hover:bg-indigo-200" title="تعديل نوع الورم/الملاحظات">تعديل</button>
-                    ${canDeleteCases ? `<button data-action="delete-case" data-case-id="${Number(r.case_id || 0)}" data-case-label="${escapeHtml(r.patient_name || '')} — ${escapeHtml(r.reception_display_name || '')}" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-800 hover:bg-rose-200" title="حذف الطلب نهائياً"><i class="ri-delete-bin-line"></i> حذف</button>` : ''}
+                    <button data-action="edit-case-details" data-case-id="${caseId}" class="px-2 py-1 rounded-lg bg-indigo-100 text-indigo-800 hover:bg-indigo-200" title="تعديل نوع الورم/الملاحظات">تعديل</button>
+                    ${canDeleteCases ? `<button data-action="delete-case" data-case-id="${caseId}" data-case-label="${escapeHtml(r.patient_name || '')} — ${escapeHtml(r.reception_display_name || '')}" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-800 hover:bg-rose-200" title="حذف الطلب نهائياً"><i class="ri-delete-bin-line"></i> حذف</button>` : ''}
                 </div>
             </td>
-        </tr>`).join('')}</tbody></table>`;
+        </tr>`;
+        }).join('')}</tbody></table>`;
     }
 
     async function loadCases() {
@@ -1124,11 +1618,135 @@
         try {
             if (typeof global.fetchAllPages === 'function') caseRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT);
             else caseRows = (await axios.get(`${base}&limit=${CASE_LIMIT}`, { headers: getHeaders() })).data || [];
+            populateSubmittedByFilter();
             renderCases();
         } catch (error) {
             const root = getSection()?.querySelector('#dreCasesResults');
             if (root) root.innerHTML = `<div class="p-4 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">لم يتم تحميل السجل. تأكد من تشغيل SQL الخاص بالوحدة. ${escapeHtml(error.message)}</div>`;
         }
+    }
+
+    // ─── Unified tab (this module's requests + revenue module's renewals) ──
+    // Reads from decree_all_requests_export, a UNION view (see SQL
+    // migration) that tags every row with a literal `source` column:
+    // 'DECREE_REQUEST' for rows from this module, 'REVENUE' for rows from
+    // the revenue module's decree-renewal tracker. View-only — no
+    // create/edit/delete here, that stays in each module's own tab.
+    async function loadUnifiedData() {
+        const root = getSection()?.querySelector('#dreUniResults');
+        const base = `${SUPABASE_URL}/rest/v1/decree_all_requests_export?select=*&order=created_at.desc`;
+        try {
+            if (typeof global.fetchAllPages === 'function') uniRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT + DUP_LIMIT);
+            else uniRows = (await axios.get(`${base}&limit=${CASE_LIMIT + DUP_LIMIT}`, { headers: getHeaders() })).data || [];
+            uniDataLoaded = true;
+            renderUnified();
+        } catch (error) {
+            if (root) root.innerHTML = `<div class="p-4 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">لم يتم تحميل الجدول الموحد. تأكد من تشغيل SQL الخاص بـ decree_all_requests_export. ${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    function uniSourceBadge(source) {
+        if (source === 'REVENUE') return '<span class="dre-status dre-status-open">وحدة الإيرادات</span>';
+        return '<span class="dre-status dre-status-ready">طلبات القرارات</span>';
+    }
+
+    // Same split as getFilteredCases()/getVisibleCases() above: filtering
+    // is separated from the row-count cap so the result-count line can
+    // show "X من Y" and so exportUnified() can reuse exactly what's
+    // filtered+capped on screen.
+    function getFilteredUnified() {
+        const section = getSection();
+        const query = section?.querySelector('#dreUniSearch')?.value.trim().toLowerCase() || '';
+        const source = section?.querySelector('#dreUniSource')?.value || 'all';
+        const dateFrom = section?.querySelector('#dreUniDateFrom')?.value || '';
+        const dateTo = section?.querySelector('#dreUniDateTo')?.value || '';
+        return uniRows.filter(r => {
+            if (source !== 'all' && r.source !== source) return false;
+            if (dateFrom) {
+                const created = r.created_at ? new Date(r.created_at) : null;
+                if (!created || Number.isNaN(created.getTime()) || created < new Date(`${dateFrom}T00:00:00`)) return false;
+            }
+            if (dateTo) {
+                const created = r.created_at ? new Date(r.created_at) : null;
+                if (!created || Number.isNaN(created.getTime()) || created > new Date(`${dateTo}T23:59:59.999`)) return false;
+            }
+            if (!query) return true;
+            return [r.patient_name, r.national_id, r.patient_file_number, r.plan_or_decree_name, r.decree_number, r.source_id]
+                .filter(Boolean).join(' ').toLowerCase().includes(query);
+        });
+    }
+
+    function getVisibleUnified() {
+        const filtered = getFilteredUnified();
+        const section = getSection();
+        const pageSize = section?.querySelector('#dreUniPageSize')?.value || '25';
+        if (pageSize === 'all') return filtered;
+        const n = Number(pageSize) || 25;
+        return filtered.slice(0, n);
+    }
+
+    function renderUnified() {
+        const root = getSection()?.querySelector('#dreUniResults');
+        if (!root) return;
+        if (!uniDataLoaded) { root.innerHTML = '<div class="text-center text-slate-400 py-10">جارٍ التحميل...</div>'; return; }
+        const data = getVisibleUnified();
+        const totalMatching = getFilteredUnified().length;
+        const countEl = getSection()?.querySelector('#dreUniResultCount');
+        if (countEl) {
+            countEl.textContent = totalMatching === 0
+                ? 'لا توجد سجلات مطابقة'
+                : (data.length < totalMatching
+                    ? `عرض ${data.length} من ${totalMatching} سجل مطابق للفلاتر الحالية`
+                    : `${totalMatching} سجل مطابق للفلاتر الحالية`);
+        }
+        if (!data.length) {
+            root.innerHTML = '<div class="text-center text-slate-400 py-10">لا توجد سجلات في الفلتر الحالي</div>';
+            return;
+        }
+        root.innerHTML = `<table class="dre-table w-full text-sm"><thead><tr>
+            <th>المصدر</th><th>التاريخ</th><th>المريض</th><th>الخطة / القرار</th><th>رقم القرار</th><th>الحالة</th><th>منتهي بتاريخ</th>
+        </tr></thead><tbody>${data.map(r => `<tr>
+            <td>${uniSourceBadge(r.source)}</td>
+            <td>${escapeHtml(formatDateTime(r.created_at))}</td>
+            <td><strong>${escapeHtml(r.patient_name || '-')}</strong><div class="dre-muted">ملف ${escapeHtml(r.patient_file_number || '-')}</div></td>
+            <td>${escapeHtml(r.plan_or_decree_name || '-')}</td>
+            <td class="font-mono">${escapeHtml(r.decree_number || '-')}</td>
+            <td>${statusBadge(r.status_text)}</td>
+            <td>${r.marked_done_at ? escapeHtml(formatDateTime(r.marked_done_at)) : '<span class="dre-muted">-</span>'}</td>
+        </tr>`).join('')}</tbody></table>`;
+    }
+
+    function exportUnified() {
+        const data = getVisibleUnified();
+        if (!data.length) return toast('لا توجد بيانات لتصديرها', 'error');
+        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+        const rows = data.map(r => {
+            const createdParts = splitDateTimeParts(r.created_at);
+            const markedDoneParts = splitDateTimeParts(r.marked_done_at);
+            return {
+                'المصدر': r.source === 'REVENUE' ? 'وحدة الإيرادات' : 'طلبات القرارات',
+                'رقم السجل': r.source_id,
+                'تاريخ الإنشاء': createdParts.date,
+                'وقت الإنشاء': createdParts.time,
+                'اسم المريض': r.patient_name,
+                'الرقم القومي': r.national_id,
+                'رقم الملف': r.patient_file_number,
+                'الخطة / القرار': r.plan_or_decree_name,
+                'رقم القرار': r.decree_number || '',
+                'نوع الورم': r.tumor_type ? (TUMOR_TYPE_EXPORT_LABELS.get(r.tumor_type) || r.tumor_type) : '',
+                'مصدر الخطة': r.plan_source || '',
+                'تم الإنشاء بواسطة': r.submitted_by || '',
+                'الحالة': r.status_text,
+                'تاريخ التحديد كمنتهي': markedDoneParts.date,
+                'وقت التحديد كمنتهي': markedDoneParts.time,
+                'ملاحظات': r.notes || '',
+            };
+        });
+        const ws = global.XLSX.utils.json_to_sheet(rows);
+        const wb = global.XLSX.utils.book_new();
+        global.XLSX.utils.book_append_sheet(wb, ws, 'All Requests');
+        global.XLSX.writeFile(wb, `decree_all_requests_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        toast('تم تصدير الجدول الموحد إلى Excel', 'success');
     }
 
     function openCaseUpdate(attemptId) {
@@ -1166,6 +1784,8 @@
             }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
             closeCaseUpdate();
             await loadCases();
+            uniDataLoaded = false;
+            if (activeCasesTab === 'unified') await loadUnifiedData();
             toast('تم تحديث محاولة التقديم والحالة', 'success');
         } catch (error) {
             toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر تحديث المحاولة', 'error');
@@ -1290,6 +1910,8 @@
             }
             closeCaseEdit();
             await loadCases();
+            uniDataLoaded = false;
+            if (activeCasesTab === 'unified') await loadUnifiedData();
             toast('تم حفظ تعديلات الطلب', 'success');
         } catch (error) {
             const raw = error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر حفظ التعديل';
@@ -1324,6 +1946,8 @@
             }, { headers: getHeaders() });
             caseRows = caseRows.filter(r => Number(r.case_id) !== Number(caseId));
             renderCases();
+            uniDataLoaded = false;
+            if (activeCasesTab === 'unified') await loadUnifiedData();
             toast('تم حذف الطلب', 'success');
         } catch (error) {
             toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر حذف الطلب', 'error');
@@ -1560,6 +2184,11 @@
         // into a real catalog row, and this is what makes that show up in
         // the dropdown without the user having to hit "تحديث" by hand.
         await Promise.all([loadCases(), loadCatalog()]);
+        // Invalidate the unified tab's cached data (it's lazily loaded) so
+        // it re-fetches next time it's opened, instead of showing stale
+        // rows after a new case was just created here.
+        uniDataLoaded = false;
+        if (activeCasesTab === 'unified') await loadUnifiedData();
         submitting = false;
         button.disabled = false;
         updateSubmitButtonLabel();
@@ -1621,40 +2250,260 @@
         try {
             await requireAllowedRole();
             await Promise.all([loadCatalog(), loadCases()]);
+            if (activeCasesTab === 'duplicates') await loadDuplicatesData();
+            if (activeCasesTab === 'unified') await loadUnifiedData();
             toast('تم تحديث قائمة الخطط وسجل الطلبات', 'success');
         } catch (error) {
             if (error.message !== 'غير مصرح باستخدام وحدة تسجيل طلبات القرارات') toast(error.message, 'error');
         }
     }
 
-    function exportCases() {
-        const data = getVisibleCases();
-        if (!data.length) return toast('لا توجد بيانات لتصديرها', 'error');
-        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
-        const rows = data.map(r => ({
+    // ─── Duplicates tab ───────────────────────────────────────────────
+    // Cross-references the tracker module's source rows (revenue_entries,
+    // filtered the same way decree-renewal-patient-tracker.js does) against
+    // this module's own caseRows, matching on patient + treatment plan.
+    // The tracker's decree_renewal_name is free text, so a small mapping
+    // table (decree_tracker_plan_mapping) ties each distinct tracker plan
+    // name to a real decree_treatment_plans row before matching runs.
+
+    function switchCasesTab(tab) {
+        activeCasesTab = ['duplicates', 'unified'].includes(tab) ? tab : 'requests';
+        const section = getSection();
+        if (!section) return;
+        section.querySelector('#dreCasesTabRequests').classList.toggle('hidden', activeCasesTab !== 'requests');
+        section.querySelector('#dreCasesTabUnified').classList.toggle('hidden', activeCasesTab !== 'unified');
+        section.querySelector('#dreCasesTabDuplicates').classList.toggle('hidden', activeCasesTab !== 'duplicates');
+        const activeCls = 'px-4 py-2 rounded-lg bg-indigo-600 text-white';
+        const inactiveCls = 'px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200';
+        section.querySelector('#dreTabRequestsBtn').className = activeCasesTab === 'requests' ? activeCls : inactiveCls;
+        section.querySelector('#dreTabUnifiedBtn').className = activeCasesTab === 'unified' ? activeCls : inactiveCls;
+        section.querySelector('#dreTabDuplicatesBtn').className = activeCasesTab === 'duplicates' ? activeCls : inactiveCls;
+        if (activeCasesTab === 'duplicates') loadDuplicatesData();
+        if (activeCasesTab === 'unified') loadUnifiedData();
+    }
+
+    async function loadDuplicatesData() {
+        const root = getSection()?.querySelector('#dreDuplicatesResults');
+        try {
+            const [trackerRes, mappingRes, overrideRes] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/${TRACKER_TABLE}?select=id,revenue_date,decree_renewal_name,patient_id,patients(id,name,national_id,patient_file_number)&needs_decree_renewal=eq.true&order=revenue_date.desc&limit=${DUP_LIMIT}`, { headers: getHeaders() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/${PLAN_MAPPING_TABLE}?select=*`, { headers: getHeaders() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/${DUP_OVERRIDE_TABLE}?select=*`, { headers: getHeaders() }),
+            ]);
+            dupTrackerRows = trackerRes.data || [];
+            dupMappings = mappingRes.data || [];
+            dupOverrides = overrideRes.data || [];
+            dupDataLoaded = true;
+            renderMappingPanel();
+            renderDuplicates();
+        } catch (error) {
+            if (root) root.innerHTML = `<div class="p-4 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">لم يتم تحميل بيانات التكرارات. تأكد من تشغيل SQL الخاص بالربط. ${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    // Matches a tracker row to caseRows by (mapped treatment plan) AND
+    // (patient_id if present on both sides, else national_id text match).
+    function computeDuplicatePairs() {
+        const mappingByName = new Map(dupMappings.map(m => [m.tracker_treatment_name, m]));
+        const overrideKey = (trackerRowId, caseId) => `${trackerRowId}:${caseId}`;
+        const overriddenSet = new Set(dupOverrides.map(o => overrideKey(o.tracker_row_id, o.request_case_id)));
+        const pairs = [];
+        dupTrackerRows.forEach(tRow => {
+            const mapping = mappingByName.get(tRow.decree_renewal_name);
+            if (!mapping) return; // unmapped tracker plan names can't be matched yet
+            const plan = catalog.find(p => Number(p.id) === Number(mapping.treatment_plan_id));
+            if (!plan) return;
+            const tNationalId = tRow.patients?.national_id;
+            const tPatientId = tRow.patient_id ?? tRow.patients?.id;
+            caseRows.forEach(cRow => {
+                const patientMatches = (tPatientId != null && cRow.patient_id != null)
+                    ? Number(tPatientId) === Number(cRow.patient_id)
+                    : (tNationalId && cRow.national_id && String(tNationalId) === String(cRow.national_id));
+                if (!patientMatches) return;
+                const planMatches = cRow.plan_source !== 'CUSTOM' && cRow.reception_display_name === plan.reception_display_name;
+                if (!planMatches) return;
+                const key = overrideKey(Number(tRow.id), Number(cRow.case_id));
+                pairs.push({ trackerRow: tRow, caseRow: cRow, plan, overridden: overriddenSet.has(key) });
+            });
+        });
+        return pairs;
+    }
+
+    function renderMappingPanel() {
+        const root = getSection()?.querySelector('#dreMappingPanel');
+        if (!root) return;
+        const mappedNames = new Set(dupMappings.map(m => m.tracker_treatment_name));
+        const distinctNames = [...new Set(dupTrackerRows.map(r => r.decree_renewal_name).filter(Boolean))].sort();
+        const unmapped = distinctNames.filter(n => !mappedNames.has(n));
+        const planOptionsHtml = catalog.map(p => `<option value="${Number(p.id)}">${escapeHtml(p.reception_display_name)}</option>`).join('');
+        root.innerHTML = `
+            <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <h4 class="font-bold text-slate-700 mb-2">ربط أسماء خطط وحدة المتابعة بالخطط المعتمدة</h4>
+                <p class="dre-muted mb-3">أسماء القرارات في وحدة المتابعة نص حر — اربط كل اسم بخطة من القائمة المعتمدة هنا مرة واحدة، ليتم استخدامه تلقائياً في حساب التكرارات.</p>
+                ${unmapped.length ? `
+                    <div class="space-y-2 mb-4">
+                        ${unmapped.map(name => `
+                            <div class="flex flex-wrap items-center gap-2 bg-white p-2 rounded-lg border">
+                                <span class="text-sm font-semibold flex-1 min-w-[160px]">${escapeHtml(name)}</span>
+                                <select class="dre-input w-auto" data-map-select="${escapeHtml(name)}"><option value="">اختر الخطة المعتمدة...</option>${planOptionsHtml}</select>
+                                <button data-action="save-plan-mapping" data-map-name="${escapeHtml(name)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">حفظ</button>
+                            </div>`).join('')}
+                    </div>` : '<div class="text-sm text-emerald-700 mb-4"><i class="ri-check-line"></i> كل أسماء خطط وحدة المتابعة مرتبطة حالياً.</div>'}
+                ${dupMappings.length ? `
+                    <details>
+                        <summary class="text-sm text-slate-600 cursor-pointer">الروابط الحالية (${dupMappings.length})</summary>
+                        <div class="mt-2 space-y-1">
+                            ${dupMappings.map(m => {
+                                const plan = catalog.find(p => Number(p.id) === Number(m.treatment_plan_id));
+                                return `<div class="flex items-center justify-between text-sm bg-white p-2 rounded-lg border">
+                                    <span>${escapeHtml(m.tracker_treatment_name)} <i class="ri-arrow-left-line mx-1"></i> ${escapeHtml(plan?.reception_display_name || '؟')}</span>
+                                    <button data-action="remove-plan-mapping" data-map-id="${Number(m.id)}" class="text-rose-600 hover:text-rose-800 text-xs">إزالة الربط</button>
+                                </div>`;
+                            }).join('')}
+                        </div>
+                    </details>` : ''}
+            </div>`;
+    }
+
+    async function saveMapping(name) {
+        const select = getSection()?.querySelector(`[data-map-select="${CSS.escape(name)}"]`);
+        const planId = Number(select?.value);
+        if (!planId) { toast('اختر الخطة أولاً', 'error'); return; }
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/${PLAN_MAPPING_TABLE}`, {
+                tracker_treatment_name: name,
+                treatment_plan_id: planId,
+            }, { headers: { ...getHeaders(), Prefer: 'resolution=merge-duplicates,return=representation' } });
+            toast('تم حفظ الربط', 'success');
+            await loadDuplicatesData();
+        } catch (error) {
+            toast(error.response?.data?.message || error.message, 'error');
+        }
+    }
+
+    async function removeMapping(mapId) {
+        try {
+            await axios.delete(`${SUPABASE_URL}/rest/v1/${PLAN_MAPPING_TABLE}?id=eq.${encodeURIComponent(mapId)}`, { headers: getHeaders() });
+            toast('تم إزالة الربط', 'success');
+            await loadDuplicatesData();
+        } catch (error) {
+            toast(error.response?.data?.message || error.message, 'error');
+        }
+    }
+
+    async function markNotDuplicate(trackerRowId, caseId) {
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/${DUP_OVERRIDE_TABLE}`, {
+                tracker_row_id: trackerRowId,
+                request_case_id: caseId,
+                marked_by: currentUsername || null,
+            }, { headers: { ...getHeaders(), Prefer: 'resolution=merge-duplicates,return=representation' } });
+            toast('تم تأكيد أن هذا ليس تكراراً', 'success');
+            await loadDuplicatesData();
+        } catch (error) {
+            toast(error.response?.data?.message || error.message, 'error');
+        }
+    }
+
+    async function undoNotDuplicate(trackerRowId, caseId) {
+        try {
+            await axios.delete(`${SUPABASE_URL}/rest/v1/${DUP_OVERRIDE_TABLE}?tracker_row_id=eq.${encodeURIComponent(trackerRowId)}&request_case_id=eq.${encodeURIComponent(caseId)}`, { headers: getHeaders() });
+            toast('تم التراجع — هذا الزوج مُعلَّم كتكرار محتمل مرة أخرى', 'success');
+            await loadDuplicatesData();
+        } catch (error) {
+            toast(error.response?.data?.message || error.message, 'error');
+        }
+    }
+
+    function downloadDuplicateCase(caseId) {
+        const r = caseRows.find(x => Number(x.case_id) === Number(caseId));
+        if (!r) { toast('لم يتم العثور على الطلب', 'error'); return; }
+        if (!global.XLSX) { toast('مكتبة Excel غير متاحة', 'error'); return; }
+        const createdParts = splitDateTimeParts(r.created_at);
+        const ws = global.XLSX.utils.json_to_sheet([{
             'رقم الحالة الداخلي': r.case_id,
-            'تاريخ الإنشاء': r.created_at,
+            'تاريخ الإنشاء': createdParts.date,
+            'وقت الإنشاء': createdParts.time,
             'حالة الحالة': r.case_status,
             'اسم المريض': r.patient_name,
             'الرقم القومي': r.national_id,
             'رقم الملف': r.patient_file_number,
-            'تم الإنشاء بواسطة': r.submitted_by || '',
-            'نوع الورم': TUMOR_TYPE_EXPORT_LABELS.get(r.tumor_type) || r.tumor_type,
-            'نوع الورم المخصص': r.tumor_type_custom || '',
-            'كود التشخيص': r.diagnosis_code || '',
-            'هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي': r.needs_document_update ? 'YES' : 'NO',
-            'نوع الدورة': r.cycle_category,
-            'مصدر الخطة': r.plan_source || 'OFFICIAL',
             'اسم الخطة المختصر': r.reception_display_name,
             'اسم الخطة الرسمي': r.website_submission_treatment_plan,
-            'كود بروتوكول الموقع': r.website_protocol_code,
-            'القيمة الحالية': r.current_full_value,
-            'رقم محاولة التقديم': r.attempt_id,
             'رقم طلب الموقع': r.website_request_id || '',
             'حالة محاولة التقديم': r.attempt_status || '',
-            'نص الرد': r.response_text || '',
-            'ملاحظات': r.notes || '',
-        }));
+        }]);
+        const wb = global.XLSX.utils.book_new();
+        global.XLSX.utils.book_append_sheet(wb, ws, 'Request');
+        global.XLSX.writeFile(wb, `decree_request_case_${r.case_id}.xlsx`);
+    }
+
+    function renderDuplicates() {
+        const root = getSection()?.querySelector('#dreDuplicatesResults');
+        if (!root) return;
+        if (!dupDataLoaded) { root.innerHTML = '<div class="text-center text-slate-400 py-10">جارٍ التحميل...</div>'; return; }
+        const allPairs = computeDuplicatePairs();
+        const pairs = dupShowConfirmed ? allPairs : allPairs.filter(p => !p.overridden);
+        if (!pairs.length) {
+            root.innerHTML = `<div class="text-center text-slate-400 py-10">${allPairs.length ? 'لا توجد تكرارات محتملة غير مؤكدة حالياً' : 'لا توجد تكرارات محتملة في البيانات الحالية'}</div>`;
+            return;
+        }
+        root.innerHTML = `<table class="dre-table w-full text-sm"><thead><tr>
+            <th>المريض</th><th>الرقم القومي</th><th>الخطة</th><th>تاريخ وحدة المتابعة</th><th>تاريخ طلب القرار</th><th>حالة الطلب</th><th>الحالة</th><th>إجراءات</th>
+        </tr></thead><tbody>${pairs.map(p => `<tr class="${p.overridden ? 'opacity-60' : ''}">
+            <td><strong>${escapeHtml(p.caseRow.patient_name || p.trackerRow.patients?.name || '-')}</strong></td>
+            <td class="font-mono">${escapeHtml(p.caseRow.national_id || p.trackerRow.patients?.national_id || '-')}</td>
+            <td>${escapeHtml(p.plan.reception_display_name)}</td>
+            <td>${escapeHtml(formatDateTime(p.trackerRow.revenue_date))}</td>
+            <td>${escapeHtml(formatDateTime(p.caseRow.created_at))}</td>
+            <td>${statusBadge(p.caseRow.case_status)}</td>
+            <td>${p.overridden ? '<span class="dre-status dre-status-closed">مؤكد أنه ليس تكراراً</span>' : '<span class="dre-status dre-status-open">تكرار محتمل</span>'}</td>
+            <td>
+                <div class="flex flex-wrap gap-1">
+                    ${p.overridden
+                        ? `<button data-action="undo-not-duplicate" data-tracker-row-id="${Number(p.trackerRow.id)}" data-case-id="${Number(p.caseRow.case_id)}" class="px-2 py-1 rounded-lg bg-amber-100 text-amber-800 hover:bg-amber-200">تراجع</button>`
+                        : `<button data-action="mark-not-duplicate" data-tracker-row-id="${Number(p.trackerRow.id)}" data-case-id="${Number(p.caseRow.case_id)}" class="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200">ليس تكراراً</button>`}
+                    <button data-action="download-duplicate-case" data-case-id="${Number(p.caseRow.case_id)}" class="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-800 hover:bg-emerald-200"><i class="ri-download-2-line"></i> تحميل</button>
+                </div>
+            </td>
+        </tr>`).join('')}</tbody></table>`;
+    }
+
+    function exportCases() {
+        const data = getVisibleCases();
+        if (!data.length) return toast('لا توجد بيانات لتصديرها', 'error');
+        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+        const rows = data.map(r => {
+            const createdParts = splitDateTimeParts(r.created_at);
+            const markedDoneParts = splitDateTimeParts(r.marked_done_at);
+            return {
+                'رقم الحالة الداخلي': r.case_id,
+                'تاريخ الإنشاء': createdParts.date,
+                'وقت الإنشاء': createdParts.time,
+                'حالة الحالة': r.case_status,
+                'اسم المريض': r.patient_name,
+                'الرقم القومي': r.national_id,
+                'رقم الملف': r.patient_file_number,
+                'تم الإنشاء بواسطة': r.submitted_by || '',
+                'نوع الورم': TUMOR_TYPE_EXPORT_LABELS.get(r.tumor_type) || r.tumor_type,
+                'نوع الورم المخصص': r.tumor_type_custom || '',
+                'كود التشخيص': r.diagnosis_code || '',
+                'هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي': r.needs_document_update ? 'YES' : 'NO',
+                'نوع الدورة': r.cycle_category,
+                'مصدر الخطة': r.plan_source || 'OFFICIAL',
+                'اسم الخطة المختصر': r.reception_display_name,
+                'اسم الخطة الرسمي': r.website_submission_treatment_plan,
+                'كود بروتوكول الموقع': r.website_protocol_code,
+                'القيمة الحالية': r.current_full_value,
+                'رقم محاولة التقديم': r.attempt_id,
+                'رقم طلب الموقع': r.website_request_id || '',
+                'حالة محاولة التقديم': r.attempt_status || '',
+                'نص الرد': r.response_text || '',
+                'ملاحظات': r.notes || '',
+                'تاريخ التحديد كمنتهي': markedDoneParts.date,
+                'وقت التحديد كمنتهي': markedDoneParts.time,
+            };
+        });
         const ws = global.XLSX.utils.json_to_sheet(rows);
         const wb = global.XLSX.utils.book_new();
         global.XLSX.utils.book_append_sheet(wb, ws, 'Decree Requests');
@@ -1671,6 +2520,11 @@
         if (action === 'show-custom-plan') { showCustomPlanPanel(); return; }
         if (action === 'cancel-custom-plan') { hideCustomPlanPanel(); return; }
         if (action === 'save-custom-plan') { saveCustomPlanDraft(); return; }
+        if (action === 'promote-custom-plan') {
+            const btn = event.target.closest('[data-custom-plan-id]');
+            promoteCustomPlan(Number(btn?.dataset.customPlanId), btn?.dataset.customPlanName || '');
+            return;
+        }
         if (action === 'edit-case') { openCaseUpdate(Number(event.target.closest('[data-attempt-id]')?.dataset.attemptId)); return; }
         if (action === 'cancel-case-update') { closeCaseUpdate(); return; }
         if (action === 'edit-case-details') { openCaseEdit(Number(event.target.closest('[data-case-id]')?.dataset.caseId)); return; }
@@ -1682,6 +2536,23 @@
         }
         if (action === 'remove-queue-item') {
             removeQueuedRequest(Number(event.target.closest('[data-queue-index]')?.dataset.queueIndex));
+            return;
+        }
+        if (action === 'switch-cases-tab') { switchCasesTab(event.target.closest('[data-tab]')?.dataset.tab); return; }
+        if (action === 'save-plan-mapping') { saveMapping(event.target.closest('[data-map-name]')?.dataset.mapName); return; }
+        if (action === 'remove-plan-mapping') { removeMapping(Number(event.target.closest('[data-map-id]')?.dataset.mapId)); return; }
+        if (action === 'mark-not-duplicate') {
+            const btn = event.target.closest('[data-tracker-row-id]');
+            markNotDuplicate(Number(btn?.dataset.trackerRowId), Number(btn?.dataset.caseId));
+            return;
+        }
+        if (action === 'undo-not-duplicate') {
+            const btn = event.target.closest('[data-tracker-row-id]');
+            undoNotDuplicate(Number(btn?.dataset.trackerRowId), Number(btn?.dataset.caseId));
+            return;
+        }
+        if (action === 'download-duplicate-case') {
+            downloadDuplicateCase(Number(event.target.closest('[data-case-id]')?.dataset.caseId));
             return;
         }
         originalHandleClick(event);

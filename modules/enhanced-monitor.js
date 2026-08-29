@@ -18,6 +18,15 @@
     let editingOrderId = null;
     let cartItems = [];
 
+    // ============ TABS / SORT / FILTER / SELECTION STATE (Pending vs Registered) ============
+    let emAllOrders = [];            // full fetched dataset (both pending + registered/completed)
+    let emCurrentTab = 'pending';    // 'pending' | 'registered'
+    let emSortField = 'created_at';
+    let emSortDir = 'desc';          // 'asc' | 'desc'
+    let emSelectedIds = new Set();   // ids marked/checked by the user for bulk action
+    let emViewAllCached = false;
+    let emCurrentUserIdCached = null;
+
     // Cache for user names
     const userNameCache = new Map();
 
@@ -274,6 +283,12 @@
                                 <label class="text-xs text-gray-500 whitespace-nowrap">إلى:</label>
                                 <input type="date" id="enhancedDecreeFilterTo" class="p-1.5 border rounded-lg text-sm">
                             </div>
+                            <div class="flex items-center gap-1">
+                                <label class="text-xs text-gray-500 whitespace-nowrap">المستخدم:</label>
+                                <select id="enhancedDecreeUserFilter" class="p-1.5 border rounded-lg text-sm" onchange="renderEnhancedDecreesTable()">
+                                    <option value="">كل المستخدمين</option>
+                                </select>
+                            </div>
                             <button onclick="loadPendingDecreesEnhanced()" class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-indigo-700 flex items-center gap-1">
                                 <i class="ri-search-line"></i> بحث
                             </button>
@@ -286,6 +301,21 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Tabs: Pending (still needs submission) vs Registered (already submitted at SMC) -->
+                <div class="flex border-b bg-gray-50 px-4">
+                    <button onclick="switchEnhancedDecreeTab('pending')" id="emTabBtnPending"
+                            class="px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px transition-colors">
+                        <i class="ri-time-line"></i> قيد الانتظار (لم تُسجل بعد)
+                        <span id="emTabPendingCount" class="ml-1 bg-amber-100 text-amber-800 rounded-full px-2 py-0.5 text-xs">0</span>
+                    </button>
+                    <button onclick="switchEnhancedDecreeTab('registered')" id="emTabBtnRegistered"
+                            class="px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px transition-colors">
+                        <i class="ri-check-double-line"></i> تم التسجيل (مُسجلة على SMC)
+                        <span id="emTabRegisteredCount" class="ml-1 bg-emerald-100 text-emerald-800 rounded-full px-2 py-0.5 text-xs">0</span>
+                    </button>
+                </div>
+
                 <div id="pendingDecreesListEnhanced" class="p-4">
                     <div class="text-center text-gray-400 py-8">جاري التحميل...</div>
                 </div>
@@ -997,20 +1027,24 @@
     let _lastEnhancedDecreeData = [];
 
     function exportEnhancedDecreesToExcel() {
-        if (!_lastEnhancedDecreeData || !_lastEnhancedDecreeData.length) {
+        // Exports the CURRENT tab's data (respecting active user filter + sort),
+        // so "قيد الانتظار" and "تم التسجيل" can be exported separately.
+        const dataToExport = emAllOrders && emAllOrders.length ? emGetCurrentTabOrders() : _lastEnhancedDecreeData;
+        if (!dataToExport || !dataToExport.length) {
             if (window.showToast) window.showToast('لا توجد بيانات للتصدير — قم بالتصفية أولاً', 'error');
             else alert('لا توجد بيانات للتصدير');
             return;
         }
         const rows = [];
-        _lastEnhancedDecreeData.forEach(order => {
+        dataToExport.forEach(order => {
             const items = order.items || [];
+            const statusLabel = order.status === 'completed' ? 'تم التسجيل' : 'قيد الانتظار';
             if (items.length === 0) {
                 rows.push({
                     'المريض':           order.patients?.name || order.patient_id,
                     'الرقم القومي':     order.patients?.national_id || '-',
                     'رقم القرار':       order.decree_number,
-                    'الحالة':           order.current_status === 'open' ? 'مفتوح' : 'مغلق',
+                    'حالة التسجيل':     statusLabel,
                     'الخدمة':           '-',
                     'نوع الخدمة':       '-',
                     'الكمية':           '-',
@@ -1027,7 +1061,7 @@
                         'المريض':           idx === 0 ? (order.patients?.name || order.patient_id) : '',
                         'الرقم القومي':     idx === 0 ? (order.patients?.national_id || '-') : '',
                         'رقم القرار':       idx === 0 ? order.decree_number : '',
-                        'الحالة':           idx === 0 ? (order.current_status === 'open' ? 'مفتوح' : 'مغلق') : '',
+                        'حالة التسجيل':     idx === 0 ? statusLabel : '',
                         'الخدمة':           item.service_item_name || '-',
                         'نوع الخدمة':       item.service_type_name || '-',
                         'الكمية':           item.quantity,
@@ -1046,9 +1080,10 @@
         XLSX.utils.book_append_sheet(wb, ws, 'ClosedDecrees');
         const fromDate = document.getElementById('enhancedDecreeFilterFrom')?.value || '';
         const toDate   = document.getElementById('enhancedDecreeFilterTo')?.value   || '';
+        const tabLabel = emCurrentTab === 'registered' ? 'registered' : 'pending';
         const label = (fromDate && toDate) ? `${fromDate}_to_${toDate}` : new Date().toISOString().slice(0, 10);
-        XLSX.writeFile(wb, `closed_decrees_${label}.xlsx`);
-        if (window.showToast) window.showToast(`تم تصدير ${_lastEnhancedDecreeData.length} قرار (${rows.length} سطر) بنجاح`, 'success');
+        XLSX.writeFile(wb, `closed_decrees_${tabLabel}_${label}.xlsx`);
+        if (window.showToast) window.showToast(`تم تصدير ${dataToExport.length} قرار (${rows.length} سطر) بنجاح`, 'success');
     }
 
     async function loadPendingDecreesEnhanced(clearFilters = false) {
@@ -1148,71 +1183,299 @@
                 }
             }
 
-            // Store for Excel export
-            _lastEnhancedDecreeData = orders;
+            // Store full dataset (both pending + registered) for client-side tabs/sort/filter/export
+            emAllOrders = orders;
+            _lastEnhancedDecreeData = orders; // kept for backward compatibility
+            emViewAllCached = viewAll;
+            emCurrentUserIdCached = userId;
+            emSelectedIds.clear();
 
-            // Display table with YOUR permission logic for edit buttons
-            const container = document.getElementById('pendingDecreesListEnhanced');
             const scopeLabel = hasPeriodFilter
                 ? `كل النتائج ضمن الفترة المحددة`
                 : (pageSizeValue === 'all' ? 'كل النتائج' : `آخر ${pageSizeValue}`);
-            container.innerHTML = `
-                <div class="text-xs text-gray-500 mb-2">${scopeLabel} — ${orders.length} قرار</div>
-                <div class="overflow-x-auto">
-                    <table class="w-full text-sm">
-                        <thead class="bg-gray-100">
-                            <tr>
-                                <th class="p-3 text-right">المريض</th>
-                                <th class="p-3 text-right">رقم القرار</th>
-                                <th class="p-3 text-right">الحالة</th>
-                                <th class="p-3 text-right">عدد الخدمات</th>
-                                <th class="p-3 text-right">القيمة الإجمالية</th>
-                                <th class="p-3 text-right">تاريخ التسجيل</th>
-                                <th class="p-3 text-right">تم بواسطة</th>
-                                <th class="p-3 text-right">إجراءات</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${orders.map(order => `
-                                <tr class="border-b hover:bg-gray-50">
-                                    <td class="p-3">${order.patients?.name || order.patient_id}</td>
-                                    <td class="p-3 font-mono">${order.decree_number}</td>
-                                    <td class="p-3">
-                                        ${order.current_status === 'open' ? 
-                                            '<span class="status-open">🟢 مفتوح - يحتاج تنفيذ</span>' : 
-                                            '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>'
-                                        }
-                                    </td>
-                                    <td class="p-3">${order.item_count || 0}</td>
-                                    <td class="p-3">${(order.total_value || 0).toLocaleString()} ج.م<\/td>
-                                    <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
-                                    <td class="p-3">${order.created_by_name || 'غير معروف'}<\/td>
-                                    <td class="p-3">
-                                        <button onclick="viewOrderDetails(${order.id})" class="text-indigo-500 hover:text-indigo-700 text-sm ml-1">
-                                            <i class="ri-eye-line"></i> عرض
-                                        </button>
-                                        ${(viewAll || order.created_by === userId) ? (
-                                            order.current_status === 'open' ? 
-                                            `<button onclick="markDecreeCompletedEnhanced(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs ml-1">
-                                                تنفيذ
-                                            </button>` :
-                                            `<button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm ml-1">
-                                                <i class="ri-edit-line"></i> تعديل
-                                            </button>`
-                                        ) : ''}
-                                        ${viewAll ? `<button onclick="openDeleteOrderDialog(${order.id})" class="text-red-500 hover:text-red-700 text-sm">
-                                                <i class="ri-delete-bin-line"></i> حذف
-                                            </button>` : ''}
-                                    </td>
-                            `).join('')}
-                        </tbody>
-                     </table>
-                </div>
-            `;
+            emScopeLabel = scopeLabel;
+
+            populateEmUserFilterOptions(orders);
+            renderEnhancedDecreesTable();
         } catch(e) {
             console.error('Error loading pending decrees:', e);
             document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
         }
+    }
+
+    // ============ TABS ============
+
+    function switchEnhancedDecreeTab(tab) {
+        emCurrentTab = tab;
+        emSelectedIds.clear();
+        renderEnhancedDecreesTable();
+    }
+
+    function updateEmTabButtonsUI(pendingCount, registeredCount) {
+        const pendingBtn = document.getElementById('emTabBtnPending');
+        const registeredBtn = document.getElementById('emTabBtnRegistered');
+        const pendingCountEl = document.getElementById('emTabPendingCount');
+        const registeredCountEl = document.getElementById('emTabRegisteredCount');
+        if (pendingCountEl) pendingCountEl.textContent = pendingCount;
+        if (registeredCountEl) registeredCountEl.textContent = registeredCount;
+        if (pendingBtn) {
+            pendingBtn.className = 'px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px transition-colors ' +
+                (emCurrentTab === 'pending' ? 'border-amber-600 text-amber-700' : 'border-transparent text-gray-500 hover:text-gray-700');
+        }
+        if (registeredBtn) {
+            registeredBtn.className = 'px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px transition-colors ' +
+                (emCurrentTab === 'registered' ? 'border-emerald-600 text-emerald-700' : 'border-transparent text-gray-500 hover:text-gray-700');
+        }
+    }
+
+    // ============ USER FILTER ============
+
+    function populateEmUserFilterOptions(orders) {
+        const sel = document.getElementById('enhancedDecreeUserFilter');
+        if (!sel) return;
+        const current = sel.value;
+        const names = [...new Set(orders.map(o => o.created_by_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
+        sel.innerHTML = '<option value="">كل المستخدمين</option>' +
+            names.map(n => `<option value="${escapeHtml(n)}" ${n === current ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
+    }
+
+    // ============ SORTING ============
+
+    function emSortBy(field) {
+        if (emSortField === field) {
+            emSortDir = emSortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+            emSortField = field;
+            emSortDir = field === 'created_at' ? 'desc' : 'asc';
+        }
+        renderEnhancedDecreesTable();
+    }
+
+    function emSortIcon(field) {
+        if (emSortField !== field) return '<i class="ri-arrow-up-down-line text-gray-300"></i>';
+        return emSortDir === 'asc' ? '<i class="ri-arrow-up-line text-indigo-600"></i>' : '<i class="ri-arrow-down-line text-indigo-600"></i>';
+    }
+
+    function emGetSortValue(order, field) {
+        switch (field) {
+            case 'patient': return (order.patients?.name || '').toString();
+            case 'decree_number': return (order.decree_number || '').toString();
+            case 'total_value': return order.total_value || 0;
+            case 'item_count': return order.item_count || 0;
+            case 'created_by_name': return (order.created_by_name || '').toString();
+            case 'created_at':
+            default: return order.created_at ? new Date(order.created_at).getTime() : 0;
+        }
+    }
+
+    // ============ SELECTION (MARKING ROWS) ============
+
+    function emGetCurrentTabOrders() {
+        const userFilter = document.getElementById('enhancedDecreeUserFilter')?.value || '';
+        let list = emAllOrders.filter(o => emCurrentTab === 'pending' ? o.status !== 'completed' : o.status === 'completed');
+        if (userFilter) list = list.filter(o => o.created_by_name === userFilter);
+        list = list.slice().sort((a, b) => {
+            const va = emGetSortValue(a, emSortField);
+            const vb = emGetSortValue(b, emSortField);
+            let cmp;
+            if (typeof va === 'number' && typeof vb === 'number') cmp = va - vb;
+            else cmp = va.toString().localeCompare(vb.toString(), 'ar');
+            return emSortDir === 'asc' ? cmp : -cmp;
+        });
+        return list;
+    }
+
+    function toggleEmSelectAll(checkbox) {
+        const ids = emGetCurrentTabOrders().map(o => o.id);
+        if (checkbox.checked) ids.forEach(id => emSelectedIds.add(id));
+        else ids.forEach(id => emSelectedIds.delete(id));
+        renderEnhancedDecreesTable();
+    }
+
+    function toggleEmRowSelect(id, checkbox) {
+        if (checkbox.checked) emSelectedIds.add(id);
+        else emSelectedIds.delete(id);
+        renderEnhancedDecreesTable();
+    }
+
+    function clearEmSelection() {
+        emSelectedIds.clear();
+        renderEnhancedDecreesTable();
+    }
+
+    // ============ MARK AS REGISTERED / UNDO (single row) ============
+
+    async function markPurchasingRegistered(id) {
+        if (!confirm('تأكيد: هل تم تسجيل هذه الخدمة فعلياً على موقع SMC؟ سيتم نقلها إلى تبويب "تم التسجيل" واستبعادها من إجمالي القيم المعلقة على القرار.')) return;
+        await emPatchOrdersStatus([id], 'completed');
+    }
+
+    async function markPurchasingUnregistered(id) {
+        if (!confirm('تأكيد: هل تريد التراجع عن تسجيل هذه الخدمة وإعادتها إلى قائمة "قيد الانتظار"؟')) return;
+        await emPatchOrdersStatus([id], 'pending');
+    }
+
+    async function emPatchOrdersStatus(ids, status) {
+        if (!ids || ids.length === 0) return;
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const payload = status === 'completed'
+            ? { status: 'completed', completed_at: new Date().toISOString() }
+            : { status: 'pending', completed_at: null };
+        try {
+            await axios.patch(
+                `${SUPABASE_URL}/rest/v1/pending_decree_orders?id=in.(${ids.join(',')})`,
+                payload,
+                { headers: headers }
+            );
+            window.showToast(
+                status === 'completed'
+                    ? `تم تسجيل ${ids.length} خدمة كـ "تم التسجيل" بنجاح`
+                    : `تم إرجاع ${ids.length} خدمة إلى "قيد الانتظار"`,
+                'success'
+            );
+            emSelectedIds.clear();
+            await loadPendingDecreesEnhanced();
+        } catch (e) {
+            console.error('Error updating status:', e);
+            window.showToast('خطأ: ' + e.message, 'error');
+        }
+    }
+
+    // ============ BULK ACTIONS ============
+
+    async function bulkMarkSelectedAsRegistered() {
+        const ids = [...emSelectedIds];
+        if (ids.length === 0) return;
+        if (!confirm(`تأكيد: هل تم تسجيل ${ids.length} خدمة محددة فعلياً على موقع SMC؟ سيتم نقلها جميعاً إلى تبويب "تم التسجيل".`)) return;
+        await emPatchOrdersStatus(ids, 'completed');
+    }
+
+    async function bulkMarkSelectedAsPending() {
+        const ids = [...emSelectedIds];
+        if (ids.length === 0) return;
+        if (!confirm(`تأكيد: هل تريد إرجاع ${ids.length} خدمة محددة إلى "قيد الانتظار"؟`)) return;
+        await emPatchOrdersStatus(ids, 'pending');
+    }
+
+    // ============ RENDER TABLE (client-side: tab + sort + user filter + selection) ============
+
+    let emScopeLabel = '';
+
+    function renderEnhancedDecreesTable() {
+        const container = document.getElementById('pendingDecreesListEnhanced');
+        if (!container) return;
+
+        const pendingCount = emAllOrders.filter(o => o.status !== 'completed').length;
+        const registeredCount = emAllOrders.filter(o => o.status === 'completed').length;
+        updateEmTabButtonsUI(pendingCount, registeredCount);
+
+        if (emAllOrders.length === 0) {
+            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
+            return;
+        }
+
+        const orders = emGetCurrentTabOrders();
+        const viewAll = emViewAllCached;
+        const userId = emCurrentUserIdCached;
+        const isPendingTab = emCurrentTab === 'pending';
+        const tabTotalValue = orders.reduce((sum, o) => sum + (o.total_value || 0), 0);
+        const allChecked = orders.length > 0 && orders.every(o => emSelectedIds.has(o.id));
+
+        container.innerHTML = `
+            <div class="flex flex-wrap justify-between items-center mb-2 gap-2">
+                <div class="text-xs text-gray-500">${emScopeLabel} — ${orders.length} قرار في هذا التبويب
+                    ${isPendingTab ? `<span class="text-amber-700 font-semibold">— إجمالي القيم المعلقة: ${tabTotalValue.toLocaleString()} ج.م</span>` : `<span class="text-emerald-700 font-semibold">— إجمالي القيم المسجلة: ${tabTotalValue.toLocaleString()} ج.م</span>`}
+                </div>
+            </div>
+
+            ${emSelectedIds.size > 0 ? `
+                <div class="flex items-center justify-between bg-amber-50 border border-amber-200 rounded-lg p-2 mb-2 text-sm">
+                    <span>${emSelectedIds.size} عنصر محدد</span>
+                    <div class="flex gap-2">
+                        ${isPendingTab ? `
+                            <button onclick="bulkMarkSelectedAsRegistered()" class="bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-xs hover:bg-emerald-700">
+                                <i class="ri-check-double-line"></i> تسجيل المحدد كـ "تم التسجيل"
+                            </button>
+                        ` : `
+                            <button onclick="bulkMarkSelectedAsPending()" class="bg-amber-600 text-white px-3 py-1.5 rounded-lg text-xs hover:bg-amber-700">
+                                <i class="ri-arrow-go-back-line"></i> إرجاع المحدد لـ "قيد الانتظار"
+                            </button>
+                        `}
+                        <button onclick="clearEmSelection()" class="text-gray-500 px-3 py-1.5 text-xs hover:text-gray-700">إلغاء التحديد</button>
+                    </div>
+                </div>
+            ` : ''}
+
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                    <thead class="bg-gray-100">
+                        <tr>
+                            <th class="p-3 text-center w-8">
+                                <input type="checkbox" ${allChecked ? 'checked' : ''} onchange="toggleEmSelectAll(this)" title="تحديد/إلغاء تحديد الكل">
+                            </th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('patient')">المريض ${emSortIcon('patient')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('decree_number')">رقم القرار ${emSortIcon('decree_number')}</th>
+                            <th class="p-3 text-right">الحالة</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('item_count')">عدد الخدمات ${emSortIcon('item_count')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('total_value')">القيمة الإجمالية ${emSortIcon('total_value')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_at')">تاريخ التسجيل ${emSortIcon('created_at')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_by_name')">تم بواسطة ${emSortIcon('created_by_name')}</th>
+                            <th class="p-3 text-right">إجراءات</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${orders.length === 0 ? `
+                            <tr><td colspan="9" class="text-center text-gray-400 py-8">
+                                ${isPendingTab ? 'لا توجد خدمات قيد الانتظار' : 'لا توجد خدمات مسجلة بعد'}
+                            </td></tr>
+                        ` : orders.map(order => `
+                            <tr class="border-b hover:bg-gray-50 ${emSelectedIds.has(order.id) ? 'bg-amber-50' : ''}">
+                                <td class="p-3 text-center">
+                                    <input type="checkbox" ${emSelectedIds.has(order.id) ? 'checked' : ''} onchange="toggleEmRowSelect(${order.id}, this)">
+                                </td>
+                                <td class="p-3">${escapeHtml(order.patients?.name || String(order.patient_id))}</td>
+                                <td class="p-3 font-mono">${escapeHtml(order.decree_number)}</td>
+                                <td class="p-3">
+                                    ${order.status === 'completed'
+                                        ? '<span class="status-registered text-emerald-700">✅ تم التسجيل</span>'
+                                        : (order.current_status === 'open'
+                                            ? '<span class="status-open">🟢 مفتوح - يحتاج تسجيل</span>'
+                                            : '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>')
+                                    }
+                                </td>
+                                <td class="p-3">${order.item_count || 0}</td>
+                                <td class="p-3">${(order.total_value || 0).toLocaleString()} ج.م<\/td>
+                                <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
+                                <td class="p-3">${escapeHtml(order.created_by_name || 'غير معروف')}<\/td>
+                                <td class="p-3 whitespace-nowrap">
+                                    <button onclick="viewOrderDetails(${order.id})" class="text-indigo-500 hover:text-indigo-700 text-sm ml-1">
+                                        <i class="ri-eye-line"></i> عرض
+                                    </button>
+                                    ${(viewAll || order.created_by === userId) ? (
+                                        isPendingTab ? `
+                                            <button onclick="markPurchasingRegistered(${order.id})" class="bg-green-500 text-white px-2 py-1 rounded text-xs ml-1 hover:bg-green-600">
+                                                <i class="ri-check-line"></i> تم التسجيل
+                                            </button>
+                                            <button onclick="editOrder(${order.id})" class="text-blue-500 hover:text-blue-700 text-sm ml-1">
+                                                <i class="ri-edit-line"></i> تعديل
+                                            </button>
+                                        ` : `
+                                            <button onclick="markPurchasingUnregistered(${order.id})" class="text-amber-600 hover:text-amber-800 text-sm ml-1">
+                                                <i class="ri-arrow-go-back-line"></i> تراجع
+                                            </button>
+                                        `
+                                    ) : ''}
+                                    ${viewAll ? `<button onclick="openDeleteOrderDialog(${order.id})" class="text-red-500 hover:text-red-700 text-sm">
+                                            <i class="ri-delete-bin-line"></i> حذف
+                                        </button>` : ''}
+                                </td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                 </table>
+            </div>
+        `;
     }
 
     async function viewOrderDetails(orderId) {
@@ -1615,6 +1878,18 @@
             window.closeDeleteOrderDialog = closeDeleteOrderDialog;
             window.confirmDeleteOrder = confirmDeleteOrder;
             window.toggleDeleteReasonOther = toggleDeleteReasonOther;
+
+            // Tabs / sorting / filtering / selection / registration
+            window.switchEnhancedDecreeTab = switchEnhancedDecreeTab;
+            window.renderEnhancedDecreesTable = renderEnhancedDecreesTable;
+            window.emSortBy = emSortBy;
+            window.toggleEmSelectAll = toggleEmSelectAll;
+            window.toggleEmRowSelect = toggleEmRowSelect;
+            window.clearEmSelection = clearEmSelection;
+            window.markPurchasingRegistered = markPurchasingRegistered;
+            window.markPurchasingUnregistered = markPurchasingUnregistered;
+            window.bulkMarkSelectedAsRegistered = bulkMarkSelectedAsRegistered;
+            window.bulkMarkSelectedAsPending = bulkMarkSelectedAsPending;
 
             await loadServiceData();
             attachEventListeners();
