@@ -242,6 +242,9 @@
     // (see SQL migration). Loaded lazily the first time that tab opens.
     let uniDataLoaded = false;
     let uniRows = [];
+    // SMC submission is handled entirely by the separate smc-submissions.js
+    // module (its own admin-only sidebar tab) — this module no longer holds
+    // any submission state or fires anything at the SMC website.
     let currentPatientSearchToken = 0;
     let patientSearchTimer = null;
     let submitting = false;
@@ -476,9 +479,14 @@
                         <span class="dre-muted">اختياري</span>
                     </div>
                     <textarea id="dreNotes" class="dre-input" rows="2" placeholder="ملاحظات تشغيلية، سبب التجديد، أو معلومات يحتاجها المراجع..."></textarea>
-                    <div class="mt-4">
-                        <label class="dre-label" for="dreNeedsDocUpdate">هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟</label>
-                        <select id="dreNeedsDocUpdate" class="dre-input">
+                    <div class="mt-4 p-4 rounded-xl border-2 border-amber-300 bg-amber-50">
+                        <div class="flex items-center gap-2 mb-2">
+                            <i class="ri-file-warning-line text-amber-600 text-lg"></i>
+                            <label class="font-bold text-amber-900" for="dreNeedsDocUpdate">
+                                هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟
+                            </label>
+                        </div>
+                        <select id="dreNeedsDocUpdate" class="dre-input font-bold text-base border-2 border-amber-400 bg-white">
                             <option value="${NEEDS_DOC_UPDATE_NO}" selected>لا</option>
                             <option value="${NEEDS_DOC_UPDATE_YES}">نعم</option>
                         </select>
@@ -622,9 +630,14 @@
                         </div>
                         <div id="dreEditCustomTumorBox" class="hidden mt-3"><label class="dre-label" for="dreEditCustomTumor">اكتب نوع الورم *</label><input id="dreEditCustomTumor" class="dre-input" placeholder="النوع غير الموجود بالقائمة"></div>
                         <div class="mt-3"><label class="dre-label" for="dreEditNotes">ملاحظات</label><textarea id="dreEditNotes" class="dre-input" rows="3"></textarea></div>
-                        <div class="mt-3">
-                            <label class="dre-label" for="dreEditNeedsDocUpdate">هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟</label>
-                            <select id="dreEditNeedsDocUpdate" class="dre-input">
+                        <div class="mt-3 p-4 rounded-xl border-2 border-amber-300 bg-amber-50">
+                            <div class="flex items-center gap-2 mb-2">
+                                <i class="ri-file-warning-line text-amber-600 text-lg"></i>
+                                <label class="font-bold text-amber-900" for="dreEditNeedsDocUpdate">
+                                    هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي؟
+                                </label>
+                            </div>
+                            <select id="dreEditNeedsDocUpdate" class="dre-input font-bold text-base border-2 border-amber-400 bg-white">
                                 <option value="${NEEDS_DOC_UPDATE_NO}">لا</option>
                                 <option value="${NEEDS_DOC_UPDATE_YES}">نعم</option>
                             </select>
@@ -1548,11 +1561,13 @@
                 p_case_ids: ids,
                 p_marked_done: Boolean(markedDone),
             }, { headers: getHeaders() });
-            const markedAt = markedDone ? new Date().toISOString() : null;
-            const idSet = new Set(ids);
-            caseRows.forEach(r => { if (idSet.has(Number(r.case_id))) r.marked_done_at = markedAt; });
+            // marking done now also closes case_status server-side (and
+            // unmarking restores whatever it was before, see
+            // fix_marked_done_status.sql), so we can't just patch
+            // marked_done_at locally anymore — refetch to pick up the
+            // real case_status.
             toast(markedDone ? `تم تحديد ${ids.length} طلب كمنتهي` : `تم إلغاء تحديد ${ids.length} طلب كمنتهي`, 'success');
-            renderCases();
+            await loadCases();
             uniDataLoaded = false;
             if (activeCasesTab === 'unified') await loadUnifiedData();
         } catch (error) {
@@ -2511,7 +2526,6 @@
         toast('تم تصدير طلبات القرارات إلى Excel', 'success');
     }
 
-    // Additional click actions that are not handled by the generic data-id path.
     const originalHandleClick = handleClick;
     handleClick = function (event) {
         const action = event.target.closest('[data-action]')?.dataset.action;

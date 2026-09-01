@@ -364,6 +364,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreerenewal',    title: 'تجديد القرارات العلاجية',          icon: 'ri-refresh-line',             allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreerequestentry', title: 'تسجيل طلبات القرارات',            icon: 'ri-file-list-3-line',          allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'decreerenewaltracker', title: 'متابعة مرضى تجديد القرارات', icon: 'ri-user-search-line', allowedRoles: ['admin'] },
+        { id: 'smcsubmissions',   title: 'إرسال طلبات SMC',                  icon: 'ri-send-plane-line',          allowedRoles: ['admin'] },
         { id: 'needsreview',      title: 'مراجعة الأدوية والقرارات',          icon: 'ri-alert-line',               allowedRoles: ['admin','manager','rcm_authorizer'] },
         { id: 'patientscleanup',  title: 'تصحيح بيانات المرضى',              icon: 'ri-shield-check-line',        allowedRoles: ['admin'] },
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
@@ -408,7 +409,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','needsreview'],
+            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','needsreview'],
         },
         {
             id: 'pharmacy_group',
@@ -460,6 +461,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreerenewal:    'decreeRenewalSection',
             decreerequestentry: 'decreeRequestEntrySection',
             decreerenewaltracker: 'decreeRenewalPatientTrackerSection',
+            smcsubmissions:   'smcSubmissionsSection',
             needsreview:      'needsReviewSection',
             patientscleanup:  'patientsCleanupSection',
             pharmacymapping:          'pharmacyMappingSection',
@@ -546,6 +548,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreerenewal' && window.loadDecreeRenewal) window.loadDecreeRenewal();
         if (id === 'decreerequestentry' && window.loadDecreeRequestEntry) window.loadDecreeRequestEntry();
         if (id === 'decreerenewaltracker' && window.loadDecreeRenewalPatientTracker) window.loadDecreeRenewalPatientTracker();
+        if (id === 'smcsubmissions' && window.loadSmcSubmissions) window.loadSmcSubmissions();
         if (id === 'needsreview' && window.loadNeedsReview) window.loadNeedsReview();
         if (id === 'patientscleanup' && window.loadPatientsCleanup) window.loadPatientsCleanup();
         if (id === 'admissions' && window.loadAdmissions) window.loadAdmissions();
@@ -740,6 +743,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeRenewal',         'modules/decree-renewal.js'],
             ['decreeRequestEntry',    'modules/decree-request-entry.js'],
             ['decreeRenewalPatientTracker', 'modules/decree-renewal-patient-tracker.js'],
+            ['smcSubmissions',        'modules/smc-submissions.js'],
             ['needsReview',           'modules/needs-review.js'],
             ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],

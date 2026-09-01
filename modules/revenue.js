@@ -241,8 +241,11 @@
     //      "01-08-0026" or "01-00-2026" that a browser date-picker normally
     //      can't produce, but that have slipped in before via manual typing
     //      or other entry points).
-    //   2. Must not fall in a month before the current month (closed months
-    //      shouldn't receive new/changed entries).
+    //   2. Must not fall before the earliest allowed date, which is the 1st
+    //      of the current month EXCEPT during a grace window: on the 1st-3rd
+    //      of a new month, entries dated in the PREVIOUS month are still
+    //      allowed (closed months, past the grace window, shouldn't receive
+    //      new/changed entries).
     //   3. Must not be later than today (can't log revenue for the future).
     // EXCEPTION: when editing an existing entry and the date field hasn't
     // been changed from what it already was, rule 2 is skipped — otherwise
@@ -255,6 +258,23 @@
     function currentMonthStartISO() {
         const d = new Date();
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+    }
+    // Grace period: entries dated in a given month remain allowed until the
+    // END of the 3rd day of the FOLLOWING month (inclusive) — e.g. an August
+    // entry can still be entered through Sep 3rd; from Sep 4th onward only
+    // September (or later) dates are accepted. This slides forward every
+    // month automatically — no per-month hardcoding needed.
+    const REVENUE_ENTRY_GRACE_DAYS = 3;
+    function minAllowedRevenueDateISO() {
+        const d = new Date();
+        // While we're still inside the grace window (day <= 3), the floor is
+        // the 1st of LAST month; otherwise it's the 1st of THIS month.
+        // new Date(y, m-1, 1) rolls back across a year boundary correctly
+        // (e.g. month -1 in January becomes December of the prior year).
+        const monthStart = d.getDate() <= REVENUE_ENTRY_GRACE_DAYS
+            ? new Date(d.getFullYear(), d.getMonth() - 1, 1)
+            : new Date(d.getFullYear(), d.getMonth(), 1);
+        return `${monthStart.getFullYear()}-${String(monthStart.getMonth() + 1).padStart(2, '0')}-01`;
     }
     // Confirms the string is not just well-formed but an actual calendar
     // date (rejects "2026-00-01", "2026-02-30", "0026-08-01", etc.).
@@ -274,7 +294,7 @@
         if (dateStr > todayISO()) {
             return 'لا يمكن تسجيل إيراد بتاريخ في المستقبل — التاريخ المدخل بعد تاريخ اليوم';
         }
-        if (!(isEdit && unchanged) && dateStr < currentMonthStartISO()) {
+        if (!(isEdit && unchanged) && dateStr < minAllowedRevenueDateISO()) {
             return 'لا يمكن تسجيل إيراد بتاريخ يقع في شهر سابق — الشهور السابقة مقفلة، الرجاء اختيار تاريخ ضمن الشهر الحالي';
         }
         return null;
@@ -1163,7 +1183,7 @@
                 {
                     const dInput = document.getElementById('revenueDate');
                     if (dInput) {
-                        dInput.min = entry.revenue_date < currentMonthStartISO() ? entry.revenue_date : currentMonthStartISO();
+                        dInput.min = entry.revenue_date < minAllowedRevenueDateISO() ? entry.revenue_date : minAllowedRevenueDateISO();
                         dInput.max = todayISO();
                     }
                 }
@@ -2407,7 +2427,7 @@
         // a date directly or editing the DOM.)
         {
             const dInput = document.getElementById('revenueDate');
-            if (dInput) { dInput.min = currentMonthStartISO(); dInput.max = todayISO(); }
+            if (dInput) { dInput.min = minAllowedRevenueDateISO(); dInput.max = todayISO(); }
         }
         document.getElementById('revenueDepartment').value = '';
         document.getElementById('revenueSubDepartment').innerHTML = '<option value="">اختر القسم الرئيسي أولاً</option>';
@@ -2903,8 +2923,8 @@
         const dateInput = document.getElementById('revenueDate');
         if (dateInput) {
             dateInput.value = today;
-            // Same current-month → today constraint as clearRevenueForm().
-            dateInput.min = currentMonthStartISO();
+            // Same grace-period constraint as clearRevenueForm().
+            dateInput.min = minAllowedRevenueDateISO();
             dateInput.max = today;
         }
 
