@@ -257,6 +257,66 @@
         return all;
     };
 
+    // ── 5b. Cross-page-load reference data cache (sessionStorage) ────────────
+    // FIXES: departments/financial_categories were being re-fetched from
+    // scratch on EVERY full page load (this app isn't a single-page app —
+    // navigating/reloading re-runs each module's init()). Over many users
+    // reloading many times a day, this produced tens of thousands of
+    // redundant PostgREST calls (confirmed via pg_stat_statements: ~31,624
+    // departments requests, ~13,584 financial_categories requests).
+    //
+    // sessionStorage survives page reloads/navigations within the same
+    // browser tab, but clears when the tab closes — so a stale cache never
+    // outlives a user's session, and each user gets their own copy (safe
+    // with respect to per-user RLS-scoped data, though departments/
+    // financial_categories are unrestricted reference tables anyway).
+    //
+    // Usage:
+    //   const departments = await window.getCachedReferenceData(
+    //     'departments',
+    //     () => axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers }).then(r => r.data),
+    //     30 * 60 * 1000  // 30 min TTL
+    //   );
+    const _refDataInflight = new Map();
+
+    window.getCachedReferenceData = async function getCachedReferenceData(key, fetchFn, ttlMs = 30 * 60 * 1000) {
+        const storageKey = `_refcache_${key}`;
+        try {
+            const cached = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
+            if (cached && (Date.now() - cached.t) < ttlMs) {
+                return cached.data;
+            }
+        } catch (e) { /* corrupt cache entry — fall through to refetch */ }
+
+        // De-dupe concurrent callers (e.g. revenue.js and dashboard.js both
+        // asking for 'departments' in the same tick) into a single request.
+        if (_refDataInflight.has(key)) return _refDataInflight.get(key);
+
+        const promise = (async () => {
+            const data = await fetchFn();
+            try {
+                sessionStorage.setItem(storageKey, JSON.stringify({ data, t: Date.now() }));
+            } catch (e) { /* sessionStorage full/unavailable — still return the data */ }
+            return data;
+        })().finally(() => _refDataInflight.delete(key));
+
+        _refDataInflight.set(key, promise);
+        return promise;
+    };
+
+    // Call after any admin action that edits departments/financial_categories
+    // (e.g. an admin renames a department) so the next read gets fresh data
+    // instead of waiting out the TTL.
+    window.invalidateCachedReferenceData = function invalidateCachedReferenceData(key) {
+        if (key) {
+            sessionStorage.removeItem(`_refcache_${key}`);
+        } else {
+            Object.keys(sessionStorage)
+                .filter(k => k.startsWith('_refcache_'))
+                .forEach(k => sessionStorage.removeItem(k));
+        }
+    };
+
     // ── 5. Batch IN() lookup ──────────────────────────────────────────────────
     // Usage: batchFetch([1,2,3], 'patients', 'id', 'id,name,national_id')
     window.batchFetch = async function batchFetch(ids, table, idCol, selectCols) {

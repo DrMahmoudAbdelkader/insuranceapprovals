@@ -779,8 +779,11 @@
 
         try {
             console.log('Loading departments...');
-            const deptRes = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers });
-            departments = deptRes.data;
+            departments = await window.getCachedReferenceData(
+                'departments_active_id_name',
+                () => axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=name_ar.asc`, { headers }).then(r => r.data),
+                30 * 60 * 1000
+            );
             console.log(`Loaded ${departments.length} departments`);
 
             // dept_viewer: restrict visible departments to their assigned ones
@@ -820,8 +823,11 @@
             }
 
             console.log('Loading financial categories...');
-            const catRes = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=*&order=category_name.asc`, { headers });
-            financialCategories = catRes.data;
+            financialCategories = await window.getCachedReferenceData(
+                'financial_categories',
+                () => axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=*&order=category_name.asc`, { headers }).then(r => r.data),
+                30 * 60 * 1000
+            );
             console.log(`Loaded ${financialCategories.length} categories`);
 
             const catSelect = document.getElementById('revenueFinancialCategory');

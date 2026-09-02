@@ -3469,12 +3469,18 @@ ${state.compareMode ? `
             /* Load departments + financial categories once and cache */
             const fetches = [];
             if (!depts.length) fetches.push(
-                axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`, { headers })
-                    .then(r => { depts = r.data || []; window._dashboardDepts = depts; })
+                window.getCachedReferenceData(
+                    'departments_all_id_name',
+                    () => axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`, { headers }).then(r => r.data || []),
+                    30 * 60 * 1000
+                ).then(data => { depts = data; window._dashboardDepts = depts; })
             );
             if (!cats.length) fetches.push(
-                axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers })
-                    .then(r => { cats = r.data || []; })
+                window.getCachedReferenceData(
+                    'financial_categories_id_name',
+                    () => axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers }).then(r => r.data || []),
+                    30 * 60 * 1000
+                ).then(data => { cats = data; })
             );
             if (fetches.length) await Promise.all(fetches);
 
