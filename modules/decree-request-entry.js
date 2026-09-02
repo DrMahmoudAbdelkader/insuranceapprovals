@@ -979,7 +979,16 @@
         const customUrl = `${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=*&is_active=eq.true&order=reception_display_name.asc&limit=${CATALOG_LIMIT}`;
         const [planResponse, aliasResponse, customResponse] = await Promise.all([
             axios.get(base, { headers: getHeaders() }),
-            axios.get(aliasUrl, { headers: getHeaders() }),
+            axios.get(aliasUrl, { headers: getHeaders() }).catch(error => {
+                // Non-fatal: decree_treatment_plan_aliases doesn't currently
+                // exist in the DB (PGRST205), so alias-based matching is
+                // silently unavailable — search still works off the plans'
+                // own names/codes. Log it so it's discoverable, don't block
+                // loading. Remove this .catch once the table is created (or
+                // keep it — it's a harmless safety net either way).
+                console.error('Error loading treatment plan aliases:', error);
+                return { data: [] };
+            }),
             axios.get(customUrl, { headers: getHeaders() }).catch(error => {
                 // Non-fatal: search still works with just the official
                 // catalog + this browser's local cache if this fails (e.g.
