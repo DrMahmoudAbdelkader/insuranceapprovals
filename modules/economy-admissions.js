@@ -124,6 +124,29 @@
  *     filter are now tucked behind a collapsible "الفلاتر" panel that is
  *     collapsed by default and expands when clicked, to keep the results
  *     card visually clean until filtering is actually needed.
+ *
+ * 14) REQUIRED MIGRATION FOR MULTI-PROCEDURE ENTRIES — if your
+ *     economy_daily_admissions table has a UNIQUE constraint on
+ *     (admission_date, national_id) — e.g. one named something like
+ *     economy_daily_admissions_admission_date_national_id_key — it was
+ *     presumably added back when every patient/day combination was
+ *     exactly one row. It now directly blocks the multi-procedure
+ *     feature (note #12 above): saving a second procedure for the same
+ *     patient on the same day is, by definition, a second row with that
+ *     same (admission_date, national_id) pair, so the database rejects
+ *     it with a 23505 duplicate-key error no matter how the client
+ *     sends it (batched or one-by-one — this is not a race condition).
+ *     Run this migration once to widen the constraint so it still
+ *     blocks true accidental duplicates (same patient, same day, same
+ *     procedure typed in twice) while allowing different procedures for
+ *     that same patient/day (replace the constraint name below with
+ *     whatever yours is actually called — check with:
+ *       SELECT conname FROM pg_constraint WHERE conrelid = 'public.economy_daily_admissions'::regclass AND contype = 'u';):
+ *       ALTER TABLE public.economy_daily_admissions
+ *         DROP CONSTRAINT economy_daily_admissions_admission_date_national_id_key;
+ *       ALTER TABLE public.economy_daily_admissions
+ *         ADD CONSTRAINT economy_daily_admissions_admission_date_national_id_procedure_key
+ *         UNIQUE (admission_date, national_id, procedure_name);
  * ============================================================
  */
 (function () {
@@ -496,6 +519,7 @@
     const btn = document.getElementById('econSaveBtn');
     const isEdit = !!editingAdmissionId;
     if (btn) { btn.disabled = true; btn.textContent = isEdit ? 'جارٍ التحديث...' : 'جارٍ الحفظ...'; }
+    let savedCount = 0;
     try {
       if (isEdit) {
         // The row being edited is a single row — it keeps carrying exactly
@@ -505,19 +529,35 @@
         // exactly like a brand-new multi-procedure entry would be.
         const updateBody = { ...body, procedure_name: procedureList[0], updated_by: getCurrentUserId(), updated_at: new Date().toISOString() };
         await axios.patch(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}?id=eq.${editingAdmissionId}`, updateBody, { headers: { ...headers(), Prefer: 'return=representation' } });
+        savedCount = 1;
 
         const extra = procedureList.slice(1);
         if (extra.length) {
-          const extraBodies = extra.map(proc => ({ ...body, procedure_name: proc, created_by: getCurrentUserId() }));
-          await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, extraBodies, { headers: { ...headers(), Prefer: 'return=representation' } });
+          // v4.1: insert one row at a time, waiting for each to finish,
+          // instead of one bulk multi-row POST. Some deployments compute
+          // a sequential "entry number" on the table via a trigger/default
+          // that looks at existing rows — inside a single multi-row INSERT
+          // statement, sibling rows in that same statement aren't visible
+          // yet, so more than one row can be assigned the same number and
+          // the table's unique constraint on it rejects the insert. Doing
+          // them sequentially guarantees each row is fully committed (and
+          // its number "taken") before the next one is computed.
+          for (const proc of extra) {
+            await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, { ...body, procedure_name: proc, created_by: getCurrentUserId() }, { headers: { ...headers(), Prefer: 'return=representation' } });
+            savedCount++;
+          }
         }
         notify(extra.length ? `تم تحديث التسجيلة وإضافة ${extra.length} إجراء/إجراءات إضافية كصفوف جديدة ✓` : 'تم تحديث بيانات الدخول بنجاح ✓', 'success');
       } else {
         // New entry: one row per procedure, with every other field identical
-        // and only procedure_name varying. A bulk insert keeps the operation
-        // atomic from the client's perspective.
-        const bodies = procedureList.map(proc => ({ ...body, procedure_name: proc, created_by: getCurrentUserId() }));
-        await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, bodies, { headers: { ...headers(), Prefer: 'return=representation' } });
+        // and only procedure_name varying. v4.1: inserted one at a time,
+        // sequentially (see the comment above the edit-branch's loop for
+        // why) — this avoids a same-statement race on any DB-side
+        // sequential "entry number" column that has a unique constraint.
+        for (const proc of procedureList) {
+          await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, { ...body, procedure_name: proc, created_by: getCurrentUserId() }, { headers: { ...headers(), Prefer: 'return=representation' } });
+          savedCount++;
+        }
         notify(procedureList.length > 1 ? `تم حفظ المريض بـ ${procedureList.length} إجراءات (${procedureList.length} صفوف) بنجاح ✓` : 'تم حفظ المريض ضمن دخول اليوم بنجاح ✓', 'success');
       }
       cancelEdit();
@@ -525,7 +565,25 @@
       await loadAdmissions(currentFilters);
     } catch (e) {
       console.error(e?.response?.data || e);
-      notify(e?.response?.data?.message || (isEdit ? 'فشل تحديث بيانات الدخول' : 'فشل حفظ بيانات الدخول'), 'error');
+      // v4.1: with sequential inserts, a failure partway through a
+      // multi-procedure save means some rows DID make it in before the
+      // one that failed — say so plainly instead of implying nothing
+      // was saved, so the user doesn't duplicate the ones that succeeded.
+      const totalPlanned = procedureList.length;
+      const baseMsg = (() => {
+        const apiErr = e?.response?.data;
+        // See README note #14: a UNIQUE constraint on (admission_date,
+        // national_id) predates multi-procedure support and blocks it
+        // outright — surface that plainly instead of the raw DB error.
+        if (apiErr?.code === '23505' && /admission_date.*national_id|national_id.*admission_date/i.test(apiErr?.message || '')) {
+          return 'قاعدة البيانات بها قيد فريد قديم يمنع أكثر من تسجيلة لنفس المريض في نفس اليوم، وهو ما يمنع حفظ أكثر من إجراء لنفس المريض في نفس التاريخ. يلزم تحديث بسيط في قاعدة البيانات (راجع الملاحظة رقم 14 أعلى هذا الملف) قبل أن تعمل ميزة الإجراءات المتعددة.';
+        }
+        return apiErr?.message || (isEdit ? 'فشل تحديث بيانات الدخول' : 'فشل حفظ بيانات الدخول');
+      })();
+      const partial = savedCount > 0 && savedCount < totalPlanned;
+      notify(partial
+        ? `${baseMsg} — تنبيه: تم حفظ ${savedCount} من ${totalPlanned} إجراء/إجراءات قبل حدوث الخطأ. راجع الجدول قبل إعادة المحاولة لتفادي التكرار.`
+        : baseMsg, 'error');
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = editingAdmissionId ? '💾 حفظ التعديلات' : '💾 حفظ دخول اليوم'; }
     }
