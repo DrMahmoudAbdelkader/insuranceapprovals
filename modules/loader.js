@@ -713,6 +713,17 @@ html, body { overflow: hidden !important; height: 100% !important; }
             console.warn('Module deptNormalization failed');
         }
 
+        // Powers the "Export PowerPoint" button in the revenue dashboard's
+        // Period Comparison panel (dashboard.js exportComparePowerpoint()).
+        // Loaded here, alongside dept-normalization.js and before the rest
+        // of `mods`, so window.PptxExport is guaranteed to exist by the
+        // time anyone can click that button.
+        try {
+            await loadScript('modules/pptx-export.js', 'pptxExport');
+        } catch (_) {
+            console.warn('Module pptxExport failed');
+        }
+
         const mods = [
             ['admissions',            'modules/admissions.js'],
             ['economyAdmissions',    'modules/economy-admissions.js'],
@@ -744,6 +755,15 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeRequestEntry',    'modules/decree-request-entry.js'],
             ['decreeRenewalPatientTracker', 'modules/decree-renewal-patient-tracker.js'],
             ['smcSubmissions',        'modules/smc-submissions.js'],
+            // pdf.js + pdf-lib back the in-app document reviewer inside
+            // smcSubmissions (DocumentReview.mount(...)) — loaded here so
+            // window.pdfjsLib / window.PDFLib / window.DocumentReview are
+            // guaranteed to exist by the time anyone opens a review. The
+            // worker-src setup for pdfjsLib happens right after this
+            // Promise.all resolves, below.
+            ['pdfjsLib',              'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.min.js'],
+            ['pdfLib',                'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js'],
+            ['documentReview',        'modules/document-review.js'],
             ['needsReview',           'modules/needs-review.js'],
             ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
@@ -754,6 +774,17 @@ html, body { overflow: hidden !important; height: 100% !important; }
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
+
+        // pdf.js needs its worker script pointed at explicitly (it doesn't
+        // infer this from its own <script src>). Must happen after the
+        // pdfjsLib load above resolves, before DocumentReview.mount() is
+        // ever called.
+        if (window.pdfjsLib) {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.worker.min.js';
+        } else {
+            console.warn('pdfjsLib failed to load — document review canvas rendering will not work.');
+        }
 
         setTimeout(async () => {
             if (window.enhancedMonitorReady)       ensureSection('enhancedMonitorSection',  'متابعة القرارات المغلقة');
