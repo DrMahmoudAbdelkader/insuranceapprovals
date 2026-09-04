@@ -7,6 +7,10 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+    <!-- Required by modules/economy-admissions.js (v4) for its styled/conditionally-formatted
+         Excel export. Kept alongside xlsx.full.min.js above because other exports on this page
+         (pending decrees, reports) still call XLSX.writeFile directly. -->
+    <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link href="https://cdn.jsdelivr.net/npm/remixicon@4.2.0/fonts/remixicon.css" rel="stylesheet">
     <style>
@@ -1499,7 +1503,7 @@
     });
 </script>
 <!-- SHARED UTILITIES - Must be loaded before all other module scripts -->
-<script src="modules/shared-utils.js"></script>
+<script src="modules/shared-utils.js" onerror="alert('CRITICAL: modules/shared-utils.js failed to load — window.isAppOwner and other shared helpers are unavailable. Check that the file exists on the server at this exact path/case.'); console.error('shared-utils.js failed to load');"></script>
 <script src="modules/session_manager.js"></script>
 <script src="modules/app_cache.js"></script>
 <script src="modules/keepalive.js"></script>
