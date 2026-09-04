@@ -67,6 +67,51 @@
     const REMOVE_CODE = '__REMOVE__';
     const OTHER_CODE = '__OTHER__';
 
+    // Injected once, scoped under .doc-review so it can't leak into the
+    // host page. FIXED BUG: this component previously shipped ZERO CSS —
+    // every element rendered as an unstyled, stacked, default-browser-
+    // button block regardless of how big a container it was given, which
+    // is why it looked cramped/disordered no matter the modal size.
+    let stylesInjected = false;
+    function injectStyles() {
+        if (stylesInjected || document.getElementById('doc-review-styles')) { stylesInjected = true; return; }
+        const style = document.createElement('style');
+        style.id = 'doc-review-styles';
+        style.textContent = `
+            .doc-review { display: flex; flex-direction: column; height: 100%; min-height: 0; font-family: inherit; direction: rtl; }
+            .doc-review-header { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px 10px; flex-shrink: 0; }
+            .doc-review-progress { font-weight: 700; color: #1e293b; font-size: 15px; }
+            .doc-review-national-id { color: #64748b; font-size: 13px; }
+            .doc-review-body { display: flex; gap: 16px; flex: 1; min-height: 0; }
+            .doc-review-viewer { flex: 1 1 68%; min-width: 0; display: flex; flex-direction: column; background: #f1f5f9; border-radius: 10px; padding: 10px; }
+            .doc-review-canvas-wrap { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; background: #e2e8f0; border-radius: 8px; }
+            .doc-review-canvas { max-width: 100%; box-shadow: 0 1px 6px rgba(0,0,0,.25); background: #fff; }
+            .doc-review-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; flex-shrink: 0; }
+            .doc-review-toolbar button { padding: 7px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 13px; }
+            .doc-review-toolbar button:hover { background: #f8fafc; }
+            .doc-review-sidebar { flex: 1 1 32%; min-width: 260px; max-width: 340px; display: flex; flex-direction: column; overflow-y: auto; padding-inline-start: 2px; }
+            .doc-review-sidebar h4 { font-size: 12px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: .04em; margin: 14px 0 8px; }
+            .doc-review-sidebar h4:first-child { margin-top: 0; }
+            .doc-review-cats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+            .doc-review-cat-btn { position: relative; text-align: right; padding: 10px 30px 10px 10px; border-radius: 9px; border: 1px solid #dbeafe; background: #f8fafc; cursor: pointer; font-size: 13px; color: #1e293b; line-height: 1.3; }
+            .doc-review-cat-btn:hover { background: #eff6ff; border-color: #93c5fd; }
+            .doc-review-cat-btn.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+            .doc-review-cat-key { position: absolute; top: 6px; left: 6px; background: rgba(100,116,139,.15); color: #475569; border-radius: 5px; font-size: 10px; padding: 1px 5px; min-width: 14px; text-align: center; }
+            .doc-review-cat-btn.active .doc-review-cat-key { background: rgba(255,255,255,.25); color: #fff; }
+            .doc-review-other { display: flex; gap: 6px; margin-top: 4px; }
+            .doc-review-other input { flex: 1; padding: 7px 9px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 13px; }
+            .doc-review-other button { padding: 7px 12px; border-radius: 8px; border: none; background: #475569; color: #fff; cursor: pointer; font-size: 13px; }
+            .doc-review-remove-btn { width: 100%; padding: 10px; border-radius: 9px; border: 1px solid #fecaca; background: #fef2f2; color: #b91c1c; font-weight: 600; cursor: pointer; font-size: 13px; }
+            .doc-review-remove-btn:hover { background: #fee2e2; }
+            .doc-review-undo-btn { width: 100%; padding: 9px; border-radius: 9px; border: 1px solid #e2e8f0; background: #fff; color: #475569; cursor: pointer; font-size: 13px; margin-top: 8px; }
+            .doc-review-finish-btn { width: 100%; padding: 12px; border-radius: 9px; border: none; background: #059669; color: #fff; font-weight: 700; cursor: pointer; font-size: 14px; margin-top: 14px; }
+            .doc-review-finish-btn:disabled { background: #94a3b8; cursor: not-allowed; }
+            .doc-review-status { flex-shrink: 0; margin-top: 10px; font-size: 13px; color: #475569; min-height: 18px; }
+        `;
+        document.head.appendChild(style);
+        stylesInjected = true;
+    }
+
     function getHeaders() {
         return global.getHeaders ? global.getHeaders() : {};
     }
@@ -133,7 +178,15 @@
     async function renderCurrentPage(canvas, st) {
         const page = await st.pdfjsDoc.getPage(st.pos + 1); // pdf.js is 1-indexed
         const baseViewport = page.getViewport({ scale: 1, rotation: st.rotations[st.pos] });
-        const scale = Math.min(900 / baseViewport.width, 1100 / baseViewport.height);
+        // FIXED: previously capped at a fixed 900x1100 target regardless of
+        // the actual container size — pages rendered small even inside a
+        // large modal, which made already-blurry scans unreadable for
+        // labeling. Now sizes to the wrapper's real available space (which
+        // itself is now sized to the modal, not a fixed small box).
+        const wrap = canvas.parentElement;
+        const maxW = Math.max(320, (wrap?.clientWidth || 900) - 24);
+        const maxH = Math.max(400, (wrap?.clientHeight || 1100) - 24);
+        const scale = Math.min(maxW / baseViewport.width, maxH / baseViewport.height, 3);
         const viewport = page.getViewport({ scale, rotation: st.rotations[st.pos] });
         canvas.width = viewport.width;
         canvas.height = viewport.height;
@@ -199,6 +252,7 @@
     }
 
     function mount(container, opts) {
+        injectStyles();
         const st = new State(opts.reviewUrl, opts.caseId, opts.nationalId);
 
         container.innerHTML = `
@@ -207,17 +261,30 @@
                     <span class="doc-review-progress"></span>
                     <span class="doc-review-national-id">${opts.nationalId || ''}</span>
                 </div>
-                <canvas class="doc-review-canvas" style="max-width:100%;border:1px solid #ccc;"></canvas>
-                <div class="doc-review-categories"></div>
-                <div class="doc-review-controls">
-                    <button data-act="prev">◀ السابق</button>
-                    <button data-act="next">التالي ▶</button>
-                    <button data-act="rotate-left">↺ تدوير</button>
-                    <button data-act="rotate-right">↻ تدوير</button>
-                    <button data-act="remove">حذف الصفحة</button>
-                    <button data-act="other">نوع آخر…</button>
-                    <button data-act="undo">تراجع</button>
-                    <button data-act="finish" disabled>إنهاء ورفع للموافقة</button>
+                <div class="doc-review-body">
+                    <div class="doc-review-viewer">
+                        <div class="doc-review-canvas-wrap"><canvas class="doc-review-canvas"></canvas></div>
+                        <div class="doc-review-toolbar">
+                            <button data-act="prev">◀ السابق</button>
+                            <button data-act="next">التالي ▶</button>
+                            <button data-act="rotate-left">↺ تدوير</button>
+                            <button data-act="rotate-right">↻ تدوير</button>
+                            <button data-act="undo">تراجع</button>
+                        </div>
+                    </div>
+                    <div class="doc-review-sidebar">
+                        <h4>نوع المستند</h4>
+                        <div class="doc-review-categories doc-review-cats"></div>
+                        <h4>نوع آخر / نادر</h4>
+                        <div class="doc-review-other">
+                            <input type="text" placeholder="اكتب اسم نوع المستند" data-role="other-input" />
+                            <button data-act="other">إضافة</button>
+                        </div>
+                        <h4>&nbsp;</h4>
+                        <button class="doc-review-remove-btn" data-act="remove">🗑️ حذف هذه الصفحة</button>
+                        <button class="doc-review-undo-btn" data-act="undo">↩ تراجع عن آخر قرار</button>
+                        <button class="doc-review-finish-btn" data-act="finish" disabled>إنهاء ورفع للموافقة</button>
+                    </div>
                 </div>
                 <div class="doc-review-status"></div>
             </div>`;
@@ -227,6 +294,7 @@
         const statusEl = container.querySelector('.doc-review-status');
         const catsEl = container.querySelector('.doc-review-categories');
         const finishBtn = container.querySelector('[data-act="finish"]');
+        const otherInput = container.querySelector('[data-role="other-input"]');
 
         function setStatus(msg) { statusEl.textContent = msg; }
 
@@ -235,14 +303,22 @@
             btn.className = 'doc-review-cat-btn';
             btn.dataset.code = cat.code;
             btn.title = `Shortcut: ${cat.key}`;
-            btn.textContent = `${cat.label} (${cat.key})`;
+            btn.innerHTML = `${escapeForHtml(cat.label)}<span class="doc-review-cat-key">${escapeForHtml(cat.key)}</span>`;
             btn.addEventListener('click', () => applyDecision(cat.code));
             catsEl.appendChild(btn);
         });
 
+        function escapeForHtml(v) {
+            return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+
         function refreshUI() {
             progressEl.textContent = `صفحة ${st.pos + 1} / ${st.numPages}  —  تم تحديد ${decidedCount(st)} / ${st.numPages}`;
             finishBtn.disabled = decidedCount(st) !== st.numPages;
+            const current = st.decisions[st.pos];
+            catsEl.querySelectorAll('.doc-review-cat-btn').forEach((btn) => {
+                btn.classList.toggle('active', !!current && btn.dataset.code === current.code);
+            });
             renderCurrentPage(canvas, st).catch((e) => setStatus(String(e)));
         }
 
@@ -255,7 +331,7 @@
         }
 
         container.addEventListener('click', (ev) => {
-            const act = ev.target?.dataset?.act;
+            const act = ev.target?.closest('[data-act]')?.dataset?.act;
             if (!act) return;
             if (act === 'prev') { st.pos = Math.max(0, st.pos - 1); refreshUI(); }
             if (act === 'next') { st.pos = Math.min(st.numPages - 1, st.pos + 1); refreshUI(); }
@@ -263,8 +339,11 @@
             if (act === 'rotate-right') { st.rotations[st.pos] = (st.rotations[st.pos] + 90) % 360; refreshUI(); }
             if (act === 'remove') applyDecision(REMOVE_CODE);
             if (act === 'other') {
-                const note = window.prompt('اكتب اسم نوع المستند:');
-                if (note) applyDecision(OTHER_CODE, note);
+                // FIXED: replaced window.prompt() (a jarring native dialog
+                // that broke the modal's own visual context) with an
+                // inline sidebar input, matching the local app's layout.
+                const note = (otherInput.value || '').trim();
+                if (note) { applyDecision(OTHER_CODE, note); otherInput.value = ''; }
             }
             if (act === 'undo') {
                 const entry = st.lastDecisionStack.pop();
@@ -279,8 +358,13 @@
             }
         });
 
+        otherInput.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') container.querySelector('[data-act="other"]').click();
+        });
+
         document.addEventListener('keydown', function keyHandler(ev) {
             if (!container.isConnected) { document.removeEventListener('keydown', keyHandler); return; }
+            if (document.activeElement === otherInput) return; // typing a custom label shouldn't trigger shortcuts
             const cat = CATEGORIES.find((c) => c.key === ev.key);
             if (cat) applyDecision(cat.code);
         });

@@ -101,6 +101,54 @@
     let smcSending = false;
     let initialized = false;
 
+    // NEW: cases whose latest attempt is stuck at document_review_status
+    // = 'pending_review' (case_status = 'PENDING', so they never show up
+    // in the READY_TO_SUBMIT query above). Each row carries the attempt's
+    // id + pipeline_state (which holds review_url) alongside the case's
+    // own display fields, same shape as smcCaseRows.
+    let smcReviewRows = [];
+    let smcFinalizing = false;
+
+    // DocumentReview.mount() needs pdf.js + pdf-lib as globals (see
+    // document-review.js's header comment) — loaded lazily here, once,
+    // the first time a review modal is actually opened, so pages that
+    // never open one never pay for the CDN fetch.
+    let docReviewDepsPromise = null;
+    function loadScript(src) {
+        return new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src;
+            s.onload = resolve;
+            s.onerror = () => reject(new Error(`تعذر تحميل ${src}`));
+            document.head.appendChild(s);
+        });
+    }
+    async function ensureDocReviewDeps() {
+        if (docReviewDepsPromise) return docReviewDepsPromise;
+        docReviewDepsPromise = (async () => {
+            if (typeof global.pdfjsLib === 'undefined') {
+                // FIXED BUG: cdnjs no longer ships a classic <script>
+                // build of pdf.js at this version — 4.0.379 only publishes
+                // ES-module files (pdf.min.mjs), so the old
+                // <script src=".../pdf.min.js"> 404s outright ("تعذر
+                // تحميل"). Load it as a real ES module via dynamic
+                // import() instead, then expose it as the plain global
+                // `pdfjsLib` that document-review.js expects — the module
+                // namespace object works as a drop-in for that global.
+                global.pdfjsLib = await import('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.min.mjs');
+                global.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.worker.min.mjs';
+            }
+            if (typeof global.PDFLib === 'undefined') {
+                await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js');
+            }
+            if (typeof global.DocumentReview === 'undefined') {
+                await loadScript('modules/document-review.js');
+            }
+        })();
+        return docReviewDepsPromise;
+    }
+
     // ─── shared helpers (same delegation pattern as decree-request-entry.js) ──
     function getSection() {
         return document.getElementById(SECTION_ID);
@@ -157,6 +205,10 @@
                 <div class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sm text-sky-800">
   . راجع كل طلب أدناه قبل الإرسال — أي طلب ناقص بيانات يظهر عليه سبب واضح ولا يمكن إرساله حتى تُحل المشكلة. ستتحدث حالة كل طلب هنا تلقائياً بعد الإرسال.
                 </div>
+                <div id="smcReviewSection" class="hidden mb-4">
+                    <h3 class="text-sm font-bold text-indigo-800 mb-2"><i class="ri-file-search-line"></i> بانتظار مراجعة المستند قبل الإرسال</h3>
+                    <div id="smcReviewResults"></div>
+                </div>
                 <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
                     <div id="smcSummary" class="dre-muted"></div>
                     <div class="flex gap-2">
@@ -179,6 +231,10 @@
             const btn = event.target.closest('[data-case-id]');
             submitToSmc([Number(btn?.dataset.caseId)]);
         }
+        if (action === 'smc-review-one') {
+            const btn = event.target.closest('[data-case-id]');
+            openReviewModal(Number(btn?.dataset.caseId));
+        }
     }
 
     // ─── data + submission logic (unchanged from the original tab) ────────
@@ -187,12 +243,17 @@
         if (root) root.innerHTML = '<div class="text-center text-slate-400 py-10">جارٍ التحميل...</div>';
         clearSmcMessage();
         try {
-            const [casesRes, reqRes, aliasRes] = await Promise.all([
+            const [casesRes, reqRes, aliasRes, reviewAttemptsRes] = await Promise.all([
                 axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&case_status=eq.READY_TO_SUBMIT&order=created_at.asc`, { headers: getHeaders() }),
                 axios.get(`${SUPABASE_URL}/rest/v1/decree_request_requirements?select=case_id,requirement_text,created_at&status=eq.OPEN&order=created_at.desc`, { headers: getHeaders() }),
                 axios.get(`${SUPABASE_URL}/rest/v1/cancer_type_aliases?select=module_cancer_code&is_active=eq.true`, { headers: getHeaders() }),
+                // NEW: cases currently parked waiting for a human to review
+                // the freshly-extracted document (case_status = 'PENDING',
+                // so the READY_TO_SUBMIT query above never sees them).
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,pipeline_state&document_review_status=eq.pending_review&order=created_at.desc`, { headers: getHeaders() }),
             ]);
             const rawCases = casesRes.data || [];
+            const reviewAttempts = reviewAttemptsRes.data || [];
 
             smcRequirementsByCase = new Map();
             (reqRes.data || []).forEach(r => {
@@ -201,13 +262,26 @@
             });
             smcCancerAliases = new Set((aliasRes.data || []).map(a => a.module_cancer_code));
 
-            if (!rawCases.length) {
+            if (!rawCases.length && !reviewAttempts.length) {
                 smcCaseRows = [];
+                smcReviewRows = [];
                 renderSmcSubmissionPanel();
                 return;
             }
 
-            const patientIds = [...new Set(rawCases.map(c => c.patient_id).filter(Boolean))];
+            // Cases behind the pending-review attempts aren't in rawCases
+            // (they're case_status = 'PENDING', excluded by that query) —
+            // fetch them separately so review rows can show a name/plan too.
+            const reviewCaseIds = [...new Set(reviewAttempts.map(a => a.case_id).filter(Boolean))];
+            const reviewCasesRes = reviewCaseIds.length
+                ? await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=in.(${reviewCaseIds.join(',')})`, { headers: getHeaders() })
+                : { data: [] };
+            const reviewCaseById = Object.fromEntries((reviewCasesRes.data || []).map(c => [c.id, c]));
+
+            const patientIds = [...new Set([
+                ...rawCases.map(c => c.patient_id),
+                ...Object.values(reviewCaseById).map(c => c.patient_id),
+            ].filter(Boolean))];
             const officialPlanIds = [...new Set(rawCases.filter(c => c.plan_source === 'OFFICIAL').map(c => c.treatment_plan_id).filter(Boolean))];
             const customPlanIds = [...new Set(rawCases.filter(c => c.plan_source !== 'OFFICIAL').map(c => c.custom_treatment_plan_id).filter(Boolean))];
 
@@ -220,6 +294,27 @@
             const patientById = Object.fromEntries((patientsRes.data || []).map(p => [p.id, p]));
             const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
             const customPlanById = Object.fromEntries((customRes.data || []).map(p => [p.id, p]));
+
+            // NEW: build the review-queue rows — one per pending_review
+            // attempt, carrying exactly what DocumentReview.mount() needs
+            // (caseId, reviewUrl, nationalId) plus display fields.
+            smcReviewRows = reviewAttempts.map(a => {
+                const c = reviewCaseById[a.case_id];
+                const patient = c ? patientById[c.patient_id] : null;
+                const pipelineState = (typeof a.pipeline_state === 'string')
+                    ? (() => { try { return JSON.parse(a.pipeline_state); } catch (_) { return {}; } })()
+                    : (a.pipeline_state || {});
+                return {
+                    attemptId: a.id,
+                    caseId: a.case_id,
+                    patientName: patient?.name || (c ? `مريض #${c.patient_id}` : `طلب #${a.case_id}`),
+                    patientFileNumber: patient?.patient_file_number || '',
+                    nationalId: patient?.national_id || '',
+                    tumorType: c?.tumor_type || '',
+                    reviewUrl: pipelineState.review_url || null,
+                    preRequestId: pipelineState.pre_request_id || '',
+                };
+            }).filter(r => r.reviewUrl); // no review_url means nothing to mount yet — shouldn't happen, but don't render a dead button if it does
 
             smcCaseRows = rawCases.map(c => {
                 const patient = patientById[c.patient_id];
@@ -267,7 +362,97 @@
         el.innerHTML = html;
     }
 
+    // NEW: separate card for the review queue, rendered above the normal
+    // ready/blocked list. Kept as its own root (#smcReviewResults) so
+    // refreshing one doesn't have to re-render the other.
+    function renderSmcReviewQueue() {
+        const root = getSection()?.querySelector('#smcReviewResults');
+        const wrap = getSection()?.querySelector('#smcReviewSection');
+        if (!root || !wrap) return;
+        if (!smcReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
+        wrap.classList.remove('hidden');
+        root.innerHTML = smcReviewRows.map(r => `
+            <div class="dre-card p-4 mb-2 flex items-center justify-between gap-3 flex-wrap" style="background:#eff6ff;">
+                <div class="flex-1 min-w-[240px]">
+                    <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
+                    <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumorType) || r.tumorType || '')}${r.preRequestId ? ` · طلب MDT رقم ${escapeHtml(r.preRequestId)}` : ''}</div>
+                </div>
+                <button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                    <i class="ri-file-search-line"></i> مراجعة المستند
+                </button>
+            </div>
+        `).join('');
+    }
+
+    function closeReviewModal() {
+        const el = document.getElementById('smcReviewModal');
+        if (el) el.remove();
+    }
+
+    async function openReviewModal(caseId) {
+        const row = smcReviewRows.find(r => Number(r.caseId) === Number(caseId));
+        if (!row) { toast('تعذر العثور على بيانات هذا الطلب — حدّث القائمة وحاول مرة أخرى.', 'error'); return; }
+
+        closeReviewModal();
+        const overlay = document.createElement('div');
+        overlay.id = 'smcReviewModal';
+        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+        overlay.innerHTML = `
+            <div class="dre-card" style="width:96vw;height:92vh;max-width:1600px;background:#fff;position:relative;display:flex;flex-direction:column;padding:14px;">
+                <button id="smcReviewClose" style="position:absolute;top:10px;left:10px;z-index:1;" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600"><i class="ri-close-line"></i></button>
+                <div id="smcReviewMountPoint" style="flex:1;min-height:0;"><div class="text-center text-slate-400 py-10">جارِ التحميل…</div></div>
+            </div>`;
+        document.body.appendChild(overlay);
+        overlay.addEventListener('click', (e) => { if (e.target === overlay) closeReviewModal(); });
+        overlay.querySelector('#smcReviewClose').addEventListener('click', closeReviewModal);
+
+        try {
+            await ensureDocReviewDeps();
+        } catch (e) {
+            overlay.querySelector('#smcReviewMountPoint').innerHTML =
+                `<div class="p-4 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${escapeHtml(e.message)}</div>`;
+            return;
+        }
+
+        global.DocumentReview.mount(overlay.querySelector('#smcReviewMountPoint'), {
+            caseId: row.caseId,
+            reviewUrl: row.reviewUrl,
+            nationalId: row.nationalId,
+            onApproved: () => {
+                closeReviewModal();
+                finalizeAfterApproval(row.caseId);
+            },
+        });
+    }
+
+    // Called right after document-review.js's own uploadAndApprove()
+    // succeeds (document_review_status is already 'approved' server-side
+    // at this point) — fires the SAME phase="finalize" call the module's
+    // "موافقة ومتابعة" button was always meant to make, then refreshes
+    // both lists so the case reappears as submitted once the run lands.
+    async function finalizeAfterApproval(caseId) {
+        if (smcFinalizing) return;
+        smcFinalizing = true;
+        showSmcMessage('تمت الموافقة على المستند — جارٍ بدء التوقيع والتقديم على موقع المجالس الطبيه…', 'partial');
+        try {
+            const res = await axios.post(
+                `${SUPABASE_URL}/functions/v1/submit-decree-requests`,
+                { phase: 'finalize', case_ids: [Number(caseId)] },
+                { headers: getHeaders() },
+            );
+            showSmcMessage(`<strong>تم بدء التوقيع والتقديم.</strong> ${escapeHtml(res.data?.message || 'حدّث القائمة خلال دقيقة لمتابعة النتيجة.')}`, 'success');
+            toast('تم بدء إكمال الطلب بعد الموافقة على المستند', 'success');
+        } catch (error) {
+            showSmcMessage(`تعذر بدء التوقيع والتقديم بعد الموافقة: ${escapeHtml(error.response?.data?.error || error.message)}. المستند معتمد بالفعل — يمكنك إعادة المحاولة من نفس الطلب.`, 'error');
+        } finally {
+            smcFinalizing = false;
+            setTimeout(loadSmcSubmissionData, 8000);
+            setTimeout(loadSmcSubmissionData, 30000);
+        }
+    }
+
     function renderSmcSubmissionPanel() {
+        renderSmcReviewQueue();
         const root = getSection()?.querySelector('#smcResults');
         const summaryEl = getSection()?.querySelector('#smcSummary');
         const submitBtn = getSection()?.querySelector('#smcSubmitReadyBtn');

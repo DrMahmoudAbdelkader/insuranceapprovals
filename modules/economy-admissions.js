@@ -41,6 +41,89 @@
  *    but is NOT sent to economy_daily_admissions unless you add that column:
  *        ALTER TABLE public.economy_daily_admissions ADD COLUMN english_name text;
  *    (then also add it to the `body` object in saveAdmission()).
+ *
+ * ============================================================
+ * v3 ADDITIONS — NEW COLUMNS YOU MUST ADD BEFORE THIS WILL WORK
+ * ============================================================
+ * This revision adds: (1) a physician-visit-fee ("سعر الكشف") field,
+ * (2) a free-text notes box, (3) an edit/correct-entry flow, (4) an
+ * Excel export with multi-field/two-condition filtering, and (5) a
+ * cross-link to the revenue module (revenue_entries) so the exported
+ * sheet shows, per patient per day, both the consultation fee entered
+ * here AND the total revenue collected from that same patient that
+ * same day (kept in two separate columns, as requested).
+ *
+ * Run this migration first:
+ *   ALTER TABLE public.economy_daily_admissions
+ *     ADD COLUMN IF NOT EXISTS consultation_fee numeric,
+ *     ADD COLUMN IF NOT EXISTS notes text,
+ *     ADD COLUMN IF NOT EXISTS created_by uuid,
+ *     ADD COLUMN IF NOT EXISTS updated_by uuid,
+ *     ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+ *
+ * 6) EDIT PERMISSIONS: canEditRow() below allows editing when the current
+ *    user is admin/manager (isAdmin()) OR is the row's own created_by.
+ *    Rows saved before this migration have created_by = null, so only
+ *    admins can correct those legacy rows. Adjust canEditRow() if you
+ *    want different rules.
+ *
+ * 7) USER-NAME FILTER / "entered by" column: this reuses the same
+ *    `profiles` table (id, full_name) and the same window.fetchUserNamesBatch
+ *    / window.getHeaders conventions already used by revenue.js, so no new
+ *    table is required — it delegates to shared-utils.js when present and
+ *    otherwise falls back to a local implementation, exactly like revenue.js.
+ *
+ * 8) CROSS-LINK LOGIC (economy admissions -> revenue module): matching is
+ *    done the same way the rest of this file already links to the app's
+ *    `patients` table — via national_id. For every admission row being
+ *    exported, this looks up patients.id by national_id, then sums
+ *    revenue_entries.total_value for that patient_id where
+ *    revenue_entries.revenue_date = admissions.admission_date. That sum is
+ *    the "total revenue collected from this patient this day" column. The
+ *    consultation_fee entered on this form stays in its own column and is
+ *    NEVER added into that sum, so the two figures the user asked to keep
+ *    separate stay separate. If a patient has no matching `patients` row or
+ *    no revenue_entries that day, the column simply shows 0.
+ *
+ * 9) EXCEL EXPORT — v4: rebuilt on the ExcelJS library instead of SheetJS,
+ *    because real cell styling (fills, borders, banded rows) and *live*
+ *    conditional-formatting rules (color scales that keep working if the
+ *    user edits the sheet afterwards in Excel) are not available in the
+ *    SheetJS community build. You MUST swap the script tag your page
+ *    loads — remove the old xlsx.full.min.js tag and add this instead,
+ *    BEFORE this file:
+ *        <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+ *    The export now checks for `window.ExcelJS` instead of `window.XLSX`.
+ *
+ * ============================================================
+ * v4 ADDITIONS
+ * ============================================================
+ * 10) REMOVED the "fees + revenue combined total" column/figure from every
+ *     sheet (main sheet and all four breakdown sheets), per instruction —
+ *     the consultation fee and the revenue-module total are shown as two
+ *     separate, independent columns and are never summed anywhere, since
+ *     a fee can sometimes already be included in a revenue entry and
+ *     summing them could double count.
+ *
+ * 11) EXCEL now ships with: a styled title banner, a colored/bold frozen
+ *     header row per sheet, banded (zebra) rows, borders, right-aligned
+ *     RTL-friendly text, autofilter, and REAL Excel conditional-formatting
+ *     color scales on every fee/revenue/count column (so the coloring is
+ *     native to Excel and stays "live" — e.g. re-sorting or filtering the
+ *     sheet in Excel keeps the colors tied to each cell's value).
+ *
+ * 12) MULTIPLE PROCEDURES PER ENTRY — the free-text "type procedures
+ *     separated by commas" box is replaced with a real multi-select
+ *     control: a dropdown list of checkboxes plus removable chips for
+ *     what's been picked. Selecting N procedures and saving produces N
+ *     rows in economy_daily_admissions, one per procedure, with every
+ *     other field identical — exactly as before, just with a proper UI
+ *     instead of relying on comma-splitting typed text.
+ *
+ * 13) FILTER PANEL — the dropdown filters + advanced two-condition
+ *     filter are now tucked behind a collapsible "الفلاتر" panel that is
+ *     collapsed by default and expands when clicked, to keep the results
+ *     card visually clean until filtering is actually needed.
  * ============================================================
  */
 (function () {
@@ -62,6 +145,10 @@
   // the prescription module (which looks patients up by mr_code) can find
   // whatever patient is registered/looked-up here.
   const T_PATIENTS = 'patients';
+  // v3: revenue module + user-profile tables, used for the cross-link
+  // export (see README note #8) and the "entered by" column/filter.
+  const T_REVENUE  = 'revenue_entries';
+  const T_PROFILES = 'profiles';
   // patients.financial_state is NOT NULL with no HIS equivalent, so a new
   // patients row created purely from a registry sync needs a placeholder
   // value until someone reviews it in the app.
@@ -106,6 +193,47 @@
       if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
     }
     return null;
+  }
+
+  // v3: same conventions revenue.js already uses — delegate to
+  // shared-utils.js when it's loaded (single cache, zero extra calls),
+  // otherwise fall back to a local implementation against `profiles`.
+  function getCurrentUserId() {
+    if (window.currentUser && window.currentUser.user && window.currentUser.user.id) return window.currentUser.user.id;
+    return window.currentUserId || null;
+  }
+  function getCurrentUserName() {
+    return window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف';
+  }
+  async function fetchUserNamesBatch(userIds) {
+    if (typeof window.fetchUserNamesBatch === 'function') return window.fetchUserNamesBatch(userIds);
+    if (!userIds || !userIds.length) return {};
+    const unique = [...new Set(userIds.filter(Boolean))];
+    if (!unique.length) return {};
+    try {
+      const r = await axios.get(`${SUPABASE_URL}/rest/v1/${T_PROFILES}?select=id,full_name&id=in.(${unique.join(',')})`, { headers: headers() });
+      const map = {};
+      (r.data || []).forEach(p => { map[p.id] = p.full_name || 'غير معروف'; });
+      unique.forEach(id => { if (!map[id]) map[id] = 'غير معروف'; });
+      return map;
+    } catch (e) {
+      const map = {}; unique.forEach(id => { map[id] = 'غير معروف'; }); return map;
+    }
+  }
+  async function fetchAllProfiles() {
+    try {
+      const r = await axios.get(`${SUPABASE_URL}/rest/v1/${T_PROFILES}?select=id,full_name&order=full_name.asc`, { headers: headers() });
+      return (r.data || []).map(p => ({ id: p.id, label: p.full_name || 'غير معروف' }));
+    } catch (e) { console.warn('profiles fetch failed', e?.response?.data || e.message); return []; }
+  }
+  // Edit permission (see README note #6): admins/managers can always
+  // correct an entry; a regular user can only correct their own entry.
+  // Legacy rows saved before created_by existed have created_by = null,
+  // so only admins can fix those.
+  function canEditRow(row) {
+    if (isAdmin()) return true;
+    const uid = getCurrentUserId();
+    return !!(uid && row && row.created_by && String(row.created_by) === String(uid));
   }
 
   // The HMIS edge function returns date fields (birth_date, and potentially
@@ -321,10 +449,19 @@
 
     const physicianId  = combos.physician.getValue();
     const referralId   = combos.referral.getValue();
-    const procedureVal = combos.procedure.getValue() || combos.procedure.getLabel();
     const financialVal = combos.financial.getValue();
     const nationalityVal = combos.nationality.getValue() || combos.nationality.getLabel();
     const visitTypeVal = combos.visitType.getLabel();
+
+    // v4: procedures come from the multi-select (checkboxes + chips) —
+    // see README note #12. Each checked option is one chosen procedure;
+    // duplicates/blanks are stripped while preserving pick order. Saving
+    // this list produces one row per procedure (see below).
+    const procedureList = [...new Set(
+      (combos.procedure.getValues() || [])
+        .map(value => String(value || '').trim())
+        .filter(Boolean)
+    )];
 
     const body = {
       his_mr: val('econHisMr') || (document.getElementById('econSearchType').value === 'mr' ? val('econSearchValue') : null),
@@ -337,34 +474,60 @@
       nationality: nationalityVal,
       physician_id: physicianId,
       referring_physician_id: referralId,
-      procedure_name: procedureVal,
       financial_status: financialVal,
       room_number: val('econRoom'),
       visit_type: visitTypeVal,
       diagnosis: val('econDiagnosis'),
-      admission_date: val('econAdmissionDate') || today()
+      admission_date: val('econAdmissionDate') || today(),
+      // v3 additions:
+      consultation_fee: (() => { const raw = val('econConsultationFee'); if (raw == null) return null; const n = parseFloat(raw); return Number.isFinite(n) ? n : null; })(),
+      notes: val('econNotes')
+      // procedure_name is intentionally NOT set here — see procedureList above.
     };
 
     const missing = [];
     if (!body.arabic_name) missing.push('الاسم بالعربي');
     if (!body.national_id) missing.push('الرقم القومي');
     if (!body.physician_id) missing.push('الطبيب المعالج');
-    if (!body.procedure_name) missing.push('الإجراء / العلاج');
+    if (!procedureList.length) missing.push('الإجراء / العلاج (إجراء واحد على الأقل)');
     if (!body.financial_status) missing.push('الحالة المالية');
     if (missing.length) return notify(`يرجى إكمال الحقول التالية: ${missing.join('، ')}`, 'error');
 
     const btn = document.getElementById('econSaveBtn');
-    if (btn) { btn.disabled = true; btn.textContent = 'جارٍ الحفظ...'; }
+    const isEdit = !!editingAdmissionId;
+    if (btn) { btn.disabled = true; btn.textContent = isEdit ? 'جارٍ التحديث...' : 'جارٍ الحفظ...'; }
     try {
-      await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, body, { headers: { ...headers(), Prefer: 'return=representation' } });
-      notify('تم حفظ المريض ضمن دخول اليوم بنجاح ✓', 'success');
+      if (isEdit) {
+        // The row being edited is a single row — it keeps carrying exactly
+        // one procedure. The first procedure in the list updates THIS row;
+        // any additional procedures the user added while editing are new
+        // rows appended alongside it (identical data, one procedure each),
+        // exactly like a brand-new multi-procedure entry would be.
+        const updateBody = { ...body, procedure_name: procedureList[0], updated_by: getCurrentUserId(), updated_at: new Date().toISOString() };
+        await axios.patch(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}?id=eq.${editingAdmissionId}`, updateBody, { headers: { ...headers(), Prefer: 'return=representation' } });
+
+        const extra = procedureList.slice(1);
+        if (extra.length) {
+          const extraBodies = extra.map(proc => ({ ...body, procedure_name: proc, created_by: getCurrentUserId() }));
+          await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, extraBodies, { headers: { ...headers(), Prefer: 'return=representation' } });
+        }
+        notify(extra.length ? `تم تحديث التسجيلة وإضافة ${extra.length} إجراء/إجراءات إضافية كصفوف جديدة ✓` : 'تم تحديث بيانات الدخول بنجاح ✓', 'success');
+      } else {
+        // New entry: one row per procedure, with every other field identical
+        // and only procedure_name varying. A bulk insert keeps the operation
+        // atomic from the client's perspective.
+        const bodies = procedureList.map(proc => ({ ...body, procedure_name: proc, created_by: getCurrentUserId() }));
+        await axios.post(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}`, bodies, { headers: { ...headers(), Prefer: 'return=representation' } });
+        notify(procedureList.length > 1 ? `تم حفظ المريض بـ ${procedureList.length} إجراءات (${procedureList.length} صفوف) بنجاح ✓` : 'تم حفظ المريض ضمن دخول اليوم بنجاح ✓', 'success');
+      }
+      cancelEdit();
       resetForm();
       await loadAdmissions(currentFilters);
     } catch (e) {
       console.error(e?.response?.data || e);
-      notify(e?.response?.data?.message || 'فشل حفظ بيانات الدخول', 'error');
+      notify(e?.response?.data?.message || (isEdit ? 'فشل تحديث بيانات الدخول' : 'فشل حفظ بيانات الدخول'), 'error');
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '💾 حفظ دخول اليوم'; }
+      if (btn) { btn.disabled = false; btn.textContent = editingAdmissionId ? '💾 حفظ التعديلات' : '💾 حفظ دخول اليوم'; }
     }
   }
 
@@ -379,10 +542,19 @@
     if (filters.referral)   query += `&referring_physician_id=eq.${encodeURIComponent(filters.referral)}`;
     if (filters.financial)  query += `&financial_status=eq.${encodeURIComponent(filters.financial)}`;
     if (filters.procedure)  query += `&procedure_name=eq.${encodeURIComponent(filters.procedure)}`;
+    if (filters.user)       query += `&created_by=eq.${encodeURIComponent(filters.user)}`;
 
     try {
       const r = await axios.get(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}?${query}`, { headers: headers() });
       lastRows = r.data || [];
+      // v3: resolve "entered by" names for display/export/filtering.
+      const uids = [...new Set(lastRows.map(row => row.created_by).filter(Boolean))];
+      if (uids.length) {
+        const nameMap = await fetchUserNamesBatch(uids);
+        lastRows.forEach(row => { row.created_by_name = row.created_by ? (nameMap[row.created_by] || 'غير معروف') : '-'; });
+      } else {
+        lastRows.forEach(row => { row.created_by_name = '-'; });
+      }
       applyTextSearchAndRender();
     } catch (e) {
       box.innerHTML = '<div class="ea-error">تعذر تحميل البيانات. حاول تحديث الصفحة.</div>';
@@ -395,9 +567,12 @@
    * ============================================================ */
   let combos = {};
   let physicianOptionsCache = [];
+  let userOptionsCache = [];
   let lastRows = [];
+  let lastVisibleRows = []; // v3: rows currently on screen (after filters/search/sort) — this is what "export what I'm looking at" exports
   let currentFilters = { from: today(), to: today() };
   let currentSort = { key: 'created_at', dir: 'desc' };
+  let editingAdmissionId = null; // v3: non-null while the form is in "edit existing row" mode
 
   function labelFor(list, id, fallback) {
     if (!id) return fallback || '';
@@ -496,6 +671,127 @@
   }
 
   /* ============================================================
+   * MULTI-SELECT COMBOBOX (checkboxes + chips) — used for procedures,
+   * so a single registration can carry more than one procedure/treatment.
+   * Selecting N options and saving produces N rows on save (see
+   * saveAdmission), one per procedure, everything else identical.
+   * ============================================================ */
+  function createMultiCombobox(cfg) {
+    const {
+      key, label, required = true, placeholder = 'اضغط لاختيار إجراء أو أكثر...',
+      allowCustom = true
+    } = cfg;
+    let options = cfg.options || [];
+    let selected = []; // array of { id, label }
+    const inputId = `${key}Input`, listId = `${key}List`, wrapId = `${key}Wrap`, chipsId = `${key}Chips`;
+
+    const html = `
+      <div class="ea-field" id="${wrapId}" style="grid-column: span 2;">
+        <label class="ea-label" for="${inputId}">${esc(label)}${required ? ' <span class="ea-req">*</span>' : ''}
+          <span class="ea-multi-count" id="${key}Count" style="display:none;">0</span>
+        </label>
+        <div class="ea-combo-row">
+          <div class="ea-combo">
+            <input type="text" id="${inputId}" class="ea-input" autocomplete="off" placeholder="${esc(placeholder)}" />
+            <div class="ea-combo-list hidden" id="${listId}"></div>
+          </div>
+        </div>
+        <div class="ea-chips" id="${chipsId}"></div>
+      </div>`;
+
+    function isChecked(idOrLabel) {
+      return selected.some(s => String(s.id ?? s.label) === String(idOrLabel));
+    }
+
+    function renderChips() {
+      const box = document.getElementById(chipsId);
+      const count = document.getElementById(`${key}Count`);
+      if (count) {
+        if (selected.length) { count.style.display = 'inline-flex'; count.textContent = String(selected.length); }
+        else count.style.display = 'none';
+      }
+      if (!box) return;
+      if (!selected.length) { box.innerHTML = `<span class="ea-chip-empty">لم يتم اختيار أي إجراء بعد</span>`; return; }
+      box.innerHTML = selected.map((s, idx) =>
+        `<span class="ea-chip" data-idx="${idx}">${esc(s.label)}<button type="button" data-remove="${idx}" title="إزالة">✕</button></span>`
+      ).join('');
+      box.querySelectorAll('button[data-remove]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          selected.splice(Number(btn.dataset.remove), 1);
+          renderChips();
+          renderList(document.getElementById(inputId)?.value || '');
+        });
+      });
+    }
+
+    function toggle(id, lbl) {
+      const idx = selected.findIndex(s => String(s.id ?? s.label) === String(id));
+      if (idx >= 0) selected.splice(idx, 1);
+      else selected.push({ id, label: lbl });
+      renderChips();
+    }
+
+    function renderList(filter = '') {
+      const list = document.getElementById(listId);
+      if (!list) return;
+      const f = filter.trim().toLowerCase();
+      const filtered = f ? options.filter(o => o.label.toLowerCase().includes(f)) : options;
+      const rows = filtered.slice(0, 80).map(o => {
+        const idOrLabel = o.id ?? o.label;
+        const checked = isChecked(idOrLabel);
+        return `<div class="ea-multi-opt ${checked ? 'checked' : ''}" data-id="${esc(idOrLabel)}" data-label="${esc(o.label)}">
+          <input type="checkbox" ${checked ? 'checked' : ''} tabindex="-1">
+          <span>${esc(o.label)}</span>
+        </div>`;
+      });
+      if (allowCustom && f && !options.some(o => o.label.toLowerCase() === f)) {
+        rows.push(`<div class="ea-multi-opt" data-id="${esc(filter.trim())}" data-label="${esc(filter.trim())}" data-custom="1">
+          <input type="checkbox" tabindex="-1">
+          <span>＋ إضافة "${esc(filter.trim())}" كإجراء غير موجود بالقائمة</span>
+        </div>`);
+      }
+      list.innerHTML = rows.length ? rows.join('') : `<div class="ea-combo-empty">لا نتائج مطابقة</div>`;
+      list.classList.remove('hidden');
+    }
+
+    function wire() {
+      const input = document.getElementById(inputId);
+      const list = document.getElementById(listId);
+      if (!input || !list) return;
+      input.addEventListener('focus', () => renderList(input.value));
+      input.addEventListener('input', () => renderList(input.value));
+      input.addEventListener('keydown', (e) => { if (e.key === 'Escape') list.classList.add('hidden'); });
+      input.addEventListener('blur', () => setTimeout(() => list.classList.add('hidden'), 180));
+      list.addEventListener('mousedown', (e) => {
+        e.preventDefault(); // keep focus so the list doesn't close before the click registers
+        const opt = e.target.closest('.ea-multi-opt');
+        if (!opt) return;
+        toggle(opt.dataset.id, opt.dataset.label);
+        if (opt.dataset.custom) input.value = '';
+        renderList(input.value);
+      });
+      renderChips();
+    }
+
+    return {
+      html, wire,
+      setOptions(newOpts) { options = newOpts || []; },
+      getOptionsList() { return options; },
+      // Returns the array of chosen procedure labels (what saveAdmission uses).
+      getValues() { return selected.map(s => s.label); },
+      getValueIds() { return selected.map(s => s.id); },
+      setSelectedMulti(list) {
+        selected = (list || []).filter(Boolean).map(v => {
+          const match = options.find(o => String(o.label).toLowerCase() === String(v).toLowerCase() || String(o.id) === String(v));
+          return match ? { id: match.id, label: match.label } : { id: v, label: String(v) };
+        });
+        renderChips();
+      },
+      clear() { selected = []; const inp = document.getElementById(inputId); if (inp) inp.value = ''; renderChips(); }
+    };
+  }
+
+  /* ============================================================
    * STYLES
    * ============================================================ */
   function injectStyles() {
@@ -521,17 +817,51 @@
       #economyAdmissionsSection .ea-field { display:flex; flex-direction:column; gap:6px; }
       #economyAdmissionsSection .ea-label { font-size:12.5px; font-weight:700; color:#334155; }
       #economyAdmissionsSection .ea-req { color:var(--ea-red); }
-      #economyAdmissionsSection input.ea-input, #economyAdmissionsSection select.ea-input, #economyAdmissionsSection input.ea-plain { width:100%; border:1.5px solid var(--ea-border); border-radius:10px; padding:9px 12px; font-size:13.5px; background:#fff; transition:border-color .15s, box-shadow .15s; box-sizing:border-box; }
-      #economyAdmissionsSection input.ea-input:focus, #economyAdmissionsSection select.ea-input:focus, #economyAdmissionsSection input.ea-plain:focus { outline:none; border-color:var(--ea-primary); box-shadow:0 0 0 3px rgba(37,99,235,.15); }
+      #economyAdmissionsSection input.ea-input, #economyAdmissionsSection input.ea-plain { width:100%; border:1.5px solid var(--ea-border); border-radius:10px; padding:9px 12px; font-size:13.5px; background:#fff; transition:border-color .15s, box-shadow .15s, background .15s; box-sizing:border-box; }
+      #economyAdmissionsSection input.ea-input:hover, #economyAdmissionsSection input.ea-plain:hover { border-color:#c7d2e0; }
+      #economyAdmissionsSection input.ea-input:focus, #economyAdmissionsSection input.ea-plain:focus { outline:none; border-color:var(--ea-primary); box-shadow:0 0 0 3px rgba(37,99,235,.15); }
+      /* Native <select> — custom chevron, no browser default arrow, richer hover/focus states */
+      #economyAdmissionsSection select.ea-input { width:100%; border:1.5px solid var(--ea-border); border-radius:10px; padding:9px 34px 9px 12px; font-size:13.5px; background-color:#fff;
+        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20' fill='none'><path d='M5.5 8L10 12.5L14.5 8' stroke='%2364748b' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+        background-repeat:no-repeat; background-position: left 10px center; background-size:16px;
+        appearance:none; -webkit-appearance:none; -moz-appearance:none;
+        transition:border-color .15s, box-shadow .15s, background-color .15s; box-sizing:border-box; cursor:pointer; color:var(--ea-text); font-weight:600; }
+      #economyAdmissionsSection select.ea-input:hover { border-color:var(--ea-primary); background-color:#f8faff; }
+      #economyAdmissionsSection select.ea-input:focus { outline:none; border-color:var(--ea-primary); box-shadow:0 0 0 3px rgba(37,99,235,.15); }
+      #economyAdmissionsSection select.ea-input:disabled { opacity:.6; cursor:not-allowed; }
       #economyAdmissionsSection .ea-combo-row { display:flex; gap:6px; align-items:stretch; }
       #economyAdmissionsSection .ea-combo { position:relative; flex:1; min-width:0; }
+      #economyAdmissionsSection .ea-combo input.ea-input { background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 20 20' fill='none'><path d='M5.5 8L10 12.5L14.5 8' stroke='%2394a3b8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/></svg>"); background-repeat:no-repeat; background-position:left 11px center; background-size:15px; padding-left:32px; }
       #economyAdmissionsSection .ea-add-btn { flex-shrink:0; width:38px; border-radius:10px; border:1.5px solid var(--ea-green); color:var(--ea-green); background:#f0fdf4; font-size:18px; font-weight:800; cursor:pointer; transition:.15s; }
-      #economyAdmissionsSection .ea-add-btn:hover { background:var(--ea-green); color:#fff; }
-      #economyAdmissionsSection .ea-combo-list { position:absolute; z-index:40; top:calc(100% + 4px); right:0; left:0; max-height:230px; overflow-y:auto; background:#fff; border:1px solid var(--ea-border); border-radius:10px; box-shadow:0 12px 28px -8px rgba(15,23,42,.25); }
+      #economyAdmissionsSection .ea-add-btn:hover { background:var(--ea-green); color:#fff; transform:translateY(-1px); box-shadow:0 4px 10px -3px rgba(22,163,74,.5); }
+      #economyAdmissionsSection .ea-combo-list { position:absolute; z-index:40; top:calc(100% + 6px); right:0; left:0; max-height:250px; overflow-y:auto; background:#fff; border:1px solid var(--ea-border); border-radius:12px; box-shadow:0 16px 32px -10px rgba(15,23,42,.3); padding:5px; animation: ea-pop-in .12s ease-out; }
       #economyAdmissionsSection .ea-combo-list.hidden { display:none; }
-      #economyAdmissionsSection .ea-combo-opt { padding:8px 12px; font-size:13px; cursor:pointer; }
-      #economyAdmissionsSection .ea-combo-opt:hover { background:var(--ea-bg-soft); }
-      #economyAdmissionsSection .ea-combo-empty { padding:10px 12px; font-size:12.5px; color:var(--ea-muted); }
+      #economyAdmissionsSection .ea-combo-opt { padding:8.5px 12px; font-size:13px; cursor:pointer; border-radius:8px; border-right:3px solid transparent; transition:background .1s, border-color .1s; }
+      #economyAdmissionsSection .ea-combo-opt:hover { background:#eff6ff; border-right-color:var(--ea-primary); color:var(--ea-primary-dark); font-weight:600; }
+      #economyAdmissionsSection .ea-combo-empty { padding:12px; font-size:12.5px; color:var(--ea-muted); text-align:center; }
+      @keyframes ea-pop-in { from { opacity:0; transform:translateY(-4px); } to { opacity:1; transform:translateY(0); } }
+      #economyAdmissionsSection .ea-combo-list::-webkit-scrollbar { width:7px; }
+      #economyAdmissionsSection .ea-combo-list::-webkit-scrollbar-thumb { background:#cbd5e1; border-radius:10px; }
+      /* Multi-select (checkbox) combobox — procedures field */
+      #economyAdmissionsSection .ea-multi-opt { display:flex; align-items:center; gap:9px; padding:8.5px 12px; font-size:13px; cursor:pointer; border-radius:8px; border-right:3px solid transparent; transition:background .1s, border-color .1s; }
+      #economyAdmissionsSection .ea-multi-opt:hover { background:#eff6ff; border-right-color:var(--ea-primary); }
+      #economyAdmissionsSection .ea-multi-opt input[type=checkbox] { width:16px; height:16px; accent-color:var(--ea-primary); cursor:pointer; flex-shrink:0; }
+      #economyAdmissionsSection .ea-multi-opt.checked { background:#eff6ff; font-weight:700; color:var(--ea-primary-dark); }
+      #economyAdmissionsSection .ea-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; min-height:0; }
+      #economyAdmissionsSection .ea-chip { display:inline-flex; align-items:center; gap:6px; background:linear-gradient(135deg,#eef2ff,#e0e7ff); color:#3730a3; border:1px solid #c7d2fe; border-radius:999px; padding:4px 6px 4px 12px; font-size:12.3px; font-weight:700; }
+      #economyAdmissionsSection .ea-chip button { border:none; background:#fff; color:#4338ca; width:18px; height:18px; border-radius:50%; cursor:pointer; font-size:12px; line-height:1; display:flex; align-items:center; justify-content:center; font-weight:800; transition:.12s; }
+      #economyAdmissionsSection .ea-chip button:hover { background:#4338ca; color:#fff; }
+      #economyAdmissionsSection .ea-chip-empty { font-size:12px; color:var(--ea-muted); margin-top:6px; }
+      #economyAdmissionsSection .ea-multi-count { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; background:var(--ea-primary); color:#fff; border-radius:999px; font-size:10.5px; font-weight:800; margin-inline-start:6px; }
+      /* Collapsible filter panel */
+      #economyAdmissionsSection .ea-collapsible-head { display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer; user-select:none; background:var(--ea-bg-soft); border:1px solid var(--ea-border); border-radius:12px; padding:12px 16px; transition:background .15s, border-color .15s; }
+      #economyAdmissionsSection .ea-collapsible-head:hover { background:#eef2ff; border-color:#c7d2fe; }
+      #economyAdmissionsSection .ea-collapsible-head-left { display:flex; align-items:center; gap:9px; font-size:13.5px; font-weight:800; color:#334155; }
+      #economyAdmissionsSection .ea-collapsible-chevron { font-size:12px; color:var(--ea-primary); transition:transform .2s ease; display:inline-block; }
+      #economyAdmissionsSection .ea-collapsible.open .ea-collapsible-chevron { transform:rotate(180deg); }
+      #economyAdmissionsSection .ea-collapsible-body { max-height:0; overflow:hidden; transition:max-height .25s ease, opacity .2s ease, margin-top .2s ease; opacity:0; margin-top:0; }
+      #economyAdmissionsSection .ea-collapsible.open .ea-collapsible-body { max-height:2000px; opacity:1; margin-top:14px; }
+      #economyAdmissionsSection .ea-active-filter-pill { background:var(--ea-primary); color:#fff; border-radius:999px; padding:2px 9px; font-size:11px; font-weight:800; }
       #economyAdmissionsSection .ea-field-error input { border-color: var(--ea-red) !important; }
       #economyAdmissionsSection .ea-search-btn { background:var(--ea-primary); color:#fff; border:none; border-radius:10px; padding:10px 16px; font-weight:700; font-size:13.5px; cursor:pointer; transition:.15s; white-space:nowrap; }
       #economyAdmissionsSection .ea-search-btn:hover { background:var(--ea-primary-dark); }
@@ -566,6 +896,22 @@
       #economyAdmissionsSection .ea-reject-btn { background:var(--ea-red); color:#fff; }
       #economyAdmissionsSection .ea-owner-panel { border:1.5px dashed var(--ea-amber); background:#fffbeb; }
       #economyAdmissionsSection .ea-sort-arrow { font-size:10px; opacity:.6; }
+      /* v3 additions */
+      #economyAdmissionsSection .ea-edit-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; background:#eff6ff; border:1.5px dashed var(--ea-primary); color:#1d4ed8; border-radius:10px; padding:10px 14px; font-size:12.8px; font-weight:600; margin-top:14px; }
+      #economyAdmissionsSection .ea-edit-btn { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; border-radius:8px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer; }
+      #economyAdmissionsSection .ea-edit-btn:hover { background:#4338ca; color:#fff; }
+      #economyAdmissionsSection th.ea-nosort { cursor:default; }
+      #economyAdmissionsSection tfoot.ea-table-foot, #economyAdmissionsSection .ea-table-foot td { background:var(--ea-bg-soft); font-weight:700; padding:9px 10px; border-top:2px solid var(--ea-border); position:sticky; bottom:0; }
+      #economyAdmissionsSection .ea-adv-box { background:var(--ea-bg-soft); border:1px solid var(--ea-border); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
+      #economyAdmissionsSection .ea-adv-title { font-size:12.5px; font-weight:800; color:#334155; margin-bottom:10px; }
+      #economyAdmissionsSection .ea-adv-conditions { display:flex; flex-direction:column; gap:8px; }
+      #economyAdmissionsSection .ea-adv-row { display:grid; grid-template-columns: 1.4fr 1fr 1.2fr; gap:8px; }
+      @media (max-width: 700px) { #economyAdmissionsSection .ea-adv-row { grid-template-columns: 1fr; } }
+      #economyAdmissionsSection .ea-adv-combinator-wrap { max-width:260px; }
+      #economyAdmissionsSection .ea-adv-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+      #economyAdmissionsSection .ea-export-btn { background:var(--ea-amber); color:#fff; border:none; border-radius:10px; padding:10px 16px; font-weight:700; font-size:13.5px; cursor:pointer; }
+      #economyAdmissionsSection .ea-export-btn:hover { background:#b45309; }
+      #economyAdmissionsSection .ea-export-btn:disabled { opacity:.6; cursor:not-allowed; }
     `;
     document.head.appendChild(style);
   }
@@ -642,7 +988,13 @@
             <div id="econFinancialSlot"></div>
             <div id="econVisitTypeSlot"></div>
             <div class="ea-field"><label class="ea-label">رقم الغرفة</label><input id="econRoom" class="ea-input"></div>
+            <div class="ea-field"><label class="ea-label">سعر الكشف (أتعاب الطبيب) — ج.م</label><input id="econConsultationFee" type="number" step="0.01" min="0" class="ea-input" placeholder="مثال: 300"></div>
             <div class="ea-field" style="grid-column: span 2;"><label class="ea-label">التشخيص</label><input id="econDiagnosis" class="ea-input"></div>
+            <div class="ea-field" style="grid-column: span 4;"><label class="ea-label">ملاحظات</label><textarea id="econNotes" class="ea-input" rows="3" placeholder="أي ملاحظات إضافية عن هذه التسجيلة..."></textarea></div>
+          </div>
+          <div id="econEditBanner" class="ea-edit-banner" style="display:none;">
+            <span>✎أنت الآن تعدّل تسجيل موجود مسبقًا — احفظ التعديلات أو ألغِ التعديل للعودة لإدخال تسجيل جديدة.</span>
+            <button type="button" id="econCancelEditBtn" class="ea-reset-btn">إلغاء التعديل</button>
           </div>
           <hr class="ea-divider">
           <div style="display:flex; gap:10px;">
@@ -656,22 +1008,64 @@
         <div class="ea-card">
           <h2><span class="ea-badge-num">3</span> مرضى اليوم المسجلون</h2>
           <p class="ea-sub">فلتر النتائج حسب الفترة الزمنية أو الطبيب أو الطبيب المحول أو الحالة المالية أو الإجراء، وانقر على عناوين الأعمدة للفرز.</p>
-          <div class="ea-filter-bar">
-            <div class="ea-field"><label class="ea-label">من تاريخ</label><input id="econFilterFrom" type="date" class="ea-input" value="${today()}"></div>
-            <div class="ea-field"><label class="ea-label">إلى تاريخ</label><input id="econFilterTo" type="date" class="ea-input" value="${today()}"></div>
-            <div id="econFilterPhysicianSlot"></div>
-            <div id="econFilterReferralSlot"></div>
-            <div id="econFilterFinancialSlot"></div>
-            <div id="econFilterProcedureSlot"></div>
-            <div class="ea-field"><label class="ea-label">بحث بالاسم / الرقم القومي</label><input id="econFilterText" class="ea-input" placeholder="اكتب للبحث السريع..."></div>
-            <div class="ea-field" style="justify-content:flex-end; flex-direction:row; gap:8px; min-width:auto;">
-              <button id="econApplyFilters" class="ea-search-btn">تطبيق الفلاتر</button>
-              <button id="econResetFilters" class="ea-reset-btn">إعادة تعيين</button>
+
+          <div class="ea-collapsible" id="econFiltersCollapsible">
+            <div class="ea-collapsible-head" id="econFiltersToggle">
+              <span class="ea-collapsible-head-left">🔍 خيارات الفلترة والتصدير <span id="econActiveFilterPill"></span></span>
+              <span class="ea-collapsible-chevron">▾</span>
+            </div>
+            <div class="ea-collapsible-body">
+              <div class="ea-filter-bar">
+                <div class="ea-field"><label class="ea-label">من تاريخ</label><input id="econFilterFrom" type="date" class="ea-input" value="${today()}"></div>
+                <div class="ea-field"><label class="ea-label">إلى تاريخ</label><input id="econFilterTo" type="date" class="ea-input" value="${today()}"></div>
+                <div id="econFilterPhysicianSlot"></div>
+                <div id="econFilterReferralSlot"></div>
+                <div id="econFilterFinancialSlot"></div>
+                <div id="econFilterProcedureSlot"></div>
+                <div id="econFilterUserSlot"></div>
+                <div class="ea-field"><label class="ea-label">بحث بالاسم / الرقم القومي</label><input id="econFilterText" class="ea-input" placeholder="اكتب للبحث السريع..."></div>
+                <div class="ea-field" style="justify-content:flex-end; flex-direction:row; gap:8px; min-width:auto;">
+                  <button id="econApplyFilters" class="ea-search-btn">تطبيق الفلاتر</button>
+                  <button id="econResetFilters" class="ea-reset-btn">إعادة تعيين</button>
+                </div>
+              </div>
+
+              <div class="ea-adv-box">
+                <div class="ea-adv-title">فلترة متقدمة — اختر أي حقل وأي شرطين معًا ثم اضغط بحث</div>
+                <div class="ea-adv-conditions">
+                  ${conditionRowHTML(1)}
+                  <div class="ea-adv-combinator-wrap">
+                    <select id="econAdvCombinator" class="ea-input">
+                      <option value="and">و (كلا الشرطين معًا)</option>
+                      <option value="or">أو (أي من الشرطين)</option>
+                    </select>
+                  </div>
+                  ${conditionRowHTML(2)}
+                </div>
+                <div class="ea-adv-actions">
+                  <button id="econAdvSearchBtn" class="ea-search-btn">🔎 بحث بالشروط المتقدمة</button>
+                  <button id="econAdvResetBtn" class="ea-reset-btn">مسح الشروط المتقدمة</button>
+                  <button id="econExportBtn" class="ea-export-btn">⬇️ تصدير Excel (النتائج المعروضة حاليًا)</button>
+                </div>
+              </div>
             </div>
           </div>
-          <div id="econTableBox" class="ea-table-wrap"></div>
+
+          <div id="econTableBox" class="ea-table-wrap" style="margin-top:16px;"></div>
         </div>
       </div>`;
+  }
+
+  // v4: small visual cue on the collapsed filter header showing whether
+  // non-default filters are currently applied, so the user doesn't have
+  // to open the panel just to check.
+  function updateActiveFilterPill() {
+    const pill = document.getElementById('econActiveFilterPill');
+    if (!pill) return;
+    const f = currentFilters || {};
+    const activeCount = ['physician', 'referral', 'financial', 'procedure', 'user']
+      .filter(k => f[k]).length + (f.from !== today() || f.to !== today() ? 1 : 0);
+    pill.innerHTML = activeCount ? `<span class="ea-active-filter-pill">${activeCount} فلتر مُفعّل</span>` : '';
   }
 
   function setLookupStatus(msg, type) {
@@ -773,6 +1167,64 @@
   }
 
   /* ============================================================
+   * v3: EDIT-EXISTING-ENTRY FLOW
+   * ============================================================ */
+  function comboSetFromValue(combo, list, value, fallbackText) {
+    if (!combo) return;
+    if (value == null || value === '') return;
+    const match = (list || []).find(o => String(o.id) === String(value) || String(o.label).toLowerCase() === String(value).toLowerCase());
+    if (match) combo.setSelected(match.id, match.label);
+    else combo.setSelected(null, fallbackText != null ? fallbackText : String(value));
+  }
+
+  function startEditAdmission(row) {
+    if (!canEditRow(row)) { notify('لا تملك صلاحية تعديل هذه التسجيلة', 'error'); return; }
+    editingAdmissionId = row.id;
+
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v != null ? v : ''; };
+    set('econHisMr', row.his_mr);
+    set('econLocalPatientId', row.local_patient_id);
+    set('econArabicName', row.arabic_name);
+    set('econEnglishName', row.english_name);
+    set('econNationalId', row.national_id);
+    set('econPhone', row.phone);
+    set('econBirthDate', fmtDate(row.birth_date));
+    set('econLastVisit', fmtDate(row.last_visit_date));
+    set('econRoom', row.room_number);
+    set('econDiagnosis', row.diagnosis);
+    set('econAdmissionDate', fmtDate(row.admission_date) || today());
+    set('econConsultationFee', row.consultation_fee != null ? row.consultation_fee : '');
+    set('econNotes', row.notes);
+
+    comboSetFromValue(combos.nationality, combos.nationality ? combos.nationality.getOptionsList() : [], row.nationality, row.nationality);
+    comboSetFromValue(combos.physician, physicianOptionsCache, row.physician_id, row.physician_name);
+    comboSetFromValue(combos.referral, physicianOptionsCache, row.referring_physician_id, row.referring_physician_name);
+    // v4: the procedure field is a multi-select — an edited row still
+    // carries exactly one procedure, so preselect it as a single chip;
+    // the user can add more procedures on top of it (see saveAdmission's
+    // edit branch, which turns any additional ones into new rows).
+    if (combos.procedure) combos.procedure.setSelectedMulti([row.procedure_name]);
+    comboSetFromValue(combos.financial, combos.financial ? combos.financial.getOptionsList() : [], row.financial_status, row.financial_status);
+    comboSetFromValue(combos.visitType, combos.visitType ? combos.visitType.getOptionsList() : [], row.visit_type, row.visit_type);
+
+    const banner = document.getElementById('econEditBanner');
+    if (banner) banner.style.display = 'flex';
+    const saveBtn = document.getElementById('econSaveBtn');
+    if (saveBtn) saveBtn.textContent = '💾 حفظ التعديلات';
+
+    const form = document.getElementById('econAdmissionForm');
+    if (form) form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancelEdit() {
+    editingAdmissionId = null;
+    const banner = document.getElementById('econEditBanner');
+    if (banner) banner.style.display = 'none';
+    const saveBtn = document.getElementById('econSaveBtn');
+    if (saveBtn) saveBtn.textContent = '💾 حفظ دخول اليوم';
+  }
+
+  /* ============================================================
    * TABLE RENDER / FILTER / SORT
    * ============================================================ */
   const COLS = [
@@ -784,15 +1236,117 @@
     { key: 'procedure_name', label: 'الإجراء' },
     { key: 'financial_status', label: 'الحالة المالية', display: r => `<span class="ea-fin-chip">${esc(labelFor(combos.financial ? combos.financial.getOptionsList() : [], r.financial_status, r.financial_status))}</span>` },
     { key: 'visit_type', label: 'نوع الزيارة' },
-    { key: 'admission_date', label: 'تاريخ الدخول', display: r => fmtDate(r.admission_date) }
+    { key: 'admission_date', label: 'تاريخ الدخول', display: r => fmtDate(r.admission_date) },
+    { key: 'consultation_fee', label: 'سعر الكشف', display: r => r.consultation_fee != null ? `${Number(r.consultation_fee).toLocaleString()} ج.م` : '-' },
+    { key: 'notes', label: 'ملاحظات', display: r => r.notes ? `<span title="${esc(r.notes)}">${esc(r.notes.length > 28 ? r.notes.slice(0, 28) + '…' : r.notes)}</span>` : '-' },
+    { key: 'created_by_name', label: 'أُدخلت بواسطة' },
+    { key: '__actions', label: 'إجراءات', sortable: false, display: r => canEditRow(r) ? `<button type="button" class="ea-edit-btn" data-edit-id="${esc(r.id)}">✎ تعديل</button>` : '' }
   ];
 
   function applyTextSearchAndRender() {
     const q = (document.getElementById('econFilterText')?.value || '').trim().toLowerCase();
     let rows = lastRows;
     if (q) rows = rows.filter(r => (r.arabic_name || '').toLowerCase().includes(q) || (r.national_id || '').toLowerCase().includes(q) || (r.his_mr || '').toLowerCase().includes(q));
+    rows = applyAdvancedConditions(rows);
     rows = sortRows(rows, currentSort.key, currentSort.dir);
+    lastVisibleRows = rows; // v3: what's actually on screen right now = what gets exported
     renderTable(rows);
+  }
+
+  /* ============================================================
+   * v3: ADVANCED / MULTI-FIELD FILTERING (up to 2 combinable conditions)
+   * ============================================================ */
+  const FILTERABLE_FIELDS = [
+    { key: 'arabic_name', label: 'الاسم', type: 'text', get: r => r.arabic_name },
+    { key: 'his_mr', label: 'MR', type: 'text', get: r => r.his_mr },
+    { key: 'national_id', label: 'الرقم القومي', type: 'text', get: r => r.national_id },
+    { key: 'physician', label: 'الطبيب المعالج', type: 'text', get: r => labelFor(physicianOptionsCache, r.physician_id, r.physician_name) },
+    { key: 'referral', label: 'الطبيب المحول', type: 'text', get: r => labelFor(physicianOptionsCache, r.referring_physician_id, r.referring_physician_name) },
+    { key: 'procedure_name', label: 'الإجراء / العلاج', type: 'text', get: r => r.procedure_name },
+    { key: 'financial_status', label: 'الحالة المالية', type: 'text', get: r => labelFor(combos.financial ? combos.financial.getOptionsList() : [], r.financial_status, r.financial_status) },
+    { key: 'visit_type', label: 'نوع الزيارة', type: 'text', get: r => r.visit_type },
+    { key: 'nationality', label: 'الجنسية', type: 'text', get: r => r.nationality },
+    { key: 'room_number', label: 'رقم الغرفة', type: 'text', get: r => r.room_number },
+    { key: 'diagnosis', label: 'التشخيص', type: 'text', get: r => r.diagnosis },
+    { key: 'notes', label: 'ملاحظات', type: 'text', get: r => r.notes },
+    { key: 'created_by_name', label: 'أُدخلت بواسطة', type: 'text', get: r => r.created_by_name },
+    { key: 'admission_date', label: 'تاريخ الدخول', type: 'date', get: r => r.admission_date },
+    { key: 'consultation_fee', label: 'سعر الكشف', type: 'number', get: r => Number(r.consultation_fee || 0) }
+  ];
+  const TEXT_OPS = [ ['contains','يحتوي على'], ['equals','يساوي'], ['not_equals','لا يساوي'] ];
+  const NUM_OPS  = [ ['eq','يساوي'], ['gt','أكبر من'], ['gte','أكبر أو يساوي'], ['lt','أصغر من'], ['lte','أصغر أو يساوي'] ];
+  const DATE_OPS = [ ['eq','يساوي'], ['after','بعد'], ['before','قبل'] ];
+
+  function opsFor(type) { return type === 'number' ? NUM_OPS : type === 'date' ? DATE_OPS : TEXT_OPS; }
+
+  function readCondition(n) {
+    const field = document.getElementById(`econAdvField${n}`)?.value;
+    const op = document.getElementById(`econAdvOp${n}`)?.value;
+    const value = (document.getElementById(`econAdvValue${n}`)?.value || '').trim();
+    if (!field || !value) return null;
+    const def = FILTERABLE_FIELDS.find(f => f.key === field);
+    if (!def) return null;
+    return { def, op, value };
+  }
+
+  function matchCondition(row, cond) {
+    const raw = cond.def.get(row);
+    if (cond.def.type === 'number') {
+      const v = Number(raw || 0), target = parseFloat(cond.value);
+      if (Number.isNaN(target)) return true;
+      if (cond.op === 'eq') return v === target;
+      if (cond.op === 'gt') return v > target;
+      if (cond.op === 'gte') return v >= target;
+      if (cond.op === 'lt') return v < target;
+      if (cond.op === 'lte') return v <= target;
+      return true;
+    }
+    if (cond.def.type === 'date') {
+      const v = fmtDate(raw), target = cond.value;
+      if (cond.op === 'eq') return v === target;
+      if (cond.op === 'after') return v > target;
+      if (cond.op === 'before') return v < target;
+      return true;
+    }
+    const v = String(raw || '').toLowerCase(), target = cond.value.toLowerCase();
+    if (cond.op === 'equals') return v === target;
+    if (cond.op === 'not_equals') return v !== target;
+    return v.includes(target); // contains (default)
+  }
+
+  function applyAdvancedConditions(rows) {
+    const c1 = readCondition(1), c2 = readCondition(2);
+    if (!c1 && !c2) return rows;
+    const combinator = document.getElementById('econAdvCombinator')?.value || 'and';
+    return rows.filter(r => {
+      const m1 = c1 ? matchCondition(r, c1) : null;
+      const m2 = c2 ? matchCondition(r, c2) : null;
+      if (c1 && c2) return combinator === 'or' ? (m1 || m2) : (m1 && m2);
+      return c1 ? m1 : m2;
+    });
+  }
+
+  function conditionRowHTML(n) {
+    return `<div class="ea-adv-row">
+      <select id="econAdvField${n}" class="ea-input ea-adv-select">
+        <option value="">${n === 1 ? '— اختر حقلاً (الشرط الأول) —' : '— اختر حقلاً (الشرط الثاني، اختياري) —'}</option>
+        ${FILTERABLE_FIELDS.map(f => `<option value="${f.key}" data-type="${f.type}">${esc(f.label)}</option>`).join('')}
+      </select>
+      <select id="econAdvOp${n}" class="ea-input ea-adv-op">${TEXT_OPS.map(([v,l]) => `<option value="${v}">${l}</option>`).join('')}</select>
+      <input id="econAdvValue${n}" class="ea-input ea-adv-value" placeholder="القيمة...">
+    </div>`;
+  }
+
+  function wireConditionRow(n) {
+    const fieldSel = document.getElementById(`econAdvField${n}`);
+    const opSel = document.getElementById(`econAdvOp${n}`);
+    if (!fieldSel || !opSel) return;
+    fieldSel.addEventListener('change', () => {
+      const type = fieldSel.selectedOptions[0]?.dataset.type || 'text';
+      opSel.innerHTML = opsFor(type).map(([v,l]) => `<option value="${v}">${l}</option>`).join('');
+      const valInput = document.getElementById(`econAdvValue${n}`);
+      if (valInput) valInput.type = type === 'number' ? 'number' : type === 'date' ? 'date' : 'text';
+    });
   }
 
   function sortRows(rows, key, dir) {
@@ -813,15 +1367,27 @@
     if (!box) return;
     if (!rows.length) { box.innerHTML = '<div class="ea-empty">لا توجد تسجيلات مطابقة لهذه الفلاتر.</div>'; return; }
     const arrow = key => currentSort.key === key ? `<span class="ea-sort-arrow">${currentSort.dir === 'asc' ? '▲' : '▼'}</span>` : '';
+    const feesTotal = rows.reduce((s, r) => s + (Number(r.consultation_fee) || 0), 0);
     box.innerHTML = `<table class="ea-table">
-      <thead><tr>${COLS.map(c => `<th data-key="${c.key}">${esc(c.label)} ${arrow(c.key)}</th>`).join('')}</tr></thead>
+      <thead><tr>${COLS.map(c => `<th data-key="${c.key}" ${c.sortable === false ? 'class="ea-nosort"' : ''}>${esc(c.label)} ${c.sortable === false ? '' : arrow(c.key)}</th>`).join('')}</tr></thead>
       <tbody>${rows.map(r => `<tr>${COLS.map(c => `<td>${c.display ? c.display(r) : esc(r[c.key])}</td>`).join('')}</tr>`).join('')}</tbody>
+      <tfoot><tr class="ea-table-foot">
+        <td colspan="9">الإجمالي — ${rows.length} تسجيلة</td>
+        <td style="font-weight:800;">${feesTotal.toLocaleString()} ج.م</td>
+        <td colspan="3"></td>
+      </tr></tfoot>
     </table>`;
-    box.querySelectorAll('thead th').forEach(th => {
+    box.querySelectorAll('thead th:not(.ea-nosort)').forEach(th => {
       th.addEventListener('click', () => {
         const key = th.dataset.key;
         currentSort = { key, dir: currentSort.key === key && currentSort.dir === 'asc' ? 'desc' : 'asc' };
         applyTextSearchAndRender();
+      });
+    });
+    box.querySelectorAll('.ea-edit-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const row = lastRows.find(r => String(r.id) === String(btn.dataset.editId));
+        if (row) startEditAdmission(row);
       });
     });
   }
@@ -854,6 +1420,461 @@
   }
 
   /* ============================================================
+   * v3: REVENUE MODULE CROSS-LINK + EXCEL EXPORT
+   * (see README notes #8 and #9 at the top of this file)
+   * ============================================================ */
+  function chunk(arr, n) {
+    const out = [];
+    for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+    return out;
+  }
+
+  // national_id (economy_daily_admissions) -> patients.id, batched to keep
+  // the PostgREST `in.()` filter short. Rows whose national_id has no match
+  // in `patients` are simply left out of the map (treated as 0 revenue).
+  async function mapNationalIdsToPatientIds(nationalIds) {
+    const map = {};
+    const unique = [...new Set(nationalIds.filter(Boolean))];
+    for (const batch of chunk(unique, 100)) {
+      try {
+        const r = await axios.get(
+          `${SUPABASE_URL}/rest/v1/${T_PATIENTS}?select=id,national_id&national_id=in.(${batch.map(v => encodeURIComponent(v)).join(',')})`,
+          { headers: headers() }
+        );
+        (r.data || []).forEach(p => { map[p.national_id] = p.id; });
+      } catch (e) { console.warn('mapNationalIdsToPatientIds batch failed', e?.response?.data || e.message); }
+    }
+    return map;
+  }
+
+  // Sums revenue_entries.total_value per (patient_id, revenue_date), for the
+  // given patient ids, restricted to the [from, to] admission-date span being
+  // exported. This is deliberately a per-patient-per-day SUM (not a single
+  // row lookup) because a patient can have more than one revenue_entries row
+  // on the same day (e.g. a direct fee + a cross-department service).
+  async function fetchRevenueTotalsByPatientDay(patientIds, from, to) {
+    const totals = {};
+    const unique = [...new Set(patientIds.filter(Boolean))];
+    if (!unique.length || !from || !to) return totals;
+    for (const batch of chunk(unique, 80)) {
+      try {
+        const r = await axios.get(
+          `${SUPABASE_URL}/rest/v1/${T_REVENUE}?select=patient_id,revenue_date,total_value&patient_id=in.(${batch.join(',')})&revenue_date=gte.${from}&revenue_date=lte.${to}`,
+          { headers: headers() }
+        );
+        (r.data || []).forEach(row => {
+          const key = `${row.patient_id}|${row.revenue_date}`;
+          totals[key] = (totals[key] || 0) + (row.total_value || 0);
+        });
+      } catch (e) { console.warn('fetchRevenueTotalsByPatientDay batch failed', e?.response?.data || e.message); }
+    }
+    return totals;
+  }
+
+  // Attaches `_patient_id` and `_revenue_collected` (that patient's total
+  // revenue.js revenue for that exact admission_date — NEVER mixed with
+  // consultation_fee, per the requirement that the two stay in separate
+  // columns) to every row about to be exported.
+  async function buildCrossLinkedRows(rows) {
+    if (!rows.length) return rows;
+    const dates = rows.map(r => fmtDate(r.admission_date)).filter(Boolean).sort();
+    const from = dates[0], to = dates[dates.length - 1];
+    const idMap = await mapNationalIdsToPatientIds(rows.map(r => r.national_id));
+    const patientIds = Object.values(idMap);
+    const totals = await fetchRevenueTotalsByPatientDay(patientIds, from, to);
+    return rows.map(r => {
+      const pid = idMap[r.national_id] || null;
+      const date = fmtDate(r.admission_date);
+      const revenue = pid ? (totals[`${pid}|${date}`] || 0) : 0;
+      return { ...r, _patient_id: pid, _revenue_collected: revenue };
+    });
+  }
+
+  /* ============================================================
+   * v4: EXCEL STYLING HELPERS (ExcelJS)
+   * ============================================================
+   * Shared look-and-feel for every sheet: a colored title banner, a
+   * bold/colored frozen header row, banded (zebra) body rows, thin
+   * borders everywhere, right-aligned RTL text, autofilter on the
+   * header, and real Excel conditional-formatting color scales on
+   * money/count columns (native to the .xlsx file — still "live" if the
+   * user re-sorts or edits the sheet afterwards in Excel itself).
+   * ============================================================ */
+  const EA_COLORS = {
+    bannerFill: 'FF1D4ED8',      // deep blue
+    bannerFont: 'FFFFFFFF',
+    headerFill: 'FF2563EB',      // primary blue
+    headerFont: 'FFFFFFFF',
+    zebraFill: 'FFF3F6FD',       // very light blue
+    totalFill: 'FFE0E7FF',       // light indigo
+    totalFont: 'FF1E293B',
+    highlightFill: 'FFFFF7CC',   // soft amber, used for max/min callouts
+    border: 'FFCBD5E1'
+  };
+
+  function eaThinBorder() {
+    const side = { style: 'thin', color: { argb: EA_COLORS.border } };
+    return { top: side, bottom: side, left: side, right: side };
+  }
+
+  // Writes a merged, colored title banner across the top of a sheet
+  // (report title + the active date range + a generation timestamp),
+  // then returns the row number the real header row should start on.
+  function eaWriteBanner(ws, title, subtitle, colCount) {
+    ws.mergeCells(1, 1, 1, colCount);
+    const titleCell = ws.getCell(1, 1);
+    titleCell.value = title;
+    titleCell.font = { bold: true, size: 15, color: { argb: EA_COLORS.bannerFont } };
+    titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EA_COLORS.bannerFill } };
+    titleCell.alignment = { vertical: 'middle', horizontal: 'center', readingOrder: 'rtl' };
+    ws.getRow(1).height = 26;
+
+    ws.mergeCells(2, 1, 2, colCount);
+    const subCell = ws.getCell(2, 1);
+    subCell.value = subtitle;
+    subCell.font = { italic: true, size: 10.5, color: { argb: EA_COLORS.bannerFont } };
+    subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EA_COLORS.bannerFill } };
+    subCell.alignment = { vertical: 'middle', horizontal: 'center', readingOrder: 'rtl' };
+    ws.getRow(2).height = 18;
+
+    return 3; // header row starts here
+  }
+
+  // Styles the header row (bold white-on-blue, borders, freeze panes,
+  // autofilter) and every data row below it (borders + zebra banding).
+  function eaStyleTable(ws, headerRowNum, colCount, dataRowCount, options = {}) {
+    const headerRow = ws.getRow(headerRowNum);
+    for (let c = 1; c <= colCount; c++) {
+      const cell = headerRow.getCell(c);
+      cell.font = { bold: true, color: { argb: EA_COLORS.headerFont }, size: 11 };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EA_COLORS.headerFill } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true, readingOrder: 'rtl' };
+      cell.border = eaThinBorder();
+    }
+    headerRow.height = 26;
+
+    for (let r = headerRowNum + 1; r <= headerRowNum + dataRowCount; r++) {
+      const row = ws.getRow(r);
+      const isZebra = (r - headerRowNum) % 2 === 0;
+      const isTotalsRow = options.totalsRows && options.totalsRows.includes(r - headerRowNum);
+      for (let c = 1; c <= colCount; c++) {
+        const cell = row.getCell(c);
+        cell.border = eaThinBorder();
+        cell.alignment = { vertical: 'middle', horizontal: c === 1 ? 'right' : 'center', readingOrder: 'rtl' };
+        if (isTotalsRow) {
+          cell.font = { bold: true, color: { argb: EA_COLORS.totalFont } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EA_COLORS.totalFill } };
+        } else if (isZebra) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EA_COLORS.zebraFill } };
+        }
+      }
+    }
+
+    ws.views = [{ state: 'frozen', ySplit: headerRowNum, rtlView: true }];
+    ws.autoFilter = { from: { row: headerRowNum, column: 1 }, to: { row: headerRowNum, column: colCount } };
+  }
+
+  // Adds a real, live Excel conditional-formatting 3-color scale to a
+  // numeric column (red = low, amber = mid, green = high) spanning the
+  // data rows only (header/banner/totals rows excluded).
+  function eaAddColorScale(ws, colLetter, firstDataRow, lastDataRow) {
+    if (lastDataRow < firstDataRow) return;
+    ws.addConditionalFormatting({
+      ref: `${colLetter}${firstDataRow}:${colLetter}${lastDataRow}`,
+      rules: [{
+        type: 'colorScale',
+        cfvo: [{ type: 'min' }, { type: 'percentile', value: 50 }, { type: 'max' }],
+        color: [{ argb: 'FFF8696B' }, { argb: 'FFFFEB84' }, { argb: 'FF63BE7B' }],
+        priority: 1
+      }]
+    });
+  }
+
+  function eaMoneyFmt(cell) { cell.numFmt = '#,##0.00 "ج.م"'; }
+
+  function eaSetColWidths(ws, widths) {
+    widths.forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+  }
+
+  /* ============================================================
+   * v4: SHEET BUILDERS
+   * ------------------------------------------------------------
+   * IMPORTANT (see README note #10): the consultation fee entered on
+   * this form and the revenue collected that same patient/day (pulled
+   * from the revenue module) are ALWAYS kept as two separate columns
+   * on every sheet below. They are never added together into a
+   * combined "total" figure, because a fee is sometimes already
+   * included inside a revenue entry and sometimes isn't — summing them
+   * could silently double-count money that was only ever collected
+   * once.
+   * ============================================================ */
+  function buildMainSheet(wb, rows, from, to) {
+    const ws = wb.addWorksheet('بيانات التسجيل', { views: [{ rtlView: true }] });
+    const headers = [
+      'تاريخ الدخول', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'MR', 'الرقم القومي', 'الجنسية', 'الهاتف',
+      'الطبيب المعالج', 'الطبيب المحول', 'الإجراء / العلاج', 'الحالة المالية', 'نوع الزيارة', 'رقم الغرفة',
+      'التشخيص', 'سعر الكشف (أتعاب الطبيب) ج.م', 'إيراد نفس المريض هذا اليوم (من موديول الإيرادات) ج.م',
+      'ملاحظات', 'أُدخلت بواسطة', 'تاريخ آخر تعديل'
+    ];
+    const headerRow = eaWriteBanner(ws, '🏥 تسجيلات القسم الاقتصادي اليومي', `الفترة من ${from} إلى ${to}  —  تم إنشاء التقرير في ${fmtDateTime(new Date().toISOString())}`, headers.length);
+    ws.getRow(headerRow).values = headers;
+
+    rows.forEach(r => {
+      ws.addRow([
+        fmtDate(r.admission_date) || '-',
+        r.arabic_name || '-',
+        r.english_name || '-',
+        r.his_mr || '-',
+        r.national_id || '-',
+        r.nationality || '-',
+        r.phone || '-',
+        labelFor(physicianOptionsCache, r.physician_id, r.physician_name) || '-',
+        labelFor(physicianOptionsCache, r.referring_physician_id, r.referring_physician_name) || '-',
+        r.procedure_name || '-',
+        labelFor(combos.financial ? combos.financial.getOptionsList() : [], r.financial_status, r.financial_status) || '-',
+        r.visit_type || '-',
+        r.room_number || '-',
+        r.diagnosis || '-',
+        Number(r.consultation_fee || 0),
+        Number(r._revenue_collected || 0),
+        r.notes || '-',
+        r.created_by_name || '-',
+        r.updated_at ? fmtDateTime(r.updated_at) : '-'
+      ]);
+    });
+
+    eaSetColWidths(ws, [12, 22, 22, 12, 16, 14, 14, 20, 20, 26, 18, 20, 10, 24, 24, 32, 30, 18, 18]);
+    eaStyleTable(ws, headerRow, headers.length, rows.length);
+    for (let r = headerRow + 1; r <= headerRow + rows.length; r++) {
+      eaMoneyFmt(ws.getCell(r, 15));
+      eaMoneyFmt(ws.getCell(r, 16));
+    }
+    if (rows.length) {
+      eaAddColorScale(ws, 'O', headerRow + 1, headerRow + rows.length); // consultation fee
+      eaAddColorScale(ws, 'P', headerRow + 1, headerRow + rows.length); // revenue collected
+    }
+    return ws;
+  }
+
+  function groupByDate(rows) {
+    const map = {};
+    rows.forEach(r => {
+      const d = fmtDate(r.admission_date) || 'غير محدد';
+      if (!map[d]) map[d] = { date: d, patients: 0, fees: 0, revenue: 0 };
+      map[d].patients += 1;
+      map[d].fees += Number(r.consultation_fee || 0);
+      map[d].revenue += Number(r._revenue_collected || 0);
+    });
+    return Object.values(map).sort((a, b) => (a.date < b.date ? -1 : 1));
+  }
+
+  function buildDailyStatsSheet(wb, rows, from, to) {
+    const ws = wb.addWorksheet('الإحصائيات اليومية', { views: [{ rtlView: true }] });
+    const headers = ['التاريخ', 'عدد المرضى المسجلين', 'إجمالي سعر الكشف (ج.م)', 'إجمالي الإيراد المحصل من هؤلاء المرضى (ج.م)'];
+    const headerRow = eaWriteBanner(ws, '📊 الإحصائيات اليومية', `الفترة من ${from} إلى ${to}`, headers.length);
+    ws.getRow(headerRow).values = headers;
+
+    const byDate = groupByDate(rows);
+    byDate.forEach(d => ws.addRow([d.date, d.patients, d.fees, d.revenue]));
+
+    const totalPatients = byDate.reduce((s, d) => s + d.patients, 0);
+    const totalFees = byDate.reduce((s, d) => s + d.fees, 0);
+    const totalRevenue = byDate.reduce((s, d) => s + d.revenue, 0);
+    const totalsRowIdx = byDate.length + 1;
+    ws.addRow(['— الإجمالي العام —', totalPatients, totalFees, totalRevenue]);
+
+    const totalsRowNumbers = [totalsRowIdx];
+    if (byDate.length) {
+      const maxFeeDay = byDate.reduce((a, b) => a.fees >= b.fees ? a : b);
+      const maxRevenueDay = byDate.reduce((a, b) => a.revenue >= b.revenue ? a : b);
+      const highlightStart = ws.rowCount + 1;
+      ws.addRow([`📈 أعلى يوم — سعر كشف: ${maxFeeDay.date}`, maxFeeDay.patients, maxFeeDay.fees, maxFeeDay.revenue]);
+      ws.addRow([`📈 أعلى يوم — إيراد: ${maxRevenueDay.date}`, maxRevenueDay.patients, maxRevenueDay.fees, maxRevenueDay.revenue]);
+      totalsRowNumbers.push(highlightStart - headerRow, highlightStart - headerRow + 1);
+    }
+
+    eaSetColWidths(ws, [30, 20, 24, 34]);
+    const dataRowCount = ws.rowCount - headerRow;
+    eaStyleTable(ws, headerRow, headers.length, dataRowCount, { totalsRows: totalsRowNumbers });
+    for (let r = headerRow + 1; r <= ws.rowCount; r++) { eaMoneyFmt(ws.getCell(r, 3)); eaMoneyFmt(ws.getCell(r, 4)); }
+    if (byDate.length) {
+      eaAddColorScale(ws, 'C', headerRow + 1, headerRow + byDate.length);
+      eaAddColorScale(ws, 'D', headerRow + 1, headerRow + byDate.length);
+    }
+    return ws;
+  }
+
+  function groupByPhysicianAndDate(rows) {
+    const map = {};
+    rows.forEach(r => {
+      const physician = labelFor(physicianOptionsCache, r.physician_id, r.physician_name) || 'غير محدد';
+      const d = fmtDate(r.admission_date) || 'غير محدد';
+      const key = `${physician}|${d}`;
+      if (!map[key]) map[key] = { physician, date: d, cases: 0, fees: 0, revenue: 0 };
+      map[key].cases += 1;
+      map[key].fees += Number(r.consultation_fee || 0);
+      map[key].revenue += Number(r._revenue_collected || 0);
+    });
+    return Object.values(map).sort((a, b) => a.physician === b.physician ? (a.date < b.date ? -1 : 1) : (a.physician < b.physician ? -1 : 1));
+  }
+
+  function buildPhysicianBreakdownSheet(wb, rows, from, to) {
+    const ws = wb.addWorksheet('تحليل حسب الطبيب', { views: [{ rtlView: true }] });
+    const headers = ['الطبيب المعالج', 'التاريخ', 'عدد الحالات', 'إجمالي أتعاب الكشف المحصلة (ج.م)', 'إجمالي الإيراد المحصل من مرضاه هذا اليوم (ج.م)'];
+    const headerRow = eaWriteBanner(ws, '👨‍⚕️ تحليل حسب الطبيب', `الفترة من ${from} إلى ${to}`, headers.length);
+    ws.getRow(headerRow).values = headers;
+
+    const grouped = groupByPhysicianAndDate(rows);
+    grouped.forEach(g => ws.addRow([g.physician, g.date, g.cases, g.fees, g.revenue]));
+
+    const byPhysician = {};
+    grouped.forEach(g => {
+      if (!byPhysician[g.physician]) byPhysician[g.physician] = { physician: g.physician, cases: 0, fees: 0, revenue: 0 };
+      byPhysician[g.physician].cases += g.cases;
+      byPhysician[g.physician].fees += g.fees;
+      byPhysician[g.physician].revenue += g.revenue;
+    });
+    const separatorRow = grouped.length + 1;
+    ws.addRow(['— إجمالي كل طبيب عبر كل الأيام —', '', '', '', '']);
+    const totalsRowNumbers = [separatorRow];
+    Object.values(byPhysician)
+      .sort((a, b) => (b.fees + b.revenue) - (a.fees + a.revenue))
+      .forEach(p => { ws.addRow([p.physician, 'كل الأيام', p.cases, p.fees, p.revenue]); totalsRowNumbers.push(ws.rowCount - headerRow); });
+
+    eaSetColWidths(ws, [24, 14, 14, 30, 34]);
+    const dataRowCount = ws.rowCount - headerRow;
+    eaStyleTable(ws, headerRow, headers.length, dataRowCount, { totalsRows: totalsRowNumbers });
+    for (let r = headerRow + 1; r <= ws.rowCount; r++) { eaMoneyFmt(ws.getCell(r, 4)); eaMoneyFmt(ws.getCell(r, 5)); }
+    if (grouped.length) {
+      eaAddColorScale(ws, 'D', headerRow + 1, headerRow + grouped.length);
+      eaAddColorScale(ws, 'E', headerRow + 1, headerRow + grouped.length);
+    }
+    return ws;
+  }
+
+  function groupByFinancial(rows) {
+    const map = {};
+    rows.forEach(r => {
+      const cat = labelFor(combos.financial ? combos.financial.getOptionsList() : [], r.financial_status, r.financial_status) || 'غير محدد';
+      if (!map[cat]) map[cat] = { cat, patients: 0, fees: 0, revenue: 0 };
+      map[cat].patients += 1;
+      map[cat].fees += Number(r.consultation_fee || 0);
+      map[cat].revenue += Number(r._revenue_collected || 0);
+    });
+    return Object.values(map).sort((a, b) => b.patients - a.patients);
+  }
+
+  function buildFinancialBreakdownSheet(wb, rows, from, to) {
+    const ws = wb.addWorksheet('تحليل حسب الحالة المالية', { views: [{ rtlView: true }] });
+    const headers = ['الحالة المالية', 'عدد المرضى', 'نسبة من إجمالي المرضى', 'إجمالي سعر الكشف (ج.م)', 'إجمالي الإيراد المحصل (ج.م)'];
+    const headerRow = eaWriteBanner(ws, '💳 تحليل حسب الحالة المالية', `الفترة من ${from} إلى ${to}`, headers.length);
+    ws.getRow(headerRow).values = headers;
+
+    const grouped = groupByFinancial(rows);
+    const total = rows.length || 1;
+    grouped.forEach(g => ws.addRow([g.cat, g.patients, `${((g.patients / total) * 100).toFixed(1)}%`, g.fees, g.revenue]));
+
+    eaSetColWidths(ws, [24, 14, 20, 24, 24]);
+    eaStyleTable(ws, headerRow, headers.length, grouped.length);
+    for (let r = headerRow + 1; r <= headerRow + grouped.length; r++) { eaMoneyFmt(ws.getCell(r, 4)); eaMoneyFmt(ws.getCell(r, 5)); }
+    if (grouped.length) {
+      eaAddColorScale(ws, 'B', headerRow + 1, headerRow + grouped.length);
+      eaAddColorScale(ws, 'D', headerRow + 1, headerRow + grouped.length);
+      eaAddColorScale(ws, 'E', headerRow + 1, headerRow + grouped.length);
+    }
+    return ws;
+  }
+
+  function groupByService(rows) {
+    const map = {};
+    rows.forEach(r => {
+      const svc = r.procedure_name || 'غير محدد';
+      const visit = r.visit_type || 'غير محدد';
+      const key = `${svc}|${visit}`;
+      if (!map[key]) map[key] = { svc, visit, patients: 0, fees: 0, revenue: 0 };
+      map[key].patients += 1;
+      map[key].fees += Number(r.consultation_fee || 0);
+      map[key].revenue += Number(r._revenue_collected || 0);
+    });
+    return Object.values(map).sort((a, b) => b.patients - a.patients);
+  }
+
+  function buildServiceBreakdownSheet(wb, rows, from, to) {
+    const ws = wb.addWorksheet('تحليل حسب نوع الخدمة', { views: [{ rtlView: true }] });
+    const headers = ['الإجراء / العلاج', 'نوع الزيارة', 'عدد المرضى', 'إجمالي سعر الكشف (ج.م)', 'إجمالي الإيراد المحصل (ج.م)'];
+    const headerRow = eaWriteBanner(ws, '🩺 تحليل حسب نوع الخدمة', `الفترة من ${from} إلى ${to}`, headers.length);
+    ws.getRow(headerRow).values = headers;
+
+    const grouped = groupByService(rows);
+    grouped.forEach(g => ws.addRow([g.svc, g.visit, g.patients, g.fees, g.revenue]));
+
+    eaSetColWidths(ws, [28, 20, 14, 24, 24]);
+    eaStyleTable(ws, headerRow, headers.length, grouped.length);
+    for (let r = headerRow + 1; r <= headerRow + grouped.length; r++) { eaMoneyFmt(ws.getCell(r, 4)); eaMoneyFmt(ws.getCell(r, 5)); }
+    if (grouped.length) {
+      eaAddColorScale(ws, 'D', headerRow + 1, headerRow + grouped.length);
+      eaAddColorScale(ws, 'E', headerRow + 1, headerRow + grouped.length);
+    }
+    return ws;
+  }
+
+  // Triggers a browser download of an in-memory ExcelJS workbook without
+  // any extra dependency (no file-saver needed) — build the buffer, wrap
+  // it in a Blob, click a throwaway <a download> link.
+  async function eaDownloadWorkbook(wb, filename) {
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  // Exports exactly what's currently visible on screen (lastVisibleRows —
+  // i.e. after date range, dropdown filters, quick text search, advanced
+  // two-condition filter, and sort have all already been applied), per the
+  // requirement that export respects whatever the user filtered the table to.
+  async function exportAdmissionsToExcel() {
+    if (typeof ExcelJS === 'undefined') {
+      notify('مكتبة تصدير Excel (ExcelJS) غير محمّلة في هذه الصفحة. أضف مكتبة ExcelJS ثم أعد المحاولة.', 'error');
+      return;
+    }
+    const rows = lastVisibleRows;
+    if (!rows || !rows.length) { notify('لا توجد بيانات معروضة حاليًا للتصدير', 'error'); return; }
+
+    const btn = document.getElementById('econExportBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'جارٍ تجهيز ملف Excel...'; }
+    try {
+      const enriched = await buildCrossLinkedRows(rows);
+      const from = currentFilters.from || today(), to = currentFilters.to || today();
+
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'Economy Admissions Module';
+      wb.created = new Date();
+      wb.views = [{ rtlWindows: true }];
+
+      buildMainSheet(wb, enriched, from, to);
+      buildDailyStatsSheet(wb, enriched, from, to);
+      buildPhysicianBreakdownSheet(wb, enriched, from, to);
+      buildFinancialBreakdownSheet(wb, enriched, from, to);
+      buildServiceBreakdownSheet(wb, enriched, from, to);
+      // Give each tab a distinct color so it's easy to jump between them.
+      const tabColors = ['FF2563EB', 'FF16A34A', 'FFD97706', 'FF9333EA', 'FFDC2626'];
+      wb.worksheets.forEach((ws, i) => { ws.properties.tabColor = { argb: tabColors[i % tabColors.length] }; });
+
+      await eaDownloadWorkbook(wb, `تسجيلات_القسم_الاقتصادي_${from}_الى_${to}.xlsx`);
+      notify('تم تصدير ملف Excel بنجاح ✓', 'success');
+    } catch (e) {
+      console.error('export failed', e);
+      notify('حدث خطأ أثناء تجهيز ملف Excel', 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⬇️ تصدير Excel (النتائج المعروضة حاليًا)'; }
+    }
+  }
+  window.exportEconomyAdmissionsToExcel = exportAdmissionsToExcel;
+
+  /* ============================================================
    * MAIN RENDER
    * ============================================================ */
   async function render() {
@@ -864,13 +1885,15 @@
     sec.innerHTML = skeletonHTML();
 
     // Fetch all dropdown data in parallel.
-    const [physicians, procedures, nationalities, financial] = await Promise.all([
+    const [physicians, procedures, nationalities, financial, userProfiles] = await Promise.all([
       fetchPhysicians(),
       getOptions(T_PROCEDURES, 'name', fallbackProcedures),
       getOptions(T_NATIONALITIES, 'name', fallbackNationalities),
-      fetchFinancialCategories()
+      fetchFinancialCategories(),
+      fetchAllProfiles()
     ]);
     physicianOptionsCache = physicians;
+    userOptionsCache = userProfiles;
 
     combos = {
       nationality: createCombobox({ key: 'econNationality', label: 'الجنسية', options: nationalities, allowCustom: true, placeholder: 'اكتب أو اختر الجنسية...' }),
@@ -900,7 +1923,10 @@
         } : null,
         addLabel: 'إضافة طبيب جديد'
       }),
-      procedure: createCombobox({ key: 'econProcedure', label: 'الإجراء / العلاج', options: procedures, placeholder: 'اكتب اسم الإجراء أو العلاج...' }),
+      // v4: real multi-select (checkboxes + chips) instead of typed
+      // comma-separated text — see README note #12. Choosing N procedures
+      // here and saving produces N rows, one per procedure.
+      procedure: createMultiCombobox({ key: 'econProcedure', label: 'الإجراء / العلاج (يمكن اختيار أكثر من إجراء)', options: procedures, placeholder: 'اضغط لاختيار إجراء أو أكثر...' }),
       financial: createCombobox({
         key: 'econFinancial', label: 'الحالة المالية', options: financial, placeholder: 'اكتب أو اختر الحالة المالية...',
         onAdd: isAdmin() ? async (name) => { await addFinancialCategoryRequest(name); } : null,
@@ -922,11 +1948,13 @@
     document.getElementById('econFilterReferralSlot').outerHTML = `<div id="econFilterReferralSlot">${plainSelect('econFilterReferral', 'الطبيب المحول', physicians)}</div>`;
     document.getElementById('econFilterFinancialSlot').outerHTML = `<div id="econFilterFinancialSlot">${plainSelect('econFilterFinancial', 'الحالة المالية', financial)}</div>`;
     document.getElementById('econFilterProcedureSlot').outerHTML = `<div id="econFilterProcedureSlot">${plainSelect('econFilterProcedure', 'الإجراء', procedures)}</div>`;
+    document.getElementById('econFilterUserSlot').outerHTML = `<div id="econFilterUserSlot">${plainSelect('econFilterUser', 'أُدخلت بواسطة', userProfiles)}</div>`;
 
     // Wire static buttons.
     document.getElementById('econSearchBtn').onclick = lookupPatient;
     document.getElementById('econAdmissionForm').onsubmit = saveAdmission;
-    document.getElementById('econResetBtn').onclick = resetForm;
+    document.getElementById('econResetBtn').onclick = () => { cancelEdit(); resetForm(); };
+    document.getElementById('econCancelEditBtn').onclick = () => { cancelEdit(); resetForm(); };
     document.getElementById('econSearchValue').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); lookupPatient(); } });
     document.getElementById('econApplyFilters').onclick = () => {
       currentFilters = {
@@ -935,8 +1963,10 @@
         physician: document.getElementById('econFilterPhysician').value || null,
         referral: document.getElementById('econFilterReferral').value || null,
         financial: document.getElementById('econFilterFinancial').value || null,
-        procedure: document.getElementById('econFilterProcedure').value || null
+        procedure: document.getElementById('econFilterProcedure').value || null,
+        user: document.getElementById('econFilterUser').value || null
       };
+      updateActiveFilterPill();
       loadAdmissions(currentFilters);
     };
     document.getElementById('econResetFilters').onclick = () => {
@@ -946,11 +1976,34 @@
       document.getElementById('econFilterReferral').value = '';
       document.getElementById('econFilterFinancial').value = '';
       document.getElementById('econFilterProcedure').value = '';
+      document.getElementById('econFilterUser').value = '';
       document.getElementById('econFilterText').value = '';
       currentFilters = { from: today(), to: today() };
+      updateActiveFilterPill();
       loadAdmissions(currentFilters);
     };
     document.getElementById('econFilterText').addEventListener('input', applyTextSearchAndRender);
+
+    // v4: collapsible filter panel — collapsed by default on every load,
+    // per requirement, so the results card starts clean and only expands
+    // when the user actually wants to filter/export.
+    document.getElementById('econFiltersToggle').addEventListener('click', () => {
+      document.getElementById('econFiltersCollapsible').classList.toggle('open');
+    });
+
+    // v3: advanced two-condition filter bar.
+    wireConditionRow(1);
+    wireConditionRow(2);
+    document.getElementById('econAdvSearchBtn').onclick = applyTextSearchAndRender;
+    document.getElementById('econAdvResetBtn').onclick = () => {
+      [1, 2].forEach(n => {
+        const f = document.getElementById(`econAdvField${n}`), v = document.getElementById(`econAdvValue${n}`);
+        if (f) f.value = ''; if (v) v.value = '';
+      });
+      const combinator = document.getElementById('econAdvCombinator'); if (combinator) combinator.value = 'and';
+      applyTextSearchAndRender();
+    };
+    document.getElementById('econExportBtn').onclick = exportAdmissionsToExcel;
 
     if (isOwner()) await refreshPendingPanel();
     await loadAdmissions(currentFilters);
