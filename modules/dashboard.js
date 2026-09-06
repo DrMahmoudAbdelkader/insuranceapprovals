@@ -163,6 +163,44 @@
         return !isFriday(dateStr) && !NATIONAL_HOLIDAYS.has(dateStr);
     }
 
+    // ── Whole-period (page-wide) working-day override ──────────────────
+    // Lets you pin the OVERALL working-day divisor for one exact [from,to]
+    // range — the one used by the blended, all-departments overview KPIs
+    // (Revenue/Working Day, Visits/Working Day, etc.) — independently of
+    // any per-department override in dept-normalization.js. This does NOT
+    // touch per-department normalization at all; it only overrides the
+    // page-wide computeWorkingDays() fallback used when no per-department
+    // rule applies (the blended totals). Stored in localStorage, keyed by
+    // the exact date range, same pattern as DeptNormalization's range
+    // settings, so it survives reloads and is scoped per browser/device.
+    const PAGE_NORM_KEY = 'pageNormRangeSettings_v1';
+    function pageNormOverrideKey(from, to) { return `${from}::${to}`; }
+    function loadPageNormSettings() {
+        try {
+            const v = JSON.parse(localStorage.getItem(PAGE_NORM_KEY) || '{}');
+            return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+        } catch (e) { return {}; }
+    }
+    function savePageNormSettings(obj) {
+        try { localStorage.setItem(PAGE_NORM_KEY, JSON.stringify(obj)); } catch (e) { /* storage unavailable — ignore */ }
+    }
+    function setPageWorkingDays(from, to, workingDays) {
+        const n = Number(workingDays);
+        if (!from || !to || !Number.isFinite(n) || n <= 0) throw new Error('A date range and a positive working-day value are required.');
+        const all = loadPageNormSettings();
+        all[pageNormOverrideKey(from, to)] = Math.round(n * 10) / 10;
+        savePageNormSettings(all);
+    }
+    function clearPageWorkingDays(from, to) {
+        const all = loadPageNormSettings();
+        delete all[pageNormOverrideKey(from, to)];
+        savePageNormSettings(all);
+    }
+    function getPageWorkingDays(from, to) {
+        const v = loadPageNormSettings()[pageNormOverrideKey(from, to)];
+        return Number.isFinite(v) && v > 0 ? v : null;
+    }
+
     // Counts working days (excludes Fridays + NATIONAL_HOLIDAYS) in [from, to]
     // inclusive. Falls back to at least 1 to avoid divide-by-zero if a period
     // happens to consist entirely of Fridays/holidays.
@@ -174,7 +212,14 @@
     // window.DeptNormalization.computeWorkingDays(deptName, from, to)
     // instead — see dept-normalization.js — since departments like ICU,
     // Interventional Radiology, Operations, etc. each have their own rule.
+    //
+    // A manual whole-period override (see setPageWorkingDays above) takes
+    // priority over the Friday/holiday calculation when one has been set
+    // for this exact [from,to] range.
     function computeWorkingDays(from, to) {
+        const override = getPageWorkingDays(from, to);
+        if (override != null) return Math.max(1, override);
+
         let count = 0;
         const cur = new Date(from + 'T00:00:00');
         const end = new Date(to   + 'T00:00:00');
@@ -2280,6 +2325,58 @@ ${state.compareMode ? `
     </div>`;
         }
 
+        /* ── Working-day divisor control — WHOLE PERIOD (all departments
+         * blended together) ──────────────────────────────────────────
+         * Separate from the per-department control above. This edits the
+         * page-wide wdA/wdB divisor itself — the one behind the overview
+         * KPIs (Revenue / Working Day, Visits / Working Day, Unique
+         * Patients / Working Day, and the header "Xd cal · Yd work" tags)
+         * — for the exact period currently on screen. Applying it
+         * recalculates every blended/overview normalized value for BOTH
+         * periods' totals immediately, without touching any single
+         * department's own normalization rule or override. */
+        const pageOvA = getPageWorkingDays(fromA, toA);
+        const pageOvB = getPageWorkingDays(fromB, toB);
+        const pageNormBlock = `
+    <div class="p-4 border-t border-gray-100 bg-gray-50/60">
+        <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-3">
+            <i class="ri-equalizer-2-line"></i> Working-day divisor — whole period (all departments combined)
+        </p>
+        <div class="flex flex-wrap items-end gap-5">
+            <div>
+                <label class="block text-[11px] text-gray-400 mb-1">
+                    Period A working days ${pageOvA ? '<span class="text-indigo-500 font-semibold">(overridden)</span>' : ''}
+                </label>
+                <div class="flex items-center gap-1.5">
+                    <input id="dbPageNormA" type="number" min="0" step="0.1" value="${pageOvA ?? wdA}"
+                        class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-24">
+                    <button onclick="window._db.applyPageNorm('A')"
+                        class="text-xs px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">Apply</button>
+                    ${pageOvA ? `<button onclick="window._db.clearPageNorm('A')" class="text-xs px-2 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-100" title="Clear override, back to Fridays+holidays calculation">✕</button>` : ''}
+                </div>
+                <div class="text-[11px] text-gray-400 mt-1">${fromA} → ${toA}</div>
+            </div>
+            <div>
+                <label class="block text-[11px] text-gray-400 mb-1">
+                    Period B working days ${pageOvB ? '<span class="text-rose-500 font-semibold">(overridden)</span>' : ''}
+                </label>
+                <div class="flex items-center gap-1.5">
+                    <input id="dbPageNormB" type="number" min="0" step="0.1" value="${pageOvB ?? wdB}"
+                        class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-24">
+                    <button onclick="window._db.applyPageNorm('B')"
+                        class="text-xs px-2.5 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-medium">Apply</button>
+                    ${pageOvB ? `<button onclick="window._db.clearPageNorm('B')" class="text-xs px-2 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-100" title="Clear override, back to Fridays+holidays calculation">✕</button>` : ''}
+                </div>
+                <div class="text-[11px] text-gray-400 mt-1">${fromB} → ${toB}</div>
+            </div>
+        </div>
+        <p class="text-[11px] text-gray-400 mt-2">
+            This is the divisor behind the <strong>blended overview totals</strong> (Revenue / Visits / Unique
+            Patients per Working Day) — separate from any single department's own normalization above.
+            Applying it recalculates both periods' normalized totals immediately.
+        </p>
+    </div>`;
+
         panel.innerHTML = `
 <div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5">
     <div class="db-section-hdr-rose flex items-center justify-between flex-wrap gap-2">
@@ -2292,10 +2389,14 @@ ${state.compareMode ? `
             <button onclick="window._db.exportCompareExcel()"
                 class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1">
                 <i class="ri-file-excel-2-line"></i> Export Excel</button>
+            <button id="dbExportPptxBtn" onclick="window._db.exportComparePowerpoint()"
+                class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1">
+                <i class="ri-file-ppt-2-line"></i> Export PowerPoint</button>
             <button onclick="window._db.closeCompare()"
                 class="text-white/70 hover:text-white text-sm px-3 py-1 border border-white/30 rounded-full">✕ Close</button>
         </div>
     </div>
+    ${pageNormBlock}
     ${normBlock}
 
     <!-- ICU / BMT admissions stats — filled async after render, see
@@ -3200,6 +3301,30 @@ ${state.compareMode ? `
             }
         },
 
+        /* ── Performance Review PowerPoint export (period comparison) ──
+         * Reuses the exact same lastCompare state as exportCompareExcel —
+         * set Period A/B once on screen, this and the Excel export both
+         * read the same numbers. See pptx-export.js for what's covered. */
+        async exportComparePowerpoint() {
+            if (!window.PptxExport) { alert('PowerPoint export module (pptx-export.js) not loaded.'); return; }
+            if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
+            const btn = document.getElementById('dbExportPptxBtn');
+            if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Exporting…'; }
+            try {
+                const payload = window.PptxExport.buildPayloadFromCompare(lastCompare, {
+                    deptName,
+                    computeWorkingDays: (name, from, to) =>
+                        window.DeptNormalization ? window.DeptNormalization.computeWorkingDays(name, from, to) : lastCompare.wdA,
+                });
+                await window.PptxExport.exportComparePowerpoint(payload, `Performance_Review_${lastCompare.labelA}_vs_${lastCompare.labelB}.pptx`);
+            } catch (e) {
+                console.error('PowerPoint export failed', e);
+                window.showToast ? window.showToast('PowerPoint export failed', 'error') : alert('PowerPoint export failed: ' + (e.message || e));
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="ri-file-ppt-2-line"></i> Export PowerPoint'; }
+            }
+        },
+
         /* ── Compare mode ── */
         toggleCompare() {
             state.compareMode = !state.compareMode;
@@ -3304,6 +3429,60 @@ ${state.compareMode ? `
             window.DeptNormalization.clearOverride(dept, from, to);
             renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
                 lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+        },
+
+        /* ── Top-of-panel working-day divisor control — WHOLE PERIOD ──────
+         * Edits the blended, all-departments-combined wdA/wdB divisor for
+         * Period A or B directly (see setPageWorkingDays() /
+         * computeWorkingDays() above). Independent of per-department
+         * normalization (applyDeptNorm above) — this only changes the
+         * divisor behind the overview KPIs, and recalculates both
+         * periods' normalized totals on Apply without re-fetching data. */
+        applyPageNorm(period) {
+            if (!lastCompare) { alert('Run a comparison first.'); return; }
+            const { fromA, toA, fromB, toB } = lastCompare;
+            const from = period === 'A' ? fromA : fromB;
+            const to   = period === 'A' ? toA   : toB;
+            const input = document.getElementById(period === 'A' ? 'dbPageNormA' : 'dbPageNormB');
+            const raw   = input ? input.value : '';
+            const newWd = Number(raw);
+            if (raw === '' || Number.isNaN(newWd) || newWd < 0) {
+                const msg = 'Enter a valid number of working days.';
+                window.showToast ? window.showToast(msg, 'error') : alert(msg);
+                return;
+            }
+            const calDays = computeDays(from, to);
+            if (newWd > calDays) {
+                const msg = `Can't exceed ${calDays} calendar days in this period (${from} → ${to}).`;
+                window.showToast ? window.showToast(msg, 'error') : alert(msg);
+                return;
+            }
+            setPageWorkingDays(from, to, newWd);
+            // Recompute BOTH periods' divisors — the one just edited picks
+            // up the new override, the other is unaffected but re-derived
+            // for consistency — then re-render so every blended normalized
+            // total (overview KPIs, insights, header tags) reflects it.
+            const wdA = computeWorkingDays(fromA, toA);
+            const wdB = computeWorkingDays(fromB, toB);
+            lastCompare.wdA = wdA;
+            lastCompare.wdB = wdB;
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, wdA, wdB, fromA, fromB, toA, toB);
+            const okMsg = `Whole-period normalization — Period ${period} set to ${newWd} working days.`;
+            window.showToast ? window.showToast(okMsg, 'success') : null;
+        },
+        clearPageNorm(period) {
+            if (!lastCompare) return;
+            const { fromA, toA, fromB, toB } = lastCompare;
+            const from = period === 'A' ? fromA : fromB;
+            const to   = period === 'A' ? toA   : toB;
+            clearPageWorkingDays(from, to);
+            const wdA = computeWorkingDays(fromA, toA);
+            const wdB = computeWorkingDays(fromB, toB);
+            lastCompare.wdA = wdA;
+            lastCompare.wdB = wdB;
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, wdA, wdB, fromA, fromB, toA, toB);
         },
 
         async runCompare() {

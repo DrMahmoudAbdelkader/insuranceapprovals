@@ -44,8 +44,22 @@
  * same behavior the dashboard already had for every department, so
  * nothing changes for a department until it's explicitly added here).
  *
- * MANUAL OVERRIDES
- * -----------------
+ * MANUAL CONTROLS
+ * ----------------
+ * Every department can be configured with a custom monthly working-day
+ * figure, which is prorated for partial months. This is useful when the
+ * department's schedule is known but cannot safely be inferred from dates.
+ * For a one-off period, an exact working-day divisor can also be saved for a
+ * specific date range. Both controls are persistent in localStorage and are
+ * automatically used by comparison and totals code that calls
+ * computeWorkingDays().
+ *
+ *   DeptNormalization.setDepartmentWorkingDays('داي كير', 22)
+ *   DeptNormalization.setRangeWorkingDays('داي كير', '2026-08-01', '2026-08-31', 20)
+ *
+ * The existing holiday-day override remains available for backward
+ * compatibility and takes effect after an exact range working-day setting.
+ *
  * Every department can be pinned, for one specific date range, to "N
  * days off" — bypassing whatever its normal rule says. This is for the
  * genuine one-off exceptions (an unplanned closure, a data correction,
@@ -157,6 +171,8 @@
      *   { "داي كير::2026-08-01::2026-08-31": { holidayDays: 6 }, ... }
      */
     const OVERRIDE_KEY = 'deptNormOverrides_v1';
+    const SETTINGS_KEY = 'deptNormSettings_v1';
+    const RANGE_SETTINGS_KEY = 'deptNormRangeSettings_v1';
     function loadOverrides() {
         try { return JSON.parse(localStorage.getItem(OVERRIDE_KEY) || '{}'); }
         catch (e) { return {}; }
@@ -165,6 +181,56 @@
         try { localStorage.setItem(OVERRIDE_KEY, JSON.stringify(obj)); } catch (e) { /* storage unavailable — ignore */ }
     }
     function overrideKey(deptName, from, to) { return `${deptName}::${from}::${to}`; }
+    function normalizeDeptKey(deptName) { return String(deptName == null ? '' : deptName).trim(); }
+    function positiveDays(value, fallback) {
+        const n = Number(value);
+        return Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : fallback;
+    }
+    function loadJsonObject(key) {
+        try {
+            const value = JSON.parse(localStorage.getItem(key) || '{}');
+            return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        } catch (e) { return {}; }
+    }
+    function saveJsonObject(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* storage unavailable — ignore */ }
+    }
+    function setDepartmentWorkingDays(deptName, workingDaysPerMonth) {
+        const key = normalizeDeptKey(deptName);
+        const days = positiveDays(workingDaysPerMonth, null);
+        if (!key || days == null) throw new Error('Department and a positive working-day value are required.');
+        const all = loadJsonObject(SETTINGS_KEY);
+        all[key] = days;
+        saveJsonObject(SETTINGS_KEY, all);
+    }
+    function clearDepartmentWorkingDays(deptName) {
+        const all = loadJsonObject(SETTINGS_KEY);
+        delete all[normalizeDeptKey(deptName)];
+        saveJsonObject(SETTINGS_KEY, all);
+    }
+    function getDepartmentWorkingDays(deptName) {
+        const value = loadJsonObject(SETTINGS_KEY)[normalizeDeptKey(deptName)];
+        return positiveDays(value, null);
+    }
+    function listDepartmentWorkingDays() { return loadJsonObject(SETTINGS_KEY); }
+    function setRangeWorkingDays(deptName, from, to, workingDays) {
+        const key = normalizeDeptKey(deptName);
+        const days = positiveDays(workingDays, null);
+        if (!key || !from || !to || days == null) throw new Error('Department, date range, and a positive working-day value are required.');
+        const all = loadJsonObject(RANGE_SETTINGS_KEY);
+        all[overrideKey(key, from, to)] = { deptName: key, from, to, workingDays: days };
+        saveJsonObject(RANGE_SETTINGS_KEY, all);
+    }
+    function clearRangeWorkingDays(deptName, from, to) {
+        const all = loadJsonObject(RANGE_SETTINGS_KEY);
+        delete all[overrideKey(normalizeDeptKey(deptName), from, to)];
+        saveJsonObject(RANGE_SETTINGS_KEY, all);
+    }
+    function getRangeWorkingDays(deptName, from, to) {
+        const value = loadJsonObject(RANGE_SETTINGS_KEY)[overrideKey(normalizeDeptKey(deptName), from, to)];
+        return value ? positiveDays(value.workingDays, null) : null;
+    }
+    function listRangeWorkingDays() { return loadJsonObject(RANGE_SETTINGS_KEY); }
 
     function setOverride(deptName, from, to, holidayDays) {
         const all = loadOverrides();
@@ -218,8 +284,19 @@
     function computeWorkingDays(deptName, from, to) {
         const calDays = calendarDays(from, to);
 
+        // Exact range settings are the highest-priority user control.
+        const exactDays = getRangeWorkingDays(deptName, from, to);
+        if (exactDays != null) return Math.max(1, exactDays);
+
         const ov = getOverride(deptName, from, to);
         if (ov) return Math.max(1, calDays - ov.holidayDays);
+
+        const configuredMonthlyDays = getDepartmentWorkingDays(deptName);
+        if (configuredMonthlyDays != null) {
+            const { first } = monthBoundsOf(from);
+            const monthDays = daysInMonthOf(first);
+            return Math.max(1, Math.round((configuredMonthlyDays / monthDays) * calDays * 10) / 10);
+        }
 
         const rule = ruleFor(deptName);
         switch (rule.type) {
@@ -260,7 +337,11 @@
         // prescribing-dashboard core: restricted to outpatient/daycare rules
         computePrescribingWorkingDays, prescribingRuleFor,
         listPrescribingSourceRules: () => JSON.parse(JSON.stringify(PRESCRIBING_SOURCE_RULES)),
-        // overrides
+        // persistent working-day controls
+        setDepartmentWorkingDays, clearDepartmentWorkingDays, getDepartmentWorkingDays,
+        listDepartmentWorkingDays, setRangeWorkingDays, clearRangeWorkingDays,
+        getRangeWorkingDays, listRangeWorkingDays,
+        // legacy holiday-day overrides
         setOverride, clearOverride, getOverride, listOverrides,
         // introspection
         listDeptRules: () => JSON.parse(JSON.stringify(DEPT_RULES)),

@@ -1,0 +1,96 @@
+/**
+ * generate_demo.js — exercises pptx-export.js exactly the way dashboard.js
+ * will, using a lastCompare object shaped like the real one, plus the real
+ * dept-normalization.js and pptxgenjs (not mocks) — to prove the module
+ * actually produces a valid, correctly-numbered deck before wiring it into
+ * the live page.
+ */
+const PptxGenJS = require('pptxgenjs');
+
+// dept-normalization.js does `(function (global) {...})(window)` — under
+// Node `window` doesn't exist yet, so define it (pointing at `global`)
+// before requiring, the same way it would exist in a browser.
+if (typeof global.window === 'undefined') {
+    global.window = global;
+}
+require('./dept-normalization.js'); // attaches window.DeptNormalization
+const PptxExport = require('./pptx-export.js');
+
+const DEPTS = [
+    { id: 1, name_ar: 'داي كير' },
+    { id: 2, name_ar: 'Satellite Daycare' },
+    { id: 3, name_ar: 'الجراحة' },
+    { id: 4, name_ar: 'الأشعة' },
+    { id: 5, name_ar: 'الأشعه التداخليه' },
+    { id: 6, name_ar: 'المعمل' },
+    { id: 7, name_ar: 'زرع النخاع' },
+    { id: 8, name_ar: 'العناية المركزة' },
+    { id: 9, name_ar: 'الاقتصادي' },
+];
+function deptName(id) { const d = DEPTS.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
+
+// Build a deterministic-but-plausible daily-patient map across a date range.
+function dailyPats(from, to, baseline) {
+    const out = {};
+    let cur = new Date(from + 'T00:00:00');
+    const end = new Date(to + 'T00:00:00');
+    let i = 0;
+    while (cur <= end) {
+        const iso = cur.toISOString().slice(0, 10);
+        out[iso] = Math.max(0, Math.round(baseline + Math.sin(i / 3) * baseline * 0.15));
+        cur.setDate(cur.getDate() + 1);
+        i++;
+    }
+    return out;
+}
+function sumVals(obj) { return Object.values(obj).reduce((s, v) => s + v, 0); }
+
+function buildDeptList(from, to, revBase, patBase) {
+    return DEPTS.map((d, idx) => {
+        const dp = dailyPats(from, to, patBase + idx * 3);
+        const patients = sumVals(dp);
+        const revenue = Math.round((revBase + idx * 15000) * (patients / (patBase + idx * 3 || 1)) / 30);
+        return { id: d.id, revenue, patients, dailyPats: dp };
+    });
+}
+
+const fromA = '2026-07-01', toA = '2026-07-31'; // current period: July
+const fromB = '2026-06-01', toB = '2026-06-30'; // comparison period: June
+
+const deptListA = buildDeptList(fromA, toA, 420000, 34);
+const deptListB = buildDeptList(fromB, toB, 395000, 31);
+
+function totals(deptList) {
+    return {
+        totalRevenue: deptList.reduce((s, d) => s + d.revenue, 0),
+        totalVisits: deptList.reduce((s, d) => s + sumVals(d.dailyPats), 0),
+        totalPatients: deptList.reduce((s, d) => s + d.patients, 0),
+    };
+}
+
+const mA = { deptList: deptListA, ...totals(deptListA) };
+const mB = { deptList: deptListB, ...totals(deptListB) };
+
+const wdA = window.DeptNormalization.computeWorkingDays('__default__', fromA, toA);
+const wdB = window.DeptNormalization.computeWorkingDays('__default__', fromB, toB);
+
+const lastCompare = {
+    mA, mB, wdA, wdB, fromA, toA, fromB, toB,
+    labelA: 'July 2026', labelB: 'June 2026',
+};
+
+const payload = PptxExport.buildPayloadFromCompare(lastCompare, {
+    deptName,
+    computeWorkingDays: (name, from, to) => window.DeptNormalization.computeWorkingDays(name, from, to),
+});
+
+console.log('Payload built. Departments:', payload.departments.map(d => d.name));
+console.log('KPI totalRevenue', payload.kpiSummary.totalRevenue);
+
+const pptx = PptxExport.buildComparePptx(PptxGenJS, payload);
+pptx.writeFile({ fileName: '/home/claude/work/demo_output.pptx' }).then(() => {
+    console.log('Wrote demo_output.pptx');
+}).catch(e => {
+    console.error('writeFile failed:', e);
+    process.exit(1);
+});

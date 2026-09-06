@@ -72,6 +72,22 @@
  * "degrades gracefully" situation). Ship the SQL migration BEFORE or IN
  * THE SAME DEPLOY as this JS change, not after, or case creation breaks
  * for all users until you do.
+ *
+ * NOTE ON map_custom_treatment_plan_to_existing: the "خطط مخصصة تنتظر
+ * الاعتماد" admin panel now asks the approver to pick, for each pending
+ * custom plan, the SAME cancer-type -> category -> matched-plan cascade
+ * the main form uses, landing on whichever already-existing catalog plan
+ * the custom submission actually duplicates (the vast majority of custom
+ * plans turn out to match a plan that already exists — the submitting
+ * user just didn't find it). Confirming that cascade calls this RPC,
+ * which is NOT in this file and does not exist yet — see
+ * mapCustomPlanToExisting() below for the exact required SQL shape
+ * (clone the matched plan's fields, override only
+ * reception_display_name, retire the custom row). Ship it the same way
+ * as the other RPCs noted above: before or in the same deploy as this
+ * JS change, or the "ربط بالخطة المطابقة" button will fail for everyone
+ * with "Could not find the function..." (see the IMPORTANT note at the
+ * very top of this file).
  */
 (function (global) {
     'use strict';
@@ -194,6 +210,7 @@
         ['سرطان بالجلد (.M.F)', 'Mycosis Fungoides'],
         ['ما بعد استئصال ورم سرطاني بالفك مع تشوه بعظام الفك', 'Jaw Tumor, Status Post Resection with Bone Deformity'],
         ['سرطان مستقيم + ضيق بالقولون', 'Rectal Cancer with Colonic Stricture'],
+        ['سرطان المبيض', 'Ovarian Cancer'],
         // Breast-cancer bucket's actual live cancer_type_group wording
         // (differs from the plain 'سرطان الثدي' / 'سرطان بالثدي (مبادرة)'
         // entries above) — maps to the same default Breast Cancer type.
@@ -270,6 +287,7 @@
         ['COLON_CANCER', 'سرطان القولون'], // C18.9
         ['RECTAL_CANCER_WITH_COLONIC_STRICTURE', 'سرطان مستقيم + ضيق بالقولون'], // AB31.5
         ['CERVICAL_CANCER', 'سرطان بعنق الرحم'], // C53.9
+        ['OVARIAN_CANCER', 'سرطان المبيض'], // 2C73
         ['CLITORAL_CANCER', 'سرطان بالبظر'], // AA93.6
         ['LIP_CANCER', 'سرطان الشفه'], // C44.0
         ['PELVIC_CANCER', 'سرطان بالحوض'], // U55.5
@@ -383,9 +401,48 @@
     // — see renderCancerTypeOptions()/renderCategoryOptions().
     let selectedCancerTypeGroup = '';
     let selectedRequestCategory = '';
+    // Inverted plan search ("لا أعرف نوع السرطان؟ ابحث في كل الخطط"): lets
+    // staff find a plan by name/protocol code across the WHOLE catalog,
+    // ignoring the cancer-type/category cascade above, for when they know
+    // the plan but not which cancer type it's filed under. See
+    // toggleGlobalPlanSearch()/renderGlobalPlanResults() below.
+    let globalPlanSearchActive = false;
+    // Current grouped results of the inverted search — one entry per
+    // distinct plan name, each holding every catalog row (i.e. every
+    // cancer type) that name appears under. Indexed by
+    // data-global-plan-group-index in the dropdown; see
+    // renderGlobalPlanResults()/handleClick().
+    let globalPlanGroups = [];
+    // The specific catalog rows offered in the currently-open
+    // dreCrossCancerTypeModal (i.e. one plan-group's rows when it spans
+    // more than one cancer type). Indexed by data-cross-variant-index;
+    // see openCrossCancerTypeModal()/handleClick().
+    let crossCancerModalVariants = [];
+    // Inverted-search results for the custom-plan approval panel, kept per
+    // pending row so re-rendering one row never mixes another row's results.
+    let customPlanGlobalSearchGroups = new Map();
+    let crossCancerModalContext = { mode: 'main', customPlanId: null };
+
     // Whether the logged-in user can promote a custom plan into the
     // official catalog (see PROMOTE_ALLOWED_ROLES / requireAllowedRole()).
     let canPromoteCustomPlans = false;
+    // Per-pending-custom-plan draft state for the "ربط بخطة موجودة" admin
+    // cascade (cancer type -> category -> matched plan), keyed by
+    // decree_custom_treatment_plans.id. Deliberately separate from
+    // selectedCancerTypeGroup/selectedRequestCategory above — those drive
+    // the ONE shared main-form cascade, while the admin panel can have
+    // several pending custom plans open with different in-progress
+    // selections at once, and must never clobber whatever the admin
+    // already has picked in the main request form above it.
+    // See renderCustomPlanAdminPanel()/mapCustomPlanToExisting() below.
+    let customPlanMappingDraft = new Map();
+    function getMappingDraft(customPlanId) {
+        if (!customPlanMappingDraft.has(customPlanId)) {
+            customPlanMappingDraft.set(customPlanId, { cancerTypeKey: '', category: '', matchedPlanId: '', globalSearchQuery: '' });
+
+        }
+        return customPlanMappingDraft.get(customPlanId);
+    }
     // Ids ticked in the requests table, for the bulk "mark selected as
     // done" toolbar. This is a lightweight, separate marker
     // (marked_done_at) from the formal case_status/attempt_status
@@ -547,6 +604,33 @@
                 #${SECTION_ID} .dre-status-open { background:#fef3c7; color:#92400e; }
                 #${SECTION_ID} .dre-status-final { background:#dcfce7; color:#166534; }
                 #${SECTION_ID} .dre-status-closed { background:#e2e8f0; color:#475569; }
+                /* Generic searchable-select wrapper (makeSelectSearchable())
+                   — turns any plain <select> into a type-to-filter box.
+                   The real <select> stays in the DOM (needed so its
+                   .value/.disabled/'change' event keep working for all
+                   existing code) but is visually hidden; the visible
+                   text input + filtered list live on top of it. */
+                #${SECTION_ID} .dre-searchable-select { position:relative; min-width:180px; }
+                #${SECTION_ID} .dre-searchable-native { position:absolute; opacity:0; height:0; width:0; padding:0; margin:0; border:0; pointer-events:none; }
+                /* Selects wrapped by makeSelectSearchable() live inside
+                   narrow grid columns (e.g. the 3-up cancer-type/category/
+                   plan cascade), unlike the wide free-text patient/plan
+                   search boxes .dre-dropdown's shared 320% width was
+                   designed for. Without this override, a wrapped select's
+                   dropdown blows past its column and floats over whatever
+                   is below it (the "huge overlapping box" bug). */
+                #${SECTION_ID} .dre-searchable-select .dre-dropdown { width:100%; min-width:100%; max-width:100%; }
+                /* Cross-cancer-type disambiguation modal (inverted plan
+                   search) — see openCrossCancerTypeModal(). */
+                #${SECTION_ID} .dre-modal-overlay { position:fixed; inset:0; z-index:200; background:rgba(15,23,42,.55); display:flex; align-items:center; justify-content:center; padding:1rem; }
+                /* The ID-qualified rule above is more specific than Tailwind's
+                   .hidden utility. Without this override, the modal is visible
+                   immediately on module load and remains visible after close(). */
+                #${SECTION_ID} .dre-modal-overlay.hidden { display:none; }
+
+                #${SECTION_ID} .dre-modal-panel { background:#fff; border-radius:1rem; box-shadow:0 24px 48px rgba(15,23,42,.28); max-width:34rem; width:100%; max-height:80vh; overflow:auto; padding:1.25rem; }
+                #${SECTION_ID} .dre-cross-variant { display:block; width:100%; text-align:right; border:1px solid #e2e8f0; border-radius:.65rem; padding:.75rem; cursor:pointer; background:#fff; }
+                #${SECTION_ID} .dre-cross-variant:hover { border-color:#818cf8; background:#eef2ff; }
             </style>
             <div dir="rtl" class="space-y-6">
                 <div class="dre-card p-6 border-r-4 border-indigo-600">
@@ -595,6 +679,9 @@
                             <h3 class="font-bold text-slate-700">2. الخطة العلاجية — حسب نوع السرطان والفئة</h3>
                             <p class="dre-muted mt-1">اختر نوع السرطان ثم الفئة، ليتم تضييق قائمة الخطط المعروضة فقط لما يخصهما.</p>
                         </div>
+                        <button type="button" id="dreGlobalPlanToggle" class="text-xs font-semibold text-indigo-600 hover:text-indigo-800 hover:underline whitespace-nowrap">
+                            <i class="ri-search-eye-line"></i> لا أعرف نوع السرطان؟ ابحث في كل الخطط
+                        </button>
                     </div>
                     <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
                         <div>
@@ -611,6 +698,19 @@
                             <input id="drePlanSearch" class="dre-input" autocomplete="off" placeholder="اختر نوع السرطان والفئة أولاً" disabled>
                             <div id="drePlanDropdown" class="dre-dropdown hidden"></div>
                         </div>
+                    </div>
+                    <!-- Inverted search: for when staff know the PLAN they need but not
+                         which cancer type it's filed under. Searches the full catalog
+                         regardless of the cascade above; if the matched plan name turns
+                         out to exist under more than one cancer type, dreCrossCancerTypeModal
+                         (rendered near the end of this template) opens so the user can pick
+                         the exact one — see toggleGlobalPlanSearch()/renderGlobalPlanResults()
+                         /openCrossCancerTypeModal() below. -->
+                    <div id="dreGlobalPlanSearchWrap" class="hidden mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 relative">
+                        <label class="dre-label" for="dreGlobalPlanSearch">بحث في كل الخطط بكل أنواع السرطان (بدون تحديد النوع أولاً)</label>
+                        <input id="dreGlobalPlanSearch" class="dre-input" autocomplete="off" placeholder="اكتب اسم الخطة أو كود البروتوكول...">
+                        <p class="dre-muted mt-1">اختر الخطة من النتائج — إذا كانت موجودة ضمن أكثر من نوع سرطان، سنطلب منك تحديد النوع المقصود.</p>
+                        <div id="dreGlobalPlanDropdown" class="dre-dropdown hidden"></div>
                     </div>
                     <div class="flex items-center gap-2 mb-2">
                         <span class="text-xs font-bold text-slate-500">الأكثر استخدامًا</span>
@@ -807,6 +907,21 @@
                         <div class="flex gap-2 mt-3"><button id="dreSaveCaseEditBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700">حفظ التعديل</button><button data-action="cancel-case-edit" class="px-4 py-2 rounded-lg bg-white border text-slate-600">إلغاء</button></div>
                     </div>
                 </div>
+
+                <!-- Disambiguation modal for the inverted ("search all cancer
+                     types") plan search — see openCrossCancerTypeModal(). Only
+                     shown when the chosen plan name matches rows under more
+                     than one cancer type; picking one calls chooseGlobalPlanRow(). -->
+                <div id="dreCrossCancerTypeModal" class="hidden dre-modal-overlay">
+                    <div class="dre-modal-panel">
+                        <div class="flex items-start justify-between gap-3 mb-1">
+                            <h3 class="font-bold text-slate-800">هذه الخطة موجودة ضمن أكثر من نوع سرطان</h3>
+                            <button data-action="close-cross-cancer-modal" class="text-slate-400 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button>
+                        </div>
+                        <p class="dre-muted mb-3" id="dreCrossCancerTypeModalSubtitle"></p>
+                        <div id="dreCrossCancerTypeOptions" class="space-y-2"></div>
+                    </div>
+                </div>
             </div>`;
 
         wireEvents(section);
@@ -820,7 +935,7 @@
     // highlighted yet, so a fast typist can just type + Enter), Escape closes
     // the dropdown without picking anything.
     function getDropdownItems(dropdownEl) {
-        return Array.from(dropdownEl.querySelectorAll('.dre-result[data-patient-id], .dre-result[data-plan-id], .dre-result[data-edit-plan-id], [data-action="show-custom-plan"]'));
+        return Array.from(dropdownEl.querySelectorAll('.dre-result[data-patient-id], .dre-result[data-plan-id], .dre-result[data-edit-plan-id], .dre-result[data-global-plan-group-index], .dre-result[data-custom-global-group-index], [data-action="show-custom-plan"]'));
     }
 
     function highlightDropdownItem(dropdownEl, index) {
@@ -864,6 +979,114 @@
         return '<div class="dre-dropdown-hint">استخدم الأسهم ↑ ↓ للتنقل، واضغط Enter للاختيار، أو Esc للإغلاق</div>';
     }
 
+    // ─── Generic "searchable select" enhancement ────────────────────────
+    // Wraps a plain <select> in a small text-input + filterable dropdown
+    // (same visual language/keyboard nav as the patient/plan search boxes
+    // above — dre-dropdown/dre-result/handleDropdownKeydown) so long
+    // option lists (cancer types, categories, matched plans, statuses,
+    // submitters...) can be typed-to-filter instead of scrolled through
+    // one-by-one. The underlying <select> stays in the DOM (visually
+    // hidden via .dre-searchable-native) and remains the single source
+    // of truth for .value/.disabled/'change' — picking an item in the
+    // custom list just sets select.value and dispatches a real 'change'
+    // event on it, so every existing addEventListener('change', ...) and
+    // querySelector(...).value read elsewhere in this file keeps working
+    // completely unchanged.
+    //
+    // IDEMPOTENT + safe to call repeatedly: if the select is already
+    // wrapped, this just refreshes the visible text/option list instead
+    // of wrapping twice. Call it again any time a select's <option>s or
+    // .value get rewritten by other code (rewriting innerHTML or setting
+    // .value directly does NOT fire a 'change' event on its own, so the
+    // visible search box needs an explicit nudge to catch up) — see the
+    // call sites next to renderCancerTypeOptions(), renderCategoryOptions(),
+    // populateSubmittedByFilter(), openCaseUpdate(), openCaseEdit(),
+    // selectPlan(), renderCustomPlanAdminPanel(), and renderMappingPanel().
+    // Selects that get torn down and rebuilt wholesale (their parent's
+    // innerHTML replaced, e.g. the per-row mapping cascade and the
+    // duplicate-tracker plan-mapping panel) are brand-new nodes on every
+    // render and simply get freshly wrapped each time, which is expected.
+    function makeSelectSearchable(select) {
+        if (!select) return;
+        const existingWrapper = select.parentElement;
+        if (existingWrapper?.classList?.contains('dre-searchable-select')) {
+            syncSearchableSelectDisplay(select);
+            return;
+        }
+        const wrapper = document.createElement('div');
+        wrapper.className = 'dre-searchable-select';
+        select.parentNode.insertBefore(wrapper, select);
+        wrapper.appendChild(select);
+        select.classList.add('dre-searchable-native');
+        select.tabIndex = -1;
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.autocomplete = 'off';
+        input.className = 'dre-input dre-searchable-input';
+        wrapper.appendChild(input);
+
+        const dropdown = document.createElement('div');
+        dropdown.className = 'dre-dropdown hidden';
+        wrapper.appendChild(dropdown);
+
+        function openList(filterText) {
+            if (select.disabled) return;
+            const q = (filterText || '').trim().toLowerCase();
+            // Exclude the placeholder option (value="", e.g. "اختر نوع
+            // السرطان") from the results — it's an instruction, not a
+            // real choice, and should never appear as a clickable row.
+            const matches = Array.from(select.options)
+                .filter(o => o.value !== '')
+                .filter(o => !q || o.textContent.toLowerCase().includes(q));
+            dropdown.innerHTML = matches.length
+                ? dropdownHintHtml() + matches.map(o => `<div class="dre-result" data-search-select-value="${escapeHtml(o.value)}">${escapeHtml(o.textContent)}</div>`).join('')
+                : '<div class="p-3 text-sm text-slate-500">لا توجد نتائج مطابقة</div>';
+            dropdown.classList.remove('hidden');
+            resetDropdownHighlight(dropdown);
+        }
+
+        input.addEventListener('focus', () => openList(''));
+        input.addEventListener('input', () => openList(input.value));
+        input.addEventListener('keydown', (e) => handleDropdownKeydown(e, dropdown));
+        // A blur fired by clicking a dropdown item would otherwise hide
+        // the dropdown before the click's own handler runs, so the hide
+        // is delayed slightly — same pattern used for the patient/plan
+        // search boxes elsewhere in this file.
+        input.addEventListener('blur', () => setTimeout(() => dropdown.classList.add('hidden'), 150));
+        dropdown.addEventListener('mousedown', (event) => {
+            event.preventDefault();
+            const item = event.target.closest('[data-search-select-value]');
+            if (!item) return;
+            select.value = item.dataset.searchSelectValue;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            dropdown.classList.add('hidden');
+        });
+        // Keeps the visible input text correct whenever the select's
+        // value changes THROUGH a real 'change' event (including the
+        // dispatch two lines above, and any other code that fires one).
+        select.addEventListener('change', () => syncSearchableSelectDisplay(select));
+
+        syncSearchableSelectDisplay(select);
+    }
+
+    function syncSearchableSelectDisplay(select) {
+        const wrapper = select.parentElement;
+        const input = wrapper?.querySelector(':scope > input.dre-searchable-input');
+        if (!input) return;
+        const opt = select.options[select.selectedIndex];
+        // A real selection is any option with a non-empty value; the
+        // value="" option is always the "اختر..." instruction, never an
+        // actual choice, so it must never be written into the input as
+        // if the user had typed/selected it — it belongs in the greyed
+        // placeholder attribute instead.
+        const hasRealSelection = !!(opt && opt.value !== '');
+        input.value = hasRealSelection ? opt.textContent : '';
+        input.disabled = select.disabled;
+        input.placeholder = opt ? opt.textContent : 'اكتب للبحث أو اختر...';
+        input.classList.toggle('bg-slate-100', select.disabled);
+    }
+
     function wireEvents(section) {
         const patientInput = section.querySelector('#drePatientSearch');
         const planInput = section.querySelector('#drePlanSearch');
@@ -886,13 +1109,50 @@
         planInput.addEventListener('input', filterPlansUI);
         planInput.addEventListener('focus', filterPlansUI);
         planInput.addEventListener('keydown', (e) => handleDropdownKeydown(e, planDropdown));
+        const globalPlanToggle = section.querySelector('#dreGlobalPlanToggle');
+        const globalPlanInput = section.querySelector('#dreGlobalPlanSearch');
+        const globalPlanDropdown = section.querySelector('#dreGlobalPlanDropdown');
+        globalPlanToggle?.addEventListener('click', toggleGlobalPlanSearch);
+        globalPlanInput?.addEventListener('input', filterGlobalPlansUI);
+        globalPlanInput?.addEventListener('focus', filterGlobalPlansUI);
+        globalPlanInput?.addEventListener('keydown', (e) => handleDropdownKeydown(e, globalPlanDropdown));
         cancerTypeSelect.addEventListener('change', (e) => onCancerTypeChange(e.target.value));
         requestCategorySelect.addEventListener('change', (e) => onRequestCategoryChange(e.target.value));
         // The diagnosis-code <select> only exists in the DOM once a plan
         // that requires one has been picked (it's injected by selectPlan),
         // so it's wired via delegation instead of a direct listener.
+        section.addEventListener('input', (event) => {
+            const input = event.target.closest('input[data-mapping-global-search="true"]');
+            if (input) renderCustomPlanGlobalSearchResults(Number(input.dataset.customPlanId), input.value);
+        });
+        section.addEventListener('focusin', (event) => {
+            const input = event.target.closest('input[data-mapping-global-search="true"]');
+            if (input && input.value.trim().length >= 2) renderCustomPlanGlobalSearchResults(Number(input.dataset.customPlanId), input.value);
+        });
+        section.addEventListener('keydown', (event) => {
+            const input = event.target.closest('input[data-mapping-global-search="true"]');
+            if (!input) return;
+            const dropdown = section.querySelector(`[data-mapping-global-dropdown="true"][data-custom-plan-id="${Number(input.dataset.customPlanId)}"]`);
+            handleDropdownKeydown(event, dropdown);
+        });
         section.addEventListener('change', (event) => {
-            if (event.target.id === 'dreDiagnosisCode') maybeAutoQueueCurrentSelection();
+
+            if (event.target.id === 'dreDiagnosisCode') { maybeAutoQueueCurrentSelection(); return; }
+            // Delegated the same way as dreDiagnosisCode above: the
+            // mapping-cascade <select>s only exist once a pending custom
+            // plan is rendered in renderCustomPlanAdminPanel(), and there
+            // can be several — one triplet per pending custom plan — so
+            // they're identified by data-mapping-field/data-custom-plan-id
+            // rather than a fixed id.
+            const mappingField = event.target.dataset.mappingField;
+            const mappingCustomPlanId = event.target.dataset.customPlanId;
+            if (mappingField && mappingCustomPlanId) {
+                const id = Number(mappingCustomPlanId);
+                const value = event.target.value;
+                if (mappingField === 'cancerType') onMappingCancerTypeChange(id, value);
+                else if (mappingField === 'category') onMappingCategoryChange(id, value);
+                else if (mappingField === 'plan') onMappingPlanChange(id, value);
+            }
         });
         caseSearch.addEventListener('input', renderCases);
         status.addEventListener('change', renderCases);
@@ -929,6 +1189,24 @@
         editPlanInput.addEventListener('focus', filterEditPlansUI);
         editPlanInput.addEventListener('keydown', (e) => handleDropdownKeydown(e, editPlanDropdown));
         section.addEventListener('click', handleClick);
+        // Enhance every persistent <select> on the page with the
+        // type-to-filter search box (see makeSelectSearchable() above).
+        // Selects that get rebuilt dynamically later (dreCancerType,
+        // dreRequestCategory, dreCaseSubmittedBy, dreDiagnosisCode, the
+        // per-row mapping cascade, the duplicate-tracker plan mapping)
+        // are (re-)enhanced right after whatever code rewrites their
+        // options/value — see the comment on makeSelectSearchable().
+        // dreRequestCategory (فئة الخطة) is deliberately excluded: it's a
+        // short, fixed list (see REQUEST_CATEGORY_ORDER) that never grows
+        // the way cancer types/plans do, so it stays a plain <select>
+        // rather than being wrapped in a search box.
+        [
+            'dreCancerType', 'dreCustomCycleCategory',
+            'dreNeedsDocUpdate', 'dreCaseStatus', 'dreCaseTumorType',
+            'dreCaseSubmittedBy', 'dreCasesPageSize', 'dreUniSource',
+            'dreUniPageSize', 'dreUpdateStatus', 'dreEditTumorType',
+            'dreEditNeedsDocUpdate',
+        ].forEach(id => makeSelectSearchable(section.querySelector(`#${id}`)));
         renderQueueList();
     }
 
@@ -1006,6 +1284,49 @@
         if (plan) {
             const found = catalog.find(x => Number(x.id) === Number(plan.dataset.planId));
             if (found) selectPlan(found);
+            return;
+        }
+        const customGlobalGroup = event.target.closest('[data-custom-global-group-index]');
+        if (customGlobalGroup) {
+            const customPlanId = Number(customGlobalGroup.dataset.customPlanId);
+            const groups = customPlanGlobalSearchGroups.get(customPlanId) || [];
+            const group = groups[Number(customGlobalGroup.dataset.customGlobalGroupIndex)];
+            if (!group) return;
+            if (group.rows.length === 1) chooseCustomPlanGlobalRow(customPlanId, group.rows[0]);
+            else openCrossCancerTypeModal(group, { mode: 'mapping', customPlanId });
+            return;
+        }
+        const globalGroup = event.target.closest('[data-global-plan-group-index]');
+
+        if (globalGroup) {
+            const group = globalPlanGroups[Number(globalGroup.dataset.globalPlanGroupIndex)];
+            if (!group) return;
+            if (group.rows.length === 1) chooseGlobalPlanRow(group.rows[0]);
+            else openCrossCancerTypeModal(group);
+            return;
+        }
+        const crossVariant = event.target.closest('[data-cross-variant-index]');
+        if (crossVariant) {
+            const row = crossCancerModalVariants[Number(crossVariant.dataset.crossVariantIndex)];
+            if (row) {
+                if (crossCancerModalContext.mode === 'mapping') chooseCustomPlanGlobalRow(crossCancerModalContext.customPlanId, row);
+                else chooseGlobalPlanRow(row);
+            }
+            return;
+        }
+
+        // The X button always closes. A direct hit on the overlay itself
+        // (event.target === the overlay, i.e. a real backdrop click, not
+        // a click somewhere inside the panel that merely bubbled up to
+        // it) closes too — checked by identity rather than .closest() so
+        // clicks anywhere inside the white panel are never mistaken for
+        // a backdrop click.
+        if (event.target.closest('button[data-action="close-cross-cancer-modal"]')) {
+            closeCrossCancerTypeModal();
+            return;
+        }
+        if (event.target.id === 'dreCrossCancerTypeModal') {
+            closeCrossCancerTypeModal();
             return;
         }
         const editPlan = event.target.closest('[data-edit-plan-id]');
@@ -1257,6 +1578,17 @@
     // is_active=eq.true, and promotion flips a plan to is_active=false —
     // see promoteCustomPlan() below), so this panel doesn't need its own
     // query. Hidden entirely for anyone without canPromoteCustomPlans.
+    // For every pending custom plan, the approver now walks the SAME
+    // 3-step cascade the main form uses (cancer type -> category ->
+    // plan) to point it at whichever official plan it actually
+    // duplicates, then confirms with "ربط بالخطة المطابقة واعتماد" —
+    // see mapCustomPlanToExisting() below. That's the PRIMARY, expected
+    // path: it makes submitting a genuinely-new custom plan more
+    // effortful (three deliberate choices) than just re-checking whether
+    // it already exists in the catalog, which is the intended nudge.
+    // "إضافتها كخطة مستقلة جديدة" (promoteCustomPlan(), unchanged) is kept
+    // as a secondary, de-emphasized escape hatch for the rare plan that
+    // genuinely has no existing match yet.
     function renderCustomPlanAdminPanel() {
         const root = getSection()?.querySelector('#dreCustomPlanAdminPanel');
         if (!root) return;
@@ -1268,21 +1600,155 @@
                 <div class="dre-muted">لا توجد خطط مخصصة تنتظر الاعتماد حالياً.</div>`;
             return;
         }
+        const bucketKeys = orderedCancerTypeBucketKeys();
         root.innerHTML = `
             <div class="flex items-center justify-between mb-3">
                 <h3 class="font-bold text-slate-700">خطط مخصصة تنتظر الاعتماد</h3>
-                <span class="dre-muted">${serverCustomPlans.length} خطة — اعتمادها ينقلها فوراً لقائمة الخطط الرسمية لكل المستخدمين</span>
+                <span class="dre-muted">${serverCustomPlans.length} خطة — اختر نوع السرطان ثم الفئة ثم الخطة الرسمية المطابقة لكل خطة قبل اعتمادها</span>
             </div>
-            <div class="space-y-2">
-                ${serverCustomPlans.map(p => `
-                <div class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-amber-50 border border-amber-200">
-                    <div>
-                        <div class="font-semibold text-amber-900">${escapeHtml(p.reception_display_name)}</div>
-                        <div class="dre-muted">${escapeHtml(p.website_submission_treatment_plan || '')}${p.website_protocol_code ? ' · كود: ' + escapeHtml(p.website_protocol_code) : ' · بدون كود موقع'}${p.full_value != null ? ' · القيمة: ' + escapeHtml(String(p.full_value)) : ''} · ${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
-                    </div>
-                    <button data-action="promote-custom-plan" data-custom-plan-id="${Number(p.id)}" data-custom-plan-name="${escapeHtml(p.reception_display_name)}" class="px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-sm"><i class="ri-check-line"></i> اعتماد كخطة رسمية</button>
-                </div>`).join('')}
+            <div class="space-y-3">
+                ${serverCustomPlans.map(p => {
+                    const draft = getMappingDraft(p.id);
+                    // Keep a stale category/matched-plan from drifting out
+                    // of sync if a higher step changed (e.g. re-picking
+                    // cancer type after already picking category) — the
+                    // <select> re-render below already resets these on
+                    // change, but this also covers a catalog refresh
+                    // (loadCatalog() -> renderCustomPlanAdminPanel())
+                    // making a previously-valid choice invalid.
+                    const cats = categoriesForCancerTypeKey(draft.cancerTypeKey);
+                    if (draft.category && !cats.includes(draft.category)) draft.category = '';
+                    const plans = plansForCancerTypeAndCategory(draft.cancerTypeKey, draft.category);
+                    if (draft.matchedPlanId && !plans.some(pl => String(pl.id) === String(draft.matchedPlanId))) draft.matchedPlanId = '';
+                    return `
+                    <div class="p-3 rounded-lg bg-amber-50 border border-amber-200 space-y-3">
+                        <div>
+                            <div class="font-semibold text-amber-900">${escapeHtml(p.reception_display_name)}</div>
+                            <div class="dre-muted">${escapeHtml(p.website_submission_treatment_plan || '')}${p.website_protocol_code ? ' · كود: ' + escapeHtml(p.website_protocol_code) : ' · بدون كود موقع'}${p.full_value != null ? ' · القيمة: ' + escapeHtml(String(p.full_value)) : ''} · ${escapeHtml(cycleCategoryLabel(p.cycle_category))}</div>
+                        </div>
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                            <div>
+                                <label class="dre-label">1. نوع السرطان</label>
+                                <select class="dre-input" data-mapping-field="cancerType" data-custom-plan-id="${Number(p.id)}">
+                                    <option value="">اختر نوع السرطان</option>
+                                    ${bucketKeys.map(k => `<option value="${escapeHtml(k)}" ${k === draft.cancerTypeKey ? 'selected' : ''}>${escapeHtml(bucketLabelForKey(k))}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="dre-label">2. الفئة</label>
+                                <select class="dre-input" data-mapping-field="category" data-custom-plan-id="${Number(p.id)}" ${draft.cancerTypeKey ? '' : 'disabled'}>
+                                    <option value="">${draft.cancerTypeKey ? 'اختر الفئة' : 'اختر نوع السرطان أولاً'}</option>
+                                    ${cats.map(c => `<option value="${escapeHtml(c)}" ${c === draft.category ? 'selected' : ''}>${escapeHtml(categoryLabel(c))}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="dre-label">3. الخطة الرسمية المطابقة</label>
+                                <select class="dre-input" data-mapping-field="plan" data-custom-plan-id="${Number(p.id)}" ${draft.category ? '' : 'disabled'}>
+                                    <option value="">${draft.category ? 'اختر الخطة المطابقة' : 'اختر الفئة أولاً'}</option>
+                                    ${plans.map(pl => `<option value="${Number(pl.id)}" ${String(pl.id) === String(draft.matchedPlanId) ? 'selected' : ''}>${escapeHtml(pl.reception_display_name)}</option>`).join('')}
+                                </select>
+                            </div>
+                        </div>
+                        <div class="rounded-lg border border-indigo-200 bg-indigo-50 p-3">
+                            <div class="flex items-center justify-between gap-2">
+                                <label class="dre-label mb-0">لا تعرف نوع السرطان؟ ابحث عن الخطة في كل الأنواع</label>
+                                <span class="text-xs text-indigo-700">بحث عكسي</span>
+                            </div>
+                            <input class="dre-input mt-1" data-mapping-global-search="true" data-custom-plan-id="${Number(p.id)}" autocomplete="off" placeholder="اكتب اسم الخطة أو كود البروتوكول..." value="${escapeHtml(draft.globalSearchQuery || '')}">
+                            <div class="dre-muted mt-1">إذا ظهرت الخطة تحت أكثر من نوع سرطان، اختر النوع الصحيح من النافذة التالية.</div>
+                            <div class="dre-dropdown hidden" data-mapping-global-dropdown="true" data-custom-plan-id="${Number(p.id)}"></div>
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200">
+                            <button data-action="map-custom-plan" data-custom-plan-id="${Number(p.id)}" data-custom-plan-name="${escapeHtml(p.reception_display_name)}" class="px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed" ${draft.matchedPlanId ? '' : 'disabled'}><i class="ri-link"></i> ربط بالخطة المطابقة واعتماد</button>
+                            <button data-action="promote-custom-plan" data-custom-plan-id="${Number(p.id)}" data-custom-plan-name="${escapeHtml(p.reception_display_name)}" class="px-2 py-1.5 rounded-lg bg-transparent text-slate-500 hover:text-slate-700 hover:underline text-xs">لا يوجد ما يطابقها — إضافتها كخطة مستقلة جديدة</button>
+                        </div>
+                    </div>`;
+                }).join('')}
             </div>`;
+        // Only "نوع السرطان" (cancer type) and "الخطة الرسمية المطابقة"
+        // (matched plan) get the search box — those two lists are large
+        // and growing. "الفئة" (category) is a short fixed list and is
+        // deliberately left as a plain <select>.
+        root.querySelectorAll('select[data-mapping-field="cancerType"], select[data-mapping-field="plan"]').forEach(makeSelectSearchable);
+        root.querySelectorAll('input[data-mapping-global-search="true"]').forEach(input => {
+            const id = Number(input.dataset.customPlanId);
+            renderCustomPlanGlobalSearchResults(id, input.value || '');
+        });
+    }
+
+    function renderCustomPlanGlobalSearchResults(customPlanId, query) {
+        const root = getSection()?.querySelector(`[data-mapping-global-dropdown="true"][data-custom-plan-id="${customPlanId}"]`);
+        if (!root) return;
+        const q = (query || '').trim();
+        const draft = getMappingDraft(customPlanId);
+        draft.globalSearchQuery = query || '';
+        if (q.length < 2) {
+            customPlanGlobalSearchGroups.set(customPlanId, []);
+            if (!q) {
+                root.innerHTML = '';
+                root.classList.add('hidden');
+            } else {
+                root.innerHTML = '<div class="p-3 text-sm text-slate-500">اكتب حرفين على الأقل للبحث في كل الخطط.</div>';
+                root.classList.remove('hidden');
+            }
+            return;
+        }
+        const matched = catalog.filter(p => planMatches(p, q));
+        const byName = new Map();
+        matched.forEach(p => {
+            const key = normalizePlanName(p.reception_display_name);
+            if (!byName.has(key)) byName.set(key, { name: p.reception_display_name, rows: [] });
+            byName.get(key).rows.push(p);
+        });
+        const groups = [...byName.values()].slice(0, 60);
+        customPlanGlobalSearchGroups.set(customPlanId, groups);
+        root.innerHTML = groups.length
+            ? dropdownHintHtml() + groups.map((g, i) => {
+                const labels = [...new Set(g.rows.map(r => bucketLabelForKey(bucketKeyForGroup(r.cancer_type_group))))];
+                return `<div class="dre-result" data-custom-global-group-index="${i}" data-custom-plan-id="${customPlanId}">
+                    <div class="font-semibold text-slate-700">${escapeHtml(g.name)}${g.rows.length > 1 ? `<span class="dre-review-badge" style="color:#3730a3;background:#e0e7ff;border-color:#c7d2fe;">ضمن ${g.rows.length} أنواع سرطان</span>` : ''}</div>
+                    <div class="dre-muted">${escapeHtml(labels.slice(0, 3).join(' · ') + (labels.length > 3 ? ' …' : ''))}</div>
+                </div>`;
+            }).join('')
+            : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة مطابقة ضمن أي نوع سرطان.</div>';
+        root.classList.remove('hidden');
+        resetDropdownHighlight(root);
+    }
+
+    function chooseCustomPlanGlobalRow(customPlanId, row) {
+        const draft = getMappingDraft(customPlanId);
+        draft.cancerTypeKey = bucketKeyForGroup(row.cancer_type_group);
+        draft.category = row.default_request_category || '';
+        draft.matchedPlanId = String(row.id);
+        draft.globalSearchQuery = row.reception_display_name || draft.globalSearchQuery;
+        closeCrossCancerTypeModal();
+        renderCustomPlanAdminPanel();
+    }
+
+    // ---- Admin: mapping-cascade change handlers (per pending plan) ----
+    function onMappingCancerTypeChange(customPlanId, value) {
+        const draft = getMappingDraft(customPlanId);
+        draft.cancerTypeKey = value;
+        draft.category = '';
+        draft.globalSearchQuery = '';
+
+        draft.matchedPlanId = '';
+        renderCustomPlanAdminPanel();
+    }
+    function onMappingCategoryChange(customPlanId, value) {
+        const draft = getMappingDraft(customPlanId);
+        draft.category = value;
+        draft.matchedPlanId = '';
+        draft.globalSearchQuery = '';
+
+        renderCustomPlanAdminPanel();
+    }
+    function onMappingPlanChange(customPlanId, value) {
+        const draft = getMappingDraft(customPlanId);
+        draft.matchedPlanId = value;
+        draft.globalSearchQuery = '';
+        renderCustomPlanAdminPanel();
+
     }
 
     // Promotes one custom plan into the real catalog (decree_treatment_plans)
@@ -1316,6 +1782,76 @@
             await loadCatalog();
         } catch (error) {
             toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر اعتماد الخطة المخصصة', 'error');
+        }
+    }
+
+    // ---- Admin: map a custom plan onto an already-existing plan -------
+    // The PREFERRED alternative to promoteCustomPlan() above, for the
+    // ~99% of custom plans that turn out to duplicate an official plan
+    // that already exists — the submitting user just couldn't find it.
+    // Rather than inserting the custom submission's OWN (often
+    // incomplete/unverified) fields as a brand-new catalog row, this
+    // clones EVERY field from the matched existing plan — cancer type,
+    // category, MDT/medical-report text, website protocol code, cycle
+    // category, diagnosis codes, etc. — into a new decree_treatment_plans
+    // row, swapping in ONLY the reception_display_name the requesting
+    // user actually typed. That keeps their familiar wording searchable
+    // going forward while guaranteeing every downstream consumer
+    // (catalogPlanForCase(), exportCases(), exportSubmissionOnly()) sees
+    // the SAME correct plan data as the matched plan — the whole point
+    // of asking for a match instead of accepting a fresh, unverified
+    // duplicate.
+    //
+    // This RPC does NOT exist yet — same situation as
+    // create_decree_request_case_v2 / promote_custom_treatment_plan (see
+    // file header and promoteCustomPlan() above). It needs a SECURITY
+    // DEFINER Postgres function named EXACTLY
+    // map_custom_treatment_plan_to_existing with parameters
+    // p_custom_plan_id bigint, p_matched_treatment_plan_id bigint, that
+    // in ONE transaction:
+    //   1. reads the row p_matched_treatment_plan_id from
+    //      decree_treatment_plans,
+    //   2. reads reception_display_name for p_custom_plan_id from
+    //      decree_custom_treatment_plans,
+    //   3. inserts a NEW decree_treatment_plans row copying every column
+    //      from the matched row EXCEPT id/created_at (and any other
+    //      auto-generated/identity columns), overriding ONLY
+    //      reception_display_name with the custom plan's name from
+    //      step 2,
+    //   4. sets decree_custom_treatment_plans.is_active = false on
+    //      p_custom_plan_id — identical bookkeeping to
+    //      promote_custom_treatment_plan, so loadCatalog()'s
+    //      is_active=eq.true filter stops returning it as "pending"
+    //      either way, and
+    //   5. (recommended) records the link for audit — e.g. a nullable
+    //      `mapped_from_custom_plan_id bigint` column on the new
+    //      decree_treatment_plans row pointing back to p_custom_plan_id
+    //      — so a manually-mapped alias can later be told apart from a
+    //      plan that was promoted as genuinely new.
+    // Until that migration ships, this call fails the same way
+    // create_decree_request_case_v2 does when its SQL hasn't shipped
+    // (see the IMPORTANT note at the very top of this file).
+    async function mapCustomPlanToExisting(customPlanId, matchedPlanId, name) {
+        if (!canPromoteCustomPlans) return;
+        if (!matchedPlanId) { toast('اختر نوع السرطان ثم الفئة ثم الخطة المطابقة أولاً', 'error'); return; }
+        const matched = catalog.find(p => Number(p.id) === Number(matchedPlanId));
+        const confirmed = global.confirm(
+            `ربط "${name}" بالخطة الموجودة "${matched?.reception_display_name || matchedPlanId}"؟\n`
+            + `ستُضاف لقائمة الخطط الرسمية باسم "${name}" لكن بكل بيانات الخطة المطابقة `
+            + `(نوع السرطان، الفئة، نصوص التقرير الطبي والـ MDT، كود الموقع...)، `
+            + `ولن تُعرض كخطة مخصصة بعد الآن.`
+        );
+        if (!confirmed) return;
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/map_custom_treatment_plan_to_existing`, {
+                p_custom_plan_id: Number(customPlanId),
+                p_matched_treatment_plan_id: Number(matchedPlanId),
+            }, { headers: getHeaders() });
+            toast(`تم ربط "${name}" بالخطة المطابقة واعتمادها`, 'success');
+            customPlanMappingDraft.delete(Number(customPlanId));
+            await loadCatalog();
+        } catch (error) {
+            toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر ربط الخطة المخصصة بالخطة الموجودة', 'error');
         }
     }
 
@@ -1379,6 +1915,39 @@
         return bucket ? bucket.groups : [key];
     }
 
+    // ─── Generic (non-global-state) cascade lookups ─────────────────────
+    // Same cancer-type -> category -> plan cascade logic as
+    // renderCancerTypeOptions()/renderCategoryOptions()/
+    // cascadeFilteredCatalog() above, but taking the key/category as
+    // plain arguments instead of reading/writing the shared
+    // selectedCancerTypeGroup/selectedRequestCategory module state. The
+    // admin "ربط بخطة موجودة" mapping cascade (renderCustomPlanAdminPanel()
+    // below) needs its OWN independent cascade per pending custom plan —
+    // several can be mid-selection at once, keyed by
+    // customPlanMappingDraft — and none of that may ever clobber
+    // whatever the admin already has picked in the main request form.
+    function orderedCancerTypeBucketKeys() {
+        const rawGroups = [...new Set(catalog.map(p => p.cancer_type_group).filter(Boolean))];
+        const bucketKeys = [...new Set(rawGroups.map(bucketKeyForGroup))];
+        const pinnedOrder = CANCER_TYPE_PINNED_BUCKETS.map(b => b.key).filter(k => bucketKeys.includes(k));
+        const rest = bucketKeys.filter(k => !pinnedOrder.includes(k)).sort((a, b) => a.localeCompare(b, 'ar'));
+        return [...pinnedOrder, ...rest];
+    }
+    function categoriesForCancerTypeKey(key) {
+        if (!key) return [];
+        const groups = rawGroupsForKey(key);
+        return [...new Set(catalog
+            .filter(p => groups.includes(p.cancer_type_group))
+            .map(p => p.default_request_category)
+            .filter(Boolean))]
+            .sort((a, b) => categorySortRank(a) - categorySortRank(b));
+    }
+    function plansForCancerTypeAndCategory(key, category) {
+        if (!key || !category) return [];
+        const groups = rawGroupsForKey(key);
+        return catalog.filter(p => groups.includes(p.cancer_type_group) && p.default_request_category === category);
+    }
+
     // ─── Debug helpers (plan search) ────────────────────────────────────
     // Passive logging is opt-in: run `window.__dreDebug = true` in the
     // browser console, then search again — every cascade/search step logs
@@ -1440,6 +2009,7 @@
             selectedCancerTypeGroup = '';
             selectedRequestCategory = '';
         }
+        makeSelectSearchable(select);
     }
 
     function renderCategoryOptions() {
@@ -1450,6 +2020,7 @@
             select.disabled = true;
             select.innerHTML = '<option value="">اختر نوع السرطان أولاً</option>';
             if (planInput) { planInput.disabled = true; planInput.placeholder = 'اختر نوع السرطان والفئة أولاً'; }
+            makeSelectSearchable(select);
             return;
         }
         const cats = [...new Set(catalog
@@ -1467,6 +2038,7 @@
             planInput.disabled = !ready;
             planInput.placeholder = ready ? 'ابحث باسم الخطة...' : 'اختر الفئة أولاً';
         }
+        makeSelectSearchable(select);
     }
 
     function onCancerTypeChange(value) {
@@ -1502,6 +2074,120 @@
     function filterPlansUI() {
         const query = getSection()?.querySelector('#drePlanSearch')?.value?.trim() || '';
         renderPlanResults(query);
+    }
+
+    // ─── Inverted plan search ("لا أعرف نوع السرطان؟ ابحث في كل الخطط") ──
+    // Normal flow: cancer type -> category -> plan. This is the reverse,
+    // for staff who know the PLAN they need but not which cancer type
+    // it's filed under: search the full catalog by name/code, then (only
+    // if that name turns out to exist under more than one cancer type)
+    // ask which one to actually attach.
+    function toggleGlobalPlanSearch() {
+        globalPlanSearchActive = !globalPlanSearchActive;
+        const wrap = getSection()?.querySelector('#dreGlobalPlanSearchWrap');
+        const toggle = getSection()?.querySelector('#dreGlobalPlanToggle');
+        const input = getSection()?.querySelector('#dreGlobalPlanSearch');
+        const dropdown = getSection()?.querySelector('#dreGlobalPlanDropdown');
+        if (wrap) wrap.classList.toggle('hidden', !globalPlanSearchActive);
+        if (toggle) toggle.innerHTML = globalPlanSearchActive
+            ? '<i class="ri-close-line"></i> إغلاق البحث في كل الخطط'
+            : '<i class="ri-search-eye-line"></i> لا أعرف نوع السرطان؟ ابحث في كل الخطط';
+        if (globalPlanSearchActive) {
+            input?.focus();
+        } else if (input) {
+            input.value = '';
+            dropdown?.classList.add('hidden');
+            globalPlanGroups = [];
+        }
+    }
+
+    function filterGlobalPlansUI() {
+        const query = getSection()?.querySelector('#dreGlobalPlanSearch')?.value?.trim() || '';
+        renderGlobalPlanResults(query);
+    }
+
+    // Groups matches by exact reception_display_name — the same plan
+    // "text" (per the user's own framing) can legitimately be filed
+    // under several cancer_type_group values (e.g. a biopsy/imaging plan
+    // that applies the same way to more than one cancer site), and those
+    // should collapse into ONE result the user picks once, not one
+    // confusing duplicate row per cancer type.
+    function renderGlobalPlanResults(query) {
+        const dropdown = getSection()?.querySelector('#dreGlobalPlanDropdown');
+        if (!dropdown) return;
+        const q = query.trim();
+        if (q.length < 2) {
+            dropdown.innerHTML = '<div class="p-3 text-sm text-slate-500">اكتب حرفين على الأقل لعرض النتائج من كل أنواع السرطان.</div>';
+            dropdown.classList.remove('hidden');
+            globalPlanGroups = [];
+            return;
+        }
+        const matched = catalog.filter(p => planMatches(p, q));
+        const groupsByName = new Map();
+        matched.forEach(p => {
+            const key = normalizePlanName(p.reception_display_name);
+            if (!groupsByName.has(key)) groupsByName.set(key, { name: p.reception_display_name, rows: [] });
+            groupsByName.get(key).rows.push(p);
+        });
+        const groups = [...groupsByName.values()]
+            .sort((a, b) => Number(!!a.rows.every(r => r.review_required)) - Number(!!b.rows.every(r => r.review_required)))
+            .slice(0, 60);
+        globalPlanGroups = groups;
+        dreLog(`global search "${q}" -> ${matched.length} row(s) across full catalog, ${groups.length} distinct plan name(s) shown`);
+        dropdown.innerHTML = groups.length
+            ? dropdownHintHtml() + groups.map((g, i) => {
+                const cancerLabels = [...new Set(g.rows.map(r => bucketLabelForKey(bucketKeyForGroup(r.cancer_type_group))))];
+                const multi = g.rows.length > 1;
+                return `
+            <div class="dre-result" data-global-plan-group-index="${i}">
+                <div class="font-semibold text-slate-700">${escapeHtml(g.name)}${multi ? `<span class="dre-review-badge" style="color:#3730a3;background:#e0e7ff;border-color:#c7d2fe;">ضمن ${g.rows.length} أنواع سرطان</span>` : ''}</div>
+                <div class="dre-muted">${escapeHtml(multi ? cancerLabels.slice(0, 3).join(' · ') + (cancerLabels.length > 3 ? ' …' : '') : cancerLabels[0] || '')}</div>
+            </div>`;
+            }).join('')
+            : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة مطابقة ضمن أي نوع سرطان.</div>';
+        dropdown.classList.remove('hidden');
+        resetDropdownHighlight(dropdown);
+    }
+
+    // Final step of BOTH the direct (single cancer type) and disambiguated
+    // (post-modal) paths through the inverted search — just hands off to
+    // the normal selectPlan(), which already syncs the cascade dropdowns
+    // to whichever cancer_type_group/category the chosen row actually has.
+    function chooseGlobalPlanRow(row) {
+        selectPlan(row);
+        closeCrossCancerTypeModal();
+        // Collapse the inverted-search box back down now that a plan is
+        // picked — the normal cascade above is now showing the right
+        // cancer type/category for it, so there's nothing left to search.
+        if (globalPlanSearchActive) toggleGlobalPlanSearch();
+    }
+
+    function openCrossCancerTypeModal(group, context = { mode: 'main', customPlanId: null }) {
+        crossCancerModalContext = context;
+        crossCancerModalVariants = group.rows;
+
+        const modal = getSection()?.querySelector('#dreCrossCancerTypeModal');
+        const subtitle = getSection()?.querySelector('#dreCrossCancerTypeModalSubtitle');
+        const options = getSection()?.querySelector('#dreCrossCancerTypeOptions');
+        if (!modal || !options) return;
+        if (subtitle) subtitle.textContent = `"${group.name}" موجودة ضمن ${group.rows.length} أنواع سرطان مختلفة — اختر النوع الذي تحتاجه لهذا الطلب:`;
+        options.innerHTML = group.rows.map((r, i) => {
+            const diagnoses = r.diagnosis_names?.length ? r.diagnosis_names.filter(Boolean).join(' | ') : '';
+            return `
+            <button type="button" class="dre-cross-variant" data-cross-variant-index="${i}">
+                <div class="font-semibold text-indigo-900">${escapeHtml(bucketLabelForKey(bucketKeyForGroup(r.cancer_type_group)))}</div>
+                <div class="dre-muted mt-0.5">${escapeHtml(categoryLabel(r.default_request_category))} · ${escapeHtml(cycleCategoryLabel(r.cycle_category))}${r.website_protocol_code ? ' · كود: ' + escapeHtml(String(r.website_protocol_code)) : ''}</div>
+                ${diagnoses ? `<div class="text-xs text-slate-500 mt-1">${escapeHtml(diagnoses)}</div>` : ''}
+            </button>`;
+        }).join('');
+        modal.classList.remove('hidden');
+    }
+
+    function closeCrossCancerTypeModal() {
+        crossCancerModalVariants = [];
+        crossCancerModalContext = { mode: 'main', customPlanId: null };
+
+        getSection()?.querySelector('#dreCrossCancerTypeModal')?.classList.add('hidden');
     }
 
     function cycleCategoryLabel(cat) {
@@ -1720,6 +2406,7 @@
                 ${plan.diagnosis_required ? `<div class="mt-1 text-xs text-slate-600"><strong>سياق التشخيص:</strong> ${escapeHtml(diagnoses)}</div>` : ''}
                 ${plan.diagnosis_required ? `<div class="mt-3"><label class="dre-label" for="dreDiagnosisCode">اختر كود التشخيص المطلوب لتحديد كود الموقع *</label><select id="dreDiagnosisCode" class="dre-input"><option value="">اختر كود التشخيص</option>${plan.diagnosis_codes.map((c, i) => `<option value="${escapeHtml(c)}">${escapeHtml(c)} — ${escapeHtml(plan.diagnosis_names?.[i] || '')}</option>`).join('')}</select></div>` : ''}
             `;
+            makeSelectSearchable(root.querySelector('#dreDiagnosisCode'));
         }
         getSection()?.querySelector('#drePlanDropdown')?.classList.add('hidden');
         renderPopularPlans();
@@ -1933,6 +2620,7 @@
         const names = [...new Set(caseRows.map(r => r.submitted_by).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
         select.innerHTML = '<option value="all">الكل</option>' + names.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
         if (names.includes(previous)) select.value = previous;
+        makeSelectSearchable(select);
     }
 
     function renderCasesBulkBar() {
@@ -2195,6 +2883,7 @@
         section.querySelector('#dreUpdateCaseId').value = row.case_id || '';
         section.querySelector('#dreUpdateWebsiteRequestId').value = row.website_request_id || '';
         section.querySelector('#dreUpdateStatus').value = row.attempt_status || row.case_status || 'READY_TO_SUBMIT';
+        makeSelectSearchable(section.querySelector('#dreUpdateStatus'));
         section.querySelector('#dreUpdateResponseText').value = row.response_text || '';
         section.querySelector('#dreCaseUpdatePanel').classList.remove('hidden');
         section.querySelector('#dreUpdateWebsiteRequestId').focus();
@@ -2244,10 +2933,12 @@
         section.querySelector('#dreEditCaseIdDisplay').value = row.case_id || '';
         section.querySelector('#dreEditPatientDisplay').value = row.patient_name || '';
         section.querySelector('#dreEditTumorType').value = row.tumor_type || '';
+        makeSelectSearchable(section.querySelector('#dreEditTumorType'));
         section.querySelector('#dreEditCustomTumor').value = row.tumor_type_custom || '';
         section.querySelector('#dreEditDiagnosisCode').value = row.diagnosis_code || '';
         section.querySelector('#dreEditNotes').value = row.notes || '';
         section.querySelector('#dreEditNeedsDocUpdate').value = row.needs_document_update ? NEEDS_DOC_UPDATE_YES : NEEDS_DOC_UPDATE_NO;
+        makeSelectSearchable(section.querySelector('#dreEditNeedsDocUpdate'));
         toggleEditCustomTumor();
 
         // Try to resolve the case's current plan against the loaded catalog
@@ -2668,12 +3359,13 @@
         section.querySelector('#dreNewPatientName').value = '';
         section.querySelector('#dreNotes').value = '';
         const needsDocUpdateSelectClear = section.querySelector('#dreNeedsDocUpdate');
-        if (needsDocUpdateSelectClear) needsDocUpdateSelectClear.value = NEEDS_DOC_UPDATE_NO;
+        if (needsDocUpdateSelectClear) { needsDocUpdateSelectClear.value = NEEDS_DOC_UPDATE_NO; makeSelectSearchable(needsDocUpdateSelectClear); }
         section.querySelector('#dreCustomPlanName').value = '';
         section.querySelector('#dreCustomWebsitePlanName').value = '';
         section.querySelector('#dreCustomWebsiteCode').value = '';
         section.querySelector('#dreCustomValue').value = '';
         section.querySelector('#dreCustomCycleCategory').value = 'NON_CYCLE';
+        makeSelectSearchable(section.querySelector('#dreCustomCycleCategory'));
         section.querySelector('#dreDiagnosisCode')?.remove();
         section.querySelector('#dreSubmitMessage').classList.add('hidden');
         hideNewPatientPanel();
@@ -2798,6 +3490,7 @@
                         </div>
                     </details>` : ''}
             </div>`;
+        root.querySelectorAll('select[data-map-select]').forEach(makeSelectSearchable);
     }
 
     async function saveMapping(name) {
@@ -2904,14 +3597,34 @@
         </tr>`).join('')}</tbody></table>`;
     }
 
-    // Cross-references a case row back to its catalog entry via
-    // website_protocol_code (present on both decree_request_case_export
-    // rows and catalog[] once the cascading-catalog columns are populated)
-    // — used by both export functions below to pull cancer_type_group /
-    // default_request_category / the two new text fields onto each row.
+    // Resolve every case to the canonical catalog row used for export.
+    //
+    // A custom plan that was mapped by the admin is copied into the official
+    // catalog with the custom reception name but with the genuine matched
+    // plan's protocol/MDT/website/cancer-type fields. Historical case rows
+    // created before that mapping can still contain null custom-plan fields,
+    // so protocol-code-only lookup is insufficient. Resolve by protocol first,
+    // then by normalized reception name (the mapping RPC preserves that name).
     function catalogPlanForCase(r) {
-        if (!r.website_protocol_code) return null;
-        return catalog.find(p => String(p.website_protocol_code) === String(r.website_protocol_code)) || null;
+        const protocol = r.website_protocol_code || r.website_protocol || null;
+        if (protocol) {
+            const byProtocol = catalog.find(p => String(p.website_protocol_code) === String(protocol));
+            if (byProtocol) return byProtocol;
+        }
+        const caseName = normalizePlanName(r.reception_display_name || r.custom_plan_name || '');
+        if (!caseName) return null;
+        const sameName = catalog.filter(p => normalizePlanName(p.reception_display_name) === caseName);
+        if (!sameName.length) return null;
+        // Prefer the row that has complete official submission data. This
+        // avoids selecting an incomplete legacy/custom row if both versions
+        // are still present in the loaded catalog.
+        return sameName.sort((a, b) => {
+            const score = p => Number(Boolean(p.website_protocol_code))
+                + Number(Boolean(p.website_submission_treatment_plan))
+                + Number(Boolean(p.mdt_treatment_plan_text))
+                + Number(Boolean(p.cancer_type_group));
+            return score(b) - score(a);
+        })[0];
     }
 
     function exportCases() {
@@ -2935,15 +3648,16 @@
                 'نوع الورم المخصص': r.tumor_type_custom || '',
                 'كود التشخيص': r.diagnosis_code || '',
                 'هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي': r.needs_document_update ? 'YES' : 'NO',
-                'نوع الدورة': r.cycle_category,
+                                'نوع الدورة': plan?.cycle_category || r.cycle_category || '',
                 'مصدر الخطة': r.plan_source || 'OFFICIAL',
                 'نوع السرطان': plan?.cancer_type_group || '',
                 'فئة الخطة': plan ? categoryLabel(plan.default_request_category) : '',
-                'اسم الخطة المختصر': r.reception_display_name,
-                'الاسم الطبي للخطة': plan?.medical_report_treatment_plan_text || '',
-                'اسم الخطة الرسمي': r.website_submission_treatment_plan,
-                'كود بروتوكول الموقع': r.website_protocol_code,
-                'القيمة الحالية': r.current_full_value,
+                'اسم الخطة المختصر': plan?.reception_display_name || r.reception_display_name || '',
+                'الاسم الطبي للخطة': plan?.medical_report_treatment_plan_text || r.medical_report_treatment_plan_text || '',
+                'اسم الخطة الرسمي': plan?.website_submission_treatment_plan || r.website_submission_treatment_plan || '',
+                'كود بروتوكول الموقع': plan?.website_protocol_code || r.website_protocol_code || '',
+                'القيمة الحالية': plan?.full_value ?? r.current_full_value ?? '',
+
                 'رقم محاولة التقديم': r.attempt_id,
                 'رقم طلب الموقع': r.website_request_id || '',
                 'حالة محاولة التقديم': r.attempt_status || '',
@@ -3051,6 +3765,13 @@
         if (action === 'promote-custom-plan') {
             const btn = event.target.closest('[data-custom-plan-id]');
             promoteCustomPlan(Number(btn?.dataset.customPlanId), btn?.dataset.customPlanName || '');
+            return;
+        }
+        if (action === 'map-custom-plan') {
+            const btn = event.target.closest('[data-custom-plan-id]');
+            const id = Number(btn?.dataset.customPlanId);
+            const draft = getMappingDraft(id);
+            mapCustomPlanToExisting(id, Number(draft.matchedPlanId), btn?.dataset.customPlanName || '');
             return;
         }
         if (action === 'edit-case') { openCaseUpdate(Number(event.target.closest('[data-attempt-id]')?.dataset.attemptId)); return; }
