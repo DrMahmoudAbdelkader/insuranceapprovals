@@ -260,6 +260,35 @@
     // again for reuse without waiting for a DB migration/admin approval.
     const LOCAL_CUSTOM_PLANS_KEY = 'dre_local_custom_plans_v1';
 
+    // ---- Custom-plan creation is now CLOSED ---------------------------
+    // ~99% of the custom plans typed in over the past several days turned
+    // out to already exist in the official catalog under a cancer type or
+    // wording the requester didn't check — every one of those becomes a
+    // near-duplicate row that an admin then has to manually map back onto
+    // the real plan (see mapCustomPlanToExisting()/renderCustomPlanAdminPanel()
+    // below). Per instruction, staff can no longer create a brand-new
+    // custom plan OR a brand-new custom cancer type at all — the "add
+    // custom plan" panel (#dreCustomPlanPanel) has been repurposed into a
+    // "لم أجد الخطة المطلوبة" flow: it forces one more real search
+    // (reusing the exact same catalog search as the main cascade + the
+    // inverted "search all plans" box), and if that genuinely comes up
+    // empty, requires picking the CLOSEST existing plan and writing a
+    // mandatory note describing the exact plan that was actually needed —
+    // see showCustomPlanPanel()/confirmClosestPlanWithNote() below. This
+    // constant deliberately does NOT hide serverCustomPlans/localCustomPlans
+    // already on file (see LOCAL_CUSTOM_PLANS_KEY above) — those are
+    // historical/pending items for admins to resolve via the mapping
+    // panel, not new ones staff are creating.
+    //
+    // NOTE: the free-text creation fields/handler (name/website name/code/
+    // value/cycle inputs, saveCustomPlanDraft()) were physically removed
+    // from the template and code, not just hidden behind this flag — so
+    // flipping this back to `true` alone will NOT restore the old "create
+    // a new custom plan" UI. It's kept as a single documented marker of the
+    // policy decision (and is checked nowhere else); re-enabling creation
+    // would mean re-adding those fields/handler, not just this flag.
+    const ALLOW_NEW_CUSTOM_PLANS = false;
+
     const TUMOR_TYPES = [
         ['BREAST_CANCER', 'سرطان الثدي'],
         ['BLOOD_RELATED_TUMORS', 'أورام الدم'],
@@ -343,11 +372,44 @@
     const TUMOR_TYPE_BY_NORMALIZED_LABEL = new Map(
         TUMOR_TYPES.map(([code, label]) => [normalizeArabicForMatch(label), code])
     );
+    // FIX (was mislabeling real cancer types as "custom" in the illustrated
+    // export — see exportCases() below): this used to match ONLY against
+    // TUMOR_TYPE_BY_NORMALIZED_LABEL, i.e. the short, independently hand-typed
+    // TUMOR_TYPES Arabic wording above. That list is NOT the same text as the
+    // catalog's actual cancer_type_group values and doesn't cover anywhere
+    // near all of them, so any real, official cancer type whose exact wording
+    // didn't happen to normalize to one of those ~50 labels silently fell
+    // through to OTHER_CUSTOM — which is also why the exported "نوع الورم
+    // المخصص" (custom) column ended up holding the real cancer-type text for
+    // some rows but not others, i.e. the same kind of value landing in
+    // different columns depending on whether the fuzzy match happened to hit.
+    //
+    // CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL (above) is the list that's
+    // actually kept byte-for-byte in sync with every cancer type the
+    // submission script (Unified_Decree_Submission_Pipeline_1.py) can
+    // resolve — so it's the authoritative answer to "is this a real,
+    // non-custom cancer type", not TUMOR_TYPES. A cancer_type_group found
+    // there but not in TUMOR_TYPES is still a real, official type — it's
+    // just filed under the generic OTHER_ONCOLOGY code, never OTHER_CUSTOM.
+    // Only a cancer_type_group missing from BOTH lists is genuinely
+    // unrecognized/custom. When that happens, add it to
+    // CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL with the exact English label the
+    // Python script's TUMOR_TYPE_CONFIG/_EXTRA_ALIASES already recognizes (or
+    // register it there first) so the two stay in sync and the submission
+    // script never fails a row with "Unrecognized tumor type".
     function deriveTumorTypeFromCancerGroup(cancerTypeGroup) {
-        const norm = normalizeArabicForMatch(cancerTypeGroup);
+        const raw = (cancerTypeGroup || '').trim();
+        if (!raw) return { tumorType: 'OTHER_CUSTOM', customTumor: '' };
+        const norm = normalizeArabicForMatch(raw);
         const code = TUMOR_TYPE_BY_NORMALIZED_LABEL.get(norm);
         if (code) return { tumorType: code, customTumor: null };
-        return { tumorType: 'OTHER_CUSTOM', customTumor: cancerTypeGroup || '' };
+        if (CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL.has(raw)) {
+            // Recognized by the authoritative, submission-synced list, just
+            // not one of the older TUMOR_TYPES codes — a real cancer type,
+            // not a custom one.
+            return { tumorType: 'OTHER_ONCOLOGY', customTumor: null };
+        }
+        return { tumorType: 'OTHER_CUSTOM', customTumor: raw };
     }
 
     // English label used ONLY in the Excel export (exportCases() below) —
@@ -422,6 +484,11 @@
     // pending row so re-rendering one row never mixes another row's results.
     let customPlanGlobalSearchGroups = new Map();
     let crossCancerModalContext = { mode: 'main', customPlanId: null };
+    // Grouped catalog matches shown in the "possible existing matches" box
+    // inside the "add custom plan" panel (dreCustomPlanPanel) — see
+    // renderCustomPlanExistingMatches()/showCustomPlanPanel() below.
+    // Indexed by data-custom-panel-group-index.
+    let customPlanExistingGroups = [];
 
     // Whether the logged-in user can promote a custom plan into the
     // official catalog (see PROMOTE_ALLOWED_ROLES / requireAllowedRole()).
@@ -719,15 +786,46 @@
                     <div id="drePopularPlans" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 mb-4"></div>
                     <div id="dreSelectedPlan" class="p-4 rounded-xl border border-dashed border-slate-300 text-slate-400 text-center">لم يتم اختيار خطة بعد</div>
                     <div id="dreCustomPlanPanel" class="hidden mt-4 p-4 rounded-xl bg-amber-50 border border-amber-200">
-                        <div class="flex items-center justify-between gap-3 mb-3"><div><h4 class="font-bold text-amber-900">إضافة خطة مخصصة غير موجودة بالقائمة</h4><p class="dre-muted">ستُحفظ كمراجعة يدوية، ويمكن ترك كود الموقع فارغاً إذا لم يكن معروفاً بعد.</p></div><button data-action="cancel-custom-plan" class="text-amber-700 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button></div>
-                        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            <div><label class="dre-label" for="dreCustomPlanName">اسم الخطة الذي سيظهر للمستخدم *</label><input id="dreCustomPlanName" class="dre-input" maxlength="250" placeholder="اكتب اسم الخطة المحدد"></div>
-                            <div><label class="dre-label" for="dreCustomWebsitePlanName">الاسم المطلوب في الموقع</label><input id="dreCustomWebsitePlanName" class="dre-input" maxlength="300" placeholder="إن كان مختلفاً عن الاسم المختصر"></div>
-                            <div><label class="dre-label" for="dreCustomWebsiteCode">كود الموقع إن كان معروفاً</label><input id="dreCustomWebsiteCode" class="dre-input" inputmode="numeric" maxlength="30" placeholder="اختياري — مراجعة مطلوبة إن تُرك فارغاً"></div>
-                            <div><label class="dre-label" for="dreCustomValue">القيمة الحالية إن كانت معروفة</label><input id="dreCustomValue" class="dre-input" type="number" min="0" step="0.01" placeholder="اختياري"></div>
+                        <!-- CLOSED: staff can no longer create a brand-new custom plan or
+                             custom cancer type here (see ALLOW_NEW_CUSTOM_PLANS above) — the
+                             ~99% of "custom" plans added in the past were near-duplicates of
+                             a plan that already existed under a wording/cancer-type the
+                             requester didn't check. This panel now only opens after BOTH the
+                             normal cascade search and the inverted "بحث في كل الخطط" search
+                             have already come up empty, and it forces one more full-catalog
+                             search below before allowing the closest existing plan to be
+                             picked — no free-text "create" fields remain. -->
+                        <div class="flex items-center justify-between gap-3 mb-3">
+                            <div>
+                                <h4 class="font-bold text-amber-900">لم يتم العثور على الخطة — اختر الأقرب وسجّل ما كنت تبحث عنه</h4>
+                                <p class="dre-muted">لم يعد بالإمكان إضافة خطة أو نوع سرطان مخصص جديد. ابحث جيداً أدناه (بنفس منطق البحث في كل الخطط)، ثم اختر أقرب خطة موجودة فعلاً واكتب في الملاحظة بالضبط الخطة التي كنت تبحث عنها ولم تجدها — ستراجعها الإدارة لاحقاً.</p>
+                            </div>
+                            <button data-action="cancel-custom-plan" class="text-amber-700 hover:text-rose-600"><i class="ri-close-line text-xl"></i></button>
                         </div>
-                        <div class="mt-3"><label class="dre-label" for="dreCustomCycleCategory">نوع الدورة</label><select id="dreCustomCycleCategory" class="dre-input"><option value="NON_CYCLE">خطة غير دورية</option><option value="CYCLE_1_REFERENCE">مرجع الدورة الأولى</option><option value="MAINTENANCE_GENERAL">جرعات المتابعة العامة</option></select></div>
-                        <div class="flex gap-2 mt-3"><button data-action="save-custom-plan" class="px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700">اعتماد الخطة المخصصة لهذه الحالة</button><button data-action="cancel-custom-plan" class="px-4 py-2 rounded-lg bg-white border text-slate-600">إلغاء</button></div>
+                        <!-- Search EVERY cancer type (official catalog + shared/local
+                             custom plans already on file) for a substring match — the SAME
+                             planMatches()/grouping logic as the inverted search above and the
+                             admin mapping panel, so a plan filed under a cancer type the
+                             requester didn't think to check under still surfaces. See
+                             renderCustomPlanExistingMatches()/showCustomPlanPanel(). -->
+                        <div class="relative mb-3 p-3 rounded-lg bg-indigo-50 border border-indigo-200">
+                            <label class="dre-label" for="dreCustomPlanExistingSearch">ابحث مرة أخرى بكل أنواع السرطان قبل المتابعة *</label>
+                            <input id="dreCustomPlanExistingSearch" class="dre-input" autocomplete="off" placeholder="اكتب اسم الخطة أو كود البروتوكول...">
+                            <p class="dre-muted mt-1">اختر النتيجة الأقرب لما تحتاجه — إذا كانت موجودة ضمن أكثر من نوع سرطان، سنطلب منك تحديد النوع المقصود.</p>
+                            <div id="dreCustomPlanExistingDropdown" class="dre-dropdown hidden"></div>
+                        </div>
+                        <div id="dreCustomPlanChosenBox" class="hidden mb-3 p-3 rounded-lg bg-white border border-emerald-300">
+                            <div class="text-xs font-bold text-emerald-700 mb-1">الخطة الأقرب المختارة مؤقتاً:</div>
+                            <div id="dreCustomPlanChosenName" class="font-semibold text-slate-700"></div>
+                        </div>
+                        <div>
+                            <label class="dre-label" for="dreCustomPlanNote">اكتب هنا بالضبط الخطة/نوع السرطان الذي كنت تبحث عنه ولم تجده *</label>
+                            <textarea id="dreCustomPlanNote" class="dre-input" rows="3" placeholder="مثال: كنت أبحث عن خطة كذا لنوع سرطان كذا ولم أجدها ضمن أي نتيجة"></textarea>
+                        </div>
+                        <div class="flex gap-2 mt-3">
+                            <button data-action="confirm-closest-plan" class="px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700">تأكيد اختيار الأقرب مع الملاحظة</button>
+                            <button data-action="cancel-custom-plan" class="px-4 py-2 rounded-lg bg-white border text-slate-600">إلغاء</button>
+                        </div>
                     </div>
                 </div>
 
@@ -935,7 +1033,7 @@
     // highlighted yet, so a fast typist can just type + Enter), Escape closes
     // the dropdown without picking anything.
     function getDropdownItems(dropdownEl) {
-        return Array.from(dropdownEl.querySelectorAll('.dre-result[data-patient-id], .dre-result[data-plan-id], .dre-result[data-edit-plan-id], .dre-result[data-global-plan-group-index], .dre-result[data-custom-global-group-index], [data-action="show-custom-plan"]'));
+        return Array.from(dropdownEl.querySelectorAll('.dre-result[data-patient-id], .dre-result[data-plan-id], .dre-result[data-edit-plan-id], .dre-result[data-global-plan-group-index], .dre-result[data-custom-global-group-index], .dre-result[data-custom-panel-group-index], .dre-result[data-custom-panel-server-id], .dre-result[data-custom-panel-local-id], [data-action="show-custom-plan"]'));
     }
 
     function highlightDropdownItem(dropdownEl, index) {
@@ -1116,6 +1214,16 @@
         globalPlanInput?.addEventListener('input', filterGlobalPlansUI);
         globalPlanInput?.addEventListener('focus', filterGlobalPlansUI);
         globalPlanInput?.addEventListener('keydown', (e) => handleDropdownKeydown(e, globalPlanDropdown));
+        // "Possible existing matches" search inside the "add custom plan"
+        // panel — see renderCustomPlanExistingMatches() above. This input
+        // is a single fixed element in the template (unlike the per-row
+        // mapping-global-search inputs below), so it's wired directly
+        // rather than via delegation.
+        const customPlanExistingInput = section.querySelector('#dreCustomPlanExistingSearch');
+        const customPlanExistingDropdown = section.querySelector('#dreCustomPlanExistingDropdown');
+        customPlanExistingInput?.addEventListener('input', () => renderCustomPlanExistingMatches(customPlanExistingInput.value));
+        customPlanExistingInput?.addEventListener('focus', () => renderCustomPlanExistingMatches(customPlanExistingInput.value));
+        customPlanExistingInput?.addEventListener('keydown', (e) => handleDropdownKeydown(e, customPlanExistingDropdown));
         cancerTypeSelect.addEventListener('change', (e) => onCancerTypeChange(e.target.value));
         requestCategorySelect.addEventListener('change', (e) => onRequestCategoryChange(e.target.value));
         // The diagnosis-code <select> only exists in the DOM once a plan
@@ -1201,7 +1309,7 @@
         // the way cancer types/plans do, so it stays a plain <select>
         // rather than being wrapped in a search box.
         [
-            'dreCancerType', 'dreCustomCycleCategory',
+            'dreCancerType',
             'dreNeedsDocUpdate', 'dreCaseStatus', 'dreCaseTumorType',
             'dreCaseSubmittedBy', 'dreCasesPageSize', 'dreUniSource',
             'dreUniPageSize', 'dreUpdateStatus', 'dreEditTumorType',
@@ -1296,6 +1404,33 @@
             else openCrossCancerTypeModal(group, { mode: 'mapping', customPlanId });
             return;
         }
+        // "Possible existing matches" box inside the "add custom plan"
+        // panel — see renderCustomPlanExistingMatches()/showCustomPlanPanel().
+        const customPanelGroup = event.target.closest('[data-custom-panel-group-index]');
+        if (customPanelGroup) {
+            const group = customPlanExistingGroups[Number(customPanelGroup.dataset.customPanelGroupIndex)];
+            if (!group) return;
+            if (group.rows.length === 1) choosePlanFromCustomPanel(group.rows[0]);
+            else openCrossCancerTypeModal(group, { mode: 'customPanel', customPlanId: null });
+            return;
+        }
+        const customPanelServer = event.target.closest('[data-custom-panel-server-id]');
+        if (customPanelServer) {
+            hideCustomPlanPanel();
+            applyServerCustomPlan(Number(customPanelServer.dataset.customPanelServerId));
+            toast('توجد بالفعل خطة مخصصة قريبة من هذا الاسم — تم اختيارها بدلاً من إنشاء خطة جديدة', 'info');
+            return;
+        }
+        const customPanelLocal = event.target.closest('[data-custom-panel-local-id]');
+        if (customPanelLocal) {
+            const found = localCustomPlans.find(p => Number(p.id) === Number(customPanelLocal.dataset.customPanelLocalId));
+            if (found) {
+                hideCustomPlanPanel();
+                applyLocalCustomPlan(found);
+                toast('توجد بالفعل خطة مخصصة قريبة من هذا الاسم على هذا الجهاز — تم اختيارها بدلاً من إنشاء خطة جديدة', 'info');
+            }
+            return;
+        }
         const globalGroup = event.target.closest('[data-global-plan-group-index]');
 
         if (globalGroup) {
@@ -1310,6 +1445,7 @@
             const row = crossCancerModalVariants[Number(crossVariant.dataset.crossVariantIndex)];
             if (row) {
                 if (crossCancerModalContext.mode === 'mapping') chooseCustomPlanGlobalRow(crossCancerModalContext.customPlanId, row);
+                else if (crossCancerModalContext.mode === 'customPanel') choosePlanFromCustomPanel(row);
                 else chooseGlobalPlanRow(row);
             }
             return;
@@ -1572,6 +1708,117 @@
         return null;
     }
 
+    // The "possible existing matches" search inside the "add custom plan"
+    // panel (#dreCustomPlanExistingSearch/#dreCustomPlanExistingDropdown).
+    // Unlike findExistingPlanMatch() above (exact-name check, one result,
+    // used only to silently reuse a literal duplicate), this is a
+    // SUBSTRING search across the full catalog + shared/local custom
+    // plans — same planMatches()/grouping approach as
+    // renderGlobalPlanResults() and renderCustomPlanGlobalSearchResults()
+    // — so a plan filed under a cancer type the requester wouldn't have
+    // guessed still surfaces, with every distinct name shown and, if a
+    // name spans more than one cancer type, a disambiguation step before
+    // it's picked. See showCustomPlanPanel()/handleClick() for how a
+    // result here gets selected.
+    function renderCustomPlanExistingMatches(query) {
+        const dropdown = getSection()?.querySelector('#dreCustomPlanExistingDropdown');
+        if (!dropdown) return;
+        const q = (query || '').trim();
+        if (q.length < 2) {
+            dropdown.innerHTML = '<div class="p-3 text-sm text-slate-500">اكتب حرفين على الأقل للبحث بكل أنواع السرطان.</div>';
+            dropdown.classList.remove('hidden');
+            customPlanExistingGroups = [];
+            return;
+        }
+        const matched = catalog.filter(p => planMatches(p, q));
+        const groupsByName = new Map();
+        matched.forEach(p => {
+            const key = normalizePlanName(p.reception_display_name);
+            if (!groupsByName.has(key)) groupsByName.set(key, { name: p.reception_display_name, rows: [] });
+            groupsByName.get(key).rows.push(p);
+        });
+        const groups = [...groupsByName.values()].slice(0, 60);
+        customPlanExistingGroups = groups;
+        dreLog(`custom-plan existing-match search "${q}" -> ${matched.length} catalog row(s), ${groups.length} distinct plan name(s)`);
+
+        const serverResults = serverCustomPlans.filter(p => planMatches({ reception_display_name: p.reception_display_name, website_submission_treatment_plan: p.website_submission_treatment_plan, website_protocol_code: p.website_protocol_code }, q)).slice(0, 20);
+        const localResults = localCustomPlans.filter(p => localCustomPlanMatches(p, q)).slice(0, 20);
+
+        const catalogHtml = groups.map((g, i) => {
+            const cancerLabels = [...new Set(g.rows.map(r => bucketLabelForKey(bucketKeyForGroup(r.cancer_type_group))))];
+            const multi = g.rows.length > 1;
+            return `
+            <div class="dre-result" data-custom-panel-group-index="${i}">
+                <div class="font-semibold text-slate-700">${escapeHtml(g.name)}${multi ? `<span class="dre-review-badge" style="color:#3730a3;background:#e0e7ff;border-color:#c7d2fe;">ضمن ${g.rows.length} أنواع سرطان</span>` : ''}</div>
+                <div class="dre-muted">${escapeHtml(multi ? cancerLabels.slice(0, 3).join(' · ') + (cancerLabels.length > 3 ? ' …' : '') : cancerLabels[0] || '')}</div>
+            </div>`;
+        }).join('');
+        const serverHtml = serverResults.length
+            ? `<div class="dre-dropdown-hint">خطط مخصصة مضافة سابقاً (متاحة لكل المستخدمين)</div>` + serverResults.map(p => `
+            <div class="dre-result" data-custom-panel-server-id="${Number(p.id)}">
+                <div class="font-semibold text-amber-700">${escapeHtml(p.reception_display_name)}<span class="dre-review-badge">مخصصة — تحتاج مراجعة</span></div>
+            </div>`).join('')
+            : '';
+        const localHtml = localResults.length
+            ? `<div class="dre-dropdown-hint">خطط مخصصة محفوظة سابقاً على هذا الجهاز فقط</div>` + localResults.map(p => `
+            <div class="dre-result" data-custom-panel-local-id="${Number(p.id)}">
+                <div class="font-semibold text-amber-700">${escapeHtml(p.name)}<span class="dre-review-badge">مخصصة محلياً</span></div>
+            </div>`).join('')
+            : '';
+
+        const anyResults = groups.length || serverResults.length || localResults.length;
+        dropdown.innerHTML = anyResults
+            ? dropdownHintHtml() + catalogHtml + serverHtml + localHtml
+            : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة مطابقة ضمن أي نوع سرطان — يمكنك المتابعة بإنشاء خطة مخصصة جديدة أدناه.</div>';
+        dropdown.classList.remove('hidden');
+        resetDropdownHighlight(dropdown);
+    }
+
+    // Step once a match is picked from #dreCustomPlanExistingDropdown
+    // (directly, or after disambiguating cancer type via
+    // dreCrossCancerTypeModal). Since custom-plan creation is closed (see
+    // ALLOW_NEW_CUSTOM_PLANS above), this no longer selects the plan and
+    // closes the panel immediately — it just marks it as the pending
+    // "closest match" and waits for the mandatory note + explicit confirm
+    // (confirmClosestPlanWithNote()), so the reason it wasn't an exact
+    // match is always captured for whoever reviews it later.
+    let pendingClosestPlanRow = null;
+    function choosePlanFromCustomPanel(row) {
+        pendingClosestPlanRow = row;
+        closeCrossCancerTypeModal();
+        const section = getSection();
+        const box = section?.querySelector('#dreCustomPlanChosenBox');
+        const nameEl = section?.querySelector('#dreCustomPlanChosenName');
+        if (nameEl) nameEl.textContent = row.reception_display_name || '';
+        box?.classList.remove('hidden');
+        section?.querySelector('#dreCustomPlanExistingDropdown')?.classList.add('hidden');
+        section?.querySelector('#dreCustomPlanNote')?.focus();
+    }
+
+    // Confirms the pending closest-match plan chosen via
+    // choosePlanFromCustomPanel() together with the mandatory note
+    // describing the plan the user actually needed but couldn't find.
+    // Replaces saveCustomPlanDraft() — there is no longer a path here that
+    // creates a brand-new custom plan; every submission through this panel
+    // resolves to a REAL existing catalog row, with the gap recorded as a
+    // note for later review instead of a near-duplicate catalog entry.
+    function confirmClosestPlanWithNote() {
+        const section = getSection();
+        const note = section?.querySelector('#dreCustomPlanNote')?.value.trim() || '';
+        if (!pendingClosestPlanRow) return toast('اختر أولاً أقرب خطة من نتائج البحث أعلاه', 'error');
+        if (note.length < 5) return toast('اكتب ملاحظة توضح بالضبط الخطة التي كنت تبحث عنها ولم تجدها', 'error');
+        selectPlan(pendingClosestPlanRow);
+        // #dreNotes is read directly into p_notes at submission time (see
+        // the RPC call sites below), so writing into it here is enough for
+        // the note to travel with the request without any extra state.
+        const notesEl = section?.querySelector('#dreNotes');
+        const marker = `⚠️ لم يتم العثور على الخطة المطلوبة — تم اختيار الأقرب "${pendingClosestPlanRow.reception_display_name}" بدلاً منها. الخطة/النوع الذي كان يبحث عنه المستخدم فعلاً: ${note}`;
+        if (notesEl) notesEl.value = notesEl.value.trim() ? `${notesEl.value}\n${marker}` : marker;
+        pendingClosestPlanRow = null;
+        hideCustomPlanPanel();
+        toast('تم اختيار أقرب خطة موجودة وتسجيل ملاحظة بالخطة المطلوبة فعلاً للمراجعة', 'info');
+    }
+
     // ---- Admin: promote a custom plan into the official catalog -------
     // "خطط مخصصة تنتظر الاعتماد" — every row currently in serverCustomPlans
     // IS the pending-approval queue (loadCatalog() only fetches
@@ -1649,7 +1896,16 @@
                                 </select>
                             </div>
                         </div>
-                        <div class="rounded-lg border border-indigo-200 bg-indigo-50 p-3">
+                        <div class="rounded-lg border border-indigo-200 bg-indigo-50 p-3 relative">
+                            <!-- FIX: this wrapper was missing the "relative" class, unlike every other
+                                 .dre-dropdown host in this file (dreGlobalPlanSearchWrap,
+                                 the "add custom plan" existing-match box, etc). .dre-dropdown
+                                 is position:absolute (see CSS above), so without a positioned
+                                 ancestor here it was anchoring to whatever positioned element
+                                 happened to be further up the tree instead of right below this
+                                 input — which is exactly why this "بحث عكسي" dropdown never
+                                 visibly appeared where the admin was looking, even though it
+                                 was rendering the same result markup as the working searches. -->
                             <div class="flex items-center justify-between gap-2">
                                 <label class="dre-label mb-0">لا تعرف نوع السرطان؟ ابحث عن الخطة في كل الأنواع</label>
                                 <span class="text-xs text-indigo-700">بحث عكسي</span>
@@ -2144,7 +2400,8 @@
                 <div class="dre-muted">${escapeHtml(multi ? cancerLabels.slice(0, 3).join(' · ') + (cancerLabels.length > 3 ? ' …' : '') : cancerLabels[0] || '')}</div>
             </div>`;
             }).join('')
-            : '<div class="p-3 text-sm text-slate-500">لا توجد نتيجة مطابقة ضمن أي نوع سرطان.</div>';
+            : `<div class="p-3 text-sm text-slate-500">لا توجد نتيجة مطابقة ضمن أي نوع سرطان.</div>
+               <div class="p-3 border-t"><button data-action="show-custom-plan" class="w-full px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700"><i class="ri-search-eye-line"></i> لم أجدها إطلاقاً — اختر الأقرب وسجّل ملاحظة</button></div>`;
         dropdown.classList.remove('hidden');
         resetDropdownHighlight(dropdown);
     }
@@ -2310,20 +2567,29 @@
                 <div class="dre-muted">${escapeHtml(cycleCategoryLabel(p.cycle))}</div>
             </div>`).join('')
             : '';
+        // No more "add a custom plan" affordance (see ALLOW_NEW_CUSTOM_PLANS
+        // above) — the button now opens the "couldn't find it" panel, which
+        // forces one more full-catalog search and only allows picking the
+        // CLOSEST existing plan plus a mandatory note, never creating a new
+        // catalog/custom-plan row. Also nudges toward the inverted
+        // "بحث في كل الخطط" box, since most of these misses were plans filed
+        // under a different cancer type, not genuinely missing plans.
         const customButtonHtml = query
-            ? `<div class="p-3 border-t"><button data-action="show-custom-plan" class="w-full px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700"><i class="ri-add-line"></i> ${results.length ? 'لم تجد الخطة المطلوبة؟ أضف خطة مخصصة ومراجعتها' : 'إضافة خطة مخصصة ومراجعتها'}</button></div>`
+            ? `<div class="p-3 border-t"><button data-action="show-custom-plan" class="w-full px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700"><i class="ri-search-eye-line"></i> لم تجد الخطة المطلوبة؟ جرّب «بحث في كل الخطط» أعلاه، وإن لم تنجح فاختر الأقرب هنا</button></div>`
             : '';
         root.innerHTML = (query && results.length ? dropdownHintHtml() : '') + resultsHtml + serverResultsHtml + localResultsHtml + customButtonHtml;
         root.classList.toggle('hidden', !query);
         resetDropdownHighlight(root);
     }
 
-    // Opens the blank "add custom plan" form — but only when the typed
-    // name genuinely doesn't match anything already on file (official
-    // catalog, a shared custom plan, or a local draft). If it matches, we
-    // select that existing plan instead of letting a near-duplicate
-    // custom plan get created. This is what keeps the custom-plan list
-    // from accumulating multiple entries for what's really the same plan.
+    // Opens the "couldn't find it" panel — but only when the typed name
+    // genuinely doesn't match anything already on file (official catalog,
+    // a shared custom plan, or a local draft). If it matches, we select
+    // that existing plan directly instead of making staff go through the
+    // closest-match/note flow at all. Custom-plan creation is closed (see
+    // ALLOW_NEW_CUSTOM_PLANS above) — every path out of this panel now
+    // resolves to a REAL existing catalog row (see
+    // confirmClosestPlanWithNote()), never a brand-new custom entry.
     function showCustomPlanPanel() {
         const section = getSection();
         const query = section?.querySelector('#drePlanSearch')?.value.trim() || '';
@@ -2332,46 +2598,47 @@
             if (existing.type === 'catalog') selectPlan(existing.plan);
             else if (existing.type === 'server-custom') applyServerCustomPlan(existing.plan.id);
             else applyLocalCustomPlan(existing.plan);
-            toast('توجد بالفعل خطة بنفس هذا الاسم — تم اختيارها بدلاً من إنشاء خطة مخصصة جديدة', 'info');
+            toast('توجد بالفعل خطة بنفس هذا الاسم — تم اختيارها', 'info');
             return;
         }
         section?.querySelector('#dreCustomPlanPanel')?.classList.remove('hidden');
-        if (query && !section.querySelector('#dreCustomPlanName').value) section.querySelector('#dreCustomPlanName').value = query;
         section?.querySelector('#drePlanDropdown')?.classList.add('hidden');
-        section?.querySelector('#dreCustomPlanName')?.focus();
+        // Pre-fill and run the "search again, everywhere" box (see
+        // renderCustomPlanExistingMatches() above) with the same query —
+        // an exact-name miss here doesn't mean the plan is genuinely
+        // missing, just that it isn't filed under an identical
+        // name/cancer type, so staff get one more real chance to find it
+        // before falling back to "closest match + note".
+        const existingSearchInput = section?.querySelector('#dreCustomPlanExistingSearch');
+        if (existingSearchInput) {
+            existingSearchInput.value = query;
+            renderCustomPlanExistingMatches(query);
+            existingSearchInput.focus();
+        }
     }
 
     function hideCustomPlanPanel() {
-        getSection()?.querySelector('#dreCustomPlanPanel')?.classList.add('hidden');
-    }
-
-    function saveCustomPlanDraft() {
         const section = getSection();
-        const name = section?.querySelector('#dreCustomPlanName')?.value.trim() || '';
-        const websiteName = section?.querySelector('#dreCustomWebsitePlanName')?.value.trim() || name;
-        const websiteCode = section?.querySelector('#dreCustomWebsiteCode')?.value.trim() || null;
-        const valueRaw = section?.querySelector('#dreCustomValue')?.value.trim() || '';
-        const value = valueRaw === '' ? null : Number(valueRaw);
-        const cycle = section?.querySelector('#dreCustomCycleCategory')?.value || 'NON_CYCLE';
-        if (name.length < 2) return toast('اكتب اسم الخطة المخصصة أولاً', 'error');
-        if (valueRaw !== '' && (!Number.isFinite(value) || value < 0)) return toast('قيمة الخطة غير صحيحة', 'error');
-        if (websiteCode && !/^\d+$/.test(websiteCode)) return toast('كود الموقع يجب أن يكون رقمياً أو اتركه فارغاً للمراجعة', 'error');
-        selectedPlan = null;
-        selectedCustomPlan = { name, websiteName, websiteCode, value, cycle };
-        renderSelectedCustomPlanCard(selectedCustomPlan);
-        section.querySelector('#drePlanSearch').value = name;
-        hideCustomPlanPanel();
-        // Remember it locally so it appears in the plan dropdown for future
-        // requests — this is what makes a custom plan "stick" instead of
-        // only existing for this one submission.
-        rememberLocalCustomPlan(selectedCustomPlan);
-        renderPlanResults(section.querySelector('#drePlanSearch').value);
-        section.querySelector('#drePlanDropdown')?.classList.add('hidden');
-        toast('تم تجهيز الخطة المخصصة وحفظها في القائمة لاستخدامها لاحقاً (ستحتاج مراجعة قبل التقديم النهائي)', 'info');
-        maybeAutoQueueCurrentSelection();
+        section?.querySelector('#dreCustomPlanPanel')?.classList.add('hidden');
+        const existingSearchInput = section?.querySelector('#dreCustomPlanExistingSearch');
+        if (existingSearchInput) existingSearchInput.value = '';
+        section?.querySelector('#dreCustomPlanExistingDropdown')?.classList.add('hidden');
+        section?.querySelector('#dreCustomPlanChosenBox')?.classList.add('hidden');
+        const noteEl = section?.querySelector('#dreCustomPlanNote');
+        if (noteEl) noteEl.value = '';
+        customPlanExistingGroups = [];
+        pendingClosestPlanRow = null;
     }
 
-    // Shared by saveCustomPlanDraft() (brand-new custom plan) and
+    // saveCustomPlanDraft() (brand-new custom plan creation) has been
+    // removed — see ALLOW_NEW_CUSTOM_PLANS above. Its button
+    // (data-action="save-custom-plan") is replaced by
+    // data-action="confirm-closest-plan" -> confirmClosestPlanWithNote().
+    // rememberLocalCustomPlan()/applyLocalCustomPlan() are kept below only
+    // to keep already-saved local drafts from previous sessions selectable.
+
+    // Shared by applyLocalCustomPlan()/applyServerCustomPlan() (re-selecting
+    // a previously-saved custom plan that already exists) and
     // applyLocalCustomPlan() (re-selecting a previously-saved one) so both
     // paths render an identical "custom plan" summary card.
     function renderSelectedCustomPlanCard(plan) {
@@ -2439,10 +2706,9 @@
             renderCancerTypeOptions();
             renderCategoryOptions();
         }
-        section?.querySelector('#dreCustomPlanName') && (section.querySelector('#dreCustomPlanName').value = '');
-        section?.querySelector('#dreCustomWebsitePlanName') && (section.querySelector('#dreCustomWebsitePlanName').value = '');
-        section?.querySelector('#dreCustomWebsiteCode') && (section.querySelector('#dreCustomWebsiteCode').value = '');
-        section?.querySelector('#dreCustomValue') && (section.querySelector('#dreCustomValue').value = '');
+        // (The old free-text custom-plan-creation fields these guarded lines
+        // used to clear no longer exist — see the note in clearForm() below —
+        // hideCustomPlanPanel() clears everything the replacement panel needs.)
         hideCustomPlanPanel();
         renderPopularPlans();
     }
@@ -3107,7 +3373,7 @@
         const notes = section?.querySelector('#dreNotes')?.value.trim() || '';
         const diagnosisCode = section?.querySelector('#dreDiagnosisCode')?.value || null;
         const needsDocUpdate = (section?.querySelector('#dreNeedsDocUpdate')?.value || NEEDS_DOC_UPDATE_NO) === NEEDS_DOC_UPDATE_YES;
-        if (!selectedPlan && !selectedCustomPlan) { if (!silent) showSubmitError('اختر خطة علاجية أو أضف خطة مخصصة أولاً'); return null; }
+        if (!selectedPlan && !selectedCustomPlan) { if (!silent) showSubmitError('اختر خطة علاجية أولاً'); return null; }
         if (!selectedCancerTypeGroup) { if (!silent) showSubmitError('اختر نوع السرطان أولاً'); return null; }
         // Derived from the chosen cancer type, not typed separately — see
         // deriveTumorTypeFromCancerGroup(). Prefer the plan's own
@@ -3360,12 +3626,16 @@
         section.querySelector('#dreNotes').value = '';
         const needsDocUpdateSelectClear = section.querySelector('#dreNeedsDocUpdate');
         if (needsDocUpdateSelectClear) { needsDocUpdateSelectClear.value = NEEDS_DOC_UPDATE_NO; makeSelectSearchable(needsDocUpdateSelectClear); }
-        section.querySelector('#dreCustomPlanName').value = '';
-        section.querySelector('#dreCustomWebsitePlanName').value = '';
-        section.querySelector('#dreCustomWebsiteCode').value = '';
-        section.querySelector('#dreCustomValue').value = '';
-        section.querySelector('#dreCustomCycleCategory').value = 'NON_CYCLE';
-        makeSelectSearchable(section.querySelector('#dreCustomCycleCategory'));
+        // The old free-text custom-plan-creation fields (#dreCustomPlanName /
+        // #dreCustomWebsitePlanName / #dreCustomWebsiteCode / #dreCustomValue /
+        // #dreCustomCycleCategory) no longer exist in the DOM — that panel was
+        // replaced by the "search again -> pick closest -> note" flow (see
+        // ALLOW_NEW_CUSTOM_PLANS above). This used to unconditionally call
+        // .value = '' on those removed elements, which threw
+        // "Cannot set properties of null" and broke the clear-form button
+        // entirely. hideCustomPlanPanel() (below, via clearSelectedPlan())
+        // already clears the replacement panel's own note/search fields, so
+        // nothing else is needed here.
         section.querySelector('#dreDiagnosisCode')?.remove();
         section.querySelector('#dreSubmitMessage').classList.add('hidden');
         hideNewPatientPanel();
@@ -3627,6 +3897,35 @@
         })[0];
     }
 
+    // The "illustrated" export — full detail, for exploring a case, NOT
+    // for feeding the submission script (that's exportSubmissionOnly()
+    // below). Rewritten to fix two related bugs:
+    //
+    // 1. "Real cancer types mislabeled as custom": this used to decide
+    //    custom-vs-official from the case's OWN stored r.tumor_type /
+    //    r.tumor_type_custom fields, set once at submission time. Once an
+    //    admin later maps/promotes a plan into the official catalog (see
+    //    mapCustomPlanToExisting()), those stored fields go stale — the
+    //    row is now genuinely official but still carried its old
+    //    OTHER_CUSTOM tag. "Custom" is now decided fresh, every export,
+    //    from whether catalogPlanForCase() actually resolves a plan AND
+    //    that plan's own plan_source is official — the live truth, not a
+    //    snapshot from submission time.
+    // 2. "Same value lands in a different column depending on the row":
+    //    the free-text cancer type and the resolved cancer type used to
+    //    live in two separate columns that both got populated depending
+    //    on an unrelated fuzzy-match outcome (see the old
+    //    deriveTumorTypeFromCancerGroup() before its fix above). Now
+    //    exactly ONE of 'نوع السرطان' / 'نوع سرطان غير معتمد (نص حر)' is
+    //    ever filled per row, driven by the single isUnresolvedCustom
+    //    flag below — never both, never neither.
+    //
+    // Also now includes, in English, every value exportSubmissionOnly()
+    // computes for the actual submission (national ID, English cancer
+    // type label, submission category value, MDT text) plus a
+    // 'صالح للتصدير للتقديم؟' flag mirroring that export's own skip
+    // rules, so this sheet can be used to fully audit/investigate a case
+    // without needing the lean submission file at all.
     function exportCases() {
         const data = getVisibleCases();
         if (!data.length) return toast('لا توجد بيانات لتصديرها', 'error');
@@ -3635,6 +3934,9 @@
             const createdParts = splitDateTimeParts(r.created_at);
             const markedDoneParts = splitDateTimeParts(r.marked_done_at);
             const plan = catalogPlanForCase(r);
+            const isUnresolvedCustom = !plan || (r.plan_source && r.plan_source !== 'OFFICIAL');
+            const cancerTypeGroupAr = plan?.cancer_type_group || '';
+            const cancerTypeEn = plan ? submissionCancerTypeLabel(cancerTypeGroupAr) : null;
             return {
                 'رقم الحالة الداخلي': r.case_id,
                 'تاريخ الإنشاء': createdParts.date,
@@ -3644,19 +3946,29 @@
                 'الرقم القومي': r.national_id,
                 'رقم الملف': r.patient_file_number,
                 'تم الإنشاء بواسطة': r.submitted_by || '',
-                'نوع الورم': TUMOR_TYPE_EXPORT_LABELS.get(r.tumor_type) || r.tumor_type,
-                'نوع الورم المخصص': r.tumor_type_custom || '',
                 'كود التشخيص': r.diagnosis_code || '',
                 'هل يوجد للمريض مستندات تحتاج الي تحديث او اضافه لملفه الطبي': r.needs_document_update ? 'YES' : 'NO',
-                                'نوع الدورة': plan?.cycle_category || r.cycle_category || '',
-                'مصدر الخطة': r.plan_source || 'OFFICIAL',
-                'نوع السرطان': plan?.cancer_type_group || '',
+                'نوع الدورة': plan?.cycle_category || r.cycle_category || '',
+                'مصدر الخطة': isUnresolvedCustom ? 'مخصصة — تحتاج مراجعة' : 'رسمية (OFFICIAL)',
+                // Exactly one of these two is ever populated per row — see
+                // the isUnresolvedCustom note above.
+                'نوع السرطان': !isUnresolvedCustom ? cancerTypeGroupAr : '',
+                'نوع السرطان (English — كما يستخدمه سكربت التقديم)': !isUnresolvedCustom ? (cancerTypeEn || '') : '',
+                'نوع سرطان غير معتمد (نص حر)': isUnresolvedCustom ? (r.tumor_type_custom || cancerTypeGroupAr || r.reception_display_name || '') : '',
                 'فئة الخطة': plan ? categoryLabel(plan.default_request_category) : '',
+                'فئة التقديم (كما يتوقعها السكربت — Surgery/Scan/فارغ)': plan ? submissionCategoryValue(plan.default_request_category) : '',
                 'اسم الخطة المختصر': plan?.reception_display_name || r.reception_display_name || '',
                 'الاسم الطبي للخطة': plan?.medical_report_treatment_plan_text || r.medical_report_treatment_plan_text || '',
                 'اسم الخطة الرسمي': plan?.website_submission_treatment_plan || r.website_submission_treatment_plan || '',
+                'نص خطة MDT (يستخدمه سكربت التقديم)': plan?.mdt_treatment_plan_text || '',
                 'كود بروتوكول الموقع': plan?.website_protocol_code || r.website_protocol_code || '',
                 'القيمة الحالية': plan?.full_value ?? r.current_full_value ?? '',
+                // Mirrors exportSubmissionOnly()'s own skip conditions, so a
+                // row that would be silently dropped from the submission
+                // file is visible here with the reason.
+                'صالح للتصدير لملف التقديم؟': !isUnresolvedCustom && r.national_id && cancerTypeEn
+                    ? 'YES'
+                    : `NO — ${isUnresolvedCustom ? 'خطة غير معتمدة بعد' : (!r.national_id ? 'بدون رقم قومي' : 'نوع السرطان غير مطابق لقائمة السكربت')}`,
 
                 'رقم محاولة التقديم': r.attempt_id,
                 'رقم طلب الموقع': r.website_request_id || '',
@@ -3761,7 +4073,7 @@
         if (action === 'clear-plan') { clearSelectedPlan(); return; }
         if (action === 'show-custom-plan') { showCustomPlanPanel(); return; }
         if (action === 'cancel-custom-plan') { hideCustomPlanPanel(); return; }
-        if (action === 'save-custom-plan') { saveCustomPlanDraft(); return; }
+        if (action === 'confirm-closest-plan') { confirmClosestPlanWithNote(); return; }
         if (action === 'promote-custom-plan') {
             const btn = event.target.closest('[data-custom-plan-id]');
             promoteCustomPlan(Number(btn?.dataset.customPlanId), btn?.dataset.customPlanName || '');

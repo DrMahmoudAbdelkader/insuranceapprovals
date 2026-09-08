@@ -40,6 +40,8 @@
         dispensingReconciliation: false,
         hisMonthlyAudit: false,
         revenueCycleClosing: false,
+        decreeValueLeft: false,
+        decreeDailyScan: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -371,6 +373,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
+        { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreedailyscan', title: 'فحص تغطية قرارات الغد', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -409,7 +413,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','needsreview'],
+            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -468,6 +472,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             pharmacydispensing:       'pharmacyDispensingSection',
             dispensingreconciliation: 'dispensingReconciliationSection',
             hisaudit:         'hisMonthlyAuditSection',
+            decreevalueleft: 'decreeValueLeftSection',
+            decreedailyscan: 'decreeDailyScanSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -558,6 +564,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
         if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
         if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
+        if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
+        if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
     }
     window._rcmNavigate = navigateTo;
 
@@ -771,6 +779,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
             ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
             ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
+            ['decreeValueLeft',        'modules/decree-value-left.js'],
+            ['decreeDailyScan',        'modules/decree-daily-scan.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -818,6 +828,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
             if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
             if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
+            if (window.decreeValueLeftReady)        ensureSection('decreeValueLeftSection',         'القيمة المتبقية بقرارات المريض');
+            if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'فحص تغطية قرارات الغد');
 
             await renderSidebar();
 
