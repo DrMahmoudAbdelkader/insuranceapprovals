@@ -374,7 +374,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
-        { id: 'decreedailyscan', title: 'فحص تغطية قرارات الغد', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -829,7 +829,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
             if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
             if (window.decreeValueLeftReady)        ensureSection('decreeValueLeftSection',         'القيمة المتبقية بقرارات المريض');
-            if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'فحص تغطية قرارات الغد');
+            if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'متابعة حجز المرضي بالداي كير');
 
             await renderSidebar();
 

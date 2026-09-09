@@ -8,7 +8,11 @@
  * still-pending-unsubmitted value pulled from Enhanced Monitor, the
  * issuing/expiry dates, the final real value left (website value left
  * minus pending unsubmitted value), the treatment plan's simple name,
- * whether it's the CURRENT decree for that treatment plan or a
+ * the reception-friendly display name (reception_display_name --
+ * seeded from treatment_plans.xlsx via map_reception_display_names.py,
+ * shown alongside treatment_plan_name rather than instead of it, since
+ * they serve different readers), whether it's the CURRENT decree for
+ * that treatment plan or a
  * superseded/previous-cycle one, and whether it currently covers one
  * more dose.
  *
@@ -55,6 +59,7 @@
         current:         { label: 'الحالي',              css: 'bg-green-100 text-green-800' },
         previous_cycle:  { label: 'دورة سابقة',           css: 'bg-amber-100 text-amber-800' },
         superseded:      { label: 'تم استبداله',           css: 'bg-gray-200 text-gray-700' },
+        superseded_by_protocol_shift: { label: 'تم تغيير البروتوكول', css: 'bg-orange-100 text-orange-800' },
         unmapped:        { label: 'غير مصنف بعد',          css: 'bg-red-100 text-red-800' },
     };
 
@@ -134,7 +139,7 @@
             if (!requestId) {
                 throw new Error('لم يتم استلام رقم الطلب من الخادم');
             }
-            setStatus('جاري البحث عن قرارات المريض على موقع الهيئة... قد يستغرق هذا دقيقة أو أكثر.');
+            setStatus('جاري البحث عن قرارات المريض ... قد يستغرق هذا دقيقة أو أكثر.');
             pollDeadline = Date.now() + POLL_TIMEOUT_MS;
             pollTimer = setInterval(() => pollRequest(requestId), POLL_INTERVAL_MS);
         } catch (e) {
@@ -210,7 +215,7 @@
             const nameA = a.treatment_plan_name || '';
             const nameB = b.treatment_plan_name || '';
             if (nameA !== nameB) return nameA.localeCompare(nameB);
-            const rank = { current: 0, previous_cycle: 1, superseded: 1, unmapped: 2 };
+            const rank = { current: 0, previous_cycle: 1, superseded: 1, superseded_by_protocol_shift: 1, unmapped: 2 };
             return (rank[a.regimen_status] ?? 3) - (rank[b.regimen_status] ?? 3);
         });
 
@@ -220,6 +225,7 @@
                     <tr class="bg-gray-50 border-b">
                         <th class="p-3 text-right">رقم القرار</th>
                         <th class="p-3 text-right">وصف القرار</th>
+                        <th class="p-3 text-right">الاسم المختصر</th>
                         <th class="p-3 text-right">خطة العلاج</th>
                         <th class="p-3 text-right">الحالة</th>
                         <th class="p-3 text-right">القيمة الإجمالية</th>
@@ -236,6 +242,7 @@
                         <tr class="border-b hover:bg-gray-50 ${r.regimen_status !== 'current' ? 'opacity-60' : ''}">
                             <td class="p-3 font-mono">${escapeHtml(r.decree_number)}</td>
                             <td class="p-3">${escapeHtml(r.decree_description)}</td>
+                            <td class="p-3">${escapeHtml(r.reception_display_name) || '—'}</td>
                             <td class="p-3">${escapeHtml(r.treatment_plan_name) || '—'}</td>
                             <td class="p-3">${regimenBadgeHtml(r.regimen_status)}</td>
                             <td class="p-3">${fmtMoney(r.decree_total_value)}</td>

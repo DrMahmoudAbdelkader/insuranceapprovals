@@ -17,10 +17,25 @@
  * applied CLIENT-SIDE against the last-fetched rows (see `lastRows`)
  * -- no re-fetch needed to change how the same data is viewed.
  *
- * Wired into loader.js the same way every other module is: an entry
- * in the `mods` array, a SIDEBAR_BUTTONS entry, a getSectionId()
- * mapping, a NAV_GROUPS placement, and an ensureSection() call once
- * window.decreeDailyScanReady is true.
+ * REVISION -- structure & correctness pass:
+ *   - Rows are now ALWAYS grouped by patient first (a patient's
+ *     decrees never get split apart by a sort) -- the "الترتيب حسب"
+ *     dropdown only decides which patient-group shows first and how
+ *     that patient's own rows order within their group. See
+ *     groupByPatient() / SORT_DEFS / applySortAndFilterAndRender().
+ *   - CATEGORY_BADGES now covers every service_type_Catalog value
+ *     actually in the catalog sheet (medication / scan / surgery /
+ *     intervention / pathology / laboratory / icu), matching the
+ *     backend fix in decree_category.py that reads that column
+ *     per-row instead of assuming every catalog row is 'medication'.
+ *   - A patient can have up to 2 currently-open decree requests at
+ *     once (the site's own limit) -- these now render as a small
+ *     block once per patient (see pendingRequestsBlockHtml()), reading
+ *     the new `pending_requests` array the backend now sends, and
+ *     falling back to the old single pending_request_* scalar fields
+ *     if an older backend hasn't been redeployed yet.
+ *   - Added an Excel export of whatever is currently sorted/filtered
+ *     on screen (see ddsExportExcel()).
  */
 
 (function () {
@@ -31,6 +46,7 @@
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const POLL_INTERVAL_MS = 3000;
     const POLL_TIMEOUT_MS = 20 * 60 * 1000; // a full-queue scan can take a while
+    const XLSX_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
 
     let pollTimer = null;
     let pollDeadline = 0;
@@ -42,6 +58,12 @@
     // built yet" (show everything, same as an all-checked state) --
     // distinct from an empty Set, which would mean "hide everything".
     let categoryFilterSet = null;
+    // Whether the "يحتاج متابعة فقط" quick toggle is on.
+    let attentionOnly = false;
+    // The exact patient-grouped, sorted, filtered view currently on
+    // screen -- kept around so "تصدير إلى إكسل" exports precisely
+    // what the user is looking at, not the raw unsorted fetch.
+    let lastGroupEntries = [];
 
     function escapeHtml(text) {
         if (text === null || text === undefined) return '';
@@ -77,6 +99,7 @@
         current:         { label: 'الحالي',      css: 'bg-green-100 text-green-800' },
         previous_cycle:  { label: 'دورة سابقة',   css: 'bg-amber-100 text-amber-800' },
         superseded:      { label: 'تم استبداله',  css: 'bg-gray-200 text-gray-700' },
+        superseded_by_protocol_shift: { label: 'تم تغيير البروتوكول', css: 'bg-orange-100 text-orange-800' },
         unmapped:        { label: 'غير مصنف بعد', css: 'bg-red-100 text-red-800' },
     };
 
@@ -85,17 +108,25 @@
         return `<span class="px-2 py-1 rounded-full text-xs font-medium ${b.css}">${escapeHtml(b.label)}</span>`;
     }
 
-    // decree_category.py's AUTO_MEDICATION_CATEGORY is 'medication';
-    // every other value is whatever you assign in decree_category_map
-    // when reviewing pending rows. Unknown/未-yet-seen values still
-    // render (with a neutral badge) rather than being hidden.
+    // decree_category.py's categorize_decree() now reads the catalog's
+    // OWN service_type_Catalog column per row (falling back to
+    // 'medication' only when that column is blank) instead of
+    // assuming every catalog row is a medication -- so this list
+    // covers every value actually seen in the sheet today. Add a line
+    // here (and a matching alias in decree_category.py's
+    // CATALOG_CATEGORY_ALIASES) any time you introduce a new
+    // service_type_Catalog value; anything not listed here still
+    // renders with a neutral grey badge showing its literal text
+    // instead of being hidden.
     const CATEGORY_BADGES = {
-        medication:    { label: 'مستحضر دوائي', css: 'bg-indigo-100 text-indigo-800' },
-        scan:          { label: 'أشعة تشخيصية', css: 'bg-blue-100 text-blue-800' },
-        surgery:       { label: 'جراحة',        css: 'bg-purple-100 text-purple-800' },
-        intervention:  { label: 'تدخل علاجي',   css: 'bg-teal-100 text-teal-800' },
-        pathology:     { label: 'باثولوجي',     css: 'bg-pink-100 text-pink-800' },
-        radiotherapy:  { label: 'علاج إشعاعي',  css: 'bg-orange-100 text-orange-800' },
+        medication:    { label: 'بروتوكول علاجي دوائي',  css: 'bg-indigo-100 text-indigo-800' },
+        scan:          { label: 'أشعة ',  css: 'bg-blue-100 text-blue-800' },
+        surgery:       { label: 'جراحة',         css: 'bg-purple-100 text-purple-800' },
+        intervention:  { label: 'Intervention',    css: 'bg-teal-100 text-teal-800' },
+        pathology:     { label: 'باثولوجي',      css: 'bg-pink-100 text-pink-800' },
+        laboratory:    { label: 'معمل / تحاليل', css: 'bg-cyan-100 text-cyan-800' },
+        icu:           { label: 'رعاية مركزة',   css: 'bg-rose-100 text-rose-800' },
+        radiotherapy:  { label: 'علاج إشعاعي',   css: 'bg-orange-100 text-orange-800' },
     };
     const UNCATEGORIZED_KEY = '__uncategorized__';
 
@@ -105,6 +136,11 @@
         }
         const b = CATEGORY_BADGES[category] || { label: category, css: 'bg-gray-100 text-gray-600' };
         return `<span class="px-2 py-1 rounded-full text-xs font-medium ${b.css}">${escapeHtml(b.label)}</span>`;
+    }
+
+    function categoryLabel(category) {
+        if (!category) return 'غير مصنف';
+        return CATEGORY_BADGES[category]?.label || category;
     }
 
     function attentionBadgeHtml(row) {
@@ -120,83 +156,217 @@
         return '<span class="px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-800">⚠ لا يوجد رصيد كافي بالقرار للصرف برجاء البحث يدويا للتأكد</span>';
     }
 
-    /* ─── Sorting ────────────────────────────────────────────────────
-     * Every comparator is a full ordering over the row list (client-
-     * side), so switching the dropdown just re-sorts `lastRows` and
-     * re-renders -- add more entries here any time you want another
-     * "spot X first" view; nothing else needs to change. */
-    const REGIMEN_ORDER = { unmapped: 0, current: 1, previous_cycle: 2, superseded: 3 };
+    // Every status decree_value_left_daily_scan.pending_requests can
+    // carry is already an OPEN status (the backend only ever keeps the
+    // non-final ones -- see REQUEST_FINAL_STATUSES in
+    // queue_value_left_scan.py) -- these colors just distinguish where
+    // in the review pipeline each one currently sits, they don't mean
+    // "closed" vs "open".
+    const REQUEST_STATUS_BADGES = {
+        'تم التسجيل':               'bg-slate-100 text-slate-700',
+        'توصية مبدئية':             'bg-blue-100 text-blue-700',
+        'لجنة طبية':                'bg-purple-100 text-purple-700',
+        'توصية مع عرض لجنة':        'bg-purple-100 text-purple-700',
+        'محول إلى طبيب آخر':        'bg-cyan-100 text-cyan-700',
+        'تم فحصه فى لجنة طبية':     'bg-teal-100 text-teal-700',
+        'توصية نهائية':             'bg-amber-100 text-amber-800',
+    };
 
-    function cmpPatientThenDecree(a, b) {
-        if (a.patient_id !== b.patient_id) return a.patient_id < b.patient_id ? -1 : 1;
+    function requestStatusBadgeHtml(status) {
+        const css = REQUEST_STATUS_BADGES[status] || 'bg-gray-100 text-gray-700';
+        return `<span class="px-2 py-0.5 rounded-full text-xs font-medium ${css}">${escapeHtml(status || 'غير معروف')}</span>`;
+    }
+
+    /* ─── Pending requests (up to 2 per patient) ────────────────────
+     * Reads the new `pending_requests` array the backend sends (one
+     * entry per currently-open request, patient-wide, max 2 -- the
+     * site's own limit). Falls back to the old single
+     * pending_request_* scalar fields if the row came from a backend
+     * that hasn't been redeployed with that array yet, so this never
+     * regresses to blank while the two are rolled out together. */
+    function pendingRequestsForRow(row) {
+        if (Array.isArray(row.pending_requests)) return row.pending_requests;
+        if (row.has_pending_request) {
+            return [{
+                request_number: row.pending_request_number,
+                request_status: row.pending_request_status,
+                request_unique_name: row.pending_request_treatment_plan,
+                request_original_description: row.pending_request_original_description,
+                request_date: null,
+            }];
+        }
+        return [];
+    }
+
+    function pendingRequestsBlockHtml(pendingRequests) {
+        const list = pendingRequests || [];
+        if (!list.length) {
+            return '<span class="text-xs text-gray-400">لا يوجد طلب معلق حاليًا</span>';
+        }
+        const capNote = list.length >= 2
+            ? `<div class="text-xs text-red-700 font-medium mb-1.5 flex items-center gap-1">
+                   <span>⚠</span><span>تم الوصول للحد الأقصى (طلبان معلقان) — لا يمكن تقديم طلب جديد لهذا المريض حتى تُحسم هذه الطلبات</span>
+               </div>`
+            : '';
+        const cards = list.map((req) => `
+            <div class="text-xs bg-white border border-gray-200 rounded-lg px-2.5 py-2 min-w-[230px] max-w-xs">
+                <div class="flex items-center justify-between gap-2 mb-1">
+                    <span class="font-mono font-bold text-gray-800">#${escapeHtml(req.request_number || '—')}</span>
+                    ${requestStatusBadgeHtml(req.request_status)}
+                </div>
+                ${req.request_date ? `<div class="text-gray-400 mb-1">${fmtDate(req.request_date)}</div>` : ''}
+                <div class="text-gray-700 leading-snug">${fmtMultiline(req.request_original_description || req.request_unique_name)}</div>
+            </div>
+        `).join('');
+        return `${capNote}<div class="flex gap-2 flex-wrap justify-end">${cards}</div>`;
+    }
+
+    /* ─── Admin-letter notices (ADDITIVE — last piece, never a
+     * replacement for pendingRequestsBlockHtml above) ────────────────
+     * Reads row.admin_letter_notices, written by
+     * queue_value_left_scan.fetch_patient_admin_letter_notices() from
+     * decree_admin_letter_details (populated by request_status_sync.py's
+     * admin-letter fetch step). A request only ever lands here once its
+     * status IS an admin letter (خطاب ادارى / خطاب إداري) -- which
+     * means queue_value_left_scan.REQUEST_FINAL_STATUSES already treats
+     * it as CLOSED and it will never appear in pendingRequestsBlockHtml
+     * above. This block exists purely to answer "wait, why doesn't this
+     * patient have a pending request for something that still needs
+     * attention?" -- the likely answer, within the last ~10 days, is
+     * "they just got declined/redirected, here's what the letter said". */
+    function adminLetterNoticesForRow(row) {
+        return Array.isArray(row.admin_letter_notices) ? row.admin_letter_notices : [];
+    }
+
+    function adminLetterNoticesBlockHtml(notices) {
+        const list = notices || [];
+        if (!list.length) return '';
+        const cards = list.map((n) => `
+            <div class="text-xs bg-white border border-red-200 rounded-lg px-2.5 py-2 min-w-[260px] max-w-sm">
+                <div class="flex items-center justify-between gap-2 mb-1">
+                    <span class="font-mono font-bold text-gray-800">#${escapeHtml(n.request_number || '—')}</span>
+                    <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800">خطاب إداري</span>
+                </div>
+                ${n.request_date ? `<div class="text-gray-400 mb-1">تاريخ الطلب: ${fmtDate(n.request_date)}${n.committee_date ? ` — تاريخ اللجنة: ${fmtDate(n.committee_date)}` : ''}</div>` : ''}
+                ${n.treatment_plan ? `<div class="text-gray-600 mb-1 leading-snug">${fmtMultiline(n.treatment_plan)}</div>` : ''}
+                <div class="text-red-700 leading-snug font-medium">${fmtMultiline(n.response_text) || 'لا يوجد نص رد مسجل'}</div>
+            </div>
+        `).join('');
+        return `
+            <div class="text-xs text-red-700 font-medium mb-1.5 flex items-center gap-1">
+                <span>⚠</span><span>صدر خطاب إداري مؤخرًا — قد يفسر عدم وجود طلب معلق لحالة تحتاج متابعة</span>
+            </div>
+            <div class="flex gap-2 flex-wrap justify-end">${cards}</div>
+        `;
+    }
+
+    /* ─── Grouping + sorting ─────────────────────────────────────────
+     * Rows are ALWAYS grouped by patient_id first -- a patient's
+     * decrees are one contiguous visual block no matter which sort is
+     * chosen. Each entry in SORT_DEFS supplies:
+     *   groupRank(rowsInGroup)  -> a comparable value (number/string)
+     *                              used to order the GROUPS themselves
+     *   within(a, b)            -> comparator used to order rows
+     *                              INSIDE one patient's group
+     * Add an entry here any time you want another "put X group
+     * first" view -- nothing else needs to change. */
+    const REGIMEN_ORDER = { unmapped: 0, current: 1, previous_cycle: 2, superseded: 3, superseded_by_protocol_shift: 3 };
+
+    function byDecreeNumber(a, b) {
         return (a.decree_number || '').localeCompare(b.decree_number || '');
     }
 
-    const SORTERS = {
-        default: (rows) => rows.slice().sort((a, b) => {
-            if (a.needs_attention !== b.needs_attention) return a.needs_attention ? -1 : 1;
-            return cmpPatientThenDecree(a, b);
-        }),
-        needs_attention: (rows) => rows.slice().sort((a, b) => {
-            if (a.needs_attention !== b.needs_attention) return a.needs_attention ? -1 : 1;
-            return cmpPatientThenDecree(a, b);
-        }),
-        unmapped_first: (rows) => rows.slice().sort((a, b) => {
-            const au = a.regimen_status === 'unmapped' ? 0 : 1;
-            const bu = b.regimen_status === 'unmapped' ? 0 : 1;
-            if (au !== bu) return au - bu;
-            return cmpPatientThenDecree(a, b);
-        }),
-        regimen_status: (rows) => rows.slice().sort((a, b) => {
-            const ao = REGIMEN_ORDER[a.regimen_status] ?? 9;
-            const bo = REGIMEN_ORDER[b.regimen_status] ?? 9;
-            if (ao !== bo) return ao - bo;
-            return cmpPatientThenDecree(a, b);
-        }),
-        no_request_first: (rows) => rows.slice().sort((a, b) => {
-            const ag = (a.needs_attention && !a.has_pending_request) ? 0 : 1;
-            const bg = (b.needs_attention && !b.has_pending_request) ? 0 : 1;
-            if (ag !== bg) return ag - bg;
-            return cmpPatientThenDecree(a, b);
-        }),
-        category: (rows) => rows.slice().sort((a, b) => {
-            const ac = a.category || '\uffff'; // uncategorized sorts last
-            const bc = b.category || '\uffff';
-            if (ac !== bc) return ac < bc ? -1 : 1;
-            return cmpPatientThenDecree(a, b);
-        }),
-        real_value_left: (rows) => rows.slice().sort((a, b) => {
-            const av = a.real_value_left === null || a.real_value_left === undefined ? Infinity : Number(a.real_value_left);
-            const bv = b.real_value_left === null || b.real_value_left === undefined ? Infinity : Number(b.real_value_left);
-            if (av !== bv) return av - bv; // lowest (most urgent) first
-            return cmpPatientThenDecree(a, b);
-        }),
-        expiry_date: (rows) => rows.slice().sort((a, b) => {
-            const ad = a.decree_expiry_date || '9999-99-99';
-            const bd = b.decree_expiry_date || '9999-99-99';
-            if (ad !== bd) return ad < bd ? -1 : 1;
-            return cmpPatientThenDecree(a, b);
-        }),
-        patient_id: (rows) => rows.slice().sort(cmpPatientThenDecree),
-        clinic: (rows) => rows.slice().sort((a, b) => {
-            const ac = a.clinic || '';
-            const bc = b.clinic || '';
-            if (ac !== bc) return ac < bc ? -1 : 1;
-            return cmpPatientThenDecree(a, b);
-        }),
+    function numOrInfinity(v) {
+        return (v === null || v === undefined || v === '') ? Infinity : Number(v);
+    }
+
+    const SORT_DEFS = {
+        default: {
+            label: 'الافتراضي (يحتاج متابعة أولًا)',
+            groupRank: (rows) => rows.some(r => r.needs_attention) ? 0 : 1,
+            within: (a, b) => (a.needs_attention !== b.needs_attention)
+                ? (a.needs_attention ? -1 : 1)
+                : byDecreeNumber(a, b),
+        },
+        unmapped_first: {
+            label: 'غير مصنف بالكتالوج أولًا',
+            groupRank: (rows) => rows.some(r => r.regimen_status === 'unmapped') ? 0 : 1,
+            within: (a, b) => {
+                const au = a.regimen_status === 'unmapped' ? 0 : 1;
+                const bu = b.regimen_status === 'unmapped' ? 0 : 1;
+                return au !== bu ? au - bu : byDecreeNumber(a, b);
+            },
+        },
+        regimen_status: {
+            label: 'حالة الدورة (حالي / سابق / مستبدل / غير مصنف)',
+            groupRank: (rows) => Math.min(...rows.map(r => REGIMEN_ORDER[r.regimen_status] ?? 9)),
+            within: (a, b) => {
+                const ao = REGIMEN_ORDER[a.regimen_status] ?? 9;
+                const bo = REGIMEN_ORDER[b.regimen_status] ?? 9;
+                return ao !== bo ? ao - bo : byDecreeNumber(a, b);
+            },
+        },
+        no_request_first: {
+            label: 'فجوة حقيقية بلا طلب أولًا',
+            groupRank: (rows) => rows.some(r => r.needs_attention && !r.has_pending_request) ? 0 : 1,
+            within: (a, b) => {
+                const ag = (a.needs_attention && !a.has_pending_request) ? 0 : 1;
+                const bg = (b.needs_attention && !b.has_pending_request) ? 0 : 1;
+                return ag !== bg ? ag - bg : byDecreeNumber(a, b);
+            },
+        },
+        category: {
+            label: 'نوع الخدمة (دواء / أشعة / جراحة / تدخل / باثولوجي ...)',
+            groupRank: (rows) => rows.map(r => r.category || '\uffff').sort()[0],
+            within: (a, b) => {
+                const ac = a.category || '\uffff';
+                const bc = b.category || '\uffff';
+                return ac !== bc ? (ac < bc ? -1 : 1) : byDecreeNumber(a, b);
+            },
+        },
+        real_value_left: {
+            label: 'القيمة المتبقية (الأقل أولًا)',
+            groupRank: (rows) => Math.min(...rows.map(r => numOrInfinity(r.real_value_left))),
+            within: (a, b) => {
+                const av = numOrInfinity(a.real_value_left);
+                const bv = numOrInfinity(b.real_value_left);
+                return av !== bv ? av - bv : byDecreeNumber(a, b);
+            },
+        },
+        expiry_date: {
+            label: 'تاريخ الانتهاء (الأقرب أولًا)',
+            groupRank: (rows) => rows.map(r => r.decree_expiry_date || '9999-99-99').sort()[0],
+            within: (a, b) => {
+                const ad = a.decree_expiry_date || '9999-99-99';
+                const bd = b.decree_expiry_date || '9999-99-99';
+                return ad !== bd ? (ad < bd ? -1 : 1) : byDecreeNumber(a, b);
+            },
+        },
+        pending_requests: {
+            label: 'عدد الطلبات المعلقة (الأكثر أولًا)',
+            groupRank: (rows) => -pendingRequestsForRow(rows[0]).length,
+            within: byDecreeNumber,
+        },
+        patient_id: {
+            label: 'الرقم القومي',
+            groupRank: (rows) => rows[0].patient_id,
+            within: byDecreeNumber,
+        },
+        clinic: {
+            label: 'العيادة',
+            groupRank: (rows) => rows[0].clinic || '',
+            within: byDecreeNumber,
+        },
     };
 
-    const SORT_OPTIONS = [
-        ['default', 'الافتراضي (يحتاج متابعة أولًا)'],
-        ['unmapped_first', 'غير مصنف بالكتالوج أولًا'],
-        ['regimen_status', 'حالة الدورة (حالي / سابق / مستبدل / غير مصنف)'],
-        ['no_request_first', 'فجوة حقيقية بلا طلب أولًا'],
-        ['category', 'نوع القرار (تصنيف)'],
-        ['real_value_left', 'القيمة المتبقية (الأقل أولًا)'],
-        ['expiry_date', 'تاريخ الانتهاء (الأقرب أولًا)'],
-        ['patient_id', 'الرقم القومي'],
-        ['clinic', 'العيادة'],
-    ];
+    function groupByPatient(rows) {
+        const map = new Map();
+        for (const r of rows) {
+            if (!map.has(r.patient_id)) map.set(r.patient_id, []);
+            map.get(r.patient_id).push(r);
+        }
+        return map;
+    }
 
     /* ─── Section markup ─────────────────────────────────────────── */
     function createDecreeDailyScanSection() {
@@ -209,7 +379,7 @@
         section.className = 'section hidden';
         section.innerHTML = `
             <div class="bg-white rounded-xl shadow p-6 mb-6">
-                <h2 class="text-2xl font-bold mb-6">فحص تغطية قرارات الغد</h2>
+                <h2 class="text-2xl font-bold mb-6">متابعة حجز المرضي بالداي كير</h2>
 
                 <div class="flex gap-3 items-end mb-4 flex-wrap">
                     <div>
@@ -229,29 +399,125 @@
                 <div id="ddsStatus" class="text-sm text-gray-500 mb-4"></div>
                 <div id="ddsSummary" class="mb-4"></div>
 
-                <div id="ddsControls" class="hidden flex gap-4 items-start mb-4 flex-wrap border-t pt-4">
+                <div id="ddsControls" class="hidden flex gap-4 items-end mb-4 flex-wrap border-t pt-4">
                     <div>
                         <label class="block text-sm font-medium mb-1">الترتيب حسب</label>
                         <select id="ddsSortBy" class="p-2 border rounded-xl text-sm">
-                            ${SORT_OPTIONS.map(([val, label]) => `<option value="${val}">${escapeHtml(label)}</option>`).join('')}
+                            ${Object.entries(SORT_DEFS).map(([val, def]) => `<option value="${val}">${escapeHtml(def.label)}</option>`).join('')}
                         </select>
                     </div>
                     <div>
-                        <label class="block text-sm font-medium mb-1">التصنيف (اختر لإخفاء الباقي)</label>
-                        <div id="ddsCategoryFilter" class="flex gap-2 flex-wrap max-w-2xl"></div>
+                        <label class="block text-sm font-medium mb-1">نوع الخدمة</label>
+                        <details id="ddsCategoryFilterWrap" class="relative">
+                            <summary class="list-none cursor-pointer select-none flex items-center gap-1 text-sm px-3 py-2 border rounded-xl bg-white min-w-[10rem]">
+                                <span id="ddsCategoryFilterLabel">كل الأنواع</span>
+                                <i class="ri-arrow-down-s-line ms-auto"></i>
+                            </summary>
+                            <div class="absolute z-20 mt-1 bg-white border rounded-xl shadow-lg p-2 w-64 max-h-72 overflow-y-auto">
+                                <label class="flex items-center gap-2 text-sm px-2 py-1.5 rounded-lg hover:bg-gray-50 cursor-pointer border-b mb-1 pb-1.5 font-medium">
+                                    <input type="checkbox" id="ddsCatSelectAll" checked onchange="ddsToggleAllCategories(this)">
+                                    الكل
+                                </label>
+                                <div id="ddsCategoryFilter"></div>
+                            </div>
+                        </details>
+                    </div>
+                    <div class="flex items-center gap-2 pb-2">
+                        <label for="ddsAttentionOnly" class="flex items-center gap-1 text-sm px-2 py-1 border rounded-lg cursor-pointer">
+                            <input type="checkbox" id="ddsAttentionOnly" onchange="ddsToggleAttentionOnly(this)">
+                            يحتاج متابعة فقط
+                        </label>
+                    </div>
+                    <div class="pb-1 ms-auto">
+                        <button onclick="ddsExportExcel()" id="ddsExportBtn"
+                                class="bg-green-600 text-white px-4 py-2.5 rounded-xl text-sm">
+                            <i class="ri-file-excel-2-line"></i> تصدير إلى إكسل
+                        </button>
                     </div>
                 </div>
 
-                <div id="ddsResultsWrap" class="overflow-x-auto"></div>
+                <div id="ddsResultsWrap" class="overflow-auto max-h-[75vh] border border-gray-200 rounded-xl"></div>
             </div>
         `;
         mainContainer.appendChild(section);
         return true;
     }
 
+    /* ─── Completion alerting ────────────────────────────────────────
+     * A scan can take several minutes, and the user is very likely
+     * looking at something else in the meantime. The in-page status
+     * text alone only helps if they happen to be looking at this tab
+     * when it updates, so back it with three independent, best-effort
+     * signals that work even when the tab is in the background: a
+     * flashing tab title (reverts as soon as the tab regains focus),
+     * a short beep (synthesized in-browser, no external asset), and a
+     * native OS notification if the user has allowed it. Each is
+     * wrapped in its own try/catch so a denial or a browser quirk in
+     * one can never block the others or the normal status update. */
+    const ORIGINAL_TITLE = document.title;
+    let titleFlashTimer = null;
+
+    function requestNotificationPermission() {
+        try {
+            if (window.Notification && Notification.permission === 'default') {
+                Notification.requestPermission();
+            }
+        } catch (e) { /* notifications are a nice-to-have, never block on this */ }
+    }
+
+    function flashTabTitle(text) {
+        try {
+            if (titleFlashTimer) { clearInterval(titleFlashTimer); titleFlashTimer = null; }
+            let on = true;
+            document.title = text;
+            titleFlashTimer = setInterval(() => {
+                document.title = on ? ORIGINAL_TITLE : text;
+                on = !on;
+            }, 1200);
+            const stopFlash = () => {
+                if (titleFlashTimer) { clearInterval(titleFlashTimer); titleFlashTimer = null; }
+                document.title = ORIGINAL_TITLE;
+                document.removeEventListener('visibilitychange', stopFlash);
+                window.removeEventListener('focus', stopFlash);
+            };
+            document.addEventListener('visibilitychange', stopFlash);
+            window.addEventListener('focus', stopFlash);
+        } catch (e) { /* ignore */ }
+    }
+
+    function playCompletionBeep() {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 880;
+            gain.gain.setValueAtTime(0.15, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.4);
+            osc.onended = () => ctx.close();
+        } catch (e) { /* audio isn't critical, ignore failures */ }
+    }
+
+    function notifyScanFinished(message, isError) {
+        flashTabTitle(isError ? '⚠️ فشل الفحص' : '✅ اكتمل الفحص');
+        playCompletionBeep();
+        try {
+            if (window.Notification && Notification.permission === 'granted') {
+                new Notification(isError ? 'فشل فحص القرارات اليومي' : 'اكتمل فحص القرارات اليومي', {
+                    body: message,
+                });
+            }
+        } catch (e) { /* ignore */ }
+    }
+
     /* ─── Run a new scan (trigger + poll) ───────────────────────────── */
     async function ddsRunScan() {
         stopPolling();
+        requestNotificationPermission(); // must be called from this user gesture to have any chance of being granted
         setStatus('جاري إرسال طلب التشغيل...');
         setSummaryHtml('');
         setControlsVisible(false);
@@ -272,7 +538,7 @@
             if (!requestId) {
                 throw new Error('لم يتم استلام رقم الطلب من الخادم');
             }
-            setStatus('جاري فحص طابور الغد على HMIS ثم قرارات كل مريض على موقع الهيئة... قد يستغرق هذا عدة دقائق.');
+            setStatus('جاري فحص حجز المرضى...  ثم استخراج قرارات كل مريض ... قد يستغرق هذا عدة دقائق.');
             pollDeadline = Date.now() + POLL_TIMEOUT_MS;
             pollTimer = setInterval(() => pollRun(requestId), POLL_INTERVAL_MS);
         } catch (e) {
@@ -285,7 +551,9 @@
     async function pollRun(requestId) {
         if (Date.now() > pollDeadline) {
             stopPolling();
-            setStatus('انتهت مهلة الانتظار — حاول مرة أخرى أو راجع سجل GitHub Actions.', true);
+            const timeoutMsg = 'انتهت مهلة الانتظار — حاول مرة أخرى أو راجع سجل GitHub Actions.';
+            setStatus(timeoutMsg, true);
+            notifyScanFinished(timeoutMsg, true);
             setButtonsDisabled(false);
             return;
         }
@@ -304,11 +572,15 @@
             setButtonsDisabled(false);
 
             if (run.status === 'error') {
-                setStatus(`فشل الفحص: ${run.error_message || 'خطأ غير معروف'}`, true);
+                const errMsg = `فشل الفحص: ${run.error_message || 'خطأ غير معروف'}`;
+                setStatus(errMsg, true);
+                notifyScanFinished(errMsg, true);
                 return;
             }
 
-            setStatus(`اكتمل الفحص ليوم ${run.scan_date} — ${run.row_count ?? '—'} صف، ${run.flagged_count ?? '—'} يحتاج متابعة.`);
+            const doneMsg = `اكتمل الفحص ليوم ${run.scan_date} — ${run.row_count ?? '—'} صف، ${run.flagged_count ?? '—'} يحتاج متابعة.`;
+            setStatus(doneMsg);
+            notifyScanFinished(doneMsg, false);
             await loadResultsForDate(run.scan_date);
         } catch (e) {
             console.error('pollRun error:', e);
@@ -350,14 +622,23 @@
             }
             const flagged = rows.filter(r => r.needs_attention);
             const trueGaps = flagged.filter(r => !r.has_pending_request);
-            setStatus(`نتائج يوم ${scanDateIso} — ${rows.length} صف.`);
+            const distinctPatients = new Set(rows.map(r => r.patient_id)).size;
+            const atCapPatients = new Set(
+                rows.filter(r => pendingRequestsForRow(r).length >= 2).map(r => r.patient_id)
+            ).size;
+            setStatus(`نتائج يوم ${scanDateIso} — ${rows.length} صف عبر ${distinctPatients} مريض.`);
             setSummaryHtml(`
                 <div class="flex gap-4 flex-wrap text-sm">
                     <div class="px-4 py-2 bg-gray-50 rounded-lg border">إجمالي الصفوف: <b>${rows.length}</b></div>
+                    <div class="px-4 py-2 bg-blue-50 rounded-lg border border-blue-200">عدد المرضى: <b>${distinctPatients}</b></div>
                     <div class="px-4 py-2 bg-amber-50 rounded-lg border border-amber-200">يحتاج متابعة: <b>${flagged.length}</b></div>
                     <div class="px-4 py-2 bg-red-50 rounded-lg border border-red-200">فجوة حقيقية (بلا طلب): <b>${trueGaps.length}</b></div>
+                    <div class="px-4 py-2 bg-purple-50 rounded-lg border border-purple-200">وصلوا للحد الأقصى من الطلبات (2): <b>${atCapPatients}</b></div>
                 </div>
             `);
+            attentionOnly = false;
+            const attentionToggle = document.getElementById('ddsAttentionOnly');
+            if (attentionToggle) attentionToggle.checked = false;
             buildCategoryFilterUi(rows);
             setControlsVisible(true);
             applySortAndFilterAndRender();
@@ -371,32 +652,85 @@
      * Built fresh from whatever categories are actually present in
      * this result set (plus an explicit "غير مصنف" bucket for rows
      * with category = null) -- so it never shows a stale/empty
-     * checkbox for a category that doesn't apply to this scan. */
+     * checkbox for a category that doesn't apply to this scan.
+     * Rendered as a single dropdown (<details>/<summary>) holding an
+     * "الكل" (select-all) row plus one checkbox per category, so the
+     * user can pick all, one, or several without a wall of always-
+     * visible toggle chips. */
+    let allCategoryKeys = [];
+
     function buildCategoryFilterUi(rows) {
         const present = new Set(rows.map(r => r.category || UNCATEGORIZED_KEY));
+        allCategoryKeys = [...present].sort();
         categoryFilterSet = new Set(present); // start with everything checked
 
         const container = document.getElementById('ddsCategoryFilter');
         if (!container) return;
-        container.innerHTML = [...present].sort().map(cat => {
-            const label = cat === UNCATEGORIZED_KEY
-                ? 'غير مصنف'
-                : (CATEGORY_BADGES[cat]?.label || cat);
+        container.innerHTML = allCategoryKeys.map(cat => {
+            const label = cat === UNCATEGORIZED_KEY ? 'غير مصنف' : categoryLabel(cat);
             const id = `ddsCat_${cat}`;
             return `
-                <label for="${id}" class="flex items-center gap-1 text-sm px-2 py-1 border rounded-lg cursor-pointer">
+                <label for="${id}" class="flex items-center gap-2 text-sm px-2 py-1.5 rounded-lg hover:bg-gray-50 cursor-pointer">
                     <input type="checkbox" id="${id}" data-category="${escapeHtml(cat)}" checked
                            onchange="ddsToggleCategory(this)">
                     ${escapeHtml(label)}
                 </label>
             `;
         }).join('');
+
+        const selectAll = document.getElementById('ddsCatSelectAll');
+        if (selectAll) {
+            selectAll.checked = true;
+            selectAll.indeterminate = false;
+        }
+        updateCategoryFilterSummary();
     }
 
     function ddsToggleCategory(checkbox) {
         const cat = checkbox.dataset.category;
         if (checkbox.checked) categoryFilterSet.add(cat);
         else categoryFilterSet.delete(cat);
+
+        const selectAll = document.getElementById('ddsCatSelectAll');
+        if (selectAll) {
+            selectAll.checked = categoryFilterSet.size === allCategoryKeys.length;
+            selectAll.indeterminate = categoryFilterSet.size > 0 && categoryFilterSet.size < allCategoryKeys.length;
+        }
+        updateCategoryFilterSummary();
+        applySortAndFilterAndRender();
+    }
+
+    function ddsToggleAllCategories(checkbox) {
+        categoryFilterSet = checkbox.checked ? new Set(allCategoryKeys) : new Set();
+        document.querySelectorAll('#ddsCategoryFilter input[type="checkbox"]').forEach(cb => {
+            cb.checked = checkbox.checked;
+        });
+        checkbox.indeterminate = false;
+        updateCategoryFilterSummary();
+        applySortAndFilterAndRender();
+    }
+
+    /* Keeps the closed-dropdown summary readable at a glance: "كل
+     * الأنواع" when everything's selected, "لا يوجد" when nothing is,
+     * the actual name(s) for 1-2 picks, or a plain count beyond that. */
+    function updateCategoryFilterSummary() {
+        const labelEl = document.getElementById('ddsCategoryFilterLabel');
+        if (!labelEl) return;
+        if (categoryFilterSet.size === 0) {
+            labelEl.textContent = 'لا يوجد';
+        } else if (categoryFilterSet.size === allCategoryKeys.length) {
+            labelEl.textContent = 'كل الأنواع';
+        } else if (categoryFilterSet.size <= 2) {
+            labelEl.textContent = [...categoryFilterSet]
+                .map(cat => cat === UNCATEGORIZED_KEY ? 'غير مصنف' : categoryLabel(cat))
+                .join('، ');
+        } else {
+            labelEl.textContent = `${categoryFilterSet.size} أنواع محددة`;
+        }
+    }
+
+    function ddsToggleAttentionOnly(checkbox) {
+        attentionOnly = !!checkbox.checked;
         applySortAndFilterAndRender();
     }
 
@@ -406,82 +740,110 @@
 
     function applySortAndFilterAndRender() {
         const sortKey = document.getElementById('ddsSortBy')?.value || 'default';
-        const sorter = SORTERS[sortKey] || SORTERS.default;
+        const def = SORT_DEFS[sortKey] || SORT_DEFS.default;
 
         let rows = lastRows;
         if (categoryFilterSet) {
             rows = rows.filter(r => categoryFilterSet.has(r.category || UNCATEGORIZED_KEY));
         }
-        rows = sorter(rows);
-        renderResultsTable(rows);
+        if (attentionOnly) {
+            rows = rows.filter(r => r.needs_attention);
+        }
+
+        const groups = groupByPatient(rows);
+        const groupEntries = [...groups.entries()].map(([patientId, groupRows]) => {
+            const sortedRows = groupRows.slice().sort(def.within);
+            return { patient_id: patientId, rows: sortedRows, rank: def.groupRank(sortedRows) };
+        });
+        groupEntries.sort((a, b) => {
+            if (a.rank < b.rank) return -1;
+            if (a.rank > b.rank) return 1;
+            return a.patient_id < b.patient_id ? -1 : (a.patient_id > b.patient_id ? 1 : 0);
+        });
+
+        lastGroupEntries = groupEntries;
+        renderResultsTable(groupEntries);
     }
 
     /* ─── Rendering ──────────────────────────────────────────────── */
-    function renderResultsTable(rows) {
-        if (!rows.length) {
+    function patientGroupHeaderHtml(group) {
+        const rows = group.rows;
+        const attentionCount = rows.filter(r => r.needs_attention).length;
+        const clinic = rows.find(r => r.clinic)?.clinic || '—';
+        const pendingRequests = pendingRequestsForRow(rows[0]);
+        const adminLetterNotices = adminLetterNoticesForRow(rows[0]);
+        const decreeCountLabel = rows[0].decree_number === '' ? 'لا يوجد قرار' : `${rows.length} قرار`;
+
+        return `
+            <tr class="bg-indigo-600 text-white">
+                <td colspan="9" class="p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-mono text-base font-bold">${escapeHtml(group.patient_id)}</span>
+                            <span class="text-indigo-100 text-sm">${escapeHtml(clinic)}</span>
+                            <span class="text-xs bg-indigo-800/70 px-2 py-0.5 rounded-full">${decreeCountLabel}</span>
+                            ${attentionCount
+                                ? `<span class="text-xs bg-amber-500/90 px-2 py-0.5 rounded-full">${attentionCount} يحتاج متابعة</span>`
+                                : `<span class="text-xs bg-green-600/80 px-2 py-0.5 rounded-full">✓ الكل جاهز</span>`}
+                            ${adminLetterNotices.length
+                                ? `<span class="text-xs bg-red-600/90 px-2 py-0.5 rounded-full">⚠ خطاب إداري حديث</span>`
+                                : ''}
+                        </div>
+                        <div>${pendingRequestsBlockHtml(pendingRequests)}</div>
+                    </div>
+                </td>
+            </tr>
+            ${adminLetterNotices.length ? `
+            <tr class="bg-red-50">
+                <td colspan="9" class="p-3 border-b border-red-200">
+                    ${adminLetterNoticesBlockHtml(adminLetterNotices)}
+                </td>
+            </tr>` : ''}
+        `;
+    }
+
+    function decreeRowHtml(r) {
+        const dimClass = !r.needs_attention ? 'opacity-60' : '';
+        return `
+            <tr class="bg-white border-t border-t-gray-100 ${dimClass} hover:bg-yellow-50">
+                <td class="p-3 font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '—'}</td>
+                <td class="p-3 max-w-xs">${fmtMultiline(r.decree_description)}</td>
+                <td class="p-3">${escapeHtml(r.reception_display_name) || '—'}</td>
+                <td class="p-3">${escapeHtml(r.treatment_plan_name) || '—'}</td>
+                <td class="p-3">${categoryBadgeHtml(r.category)}</td>
+                <td class="p-3">${r.regimen_status ? regimenBadgeHtml(r.regimen_status) : '—'}</td>
+                <td class="p-3 font-bold ${Number(r.real_value_left) <= 0 ? 'text-red-600' : 'text-green-700'}">
+                    ${fmtMoney(r.real_value_left)}
+                </td>
+                <td class="p-3">${fmtDate(r.decree_expiry_date)}</td>
+                <td class="p-3">${attentionBadgeHtml(r)}</td>
+            </tr>
+        `;
+    }
+
+    function renderResultsTable(groupEntries) {
+        if (!groupEntries.length) {
             setResultsHtml('<p class="text-sm text-gray-500 py-6 text-center">لا توجد صفوف مطابقة لعوامل التصفية الحالية.</p>');
             return;
         }
 
-        // Visual separation between patients: whenever patient_id
-        // changes from the previous row (in whatever order the current
-        // sort produced), start a new visual "band" -- alternating
-        // background + a top border. Rows for the same patient that
-        // stay adjacent (e.g. under the default/patient_id sorts)
-        // visually merge into one block; under other sorts a patient's
-        // decrees may land apart, and each still gets its own clear
-        // boundary rather than being silently indistinguishable from
-        // its neighbours.
-        let prevPatientId = null;
-        let bandToggle = false;
-
-        const bodyHtml = rows.map(r => {
-            const isNewPatient = r.patient_id !== prevPatientId;
-            if (isNewPatient) bandToggle = !bandToggle;
-            prevPatientId = r.patient_id;
-
-            const bandClass = bandToggle ? 'bg-white' : 'bg-slate-50';
-            const borderClass = isNewPatient ? 'border-t-2 border-t-gray-400' : 'border-t border-t-gray-100';
-            const dimClass = !r.needs_attention ? 'opacity-60' : '';
-
-            return `
-                <tr class="${bandClass} ${borderClass} ${dimClass} hover:bg-yellow-50">
-                    <td class="p-3 font-mono">${escapeHtml(r.patient_id)}</td>
-                    <td class="p-3">${escapeHtml(r.clinic) || '—'}</td>
-                    <td class="p-3 font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '—'}</td>
-                    <td class="p-3 max-w-xs">${fmtMultiline(r.decree_description)}</td>
-                    <td class="p-3">${escapeHtml(r.treatment_plan_name) || '—'}</td>
-                    <td class="p-3">${categoryBadgeHtml(r.category)}</td>
-                    <td class="p-3">${r.regimen_status ? regimenBadgeHtml(r.regimen_status) : '—'}</td>
-                    <td class="p-3 font-bold ${Number(r.real_value_left) <= 0 ? 'text-red-600' : 'text-green-700'}">
-                        ${fmtMoney(r.real_value_left)}
-                    </td>
-                    <td class="p-3">${fmtDate(r.decree_expiry_date)}</td>
-                    <td class="p-3 font-mono">${r.has_pending_request ? (escapeHtml(r.pending_request_number) || 'نعم') : '<span class="text-gray-400">لا يوجد</span>'}</td>
-                    <td class="p-3">${r.has_pending_request ? (escapeHtml(r.pending_request_status) || '—') : '—'}</td>
-                    <td class="p-3 max-w-xs">${r.has_pending_request ? fmtMultiline(r.pending_request_original_description) : '—'}</td>
-                    <td class="p-3">${attentionBadgeHtml(r)}</td>
-                </tr>
-            `;
-        }).join('');
+        const bodyHtml = groupEntries.map(group =>
+            patientGroupHeaderHtml(group) + group.rows.map(decreeRowHtml).join('')
+        ).join('');
 
         const html = `
             <table class="w-full text-sm border-collapse">
                 <thead>
-                    <tr class="bg-gray-50 border-b">
-                        <th class="p-3 text-right">الرقم القومي</th>
-                        <th class="p-3 text-right">العيادة</th>
-                        <th class="p-3 text-right">رقم القرار</th>
-                        <th class="p-3 text-right">الوصف الأصلي</th>
-                        <th class="p-3 text-right">الاسم المعتمد</th>
-                        <th class="p-3 text-right">التصنيف</th>
-                        <th class="p-3 text-right">حالة الدورة</th>
-                        <th class="p-3 text-right">القيمة الحقيقية المتبقية</th>
-                        <th class="p-3 text-right">تاريخ الانتهاء</th>
-                        <th class="p-3 text-right">رقم الطلب</th>
-                        <th class="p-3 text-right">حالة الطلب</th>
-                        <th class="p-3 text-right">وصف الطلب الأصلي</th>
-                        <th class="p-3 text-right font-bold">التقييم</th>
+                    <tr>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">رقم القرار</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">الوصف الأصلي</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">الاسم المختصر</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">الاسم التجاري</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">نوع الخدمة</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">حالة الدورة</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">القيمة الحقيقية المتبقية</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800">تاريخ الانتهاء</th>
+                        <th class="sticky top-0 z-10 bg-gray-100 border-b-2 border-gray-300 p-4 text-right text-sm font-bold text-gray-800"> االتقييم النهائي المبدأي (يخضع للمراجعه من قبل المسؤول للتأكد من النتائج)</th>
                     </tr>
                 </thead>
                 <tbody>${bodyHtml}</tbody>
@@ -524,6 +886,80 @@
         if (viewBtn) viewBtn.disabled = disabled;
     }
 
+    /* ─── Excel export ───────────────────────────────────────────────
+     * Exports exactly what's currently on screen (post sort + filter),
+     * one row per decree, patient-id repeated on every row (since a
+     * flat spreadsheet has no visual grouping), plus both possible
+     * pending requests as separate columns. Loads SheetJS from cdnjs
+     * on first use rather than bundling it, since not every page using
+     * this module needs it. */
+    function loadSheetJs() {
+        if (window.XLSX) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = XLSX_CDN_URL;
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error('تعذر تحميل مكتبة تصدير إكسل — تحقق من الاتصال بالإنترنت.'));
+            document.head.appendChild(script);
+        });
+    }
+
+    async function ddsExportExcel() {
+        if (!lastGroupEntries.length) return;
+        const exportBtn = document.getElementById('ddsExportBtn');
+        if (exportBtn) exportBtn.disabled = true;
+        try {
+            await loadSheetJs();
+            const data = [];
+            for (const group of lastGroupEntries) {
+                const pendingList = pendingRequestsForRow(group.rows[0]);
+                for (const r of group.rows) {
+                    const adminLetters = adminLetterNoticesForRow(r);
+                    const latestLetter = adminLetters[0]; // most recent first
+                    data.push({
+                        'الرقم القومي': r.patient_id,
+                        'العيادة': r.clinic || '',
+                        'رقم القرار': r.decree_number || '',
+                        'الوصف الأصلي': r.decree_description || '',
+                        'الاسم المختصر': r.reception_display_name || '',
+                        'الاسم التجاري': r.treatment_plan_name || '',
+                        'نوع الخدمة': categoryLabel(r.category),
+                        'حالة الدورة': REGIMEN_BADGES[r.regimen_status]?.label || r.regimen_status || '',
+                        'القيمة الحقيقية المتبقية': r.real_value_left ?? '',
+                        'تاريخ الانتهاء': r.decree_expiry_date || '',
+                        'يحتاج متابعة': r.needs_attention ? 'نعم' : 'لا',
+                        'رقم الطلب المعلق 1': pendingList[0]?.request_number || '',
+                        'حالة الطلب المعلق 1': pendingList[0]?.request_status || '',
+                        'تاريخ الطلب المعلق 1': pendingList[0]?.request_date || '',
+                        'وصف الطلب المعلق 1': pendingList[0]?.request_original_description || '',
+                        'رقم الطلب المعلق 2': pendingList[1]?.request_number || '',
+                        'حالة الطلب المعلق 2': pendingList[1]?.request_status || '',
+                        'تاريخ الطلب المعلق 2': pendingList[1]?.request_date || '',
+                        'وصف الطلب المعلق 2': pendingList[1]?.request_original_description || '',
+                        // NEW — additive columns, appended at the end so existing
+                        // column positions for anything reading this file don't shift.
+                        'يوجد خطاب إداري حديث': adminLetters.length ? 'نعم' : 'لا',
+                        'رقم طلب الخطاب الإداري': latestLetter?.request_number || '',
+                        'تاريخ طلب الخطاب الإداري': latestLetter?.request_date || '',
+                        'تاريخ لجنة الخطاب الإداري': latestLetter?.committee_date || '',
+                        'خطة علاج الخطاب الإداري': latestLetter?.treatment_plan || '',
+                        'نص رد الخطاب الإداري': latestLetter?.response_text || '',
+                    });
+                }
+            }
+            const ws = window.XLSX.utils.json_to_sheet(data);
+            const wb = window.XLSX.utils.book_new();
+            window.XLSX.utils.book_append_sheet(wb, ws, 'النتائج');
+            const dateVal = (document.getElementById('ddsDate')?.value || '').trim() || tomorrowIso();
+            window.XLSX.writeFile(wb, `فحص_القرارات_${dateVal}.xlsx`);
+        } catch (e) {
+            console.error('ddsExportExcel error:', e);
+            alert(e.message || 'تعذر تصدير الملف.');
+        } finally {
+            if (exportBtn) exportBtn.disabled = false;
+        }
+    }
+
     /* ─── Init ───────────────────────────────────────────────────── */
     function init() {
         console.log('🔧 Initializing Decree Daily Scan Module...');
@@ -537,6 +973,13 @@
             window.ddsRunScan = ddsRunScan;
             window.ddsViewSaved = ddsViewSaved;
             window.ddsToggleCategory = ddsToggleCategory;
+            window.ddsToggleAllCategories = ddsToggleAllCategories;
+            window.ddsToggleAttentionOnly = ddsToggleAttentionOnly;
+            document.addEventListener('click', (e) => {
+                const wrap = document.getElementById('ddsCategoryFilterWrap');
+                if (wrap && wrap.open && !wrap.contains(e.target)) wrap.open = false;
+            });
+            window.ddsExportExcel = ddsExportExcel;
             window.decreeDailyScanReady = true;
             console.log('✅ Decree Daily Scan Module ready');
         } catch (e) {
