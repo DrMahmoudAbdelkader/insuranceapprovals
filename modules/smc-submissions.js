@@ -37,6 +37,46 @@
     const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
     const ALLOWED_ROLES = ['admin'];
 
+    // Supabase/PostgREST enforces its OWN server-side row cap (project
+    // Settings -> API -> "Max Rows", default 1000) on every request,
+    // completely independent of the `?limit=` query param — a request for
+    // limit=20000 against a project still capped at 1000 silently comes
+    // back with only the first 1000 rows and no error. This file used to
+    // route large fetches through `global.fetchAllPages(url, headers,
+    // limit)`, assuming it was the same battle-tested pagination helper
+    // decree-request-entry.js uses for its own catalog load — but that
+    // file's actual helper is a DIFFERENT, local, non-global function
+    // (`fetchAllRows`, scoped to that file only), so `global.fetchAllPages`
+    // was an unverified assumption, not a shared helper. If it doesn't
+    // exist (or behaves differently than assumed), every "large fetch"
+    // here silently fell back to the same capped axios.get(...&limit=...)
+    // this was meant to fix. Ported directly here instead, so the fix
+    // doesn't depend on anything outside this file: pages with the Range
+    // header and reads Content-Range to know when it's done, exactly like
+    // decree-request-entry.js's fetchAllRows().
+    async function fetchAllRows(url, chunkSize = 1000) {
+        let offset = 0;
+        let rows = [];
+        for (;;) {
+            const response = await axios.get(url, {
+                headers: {
+                    ...getHeaders(),
+                    'Range-Unit': 'items',
+                    Range: `${offset}-${offset + chunkSize - 1}`,
+                },
+            });
+            const page = response.data || [];
+            rows = rows.concat(page);
+            const contentRange = response.headers?.['content-range']; // "start-end/total"
+            const total = contentRange && contentRange.includes('/') ? Number(contentRange.split('/')[1]) : null;
+            if (page.length < chunkSize) break; // last page
+            if (total && rows.length >= total) break;
+            offset += chunkSize;
+            if (offset > 50000) break; // sanity guard against a runaway loop
+        }
+        return rows;
+    }
+
     // Kept in sync with TUMOR_TYPES in decree-request-entry.js — needed
     // here only to show a human-readable tumor-type label per case. If
     // that list changes there, mirror the change here too (a shared
@@ -100,14 +140,45 @@
     let smcCancerAliases = new Set();
     let smcSending = false;
     let initialized = false;
+    // Full active official-plan catalog (id, reception_display_name,
+    // mdt_treatment_plan_text, website_submission_treatment_plan,
+    // website_protocol_code) — refreshed each loadSmcSubmissionData() call
+    // and reused by resolvePlanForCase()/maybeExpandSmcSearchFromServer()
+    // to resolve a custom plan that was later "tied" to an official one.
+    // See resolvePlanForCase() for why this is needed.
+    let smcOfficialCatalog = [];
 
     // NEW: cases whose latest attempt is stuck at document_review_status
-    // = 'pending_review' (case_status = 'PENDING', so they never show up
-    // in the READY_TO_SUBMIT query above). Each row carries the attempt's
-    // id + pipeline_state (which holds review_url) alongside the case's
-    // own display fields, same shape as smcCaseRows.
+    // = 'pending_review' OR 'awaiting_linked_review' (case_status =
+    // 'PENDING' either way, so they never show up in the READY_TO_SUBMIT
+    // query above). Each row carries the attempt's id + pipeline_state
+    // (which holds review_url for the 'pending_review' kind) alongside
+    // the case's own display fields, same shape as smcCaseRows.
+    //   kind: 'primary' - genuinely needs a human to review the document;
+    //         gets the "مراجعة المستند" button.
+    //   kind: 'linked'  - a sibling case for the SAME patient as a
+    //         'primary' row elsewhere in this list, whose document is the
+    //         one being reviewed there — never asked for a second review
+    //         (see decree_submission_prepare.py's link_sibling_to_
+    //         pending_review()). Shown informationally only, no button,
+    //         so it doesn't just silently disappear from the screen —
+    //         it auto-finalizes the moment the primary case is approved.
     let smcReviewRows = [];
     let smcFinalizing = false;
+
+    // Filters only take effect once the user presses the "بحث" (Search)
+    // button — matches the requested workflow (pick a date range / rule,
+    // then hit Search) instead of filtering live on every keystroke.
+    // Sort-by is intentionally NOT part of this object: it stays live,
+    // reading straight from the <select> in getFilteredSmcCaseRows(), same
+    // as before.
+    let smcAppliedFilters = { idQuery: '', planQuery: '', dateFrom: '', dateTo: '', statusFilter: 'all' };
+
+    // Case ids the user has explicitly ticked to send as a batch. Cleared
+    // whenever a new search is applied or the data is reloaded, since a
+    // selection only ever makes sense against the filtered result it was
+    // made from.
+    let smcSelectedIds = new Set();
 
     // DocumentReview.mount() needs pdf.js + pdf-lib as globals (see
     // document-review.js's header comment) — loaded lazily here, once,
@@ -200,6 +271,65 @@
     // ─── shell (rendered once, then this module owns everything inside it) ──
     function renderShell(section) {
         section.innerHTML = `
+            <style>
+                /* Scoped to this section only — mirrors the same
+                   dre-search-box treatment used in decree-request-entry.js,
+                   but with a more modern, clearly-recognizable look:
+                   bigger radius, a real border + soft shadow, a visible
+                   focus ring, and an obvious hover state. */
+                #${SECTION_ID} .smc-filter-bar {
+                    display:flex; flex-wrap:wrap; align-items:flex-end; gap:1rem;
+                    padding:1.1rem 1.1rem .9rem; margin-bottom:1rem;
+                    border:1px solid #e0e7ff; border-radius:1rem;
+                    background:linear-gradient(180deg,#f8faff 0%,#f4f6fb 100%);
+                    box-shadow:0 1px 2px rgba(15,23,42,.04), inset 0 1px 0 #fff;
+                }
+                #${SECTION_ID} .smc-filter-field { display:flex; flex-direction:column; gap:.3rem; }
+                #${SECTION_ID} .smc-filter-field label {
+                    font-size:.72rem; font-weight:700; color:#475569; letter-spacing:.01em;
+                }
+                #${SECTION_ID} .dre-search-box { position:relative; min-width:230px; }
+                #${SECTION_ID} .dre-search-icon {
+                    position:absolute; top:50%; transform:translateY(-50%); right:.75rem;
+                    color:#818cf8; font-size:1rem; pointer-events:none;
+                }
+                #${SECTION_ID} .smc-filter-bar input,
+                #${SECTION_ID} .smc-filter-bar select {
+                    border:1.5px solid #cbd5e1; border-radius:.6rem;
+                    background:#ffffff; padding:.55rem .8rem; font-size:.88rem;
+                    color:#1e293b; transition:border-color .15s ease, box-shadow .15s ease, background .15s ease;
+                }
+                #${SECTION_ID} .dre-search-input { padding-right:2.2rem; }
+                #${SECTION_ID} .smc-filter-bar input::placeholder { color:#94a3b8; }
+                #${SECTION_ID} .smc-filter-bar input:hover,
+                #${SECTION_ID} .smc-filter-bar select:hover { border-color:#a5b4fc; }
+                #${SECTION_ID} .smc-filter-bar input:focus,
+                #${SECTION_ID} .smc-filter-bar select:focus {
+                    border-color:#6366f1; box-shadow:0 0 0 3px #e0e7ff; outline:none; background:#fff;
+                }
+                #${SECTION_ID} .smc-date-sep { color:#94a3b8; font-size:.8rem; padding-bottom:.6rem; }
+                #${SECTION_ID} .smc-search-btn {
+                    display:inline-flex; align-items:center; gap:.4rem;
+                    padding:.6rem 1.3rem; border-radius:.6rem; font-weight:700; font-size:.9rem;
+                    background:linear-gradient(180deg,#6366f1,#4f46e5); color:#fff; border:none;
+                    box-shadow:0 2px 6px rgba(79,70,229,.35);
+                    transition:transform .1s ease, box-shadow .15s ease, background .15s ease;
+                }
+                #${SECTION_ID} .smc-search-btn:hover { background:linear-gradient(180deg,#5457e6,#4338ca); box-shadow:0 3px 10px rgba(79,70,229,.45); }
+                #${SECTION_ID} .smc-search-btn:active { transform:translateY(1px); }
+                #${SECTION_ID} .smc-reset-btn {
+                    font-size:.8rem; color:#64748b; text-decoration:underline; text-underline-offset:2px;
+                    padding:.6rem .3rem; background:none; border:none; cursor:pointer;
+                }
+                #${SECTION_ID} .smc-reset-btn:hover { color:#334155; }
+                #${SECTION_ID} .smc-select-bar {
+                    display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.6rem;
+                    padding:.55rem .9rem; margin-bottom:.6rem; border-radius:.6rem;
+                    background:#eef2ff; border:1px solid #e0e7ff;
+                }
+                #${SECTION_ID} .smc-select-bar label { display:flex; align-items:center; gap:.5rem; font-size:.85rem; color:#3730a3; font-weight:600; cursor:pointer; }
+                #${SECTION_ID} .smc-row-checkbox, #${SECTION_ID} #smcSelectAllFiltered { width:1.05rem; height:1.05rem; accent-color:#4f46e5; cursor:pointer; }
+            </style>
             <div class="dre-card p-5">
                 <h2 class="text-lg font-bold text-slate-800 mb-1"><i class="ri-send-plane-2-line"></i> الإرسال إلى SMC</h2>
                 <div class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sm text-sky-800">
@@ -209,20 +339,301 @@
                     <h3 class="text-sm font-bold text-indigo-800 mb-2"><i class="ri-file-search-line"></i> بانتظار مراجعة المستند قبل الإرسال</h3>
                     <div id="smcReviewResults"></div>
                 </div>
-                <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div class="flex items-center justify-between flex-wrap gap-3 mb-3">
                     <div id="smcSummary" class="dre-muted"></div>
                     <div class="flex gap-2">
                         <button id="smcRefreshBtn" class="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200"><i class="ri-refresh-line"></i> تحديث القائمة</button>
-                        <button id="smcSubmitReadyBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"><i class="ri-send-plane-fill"></i> إرسال كل الطلبات الجاهزة</button>
+                        <button id="smcSubmitReadyBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"><i class="ri-send-plane-fill"></i> إرسال كل الجاهز الظاهر بعد الفلترة</button>
+                        <button id="smcSendSelectedBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed" disabled><i class="ri-checkbox-multiple-line"></i> إرسال المحدد (0)</button>
                     </div>
                 </div>
+                <div class="smc-filter-bar">
+                    <div class="smc-filter-field"><label for="smcSearchId">بحث بالرقم القومي أو اسم المريض</label>
+                        <div class="dre-search-box"><i class="ri-user-search-line dre-search-icon"></i><input id="smcSearchId" class="dre-search-input" placeholder="الرقم القومي، رقم الملف، أو اسم المريض"></div>
+                    </div>
+                    <div class="smc-filter-field"><label for="smcSearchPlan">بحث بنص الخطة العلاجية</label>
+                        <div class="dre-search-box"><i class="ri-file-text-line dre-search-icon"></i><input id="smcSearchPlan" class="dre-search-input" placeholder="اكتب كلمة أو جزء من نص الخطة"></div>
+                    </div>
+                    <div class="smc-filter-field"><label for="smcDateFrom">من تاريخ</label>
+                        <input type="date" id="smcDateFrom">
+                    </div>
+                    <div class="smc-date-sep">إلى</div>
+                    <div class="smc-filter-field"><label for="smcDateTo">إلى تاريخ</label>
+                        <input type="date" id="smcDateTo">
+                    </div>
+                    <div class="smc-filter-field"><label for="smcStatusFilter">الحالة</label>
+                        <select id="smcStatusFilter">
+                            <option value="all">الكل</option>
+                            <option value="ready">جاهز للإرسال فقط</option>
+                            <option value="blocked">يحتاج مراجعة فقط</option>
+                        </select>
+                    </div>
+                    <div class="smc-filter-field"><label for="smcSortBy">ترتيب حسب</label>
+                        <select id="smcSortBy">
+                            <option value="date_desc">الأحدث أولاً</option>
+                            <option value="date_asc">الأقدم أولاً</option>
+                            <option value="patient_name">اسم المريض (أ-ي)</option>
+                            <option value="plan_name">اسم الخطة (أ-ي)</option>
+                            <option value="status">الحالة (يحتاج مراجعة أولاً)</option>
+                        </select>
+                    </div>
+                    <button id="smcApplyFiltersBtn" class="smc-search-btn"><i class="ri-search-line"></i> بحث</button>
+                    <button id="smcResetFiltersBtn" class="smc-reset-btn" type="button">إعادة تعيين الفلاتر</button>
+                </div>
                 <div id="smcMessage" class="hidden p-3 rounded-lg mb-3"></div>
+                <div id="smcResultCount" class="dre-muted text-sm mb-2"></div>
+                <div class="smc-select-bar">
+                    <label><input type="checkbox" id="smcSelectAllFiltered" data-action="smc-select-all"> تحديد كل الطلبات الجاهزة الظاهرة بعد الفلترة</label>
+                    <span id="smcSelectedCountHint" class="text-xs text-indigo-700"></span>
+                </div>
                 <div id="smcResults"></div>
             </div>
         `;
         section.querySelector('#smcRefreshBtn').addEventListener('click', loadSmcSubmissionData);
-        section.querySelector('#smcSubmitReadyBtn').addEventListener('click', () => submitToSmc(null));
+        // "إرسال كل الجاهز الظاهر بعد الفلترة": sends ONLY the ready rows
+        // that are actually in front of the user right now (i.e. after
+        // the currently-applied search/date-range/status rule), never the
+        // full underlying smcCaseRows set — computed fresh at click time
+        // via getFilteredReadyIds() so it can never go stale.
+        section.querySelector('#smcSubmitReadyBtn').addEventListener('click', () => submitToSmc(getFilteredReadyIds()));
+        section.querySelector('#smcSendSelectedBtn').addEventListener('click', () => submitToSmc([...smcSelectedIds]));
+
+        // Every filter (ID/name, plan text, date range, status rule) only
+        // takes effect once "بحث" is pressed — typing/choosing a value
+        // just edits the draft, it never re-renders on its own. Sort-by is
+        // the one exception left live, per request, and Enter in any text
+        // field also triggers the search (nicer than forcing a mouse click).
+        section.querySelector('#smcApplyFiltersBtn').addEventListener('click', applySmcFilters);
+        section.querySelector('#smcResetFiltersBtn').addEventListener('click', resetSmcFilters);
+        ['#smcSearchId', '#smcSearchPlan', '#smcDateFrom', '#smcDateTo'].forEach(sel => {
+            section.querySelector(sel).addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); applySmcFilters(); }
+            });
+        });
+        section.querySelector('#smcSortBy').addEventListener('change', renderSmcSubmissionPanel);
         section.addEventListener('click', handleClick);
+    }
+
+    // Reads the current filter-bar values, freezes them into
+    // smcAppliedFilters, drops any existing selection (a selection is only
+    // meaningful against the batch it was made from), then re-renders —
+    // this is the ONLY place that changes what getFilteredSmcCaseRows()
+    // returns for search/date/status, i.e. the actual "hit search" step.
+    function applySmcFilters() {
+        const section = getSection();
+        const dateFrom = section?.querySelector('#smcDateFrom')?.value || '';
+        const dateTo = section?.querySelector('#smcDateTo')?.value || '';
+        if (dateFrom && dateTo && dateFrom > dateTo) {
+            toast('تاريخ "من" يجب أن يكون قبل تاريخ "إلى"', 'error');
+            return;
+        }
+        smcAppliedFilters = {
+            idQuery: section?.querySelector('#smcSearchId')?.value.trim() || '',
+            planQuery: (section?.querySelector('#smcSearchPlan')?.value || '').trim(),
+            dateFrom,
+            dateTo,
+            statusFilter: section?.querySelector('#smcStatusFilter')?.value || 'all',
+        };
+        smcSelectedIds.clear();
+        renderSmcSubmissionPanel();
+        maybeExpandSmcSearchFromServer();
+    }
+
+    function resetSmcFilters() {
+        const section = getSection();
+        ['#smcSearchId', '#smcSearchPlan', '#smcDateFrom', '#smcDateTo'].forEach(sel => {
+            const el = section?.querySelector(sel);
+            if (el) el.value = '';
+        });
+        const statusEl = section?.querySelector('#smcStatusFilter');
+        if (statusEl) statusEl.value = 'all';
+        smcAppliedFilters = { idQuery: '', planQuery: '', dateFrom: '', dateTo: '', statusFilter: 'all' };
+        smcSelectedIds.clear();
+        renderSmcSubmissionPanel();
+    }
+
+    // The ready-and-currently-visible case ids — i.e. exactly what "إرسال
+    // كل الجاهز الظاهر بعد الفلترة" and the "تحديد الكل" checkbox act on.
+    function getFilteredReadyIds() {
+        return getFilteredSmcCaseRows().filter(r => r.ready).map(r => Number(r.id));
+    }
+
+    // Date-only comparison against created_at (a full ISO timestamp): "من"
+    // is midnight of that day, "إلى" is the last instant of that day, so
+    // picking the same day for both still matches everything created on it.
+    function isWithinSmcDateRange(createdAt, dateFrom, dateTo) {
+        if (!dateFrom && !dateTo) return true;
+        if (!createdAt) return false;
+        const created = new Date(createdAt);
+        if (Number.isNaN(created.getTime())) return false;
+        if (dateFrom && created < new Date(`${dateFrom}T00:00:00`)) return false;
+        if (dateTo && created > new Date(`${dateTo}T23:59:59.999`)) return false;
+        return true;
+    }
+
+    // Guards against a slower, superseded server search resolving after a
+    // newer one and clobbering its (more current) results.
+    let smcSearchExpandToken = 0;
+
+    // Converts Arabic-Indic (٠-٩) and Extended Arabic-Indic/Persian (۰-۹)
+    // digits to plain Western 0-9, and strips spaces/dashes. This is the
+    // fix for "searching by the 14-digit ID returns nothing": national IDs
+    // get typed (and sometimes stored) in whichever digit script the
+    // keyboard defaults to, so a plain .includes() only matches when both
+    // sides happen to use the same digit shapes. Applying this to both the
+    // typed query and the stored national_id/file-number before comparing
+    // makes the match digit-script-independent.
+    function normalizeDigits(value) {
+        return String(value ?? '')
+            .replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 0x0660))
+            .replace(/[\u06F0-\u06F9]/g, d => String(d.charCodeAt(0) - 0x06F0))
+            .replace(/[\s\-]/g, '');
+    }
+
+    // Comparators for each #smcSortBy option. created_at is an ISO string
+    // on every row (decree_request_cases is select=*), so a plain string
+    // compare already sorts it correctly chronologically without needing
+    // to parse Date objects first.
+    const SMC_SORT_COMPARATORS = {
+        date_desc: (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')),
+        date_asc: (a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')),
+        patient_name: (a, b) => (a.patientName || '').localeCompare(b.patientName || '', 'ar'),
+        plan_name: (a, b) => (a.planName || '').localeCompare(b.planName || '', 'ar'),
+        // Blocked ("needs review") rows first, so whatever still needs
+        // attention surfaces at the top instead of being buried among
+        // already-ready rows.
+        status: (a, b) => Number(a.ready) - Number(b.ready),
+    };
+
+    // The ID box matches either an ID number (digits-only, script-
+    // normalized) OR the patient's name; the plan box is free text against
+    // the treatment plan's own wording. Two boxes ANDed together, plus the
+    // status filter and sort-by dropdowns.
+    function getFilteredSmcCaseRows() {
+        const section = getSection();
+        const { idQuery: idQueryRaw, planQuery: planQueryRaw, dateFrom, dateTo, statusFilter } = smcAppliedFilters;
+        const idQueryDigits = normalizeDigits(idQueryRaw);
+        const idQueryText = idQueryRaw.toLowerCase();
+        const planQuery = planQueryRaw.toLowerCase();
+        // Sort-by is the one control left live (not part of the "hit
+        // search" step), so it's still read straight from the <select>.
+        const sortBy = section?.querySelector('#smcSortBy')?.value || 'date_desc';
+        const filtered = smcCaseRows.filter(r => {
+            if (idQueryRaw) {
+                const idHaystack = normalizeDigits([r.nationalId, r.patientFileNumber, r.id].filter(Boolean).join(' '));
+                const nameMatches = (r.patientName || '').toLowerCase().includes(idQueryText);
+                const idMatches = idQueryDigits && idHaystack.includes(idQueryDigits);
+                if (!idMatches && !nameMatches) return false;
+            }
+            if (planQuery) {
+                const planHaystack = [r.patientName, r.planName, r.planText].filter(Boolean).join(' ').toLowerCase();
+                if (!planHaystack.includes(planQuery)) return false;
+            }
+            if (!isWithinSmcDateRange(r.created_at, dateFrom, dateTo)) return false;
+            if (statusFilter === 'ready' && !r.ready) return false;
+            if (statusFilter === 'blocked' && r.ready) return false;
+            return true;
+        });
+        const comparator = SMC_SORT_COMPARATORS[sortBy] || SMC_SORT_COMPARATORS.date_desc;
+        return filtered.slice().sort(comparator);
+    }
+
+    // ─── server-side search fallback ───────────────────────────────────
+    // smcCaseRows only ever holds cases that are (a) case_status =
+    // READY_TO_SUBMIT and (b) whatever Supabase/PostgREST returned for
+    // that query without an explicit page size — which defaults to a
+    // server-side row cap (commonly 1000) if never set. Either of those
+    // means a request that genuinely exists can still be completely
+    // absent from smcCaseRows, so no amount of fixing the in-memory match
+    // logic would ever find it. This does a live, two-step lookup
+    // (patients by ID/name -> their cases) and merges any hits in — but
+    // only once the local search has already come up empty, so normal
+    // typing stays instant.
+    async function maybeExpandSmcSearchFromServer() {
+        const section = getSection();
+        const { idQuery: idQueryRaw, planQuery: planQueryRaw } = smcAppliedFilters;
+        if (!idQueryRaw && !planQueryRaw) return;
+        if (getFilteredSmcCaseRows().length > 0) return;
+        const token = ++smcSearchExpandToken;
+        const countEl = section?.querySelector('#smcResultCount');
+        if (countEl) countEl.textContent = 'جارٍ البحث في كل الطلبات...';
+        try {
+            let patientIds = null;
+            if (idQueryRaw) {
+                const idDigits = normalizeDigits(idQueryRaw);
+                const orParts = [];
+                if (idDigits) { orParts.push(`national_id.ilike.*${idDigits}*`); orParts.push(`patient_file_number.ilike.*${idDigits}*`); }
+                orParts.push(`name.ilike.*${escapeIlikeValue(idQueryRaw)}*`);
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id&or=(${orParts.join(',')})&limit=50`, { headers: getHeaders() });
+                patientIds = (res.data || []).map(p => p.id);
+                if (!patientIds.length) { if (token === smcSearchExpandToken) renderSmcSubmissionPanel(); return; }
+            }
+            let casesUrl = `${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&case_status=eq.READY_TO_SUBMIT`;
+            if (patientIds) casesUrl += `&patient_id=in.(${patientIds.join(',')})`;
+            const casesRes = await axios.get(casesUrl, { headers: getHeaders() });
+            if (token !== smcSearchExpandToken) return; // a newer search superseded this one
+            const existingIds = new Set(smcCaseRows.map(r => Number(r.id)));
+            const found = (casesRes.data || []).filter(c => !existingIds.has(Number(c.id)));
+            if (!found.length) { renderSmcSubmissionPanel(); return; }
+
+            const patientIdsToFetch = [...new Set(found.map(c => c.patient_id).filter(Boolean))];
+            const officialPlanIds = [...new Set(found.filter(c => c.plan_source === 'OFFICIAL').map(c => c.treatment_plan_id).filter(Boolean))];
+            const customPlanIds = [...new Set(found.filter(c => c.plan_source !== 'OFFICIAL').map(c => c.custom_treatment_plan_id).filter(Boolean))];
+            // Only re-fetch the catalog here if the main load hasn't
+            // already populated it — loadSmcSubmissionData() now fetches
+            // the full active catalog on every load, so this branch is a
+            // safety net for the case where a search happens before the
+            // first load has resolved.
+            const needsCatalog = !smcOfficialCatalog.length && customPlanIds.length > 0;
+            // FIXED: the official catalog table has 2000+ rows in
+            // practice, which is well past PostgREST/Supabase's default
+            // server-side max-rows cap (commonly 1000) — that cap
+            // silently overrides a client-passed ?limit=. A plain
+            // axios.get with &limit= here was only ever getting back a
+            // partial catalog, so any custom plan whose matching official
+            // row fell outside that partial page would still fail to
+            // resolve. fetchAllRows() (defined near the top of this file)
+            // pages through with the Range header instead, so nothing is
+            // silently dropped.
+            const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code&is_active=eq.true`;
+            const catalogPromise = needsCatalog
+                ? fetchAllRows(catalogUrl).then(data => ({ data }))
+                : Promise.resolve(null);
+            const [patientsRes, officialRes, customRes, catalogRes] = await Promise.all([
+                patientIdsToFetch.length ? axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&id=in.(${patientIdsToFetch.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
+                officialPlanIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code&id=in.(${officialPlanIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
+                customPlanIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code&id=in.(${customPlanIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
+                // resolvePlanForCase() needs the full official catalog to
+                // check whether any of these custom plans were later tied
+                // to an official one — fetch it if the main load hasn't
+                // already populated smcOfficialCatalog.
+                catalogPromise,
+            ]);
+            if (token !== smcSearchExpandToken) return;
+            // FIXED: previously this result was fetched but never
+            // assigned anywhere (dead no-op below it), so
+            // smcOfficialCatalog stayed [] forever and resolvePlanForCase()
+            // could never find a tied official plan. Assign it here.
+            if (needsCatalog && catalogRes) {
+                smcOfficialCatalog = catalogRes.data || [];
+            }
+            const patientById = Object.fromEntries((patientsRes.data || []).map(p => [p.id, p]));
+            const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
+            const customPlanById = Object.fromEntries((customRes.data || []).map(p => [p.id, p]));
+            const newRows = found.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
+            smcCaseRows = [...smcCaseRows, ...newRows];
+            renderSmcSubmissionPanel();
+        } catch (error) {
+            if (token !== smcSearchExpandToken) return;
+            console.warn('[smc-submissions] server-side search expansion failed', error);
+            renderSmcSubmissionPanel();
+        }
+    }
+
+    // Same escaping rationale as decree-request-entry.js: PostgREST's
+    // or=(...) syntax treats comma/parenthesis as structural.
+    function escapeIlikeValue(value) {
+        return String(value ?? '').replace(/[(),]/g, ' ').trim();
     }
 
     function handleClick(event) {
@@ -235,22 +646,154 @@
             const btn = event.target.closest('[data-case-id]');
             openReviewModal(Number(btn?.dataset.caseId));
         }
+        // Per-row "mark this one" checkbox — only ready rows render one.
+        if (action === 'smc-select-row') {
+            const cb = event.target;
+            const id = Number(cb.dataset.caseId);
+            if (cb.checked) smcSelectedIds.add(id); else smcSelectedIds.delete(id);
+            renderSmcSubmissionPanel();
+        }
+        // "تحديد الكل" — marks/unmarks every ready row currently visible
+        // (i.e. after whatever filter is applied right now), not the
+        // entire underlying set.
+        if (action === 'smc-select-all') {
+            const cb = event.target;
+            const ids = getFilteredReadyIds();
+            if (cb.checked) ids.forEach(id => smcSelectedIds.add(id));
+            else ids.forEach(id => smcSelectedIds.delete(id));
+            renderSmcSubmissionPanel();
+        }
     }
 
     // ─── data + submission logic (unchanged from the original tab) ────────
+    // Same normalization decree-request-entry.js's normalizePlanName() uses
+    // — trims, lowercases, collapses whitespace — so two spellings of the
+    // same plan name compare equal.
+    function normalizePlanName(name) {
+        return (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    }
+
+    // Resolves the ACTUAL plan that should govern a case's data — NOT
+    // necessarily the plan the case's own plan_source/treatment_plan_id/
+    // custom_treatment_plan_id snapshot points to.
+    //
+    // Why: "ربط الخطة المخصصة بخطة موجودة" (mapCustomPlanToExisting() in
+    // decree-request-entry.js) clones the matched official plan's data
+    // into a brand-new decree_treatment_plans row (same display name as
+    // the custom plan) and retires the original custom plan row — but it
+    // deliberately does NOT repoint the case's own custom_treatment_plan_id
+    // FK to that new row (see the NOTE ON map_custom_treatment_plan_to_existing
+    // at the top of decree-request-entry.js). So a case created against a
+    // custom plan that was LATER tied to an official one still has
+    // plan_source = 'CUSTOM' and an FK pointing at the now-retired custom
+    // row, which is exactly why it kept showing up here as "needs review"
+    // even though decree-request-entry.js's export already read it
+    // correctly — that file's catalogPlanForCase() never trusts the
+    // FK/plan_source snapshot either; it re-resolves fresh, every time, by
+    // matching the plan's NAME against the live catalog. This mirrors that
+    // same logic here.
+    function resolvePlanForCase(c, officialPlanById, customPlanById) {
+        if (c.plan_source === 'OFFICIAL') return officialPlanById[c.treatment_plan_id] || null;
+        const customRow = customPlanById[c.custom_treatment_plan_id] || null;
+        if (!customRow) return null;
+        const targetName = normalizePlanName(customRow.reception_display_name);
+        if (!targetName) return customRow;
+        const byName = smcOfficialCatalog.filter(p => normalizePlanName(p.reception_display_name) === targetName);
+        if (!byName.length) return customRow; // never tied to an official plan — still genuinely custom
+        // Prefer whichever match has the most complete data, same
+        // tie-break scoring as catalogPlanForCase().
+        return byName.sort((a, b) => {
+            const score = p => Number(Boolean(p.website_protocol_code)) + Number(Boolean(p.website_submission_treatment_plan)) + Number(Boolean(p.mdt_treatment_plan_text));
+            return score(b) - score(a);
+        })[0];
+    }
+
+    // Builds one smcCaseRows entry from a raw case + its already-resolved
+    // patient/plan. Factored out so both the normal load (all
+    // READY_TO_SUBMIT cases) and maybeExpandSmcSearchFromServer() (a
+    // targeted fetch of specific cases when the local search comes up
+    // empty) build rows the exact same way.
+    function buildSmcCaseRow(c, patient, plan) {
+        // planText (used for search + display) can fall back to the
+        // website name so search still finds the row by whatever text it
+        // has. The READINESS check below deliberately does NOT use this
+        // fallback — mdtText is checked on its own.
+        const mdtText = plan?.mdt_treatment_plan_text || '';
+        const planText = plan ? (mdtText || plan.website_submission_treatment_plan || '') : '';
+
+        const issues = [];
+        if (!patient) issues.push('لم يتم العثور على بيانات المريض المرتبط بهذا الطلب — تحقق من ربط الطلب بالمريض الصحيح.');
+        // FIXED: this used to gate on smcCancerAliases.has(c.tumor_type)
+        // for EVERY tumor_type, including OTHER_ONCOLOGY — but
+        // OTHER_ONCOLOGY is, by decree-request-entry.js's own
+        // deriveTumorTypeFromCancerGroup() design, always a REAL,
+        // already-catalogued cancer type (its exact diagnosis text lives
+        // in tumor_type_custom and is guaranteed to be one the pipeline's
+        // TUMOR_TYPE_ALIASES already recognizes — see
+        // decree_submission_prepare.py's resolution order) — it just
+        // isn't one of the ~42 fixed dropdown codes. Blocking it here on
+        // an admin-maintained cancer_type_aliases row that was never
+        // actually required was exactly why cases decree-request-entry.js
+        // showed as ready kept showing here as "غير مربوط". Only
+        // OTHER_CUSTOM — a cancer_type_group with genuinely NO match
+        // anywhere, the one case the pipeline truly cannot resolve on its
+        // own — still needs a human-added mapping before it can go out.
+        if (!c.tumor_type) issues.push('لم يتم تحديد نوع الورم لهذا الطلب — عدّل الطلب وحدد نوع الورم.');
+        else if (c.tumor_type === 'OTHER_CUSTOM' && !smcCancerAliases.has(c.tumor_type))
+            issues.push(`نوع الورم "${escapeHtml(c.tumor_type_custom || 'غير محدد')}" غير معروف بالكامل ولم يُربط بعد بنوع ورم حقيقي يستخدمه السكربت — يحتاج أحد المسؤولين لربطه من إعدادات أنواع الأورام قبل أن يمكن إرساله.`);
+        if (!plan) issues.push('لا توجد خطة علاجية مرتبطة بهذا الطلب — أضف خطة علاجية قبل الإرسال.');
+        // Deliberately checks mdtText, NOT the fallback-inclusive planText
+        // — a plan that only has the website name filled in (no real MDT
+        // text) must NOT be marked ready, because the submission script
+        // sends this exact "نص خطة MDT" field as the treatment plan.
+        // Letting a website-name-only plan through here is what was
+        // causing the site to receive the website name where the MDT text
+        // belonged.
+        else if (!mdtText.trim()) issues.push('الخطة العلاجية المرتبطة بهذا الطلب لا تحتوي على "نص خطة MDT" — يوجد فقط الاسم الرسمي للموقع، وهذا غير كافٍ لأن السكربت يرسل نص خطة MDT تحديداً. أكمل نص خطة MDT من كتالوج الخطط قبل الإرسال.');
+
+        return {
+            ...c,
+            patientName: patient?.name || `مريض #${c.patient_id}`,
+            patientFileNumber: patient?.patient_file_number || '',
+            // national_id wasn't carried onto the row before — needed so
+            // the search box below can match by ID number, same as the
+            // decree-request-entry cases tab.
+            nationalId: patient?.national_id || '',
+            planName: plan?.reception_display_name || 'بلا خطة',
+            // Full treatment-plan text (MDT submission text, falling back
+            // to the official website wording) kept on the row too, so a
+            // search can match text that's part of the plan but not in
+            // its short display name.
+            planText,
+            issues,
+            openRequirements: smcRequirementsByCase.get(c.id) || [],
+            ready: issues.length === 0,
+        };
+    }
+
     async function loadSmcSubmissionData() {
         const root = getSection()?.querySelector('#smcResults');
         if (root) root.innerHTML = '<div class="text-center text-slate-400 py-10">جارٍ التحميل...</div>';
         clearSmcMessage();
         try {
+            // PostgREST's default row cap (commonly 1000) applies here
+            // regardless of any ?limit= passed — the exact symptom
+            // reported earlier ("1000 طلب", a suspiciously round number).
+            // fetchAllRows() pages through with the Range header so a
+            // request past that point still loads in full.
+            const readyCasesUrl = `${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&case_status=eq.READY_TO_SUBMIT&order=created_at.asc`;
+            const readyCasesPromise = fetchAllRows(readyCasesUrl).then(data => ({ data }));
             const [casesRes, reqRes, aliasRes, reviewAttemptsRes] = await Promise.all([
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&case_status=eq.READY_TO_SUBMIT&order=created_at.asc`, { headers: getHeaders() }),
+                readyCasesPromise,
                 axios.get(`${SUPABASE_URL}/rest/v1/decree_request_requirements?select=case_id,requirement_text,created_at&status=eq.OPEN&order=created_at.desc`, { headers: getHeaders() }),
                 axios.get(`${SUPABASE_URL}/rest/v1/cancer_type_aliases?select=module_cancer_code&is_active=eq.true`, { headers: getHeaders() }),
                 // NEW: cases currently parked waiting for a human to review
                 // the freshly-extracted document (case_status = 'PENDING',
-                // so the READY_TO_SUBMIT query above never sees them).
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,pipeline_state&document_review_status=eq.pending_review&order=created_at.desc`, { headers: getHeaders() }),
+                // so the READY_TO_SUBMIT query above never sees them) —
+                // PLUS same-patient sibling cases parked at
+                // 'awaiting_linked_review' (see smcReviewRows comment
+                // above), so those don't just vanish from view either.
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,document_review_status,pipeline_state&document_review_status=in.(pending_review,awaiting_linked_review)&order=created_at.desc`, { headers: getHeaders() }),
             ]);
             const rawCases = casesRes.data || [];
             const reviewAttempts = reviewAttemptsRes.data || [];
@@ -265,6 +808,7 @@
             if (!rawCases.length && !reviewAttempts.length) {
                 smcCaseRows = [];
                 smcReviewRows = [];
+                smcSelectedIds.clear();
                 renderSmcSubmissionPanel();
                 return;
             }
@@ -285,59 +829,76 @@
             const officialPlanIds = [...new Set(rawCases.filter(c => c.plan_source === 'OFFICIAL').map(c => c.treatment_plan_id).filter(Boolean))];
             const customPlanIds = [...new Set(rawCases.filter(c => c.plan_source !== 'OFFICIAL').map(c => c.custom_treatment_plan_id).filter(Boolean))];
 
-            const [patientsRes, officialRes, customRes] = await Promise.all([
+            // The official catalog table has 2000+ active rows in
+            // practice — past PostgREST/Supabase's default server-side
+            // max-rows cap (commonly 1000), which silently overrides a
+            // client-passed ?limit=. A plain axios.get with &limit= here
+            // was only ever getting back a partial catalog, so any custom
+            // plan whose matching official row fell outside that partial
+            // page still failed to resolve and kept showing "no MDT text"
+            // even though the tie itself, and the target plan's data,
+            // were both fine. fetchAllRows() pages through the full
+            // catalog with the Range header instead.
+            const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code&is_active=eq.true`;
+            const catalogPromise = fetchAllRows(catalogUrl).then(data => ({ data }));
+            const [patientsRes, officialRes, customRes, catalogRes] = await Promise.all([
                 patientIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&id=in.(${patientIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
                 officialPlanIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan&id=in.(${officialPlanIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
                 customPlanIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan&id=in.(${customPlanIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
+                // Full active official catalog, fetched on every load (not
+                // just in the search-expansion fallback) so
+                // resolvePlanForCase() can tell whether a custom plan was
+                // later tied to an official one.
+                catalogPromise,
             ]);
 
             const patientById = Object.fromEntries((patientsRes.data || []).map(p => [p.id, p]));
             const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
             const customPlanById = Object.fromEntries((customRes.data || []).map(p => [p.id, p]));
+            smcOfficialCatalog = catalogRes.data || [];
 
-            // NEW: build the review-queue rows — one per pending_review
-            // attempt, carrying exactly what DocumentReview.mount() needs
-            // (caseId, reviewUrl, nationalId) plus display fields.
+            // NEW: build the review-queue rows — one per pending_review OR
+            // awaiting_linked_review attempt, carrying exactly what
+            // DocumentReview.mount() needs (caseId, reviewUrl, nationalId)
+            // plus display fields. 'linked' rows never had their own
+            // review_url written (link_sibling_to_pending_review() in
+            // decree_submission_prepare.py deliberately doesn't upload a
+            // second copy or set one) — they're informational only, so
+            // reviewUrl staying null for them is expected, not a bug.
             smcReviewRows = reviewAttempts.map(a => {
                 const c = reviewCaseById[a.case_id];
                 const patient = c ? patientById[c.patient_id] : null;
                 const pipelineState = (typeof a.pipeline_state === 'string')
                     ? (() => { try { return JSON.parse(a.pipeline_state); } catch (_) { return {}; } })()
                     : (a.pipeline_state || {});
+                const kind = a.document_review_status === 'awaiting_linked_review' ? 'linked' : 'primary';
                 return {
                     attemptId: a.id,
                     caseId: a.case_id,
+                    kind,
                     patientName: patient?.name || (c ? `مريض #${c.patient_id}` : `طلب #${a.case_id}`),
                     patientFileNumber: patient?.patient_file_number || '',
                     nationalId: patient?.national_id || '',
                     tumorType: c?.tumor_type || '',
                     reviewUrl: pipelineState.review_url || null,
                     preRequestId: pipelineState.pre_request_id || '',
+                    linkedPrimaryCaseId: pipelineState.linked_primary_case_id ?? null,
                 };
-            }).filter(r => r.reviewUrl); // no review_url means nothing to mount yet — shouldn't happen, but don't render a dead button if it does
+            }).filter(r => r.kind === 'linked' || r.reviewUrl); // a 'primary' row with no review_url has nothing to mount yet — shouldn't happen, but don't render a dead button if it does. 'linked' rows are informational and never have one.
 
-            smcCaseRows = rawCases.map(c => {
-                const patient = patientById[c.patient_id];
-                const plan = c.plan_source === 'OFFICIAL' ? officialPlanById[c.treatment_plan_id] : customPlanById[c.custom_treatment_plan_id];
-                const planText = plan ? (plan.mdt_treatment_plan_text || plan.website_submission_treatment_plan || '') : '';
-
-                const issues = [];
-                if (!patient) issues.push('لم يتم العثور على بيانات المريض المرتبط بهذا الطلب — تحقق من ربط الطلب بالمريض الصحيح.');
-                if (!c.tumor_type) issues.push('لم يتم تحديد نوع الورم لهذا الطلب — عدّل الطلب وحدد نوع الورم.');
-                else if (!smcCancerAliases.has(c.tumor_type)) issues.push(`نوع الورم "${escapeHtml(TUMOR_TYPE_LABELS.get(c.tumor_type) || c.tumor_type)}" غير مربوط بعد بأنواع الأورام التي يستخدمها السكربت — يحتاج أحد المسؤولين لربطه من إعدادات أنواع الأورام قبل أن يمكن إرساله.`);
-                if (!plan) issues.push('لا توجد خطة علاجية مرتبطة بهذا الطلب — أضف خطة علاجية قبل الإرسال.');
-                else if (!planText.trim()) issues.push('الخطة العلاجية المرتبطة بهذا الطلب لا تحتوي على نص — أكمل نص الخطة قبل الإرسال.');
-
-                return {
-                    ...c,
-                    patientName: patient?.name || `مريض #${c.patient_id}`,
-                    patientFileNumber: patient?.patient_file_number || '',
-                    planName: plan?.reception_display_name || 'بلا خطة',
-                    issues,
-                    openRequirements: smcRequirementsByCase.get(c.id) || [],
-                    ready: issues.length === 0,
-                };
-            });
+            // FIXED: use resolvePlanForCase() here too (previously this
+            // used the raw FK lookup directly, which is the call site
+            // that actually populates the normal list you see on open —
+            // resolvePlanForCase() was only ever wired into the search-
+            // expansion fallback, so this main view never benefited from
+            // the "tie custom plan to official plan" resolution at all).
+            smcCaseRows = rawCases.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
+            // Prune selections pointing at ids that no longer exist in the
+            // freshly-loaded set (e.g. a case that just got sent/removed by
+            // another tab) — keeps the "(N)" count on the send-selected
+            // button honest after a background refresh.
+            const stillPresentIds = new Set(smcCaseRows.map(r => Number(r.id)));
+            [...smcSelectedIds].forEach(id => { if (!stillPresentIds.has(id)) smcSelectedIds.delete(id); });
             renderSmcSubmissionPanel();
         } catch (error) {
             const root2 = getSection()?.querySelector('#smcResults');
@@ -371,15 +932,23 @@
         if (!root || !wrap) return;
         if (!smcReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
         wrap.classList.remove('hidden');
+        // 'linked' rows (same-patient siblings of a 'primary' row already
+        // in this list) get a plain informational badge instead of the
+        // review button — there is nothing to review a second time, it
+        // finishes automatically once the primary case is approved.
         root.innerHTML = smcReviewRows.map(r => `
-            <div class="dre-card p-4 mb-2 flex items-center justify-between gap-3 flex-wrap" style="background:#eff6ff;">
+            <div class="dre-card p-4 mb-2 flex items-center justify-between gap-3 flex-wrap" style="background:${r.kind === 'linked' ? '#f8fafc' : '#eff6ff'};">
                 <div class="flex-1 min-w-[240px]">
                     <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
                     <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumorType) || r.tumorType || '')}${r.preRequestId ? ` · طلب MDT رقم ${escapeHtml(r.preRequestId)}` : ''}</div>
                 </div>
-                <button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
-                    <i class="ri-file-search-line"></i> مراجعة المستند
-                </button>
+                ${r.kind === 'linked'
+                    ? `<span class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-500">
+                           <i class="ri-time-line"></i> بانتظار مراجعة مستند المريض${r.linkedPrimaryCaseId ? ` (طلب #${Number(r.linkedPrimaryCaseId)})` : ''} — سيُستكمل تلقائياً
+                       </span>`
+                    : `<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                           <i class="ri-file-search-line"></i> مراجعة المستند
+                       </button>`}
             </div>
         `).join('');
     }
@@ -453,9 +1022,14 @@
 
     function renderSmcSubmissionPanel() {
         renderSmcReviewQueue();
-        const root = getSection()?.querySelector('#smcResults');
-        const summaryEl = getSection()?.querySelector('#smcSummary');
-        const submitBtn = getSection()?.querySelector('#smcSubmitReadyBtn');
+        const section = getSection();
+        const root = section?.querySelector('#smcResults');
+        const summaryEl = section?.querySelector('#smcSummary');
+        const countEl = section?.querySelector('#smcResultCount');
+        const submitBtn = section?.querySelector('#smcSubmitReadyBtn');
+        const sendSelectedBtn = section?.querySelector('#smcSendSelectedBtn');
+        const selectAllCb = section?.querySelector('#smcSelectAllFiltered');
+        const selectedHintEl = section?.querySelector('#smcSelectedCountHint');
         if (!root) return;
         const readyCount = smcCaseRows.filter(r => r.ready).length;
         const blockedCount = smcCaseRows.length - readyCount;
@@ -464,19 +1038,69 @@
                 ? `${smcCaseRows.length} طلب بحالة "جاهز للتقديم" · ${readyCount} جاهز فعلياً للإرسال${blockedCount ? ` · ${blockedCount} يحتاج مراجعة قبل الإرسال` : ''}`
                 : 'لا توجد طلبات بحالة "جاهز للتقديم" حالياً.';
         }
-        if (submitBtn) submitBtn.disabled = readyCount === 0 || smcSending;
         if (!smcCaseRows.length) {
+            if (countEl) countEl.textContent = '';
+            if (submitBtn) submitBtn.disabled = true;
+            if (sendSelectedBtn) { sendSelectedBtn.disabled = true; sendSelectedBtn.innerHTML = '<i class="ri-checkbox-multiple-line"></i> إرسال المحدد (0)'; }
+            if (selectAllCb) { selectAllCb.checked = false; selectAllCb.disabled = true; }
+            if (selectedHintEl) selectedHintEl.textContent = '';
             root.innerHTML = '<div class="text-center text-slate-400 py-10">لا توجد طلبات جاهزة للمراجعة الآن.</div>';
             return;
         }
-        root.innerHTML = smcCaseRows.map(r => `
+
+        // getFilteredSmcCaseRows() reflects exactly whatever was applied
+        // by the last "بحث" click (plus the always-live sort) — this is
+        // the ONLY set every button/checkbox below acts on, so "send all"
+        // and "select all" can never reach past the filtered rows shown
+        // here into the full underlying smcCaseRows.
+        const data = getFilteredSmcCaseRows();
+        const filtersActive = Boolean(smcAppliedFilters.idQuery || smcAppliedFilters.planQuery || smcAppliedFilters.dateFrom || smcAppliedFilters.dateTo || smcAppliedFilters.statusFilter !== 'all');
+        const filteredReadyIds = data.filter(r => r.ready).map(r => Number(r.id));
+
+        if (countEl) {
+            countEl.textContent = !filtersActive
+                ? ''
+                : (data.length === 0 ? 'لا توجد طلبات مطابقة للفلاتر المطبّقة' : `${data.length} من ${smcCaseRows.length} طلب مطابق للفلاتر المطبّقة (${filteredReadyIds.length} جاهز للإرسال)`);
+        }
+
+        if (submitBtn) {
+            submitBtn.disabled = filteredReadyIds.length === 0 || smcSending;
+            submitBtn.innerHTML = `<i class="ri-send-plane-fill"></i> إرسال كل الجاهز الظاهر بعد الفلترة (${filteredReadyIds.length})`;
+        }
+        if (selectAllCb) {
+            selectAllCb.disabled = filteredReadyIds.length === 0;
+            const allSelected = filteredReadyIds.length > 0 && filteredReadyIds.every(id => smcSelectedIds.has(id));
+            selectAllCb.checked = allSelected;
+            selectAllCb.indeterminate = !allSelected && filteredReadyIds.some(id => smcSelectedIds.has(id));
+        }
+        const selectedInView = filteredReadyIds.filter(id => smcSelectedIds.has(id)).length;
+        if (selectedHintEl) {
+            selectedHintEl.textContent = smcSelectedIds.size
+                ? `${smcSelectedIds.size} طلب محدد للإرسال${selectedInView !== smcSelectedIds.size ? ` (${selectedInView} منها ضمن النتائج الحالية)` : ''}`
+                : '';
+        }
+        if (sendSelectedBtn) {
+            sendSelectedBtn.disabled = smcSelectedIds.size === 0 || smcSending;
+            sendSelectedBtn.innerHTML = `<i class="ri-checkbox-multiple-line"></i> إرسال المحدد (${smcSelectedIds.size})`;
+        }
+
+        if (!data.length) {
+            root.innerHTML = '<div class="text-center text-slate-400 py-10">لا توجد طلبات مطابقة للفلاتر المطبّقة.</div>';
+            return;
+        }
+        root.innerHTML = data.map(r => `
             <div class="dre-card p-4 mb-2 flex items-start justify-between gap-3 flex-wrap ${r.ready ? '' : 'border-amber-300'}" style="${r.ready ? '' : 'background:#fffbeb;'}">
-                <div class="flex-1 min-w-[240px]">
-                    <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
-                    <div class="text-sm text-slate-600 mt-0.5">${escapeHtml(r.planName)}</div>
-                    <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumor_type) || r.tumor_type || 'بلا نوع ورم محدد')}</div>
-                    ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
-                    ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
+                <div class="flex items-start gap-3 flex-1 min-w-[240px]">
+                    ${r.ready
+                        ? `<input type="checkbox" class="smc-row-checkbox mt-1" data-action="smc-select-row" data-case-id="${Number(r.id)}" ${smcSelectedIds.has(Number(r.id)) ? 'checked' : ''}>`
+                        : `<span class="mt-1 w-[1.05rem]"></span>`}
+                    <div class="flex-1">
+                        <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
+                        <div class="text-sm text-slate-600 mt-0.5">${escapeHtml(r.planName)}</div>
+                        <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumor_type) || r.tumor_type || 'بلا نوع ورم محدد')}</div>
+                        ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
+                        ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
+                    </div>
                 </div>
                 <div class="flex flex-col items-end gap-2">
                     ${r.ready ? `<span class="dre-status dre-status-ready">جاهز للإرسال</span>` : `<span class="dre-status dre-status-open">يحتاج مراجعة</span>`}
@@ -488,8 +1112,16 @@
 
     async function submitToSmc(caseIds) {
         if (smcSending) return;
-        const targetIds = (caseIds && caseIds.length) ? caseIds : smcCaseRows.filter(r => r.ready).map(r => Number(r.id));
-        if (!targetIds.length) { showSmcMessage('لا توجد طلبات جاهزة للإرسال الآن — راجع رسائل التنبيه أعلاه لمعرفة سبب عدم الجاهزية.', 'partial'); return; }
+        // IMPORTANT: an explicitly-passed array (even an empty one, e.g.
+        // "send all filtered" when the current filter happens to match
+        // zero ready rows) must NEVER silently fall back to "every ready
+        // row in the whole module" — that was the exact bug being fixed
+        // here. Only a genuine null/undefined (no argument at all) falls
+        // back to the full ready set; every call site in this file now
+        // always passes an explicit array, so that fallback is effectively
+        // unreachable, kept only as a defensive default.
+        const targetIds = Array.isArray(caseIds) ? caseIds : smcCaseRows.filter(r => r.ready).map(r => Number(r.id));
+        if (!targetIds.length) { showSmcMessage('لا توجد طلبات جاهزة للإرسال ضمن الفلاتر/التحديد الحالي — راجع رسائل التنبيه أعلاه أو عدّل الفلاتر.', 'partial'); return; }
 
         const confirmed = global.confirm(
             `سيتم إرسال ${targetIds.length} طلب${targetIds.length > 1 ? '(ات)' : ''} فعلياً إلى موقع المجالس الطبيه الآن.\n` +

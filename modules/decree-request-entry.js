@@ -397,17 +397,35 @@
     // Python script's TUMOR_TYPE_CONFIG/_EXTRA_ALIASES already recognizes (or
     // register it there first) so the two stay in sync and the submission
     // script never fails a row with "Unrecognized tumor type".
+    // customTumor now ALWAYS carries the verbatim raw cancer_type_group
+    // text (never null, except the empty-input guard below) — not just
+    // for OTHER_CUSTOM. tumorType stays a coarse classification code for
+    // filtering/reporting, but it's lossy: TUMOR_TYPES has ~42 fixed
+    // codes plus OTHER_ONCOLOGY as a single catch-all bucket, so two
+    // different real cancer types can both land on OTHER_ONCOLOGY. Before
+    // this change customTumor was null in that case, so the ONE thing
+    // that actually told you which cancer type the patient had was
+    // silently discarded the moment it didn't match a fixed code —
+    // exportSubmissionOnly() below now depends on this always being
+    // present to look up the correct submission label for EVERY case,
+    // not just the OTHER_CUSTOM ones. This does not add a new RPC
+    // parameter — p_tumor_type_custom already exists and is already sent
+    // on every call below; only when it's populated changes. If the SQL
+    // side has a CHECK constraint tying tumor_type_custom to
+    // tumor_type = 'OTHER_CUSTOM', that constraint needs dropping/relaxing
+    // to match, or every create_decree_request_case_v2 call will start
+    // failing for non-custom cancer types.
     function deriveTumorTypeFromCancerGroup(cancerTypeGroup) {
         const raw = (cancerTypeGroup || '').trim();
         if (!raw) return { tumorType: 'OTHER_CUSTOM', customTumor: '' };
         const norm = normalizeArabicForMatch(raw);
         const code = TUMOR_TYPE_BY_NORMALIZED_LABEL.get(norm);
-        if (code) return { tumorType: code, customTumor: null };
+        if (code) return { tumorType: code, customTumor: raw };
         if (CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL.has(raw)) {
             // Recognized by the authoritative, submission-synced list, just
             // not one of the older TUMOR_TYPES codes — a real cancer type,
             // not a custom one.
-            return { tumorType: 'OTHER_ONCOLOGY', customTumor: null };
+            return { tumorType: 'OTHER_ONCOLOGY', customTumor: raw };
         }
         return { tumorType: 'OTHER_CUSTOM', customTumor: raw };
     }
@@ -536,6 +554,11 @@
     // any submission state or fires anything at the SMC website.
     let currentPatientSearchToken = 0;
     let patientSearchTimer = null;
+    // Debounce timer + staleness token for the Cases-tab server-side
+    // search expansion (maybeExpandSearchFromServer()) — see its comment
+    // below for why this exists.
+    let caseSearchExpandTimer = null;
+    let searchExpandToken = 0;
     let submitting = false;
     // Queue of extra decree requests for the SAME patient, staged locally in
     // the browser and only sent to the server when "إنشاء الطلب/الطلبات" is
@@ -566,6 +589,20 @@
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#039;');
+    }
+
+    // Converts Arabic-Indic (٠-٩) and Extended Arabic-Indic/Persian (۰-۹)
+    // digits to plain Western 0-9, and strips spaces/dashes. National IDs
+    // get typed and stored in either digit script depending on the input
+    // method (Arabic keyboards default to Arabic-Indic numerals), so a
+    // plain .includes() search silently finds nothing the moment the two
+    // sides use different digit shapes — this normalizes both sides of any
+    // ID-number comparison so that mismatch can't happen.
+    function normalizeDigits(value) {
+        return String(value ?? '')
+            .replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 0x0660))
+            .replace(/[\u06F0-\u06F9]/g, d => String(d.charCodeAt(0) - 0x06F0))
+            .replace(/[\s\-]/g, '');
     }
 
     function asArray(value) {
@@ -671,6 +708,16 @@
                 #${SECTION_ID} .dre-status-open { background:#fef3c7; color:#92400e; }
                 #${SECTION_ID} .dre-status-final { background:#dcfce7; color:#166534; }
                 #${SECTION_ID} .dre-status-closed { background:#e2e8f0; color:#475569; }
+                /* Search boxes with a leading icon (dreCaseSearchId,
+                   dreCaseSearchPlan, dreUniSearch, and the smc-submissions
+                   equivalents) — a plain bare <input> with no visual
+                   affordance read as unfinished, so these get an icon,
+                   consistent padding, and a focus ring like the rest of
+                   the form controls. */
+                #${SECTION_ID} .dre-search-box { position:relative; min-width:220px; }
+                #${SECTION_ID} .dre-search-icon { position:absolute; top:50%; transform:translateY(-50%); right:.65rem; color:#94a3b8; font-size:.95rem; pointer-events:none; }
+                #${SECTION_ID} .dre-search-input { padding-right:2rem; }
+                #${SECTION_ID} .dre-search-input:focus { border-color:#6366f1; box-shadow:0 0 0 2px #e0e7ff; outline:none; }
                 /* Generic searchable-select wrapper (makeSelectSearchable())
                    — turns any plain <select> into a type-to-filter box.
                    The real <select> stays in the DOM (needed so its
@@ -895,7 +942,12 @@
                                 <div><label class="dre-label" for="dreCaseSubmittedBy">تم الإنشاء بواسطة</label><select id="dreCaseSubmittedBy" class="dre-input"><option value="all">الكل</option></select></div>
                                 <div><label class="dre-label" for="dreCaseDateFrom">من تاريخ</label><input id="dreCaseDateFrom" type="date" class="dre-input"></div>
                                 <div><label class="dre-label" for="dreCaseDateTo">إلى تاريخ</label><input id="dreCaseDateTo" type="date" class="dre-input"></div>
-                                <div><label class="dre-label" for="dreCaseSearch">بحث</label><input id="dreCaseSearch" class="dre-input" placeholder="المريض أو الخطة أو الرقم"></div>
+                                <div><label class="dre-label" for="dreCaseSearchId">بحث بالرقم القومي أو اسم المريض</label>
+                                    <div class="dre-search-box"><i class="ri-user-search-line dre-search-icon"></i><input id="dreCaseSearchId" class="dre-input dre-search-input" placeholder="الرقم القومي، رقم الملف، رقم الطلب، أو اسم المريض"></div>
+                                </div>
+                                <div><label class="dre-label" for="dreCaseSearchPlan">بحث بنص الخطة العلاجية</label>
+                                    <div class="dre-search-box"><i class="ri-file-text-line dre-search-icon"></i><input id="dreCaseSearchPlan" class="dre-input dre-search-input" placeholder="اكتب كلمة أو جزء من نص الخطة"></div>
+                                </div>
                                 <div><label class="dre-label" for="dreCasesPageSize">عدد الصفوف المعروضة</label><select id="dreCasesPageSize" class="dre-input">
                                     <option value="25" selected>آخر 25 طلب</option>
                                     <option value="50">آخر 50 طلب</option>
@@ -924,7 +976,9 @@
                                 </select></div>
                                 <div><label class="dre-label" for="dreUniDateFrom">من تاريخ</label><input id="dreUniDateFrom" type="date" class="dre-input"></div>
                                 <div><label class="dre-label" for="dreUniDateTo">إلى تاريخ</label><input id="dreUniDateTo" type="date" class="dre-input"></div>
-                                <div><label class="dre-label" for="dreUniSearch">بحث</label><input id="dreUniSearch" class="dre-input" placeholder="المريض أو الخطة أو الرقم القومي"></div>
+                                <div><label class="dre-label" for="dreUniSearch">بحث</label>
+                                    <div class="dre-search-box"><i class="ri-search-line dre-search-icon"></i><input id="dreUniSearch" class="dre-input dre-search-input" placeholder="المريض أو الخطة أو الرقم القومي"></div>
+                                </div>
                                 <div><label class="dre-label" for="dreUniPageSize">عدد الصفوف المعروضة</label><select id="dreUniPageSize" class="dre-input">
                                     <option value="25" selected>آخر 25</option>
                                     <option value="50">آخر 50</option>
@@ -1190,7 +1244,8 @@
         const planInput = section.querySelector('#drePlanSearch');
         const cancerTypeSelect = section.querySelector('#dreCancerType');
         const requestCategorySelect = section.querySelector('#dreRequestCategory');
-        const caseSearch = section.querySelector('#dreCaseSearch');
+        const caseSearchId = section.querySelector('#dreCaseSearchId');
+        const caseSearchPlan = section.querySelector('#dreCaseSearchPlan');
         const status = section.querySelector('#dreCaseStatus');
 
         const patientDropdown = section.querySelector('#drePatientDropdown');
@@ -1262,7 +1317,16 @@
                 else if (mappingField === 'plan') onMappingPlanChange(id, value);
             }
         });
-        caseSearch.addEventListener('input', renderCases);
+        caseSearchId.addEventListener('input', () => {
+            renderCases();
+            clearTimeout(caseSearchExpandTimer);
+            caseSearchExpandTimer = setTimeout(maybeExpandSearchFromServer, SEARCH_DEBOUNCE_MS);
+        });
+        caseSearchPlan.addEventListener('input', () => {
+            renderCases();
+            clearTimeout(caseSearchExpandTimer);
+            caseSearchExpandTimer = setTimeout(maybeExpandSearchFromServer, SEARCH_DEBOUNCE_MS);
+        });
         status.addEventListener('change', renderCases);
         section.querySelector('#dreCaseTumorType').addEventListener('change', renderCases);
         section.querySelector('#dreCaseSubmittedBy').addEventListener('change', renderCases);
@@ -2314,17 +2378,38 @@
         renderPlanResults('');
     }
 
-    // Keeps the two cascade dropdowns in sync whenever a plan gets picked
-    // through a path that bypasses them (the "الأكثر استخدامًا" quick-pick
-    // chips) — correctness comes from the plan's OWN cancer_type_group/
-    // default_request_category either way, this just keeps the visible
-    // dropdowns honest about what's actually selected.
+    // Keeps the category dropdown in sync whenever a plan gets picked
+    // through a path that bypasses the cascade (the "الأكثر استخدامًا"
+    // quick-pick chips, the inverted "لا أعرف نوع السرطان" global search,
+    // and the cross-cancer-type disambiguation modal).
+    //
+    // IMPORTANT: this used to also overwrite selectedCancerTypeGroup with
+    // the PLAN's own cancer_type_group — that was the actual bug. The
+    // whole point of the inverted search / cross-cancer-type modal is to
+    // find a plan that's filed under a DIFFERENT cancer type than the
+    // patient's real one; syncing the cascade's cancer-type dropdown to
+    // match the plan meant that field silently stopped meaning "what the
+    // patient has" and started meaning "wherever this plan happens to be
+    // catalogued" the moment someone used that search. "1. نوع السرطان *"
+    // is patient truth and must only ever be set by the person, via
+    // onCancerTypeChange() — never inferred from a plan. See the matching
+    // note on buildPayloadFromCurrentForm()'s tumorType derivation.
+    //
+    // Category IS still synced from the plan: it's a service-type
+    // classification (scan/medication/surgery/...), not a diagnosis, and
+    // isn't the field that was reported broken.
     function syncCascadeToPlan(plan) {
         if (!plan) return;
-        selectedCancerTypeGroup = bucketKeyForGroup(plan.cancer_type_group) || selectedCancerTypeGroup;
         selectedRequestCategory = plan.default_request_category || selectedRequestCategory;
-        renderCancerTypeOptions();
         renderCategoryOptions();
+        // If the patient's actual cancer type still hasn't been chosen at
+        // all (most likely: they went straight to the inverted "بحث في كل
+        // الخطط" search before touching dropdown #1), nudge them — it's
+        // required at submit time regardless, but a nudge now is better
+        // than discovering it's missing after everything else is filled in.
+        if (!selectedCancerTypeGroup) {
+            toast('اختر الآن نوع السرطان الفعلي الذي يعاني منه المريض (قد يختلف عن نوع السرطان المصنّفة تحته هذه الخطة بالكتالوج)', 'info');
+        }
     }
 
     function filterPlansUI() {
@@ -2838,7 +2923,19 @@
     // renderCases()) can say "X من Y طلب مطابق" instead of just X.
     function getFilteredCases() {
         const section = getSection();
-        const query = section?.querySelector('#dreCaseSearch')?.value.trim().toLowerCase() || '';
+        // Two independent boxes, ANDed together: the first box matches
+        // either an ID number (digits-only, with Arabic-Indic numerals
+        // normalized to Western so an ID typed or stored in either digit
+        // script still matches) OR the patient's name (plain lowercase
+        // substring); the second is a free-text box for anything that
+        // lives inside the treatment plan's wording. Splitting them avoids
+        // the old single combined box either over-matching (a stray digit
+        // inside plan text) or under-matching (a digit-script mismatch
+        // made the ID silently never match anything).
+        const idQueryRaw = section?.querySelector('#dreCaseSearchId')?.value.trim() || '';
+        const idQueryDigits = normalizeDigits(idQueryRaw);
+        const idQueryText = idQueryRaw.toLowerCase();
+        const planQuery = (section?.querySelector('#dreCaseSearchPlan')?.value || '').trim().toLowerCase();
         const status = section?.querySelector('#dreCaseStatus')?.value || 'all';
         const tumorType = section?.querySelector('#dreCaseTumorType')?.value || 'all';
         const submittedBy = section?.querySelector('#dreCaseSubmittedBy')?.value || 'all';
@@ -2856,10 +2953,98 @@
                 const created = r.created_at ? new Date(r.created_at) : null;
                 if (!created || Number.isNaN(created.getTime()) || created > new Date(`${dateTo}T23:59:59.999`)) return false;
             }
-            if (!query) return true;
-            return [r.patient_name, r.national_id, r.patient_file_number, r.reception_display_name, r.website_protocol_code, r.website_request_id, r.case_id]
-                .filter(Boolean).join(' ').toLowerCase().includes(query);
+            if (idQueryRaw) {
+                const idHaystack = normalizeDigits([r.national_id, r.patient_file_number, r.case_id, r.website_request_id].filter(Boolean).join(' '));
+                const nameHaystack = (r.patient_name || '').toLowerCase();
+                const idMatches = idQueryDigits && idHaystack.includes(idQueryDigits);
+                const nameMatches = nameHaystack.includes(idQueryText);
+                if (!idMatches && !nameMatches) return false;
+            }
+            if (planQuery) {
+                // Every treatment-plan text field that could realistically
+                // hold the keyword the user typed: the catalog/custom
+                // plan's display name, its official "اسم الخطة الرسمي" /
+                // medical-report wording, the MDT submission-script text,
+                // the free-text notes, and the diagnosis code/names.
+                // r.diagnosis_names comes back as an array from
+                // decree_request_case_export, so it's joined first.
+                const diagnosisNames = Array.isArray(r.diagnosis_names) ? r.diagnosis_names.filter(Boolean).join(' ') : '';
+                const planHaystack = [
+                    r.patient_name,
+                    r.reception_display_name,
+                    r.custom_plan_name,
+                    r.website_protocol_code,
+                    r.website_submission_treatment_plan,
+                    r.medical_report_treatment_plan_text,
+                    r.mdt_treatment_plan_text,
+                    r.diagnosis_code,
+                    diagnosisNames,
+                    r.notes,
+                ].filter(Boolean).join(' ').toLowerCase();
+                if (!planHaystack.includes(planQuery)) return false;
+            }
+            return true;
         });
+    }
+
+    // ─── server-side search fallback ───────────────────────────────────
+    // loadCases() only ever loads the CASE_LIMIT (500) most recent
+    // requests — that's the actual reason a correctly-typed ID or plan
+    // keyword can still show "no results": the request may simply be
+    // older than that window and was never fetched into caseRows in the
+    // first place, so no amount of fixing the in-memory matching logic
+    // helps. This queries Supabase directly (not limited to that window)
+    // and merges any hits into caseRows, but ONLY when the local search
+    // came up empty — so normal browsing/searching within the recent
+    // window stays instant and never hits the network.
+    async function maybeExpandSearchFromServer() {
+        const section = getSection();
+        const idQueryRaw = section?.querySelector('#dreCaseSearchId')?.value.trim() || '';
+        const planQueryRaw = (section?.querySelector('#dreCaseSearchPlan')?.value || '').trim();
+        if (!idQueryRaw && !planQueryRaw) return;
+        if (getFilteredCases().length > 0) return; // already have local matches, no need to reach out
+        const token = ++searchExpandToken;
+        const countEl = section?.querySelector('#dreCasesResultCount');
+        if (countEl) countEl.textContent = 'جارٍ البحث في كل الطلبات المحفوظة (وليس فقط الأحدث)...';
+        try {
+            const orParts = [];
+            const idDigits = normalizeDigits(idQueryRaw);
+            if (idDigits) {
+                ['national_id', 'patient_file_number', 'website_request_id'].forEach(col => orParts.push(`${col}.ilike.*${idDigits}*`));
+                if (/^\d+$/.test(idDigits)) orParts.push(`case_id.eq.${idDigits}`);
+            }
+            if (idQueryRaw) {
+                orParts.push(`patient_name.ilike.*${escapeIlikeValue(idQueryRaw)}*`);
+            }
+            if (planQueryRaw) {
+                const q = escapeIlikeValue(planQueryRaw);
+                ['reception_display_name', 'custom_plan_name', 'website_protocol_code', 'website_submission_treatment_plan', 'medical_report_treatment_plan_text', 'mdt_treatment_plan_text', 'notes', 'diagnosis_code']
+                    .forEach(col => orParts.push(`${col}.ilike.*${q}*`));
+            }
+            if (!orParts.length) return;
+            const url = `${SUPABASE_URL}/rest/v1/decree_request_case_export?select=*&or=(${orParts.join(',')})&order=created_at.desc&limit=100`;
+            const res = await axios.get(url, { headers: getHeaders() });
+            if (token !== searchExpandToken) return; // a newer search superseded this one
+            const found = res.data || [];
+            if (found.length) {
+                const existingIds = new Set(caseRows.map(r => r.case_id));
+                const merged = found.filter(r => !existingIds.has(r.case_id));
+                if (merged.length) caseRows = [...caseRows, ...merged];
+            }
+            renderCases();
+        } catch (error) {
+            if (token !== searchExpandToken) return;
+            console.warn('[DRE] server-side search expansion failed', error);
+            renderCases();
+        }
+    }
+
+    // PostgREST's or=(...) syntax treats comma/parenthesis/period as
+    // structural, so a search value containing them would otherwise break
+    // the filter (or get silently misparsed) — strip them since they're
+    // never meaningful inside a plan-text/name search term anyway.
+    function escapeIlikeValue(value) {
+        return String(value ?? '').replace(/[(),]/g, ' ').trim();
     }
 
     // Applies the row-count cap (25/50/100/all) on top of getFilteredCases().
@@ -3062,8 +3247,12 @@
                 if (!created || Number.isNaN(created.getTime()) || created > new Date(`${dateTo}T23:59:59.999`)) return false;
             }
             if (!query) return true;
-            return [r.patient_name, r.national_id, r.patient_file_number, r.plan_or_decree_name, r.decree_number, r.source_id]
-                .filter(Boolean).join(' ').toLowerCase().includes(query);
+            // normalizeDigits() on both sides so an ID typed with
+            // Arabic-Indic numerals still matches one stored in Western
+            // digits (or vice versa) — same fix as getFilteredCases().
+            const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.plan_or_decree_name, r.decree_number, r.source_id]
+                .filter(Boolean).join(' ').toLowerCase();
+            return haystack.includes(query) || normalizeDigits(haystack).includes(normalizeDigits(query));
         });
     }
 
@@ -3285,6 +3474,27 @@
         if (tumorType === 'OTHER_CUSTOM' && !customTumor) return toast('اكتب نوع الورم المخصص', 'error');
         if (editingCasePlan.diagnosis_required && !diagnosisCode) return toast('هذه الخطة تحتاج كود تشخيص', 'error');
 
+        // FIXED (2026-09-11): this used to send p_tumor_type_custom as
+        // `tumorType === 'OTHER_CUSTOM' ? customTumor : null` - so editing
+        // ANY case whose tumor type wasn't manually set to "أخرى / مخصص"
+        // saved null here, with nothing to fall back to. That's exactly
+        // how the OTHER_ONCOLOGY backfill batch (case 3049 and 63 others)
+        // ended up with tumor_type_custom = null even though the real
+        // diagnosis was sitting right there on editingCasePlan the whole
+        // time - the create-case form already derives it via
+        // deriveTumorTypeFromCancerGroup(), this edit form just never did.
+        // Now: same derivation, same fallback order as the create form -
+        // a manually-typed OTHER_CUSTOM value always wins (explicit staff
+        // input beats an inferred one), otherwise fall back to whatever
+        // the currently-selected plan's cancer_type_group derives to. This
+        // means re-saving one of the 64 broken cases through this form -
+        // even just to fix a diagnosis code or add a note - now also
+        // self-heals its tumor_type_custom instead of leaving it null.
+        const derivedFromEditPlan = deriveTumorTypeFromCancerGroup(editingCasePlan.cancer_type_group);
+        const effectiveCustomTumor = (tumorType === 'OTHER_CUSTOM' && customTumor)
+            ? customTumor
+            : (derivedFromEditPlan.customTumor || null);
+
         const btn = section.querySelector('#dreSaveCaseEditBtn');
         btn.disabled = true;
         try {
@@ -3292,7 +3502,7 @@
                 p_case_id: caseId,
                 p_treatment_plan_id: Number(editingCasePlan.id),
                 p_tumor_type: tumorType,
-                p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
+                p_tumor_type_custom: effectiveCustomTumor,
                 p_diagnosis_code: diagnosisCode,
                 p_notes: notes,
                 p_needs_document_update: needsDocUpdate,
@@ -3375,19 +3585,32 @@
         const needsDocUpdate = (section?.querySelector('#dreNeedsDocUpdate')?.value || NEEDS_DOC_UPDATE_NO) === NEEDS_DOC_UPDATE_YES;
         if (!selectedPlan && !selectedCustomPlan) { if (!silent) showSubmitError('اختر خطة علاجية أولاً'); return null; }
         if (!selectedCancerTypeGroup) { if (!silent) showSubmitError('اختر نوع السرطان أولاً'); return null; }
-        // Derived from the chosen cancer type, not typed separately — see
-        // deriveTumorTypeFromCancerGroup(). Prefer the plan's own
-        // cancer_type_group when a catalog plan is selected (most precise,
-        // tied to that exact row); fall back to whatever's picked in the
-        // cascade dropdown for custom plans, which have no such field.
-        const { tumorType, customTumor } = deriveTumorTypeFromCancerGroup(selectedPlan?.cancer_type_group || selectedCancerTypeGroup);
+        // Derived from "1. نوع السرطان *" ONLY — this is the patient's
+        // actual diagnosis and it is the single source of truth for the
+        // case's stored cancer type, always. It used to prefer the
+        // SELECTED PLAN's own cancer_type_group instead whenever a
+        // catalog plan was chosen — which sounds "more precise" but is
+        // exactly backwards once you factor in the inverted/"لا أعرف نوع
+        // السرطان" search and the cross-cancer-type modal: those exist
+        // specifically so staff can find a plan that's filed under some
+        // OTHER cancer type than the one the patient actually has (e.g. a
+        // breast-cancer patient needing "Brain MRI With Contrast", which
+        // only happens to be catalogued under Eye Tumors). Preferring the
+        // plan's cancer_type_group meant every such case got silently
+        // reported and exported under the WRONG cancer type. The plan
+        // search/disambiguation above is for finding the right catalog
+        // row (procedure code, MDT text, value) ONLY — it must never
+        // decide what cancer type gets recorded. See also
+        // syncCascadeToPlan(), which no longer touches
+        // selectedCancerTypeGroup for the same reason.
+        const { tumorType, customTumor } = deriveTumorTypeFromCancerGroup(selectedCancerTypeGroup);
         if (selectedPlan?.diagnosis_required && !diagnosisCode) { if (!silent) showSubmitError('هذه الخطة تحتاج تأكيد كود التشخيص قبل الإرسال'); return null; }
         const label = selectedPlan ? selectedPlan.reception_display_name : (selectedCustomPlan?.name || 'خطة مخصصة');
         const rpcBody = selectedCustomPlan ? {
             p_patient_id: null,
             p_treatment_plan_id: null,
             p_tumor_type: tumorType,
-            p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
+            p_tumor_type_custom: customTumor,// always sent now, not just for OTHER_CUSTOM - see deriveTumorTypeFromCancerGroup() note
             p_diagnosis_code: diagnosisCode,
             p_notes: notes || null,
             p_website_request_id: null,
@@ -3402,7 +3625,7 @@
             p_patient_id: null,
             p_treatment_plan_id: Number(selectedPlan.id),
             p_tumor_type: tumorType,
-            p_tumor_type_custom: tumorType === 'OTHER_CUSTOM' ? customTumor : null,
+            p_tumor_type_custom: customTumor,// always sent now, not just for OTHER_CUSTOM - see deriveTumorTypeFromCancerGroup() note
             p_diagnosis_code: diagnosisCode,
             p_notes: notes || null,
             p_website_request_id: null,
@@ -3875,6 +4098,33 @@
     // created before that mapping can still contain null custom-plan fields,
     // so protocol-code-only lookup is insufficient. Resolve by protocol first,
     // then by normalized reception name (the mapping RPC preserves that name).
+    // The patient's ACTUAL cancer type for this case, independent of
+    // wherever the matched plan happens to be filed in the catalog. Used
+    // by exportCases() and exportSubmissionOnly() below instead of each
+    // reading plan.cancer_type_group directly — see the note on
+    // buildPayloadFromCurrentForm()'s tumorType derivation and
+    // syncCascadeToPlan() for why the plan's own cancer_type_group is the
+    // WRONG source once the inverted "لا أعرف نوع السرطان" search or the
+    // cross-cancer-type modal is involved. Returns raw Arabic text
+    // matching CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL's keys, or null.
+    function caseCancerTypeGroupAr(r, plan) {
+        // r.tumor_type_custom is populated for every case created after
+        // this fix, for ANY cancer type — not just OTHER_CUSTOM — see
+        // deriveTumorTypeFromCancerGroup(). It's the verbatim text the
+        // user picked in "1. نوع السرطان *", so it's authoritative
+        // whenever present.
+        const stored = (r.tumor_type_custom || '').trim();
+        if (stored) return stored;
+        // Legacy fallback for cases created BEFORE this fix, where
+        // tumor_type_custom was only saved for OTHER_CUSTOM — the real
+        // patient cancer type was never preserved for those older rows,
+        // so this falls back to the old (imprecise) behavior. If that row
+        // was created via the inverted/cross-cancer-type search, this can
+        // still be wrong; there is no way to recover the true value after
+        // the fact for rows this old.
+        return plan?.cancer_type_group || null;
+    }
+
     function catalogPlanForCase(r) {
         const protocol = r.website_protocol_code || r.website_protocol || null;
         if (protocol) {
@@ -3935,8 +4185,8 @@
             const markedDoneParts = splitDateTimeParts(r.marked_done_at);
             const plan = catalogPlanForCase(r);
             const isUnresolvedCustom = !plan || (r.plan_source && r.plan_source !== 'OFFICIAL');
-            const cancerTypeGroupAr = plan?.cancer_type_group || '';
-            const cancerTypeEn = plan ? submissionCancerTypeLabel(cancerTypeGroupAr) : null;
+            const cancerTypeGroupAr = caseCancerTypeGroupAr(r, plan) || '';
+            const cancerTypeEn = cancerTypeGroupAr ? submissionCancerTypeLabel(cancerTypeGroupAr) : null;
             return {
                 'رقم الحالة الداخلي': r.case_id,
                 'تاريخ الإنشاء': createdParts.date,
@@ -4029,13 +4279,25 @@
         const skippedNoPlan = [];
         const skippedNoNationalId = [];
         const skippedNoCancerTypeMapping = [];
+        // Rows whose plan has no real MDT text get skipped rather than
+        // exported with a blank Col E — an empty MDT cell is exactly what
+        // was letting the submission script fall back to the plan's
+        // "اسم الخطة الرسمي" (website name) as if it were the MDT text.
+        // Skipping here forces the plan to be completed in the catalog
+        // before its cases can ever be submitted with the wrong text.
+        const skippedNoMdtText = [];
         const rows = [];
         data.forEach(r => {
             const plan = catalogPlanForCase(r);
             if (!plan) { skippedNoPlan.push(r.patient_name || r.case_id); return; }
             if (!r.national_id) { skippedNoNationalId.push(r.patient_name || r.case_id); return; }
-            const cancerTypeLabel = submissionCancerTypeLabel(plan.cancer_type_group);
-            if (!cancerTypeLabel) { skippedNoCancerTypeMapping.push(`${r.patient_name || r.case_id} (${plan.cancer_type_group || '—'})`); return; }
+            if (!plan.mdt_treatment_plan_text || !plan.mdt_treatment_plan_text.trim()) {
+                skippedNoMdtText.push(`${r.patient_name || r.case_id} (خطة: ${plan.reception_display_name || '—'})`);
+                return;
+            }
+            const cancerTypeGroupAr = caseCancerTypeGroupAr(r, plan);
+            const cancerTypeLabel = cancerTypeGroupAr ? submissionCancerTypeLabel(cancerTypeGroupAr) : null;
+            if (!cancerTypeLabel) { skippedNoCancerTypeMapping.push(`${r.patient_name || r.case_id} (${cancerTypeGroupAr || '—'})`); return; }
             rows.push([
                 r.national_id,
                 plan.medical_report_treatment_plan_text || plan.reception_display_name,
@@ -4052,14 +4314,18 @@
         const wb = global.XLSX.utils.book_new();
         global.XLSX.utils.book_append_sheet(wb, ws, 'Submission');
         global.XLSX.writeFile(wb, `decree_submission_only_${new Date().toISOString().slice(0, 10)}.xlsx`);
-        const skippedTotal = skippedNoPlan.length + skippedNoNationalId.length + skippedNoCancerTypeMapping.length;
+        const skippedTotal = skippedNoPlan.length + skippedNoNationalId.length + skippedNoCancerTypeMapping.length + skippedNoMdtText.length;
         if (skippedNoCancerTypeMapping.length) {
             console.warn('[DRE] Skipped — no English submission label mapped for these cancer types:', skippedNoCancerTypeMapping);
+        }
+        if (skippedNoMdtText.length) {
+            console.warn('[DRE] Skipped — plan has no MDT text (Col E would have been blank/wrong):', skippedNoMdtText);
         }
         toast(
             skippedTotal
                 ? `تم التصدير (بدون صف عناوين) — تم تخطي ${skippedTotal} طلب `
                     + `(${skippedNoPlan.length} خطط مخصصة، ${skippedNoNationalId.length} بدون رقم قومي، `
+                    + `${skippedNoMdtText.length} بدون نص خطة MDT، `
                     + `${skippedNoCancerTypeMapping.length} نوع سرطان غير مطابق — راجع الـ console)`
                 : 'تم تصدير ملف التقديم (بدون صف عناوين، كما يتوقع سكربت التقديم)',
             skippedTotal ? 'info' : 'success'

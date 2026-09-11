@@ -232,7 +232,7 @@
      * it as CLOSED and it will never appear in pendingRequestsBlockHtml
      * above. This block exists purely to answer "wait, why doesn't this
      * patient have a pending request for something that still needs
-     * attention?" -- the likely answer, within the last ~10 days, is
+     * attention?" -- the likely answer, within the last ~20 days, is
      * "they just got declined/redirected, here's what the letter said". */
     function adminLetterNoticesForRow(row) {
         return Array.isArray(row.admin_letter_notices) ? row.admin_letter_notices : [];
