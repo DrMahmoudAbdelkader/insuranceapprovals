@@ -3208,12 +3208,57 @@
     // 'DECREE_REQUEST' for rows from this module, 'REVENUE' for rows from
     // the revenue module's decree-renewal tracker. View-only — no
     // create/edit/delete here, that stays in each module's own tab.
+    //
+    // Task 2 fix: the view may include ALL revenue_entries rows (not just
+    // those with needs_decree_renewal=true). We filter client-side on
+    // source='REVENUE' rows to only keep those that are genuine decree
+    // requests — same predicate the tracker module uses:
+    // needs_decree_renewal=true. If the view already filters this, the
+    // extra client-side check is a no-op. If the view exposes a
+    // needs_decree_renewal column, we use it; otherwise we rely on the
+    // view already being correct (the SQL migration should include the
+    // WHERE needs_decree_renewal=true clause for REVENUE rows).
     async function loadUnifiedData() {
         const root = getSection()?.querySelector('#dreUniResults');
         const base = `${SUPABASE_URL}/rest/v1/decree_all_requests_export?select=*&order=created_at.desc`;
         try {
-            if (typeof global.fetchAllPages === 'function') uniRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT + DUP_LIMIT);
-            else uniRows = (await axios.get(`${base}&limit=${CASE_LIMIT + DUP_LIMIT}`, { headers: getHeaders() })).data || [];
+            // Task 2 (hardened): decree_all_requests_export is a SQL view that
+            // lives only in Supabase — it's not in this repo, so whether its
+            // REVENUE rows are actually pre-filtered to
+            // needs_decree_renewal=true (and whether it even exposes that
+            // column) can't be confirmed from the code. Trusting it silently
+            // (the old fallback below) means a view without that filter would
+            // leak every revenue_entries row into this tab with no visible
+            // symptom. Instead, fetch the authoritative id set directly from
+            // revenue_entries with a server-side eq.true filter — the exact
+            // same source-of-truth query the tracker module and the
+            // Duplicates tab (loadDuplicatesData) already use — and use that
+            // as the one and only filter for REVENUE-sourced rows. This makes
+            // correctness independent of how the view was actually defined.
+            const idsUrl = `${SUPABASE_URL}/rest/v1/${TRACKER_TABLE}?select=id&needs_decree_renewal=eq.true`;
+            let rows, realRevenueIdRows;
+            if (typeof global.fetchAllPages === 'function') {
+                [rows, realRevenueIdRows] = await Promise.all([
+                    global.fetchAllPages(base, getHeaders(), CASE_LIMIT + DUP_LIMIT),
+                    global.fetchAllPages(idsUrl, getHeaders(), DUP_LIMIT),
+                ]);
+            } else {
+                const [rowsRes, idsRes] = await Promise.all([
+                    axios.get(`${base}&limit=${CASE_LIMIT + DUP_LIMIT}`, { headers: getHeaders() }),
+                    axios.get(`${idsUrl}&limit=${DUP_LIMIT}`, { headers: getHeaders() }),
+                ]);
+                rows = rowsRes.data || [];
+                realRevenueIdRows = idsRes.data || [];
+            }
+            const realRevenueIds = new Set((realRevenueIdRows || []).map(r => String(r.id)));
+            // Task 2: drop any REVENUE row whose underlying revenue_entries.id
+            // isn't in the authoritative eq.true set above — this is the same
+            // predicate the tracker module uses, just verified independently
+            // of the view. DECREE_REQUEST rows are always real by definition.
+            uniRows = rows.filter(r => {
+                if (r.source !== 'REVENUE') return true; // keep all DECREE_REQUEST rows
+                return realRevenueIds.has(String(r.source_id));
+            });
             uniDataLoaded = true;
             renderUnified();
         } catch (error) {

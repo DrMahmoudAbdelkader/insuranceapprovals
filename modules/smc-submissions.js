@@ -134,6 +134,63 @@
     ];
     const TUMOR_TYPE_LABELS = new Map(TUMOR_TYPES);
 
+    // ─── error-tab classification ──────────────────────────────────────
+    // A case with an OPEN decree_request_requirements row (i.e. it was
+    // actually run once already and came back with an error) is pulled
+    // OUT of the plain "ready to submit, never attempted" list and
+    // routed into one of these dedicated tabs instead, based on which
+    // known failure signature its requirement_text matches. Matching is
+    // done against stable substrings of the message (never the dynamic
+    // parts — patient id, MDT number, pre_request_id — which differ per
+    // row), so it keeps matching even as those numbers change.
+    // Order matters: the first matching entry wins, checked top to bottom.
+    const SMC_ERROR_TABS = [
+        {
+            key: 'max_open_requests',
+            label: 'وصل الحد الأقصى للطلبات المفتوحة',
+            icon: 'ri-lock-2-line',
+            match: (text) => /max-open-requests limit|MaxNumberOfRequestsReached/i.test(text),
+        },
+        {
+            key: 'no_patient_data',
+            label: 'تعذر إيجاد بيانات المريض',
+            icon: 'ri-user-search-line',
+            match: (text) => /SearchSSN returned no patient data|PreRequest\/SearchSSN/i.test(text),
+        },
+        {
+            key: 'session_expired',
+            label: 'انتهت الجلسة أثناء التوقيع',
+            icon: 'ri-refresh-line',
+            match: (text) => /gave up after \d+ reconnect attempts|logged-out SMC page|session expired/i.test(text),
+        },
+    ];
+    // Catch-all for any OPEN requirement whose text doesn't match one of
+    // the three known signatures above — keeps an unrecognized failure
+    // visible in its own tab instead of it silently staying mixed into
+    // the "no prior error" ready list (which is the exact thing this
+    // whole change is meant to prevent).
+    const SMC_OTHER_ERRORS_TAB = { key: 'other_errors', label: 'أخطاء أخرى', icon: 'ri-error-warning-line' };
+
+    // Returns the tab key a case row belongs in based on its
+    // openRequirements text, or null if it has no prior error at all
+    // (i.e. it genuinely belongs in the plain "ready to submit" tab).
+    function classifySmcErrorTab(openRequirements) {
+        const texts = openRequirements || [];
+        for (const text of texts) {
+            const hit = SMC_ERROR_TABS.find(t => t.match(text));
+            if (hit) return hit.key;
+        }
+        return texts.length ? SMC_OTHER_ERRORS_TAB.key : null;
+    }
+
+    function getSmcTabMeta() {
+        return [
+            { key: 'ready', label: 'جاهز للإرسال (بلا خطأ سابق)', icon: 'ri-checkbox-circle-line' },
+            ...SMC_ERROR_TABS.map(t => ({ key: t.key, label: t.label, icon: t.icon })),
+            SMC_OTHER_ERRORS_TAB,
+        ];
+    }
+
     // ─── state ──────────────────────────────────────────────────────────
     let smcCaseRows = [];
     let smcRequirementsByCase = new Map();
@@ -164,6 +221,14 @@
     //         so it doesn't just silently disappear from the screen —
     //         it auto-finalizes the moment the primary case is approved.
     let smcReviewRows = [];
+    // Groups of smcReviewRows keyed by patient identifier (nationalId or
+    // patientName) — built once in loadSmcSubmissionData() and used by
+    // renderSmcReviewQueue() to show all of a patient's pending entries
+    // together under one review card, so the operator sees "Patient X has
+    // 3 entries waiting" rather than 3 separate cards for the same PDF.
+    // Task 5: this is the frontend complement to the backend dedup in
+    // decree_submission_prepare.py's pending_review_by_patient dict.
+    let smcReviewGroupsByPatient = new Map();
     let smcFinalizing = false;
 
     // Filters only take effect once the user presses the "بحث" (Search)
@@ -179,6 +244,12 @@
     // selection only ever makes sense against the filtered result it was
     // made from.
     let smcSelectedIds = new Set();
+
+    // Which tab is currently shown: 'ready' (no prior error) or one of
+    // the SMC_ERROR_TABS/.SMC_OTHER_ERRORS_TAB keys. All filtering,
+    // sorting, select-all and "send visible" actions act only within
+    // whichever tab is active — see getFilteredSmcCaseRows().
+    let smcActiveTab = 'ready';
 
     // DocumentReview.mount() needs pdf.js + pdf-lib as globals (see
     // document-review.js's header comment) — loaded lazily here, once,
@@ -329,6 +400,23 @@
                 }
                 #${SECTION_ID} .smc-select-bar label { display:flex; align-items:center; gap:.5rem; font-size:.85rem; color:#3730a3; font-weight:600; cursor:pointer; }
                 #${SECTION_ID} .smc-row-checkbox, #${SECTION_ID} #smcSelectAllFiltered { width:1.05rem; height:1.05rem; accent-color:#4f46e5; cursor:pointer; }
+                /* Tab bar: one button per tab (ready + each error type),
+                   each carrying a live count badge. */
+                #${SECTION_ID} .smc-tab-bar { display:flex; flex-wrap:wrap; gap:.5rem; margin-bottom:1rem; }
+                #${SECTION_ID} .smc-tab-btn {
+                    display:inline-flex; align-items:center; gap:.4rem;
+                    padding:.5rem 1rem; border-radius:.7rem; font-size:.85rem; font-weight:600;
+                    background:#f1f5f9; color:#475569; border:1.5px solid transparent; cursor:pointer;
+                    transition:background .15s ease, color .15s ease, border-color .15s ease;
+                }
+                #${SECTION_ID} .smc-tab-btn:hover { background:#e2e8f0; }
+                #${SECTION_ID} .smc-tab-btn.smc-tab-active { background:#eef2ff; color:#3730a3; border-color:#a5b4fc; }
+                #${SECTION_ID} .smc-tab-count {
+                    display:inline-flex; align-items:center; justify-content:center;
+                    min-width:1.4rem; height:1.4rem; padding:0 .35rem; border-radius:999px;
+                    background:#cbd5e1; color:#1e293b; font-size:.75rem; font-weight:700;
+                }
+                #${SECTION_ID} .smc-tab-btn.smc-tab-active .smc-tab-count { background:#6366f1; color:#fff; }
             </style>
             <div class="dre-card p-5">
                 <h2 class="text-lg font-bold text-slate-800 mb-1"><i class="ri-send-plane-2-line"></i> الإرسال إلى SMC</h2>
@@ -339,6 +427,7 @@
                     <h3 class="text-sm font-bold text-indigo-800 mb-2"><i class="ri-file-search-line"></i> بانتظار مراجعة المستند قبل الإرسال</h3>
                     <div id="smcReviewResults"></div>
                 </div>
+                <div id="smcTabBar" class="smc-tab-bar"></div>
                 <div class="flex items-center justify-between flex-wrap gap-3 mb-3">
                     <div id="smcSummary" class="dre-muted"></div>
                     <div class="flex gap-2">
@@ -509,6 +598,16 @@
     // normalized) OR the patient's name; the plan box is free text against
     // the treatment plan's own wording. Two boxes ANDed together, plus the
     // status filter and sort-by dropdowns.
+    // The rows that belong in a given tab: 'ready' is everything with NO
+    // prior error (errorTab === null); every other tab key is an exact
+    // match against errorTab. This is the single source of truth for
+    // "which tab is a row in", used both by the tab-bar counts and by
+    // getFilteredSmcCaseRows() below.
+    function getRowsForTab(tabKey) {
+        if (tabKey === 'ready') return smcCaseRows.filter(r => !r.errorTab);
+        return smcCaseRows.filter(r => r.errorTab === tabKey);
+    }
+
     function getFilteredSmcCaseRows() {
         const section = getSection();
         const { idQuery: idQueryRaw, planQuery: planQueryRaw, dateFrom, dateTo, statusFilter } = smcAppliedFilters;
@@ -518,7 +617,12 @@
         // Sort-by is the one control left live (not part of the "hit
         // search" step), so it's still read straight from the <select>.
         const sortBy = section?.querySelector('#smcSortBy')?.value || 'date_desc';
-        const filtered = smcCaseRows.filter(r => {
+        // Scoped to whichever tab is active — a case that has moved into
+        // an error tab is never matched here while "ready" is active, and
+        // vice versa, regardless of what the search/date/status filters
+        // say. This is what actually keeps the tabs separate.
+        const baseRows = getRowsForTab(smcActiveTab);
+        const filtered = baseRows.filter(r => {
             if (idQueryRaw) {
                 const idHaystack = normalizeDigits([r.nationalId, r.patientFileNumber, r.id].filter(Boolean).join(' '));
                 const nameMatches = (r.patientName || '').toLowerCase().includes(idQueryText);
@@ -644,7 +748,21 @@
         }
         if (action === 'smc-review-one') {
             const btn = event.target.closest('[data-case-id]');
-            openReviewModal(Number(btn?.dataset.caseId));
+            openReviewModal(Number(btn?.dataset.caseId), { autoFinalize: false });
+        }
+        if (action === 'smc-master-review') {
+            reviewAllPendingDocuments();
+        }
+        if (action === 'smc-finalize-approved-one') {
+            const btn = event.target.closest('[data-case-id]');
+            finalizeApprovedCases([Number(btn?.dataset.caseId)]);
+        }
+        if (action === 'smc-finalize-approved-all') {
+            finalizeApprovedCases(smcReviewRows.filter(r => r.kind === 'approved_pending_finalize').map(r => Number(r.caseId)));
+        }
+        if (action === 'smc-dismiss-review') {
+            const btn = event.target.closest('[data-attempt-id]');
+            dismissReviewAttempt(Number(btn?.dataset.attemptId), Number(btn?.dataset.caseId));
         }
         // Per-row "mark this one" checkbox — only ready rows render one.
         if (action === 'smc-select-row') {
@@ -652,6 +770,31 @@
             const id = Number(cb.dataset.caseId);
             if (cb.checked) smcSelectedIds.add(id); else smcSelectedIds.delete(id);
             renderSmcSubmissionPanel();
+        }
+        if (action === 'smc-copy-national-id') {
+            const btn = event.target.closest('[data-value]');
+            const value = btn?.dataset.value || '';
+            if (!value) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(value)
+                    .then(() => toast('تم نسخ الرقم القومي', 'success'))
+                    .catch(() => toast('تعذر نسخ الرقم القومي', 'error'));
+            } else {
+                toast('النسخ التلقائي غير متاح في هذا المتصفح', 'error');
+            }
+        }
+        // Switch which tab is shown (ready vs. one of the error tabs).
+        // Clears the current selection, since a selection only ever makes
+        // sense against the rows it was made from, and those rows are
+        // about to disappear from view.
+        if (action === 'smc-switch-tab') {
+            const btn = event.target.closest('[data-tab]');
+            const tab = btn?.dataset.tab;
+            if (tab && tab !== smcActiveTab) {
+                smcActiveTab = tab;
+                smcSelectedIds.clear();
+                renderSmcSubmissionPanel();
+            }
         }
         // "تحديد الكل" — marks/unmarks every ready row currently visible
         // (i.e. after whatever filter is applied right now), not the
@@ -751,6 +894,7 @@
         // belonged.
         else if (!mdtText.trim()) issues.push('الخطة العلاجية المرتبطة بهذا الطلب لا تحتوي على "نص خطة MDT" — يوجد فقط الاسم الرسمي للموقع، وهذا غير كافٍ لأن السكربت يرسل نص خطة MDT تحديداً. أكمل نص خطة MDT من كتالوج الخطط قبل الإرسال.');
 
+        const openRequirements = smcRequirementsByCase.get(c.id) || [];
         return {
             ...c,
             patientName: patient?.name || `مريض #${c.patient_id}`,
@@ -766,7 +910,11 @@
             // its short display name.
             planText,
             issues,
-            openRequirements: smcRequirementsByCase.get(c.id) || [],
+            openRequirements,
+            // Which tab this row belongs in — null means "no prior error",
+            // i.e. it stays in the plain ready-to-submit tab. See
+            // classifySmcErrorTab() / SMC_ERROR_TABS above.
+            errorTab: classifySmcErrorTab(openRequirements),
             ready: issues.length === 0,
         };
     }
@@ -793,7 +941,20 @@
                 // PLUS same-patient sibling cases parked at
                 // 'awaiting_linked_review' (see smcReviewRows comment
                 // above), so those don't just vanish from view either.
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,document_review_status,pipeline_state&document_review_status=in.(pending_review,awaiting_linked_review)&order=created_at.desc`, { headers: getHeaders() }),
+                // FIXED: now also fetches 'approved' attempts — these are
+                // cases that were labeled/approved (via the review modal
+                // or the master-key flow below) but never actually had
+                // phase="finalize" triggered afterward. Before this, an
+                // approved-but-not-yet-finalized case had NOWHERE to
+                // render: gone from this list (wrong status) AND not yet
+                // in the ready list (case_status is still 'PENDING' until
+                // finalize succeeds) — it just silently vanished from the
+                // screen. Stale rows whose case already reached
+                // case_status='SUBMITTED' are filtered out below (by
+                // reviewCaseById), since write_submission_result() never
+                // touches document_review_status, so a long-finalized
+                // attempt would otherwise show up here forever too.
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,document_review_status,pipeline_state&document_review_status=in.(pending_review,awaiting_linked_review,approved)&order=created_at.desc`, { headers: getHeaders() }),
             ]);
             const rawCases = casesRes.data || [];
             const reviewAttempts = reviewAttemptsRes.data || [];
@@ -865,26 +1026,79 @@
             // decree_submission_prepare.py deliberately doesn't upload a
             // second copy or set one) — they're informational only, so
             // reviewUrl staying null for them is expected, not a bug.
-            smcReviewRows = reviewAttempts.map(a => {
-                const c = reviewCaseById[a.case_id];
-                const patient = c ? patientById[c.patient_id] : null;
-                const pipelineState = (typeof a.pipeline_state === 'string')
-                    ? (() => { try { return JSON.parse(a.pipeline_state); } catch (_) { return {}; } })()
-                    : (a.pipeline_state || {});
-                const kind = a.document_review_status === 'awaiting_linked_review' ? 'linked' : 'primary';
-                return {
-                    attemptId: a.id,
-                    caseId: a.case_id,
-                    kind,
-                    patientName: patient?.name || (c ? `مريض #${c.patient_id}` : `طلب #${a.case_id}`),
-                    patientFileNumber: patient?.patient_file_number || '',
-                    nationalId: patient?.national_id || '',
-                    tumorType: c?.tumor_type || '',
-                    reviewUrl: pipelineState.review_url || null,
-                    preRequestId: pipelineState.pre_request_id || '',
-                    linkedPrimaryCaseId: pipelineState.linked_primary_case_id ?? null,
-                };
-            }).filter(r => r.kind === 'linked' || r.reviewUrl); // a 'primary' row with no review_url has nothing to mount yet — shouldn't happen, but don't render a dead button if it does. 'linked' rows are informational and never have one.
+            smcReviewRows = reviewAttempts
+                .filter(a => {
+                    // Drop stale rows: attempt still says 'approved' or
+                    // 'awaiting_linked_review' but the case already made
+                    // it all the way to SUBMITTED in a previous run (or
+                    // the case row is gone entirely) — nothing left to do,
+                    // these would otherwise sit here forever since neither
+                    // finalize.py nor prepare.py ever revisits
+                    // document_review_status once a case is SUBMITTED.
+                    const c = reviewCaseById[a.case_id];
+                    return c && c.case_status !== 'SUBMITTED';
+                })
+                .map(a => {
+                    const c = reviewCaseById[a.case_id];
+                    const patient = patientById[c.patient_id];
+                    const pipelineState = (typeof a.pipeline_state === 'string')
+                        ? (() => { try { return JSON.parse(a.pipeline_state); } catch (_) { return {}; } })()
+                        : (a.pipeline_state || {});
+                    const kind = a.document_review_status === 'awaiting_linked_review' ? 'linked'
+                        : a.document_review_status === 'approved' ? 'approved_pending_finalize'
+                        : 'primary';
+                    return {
+                        attemptId: a.id,
+                        caseId: a.case_id,
+                        kind,
+                        patientName: patient?.name || `مريض #${c.patient_id}`,
+                        patientFileNumber: patient?.patient_file_number || '',
+                        nationalId: patient?.national_id || '',
+                        tumorType: c?.tumor_type || '',
+                        reviewUrl: pipelineState.review_url || null,
+                        preRequestId: pipelineState.pre_request_id || '',
+                        linkedPrimaryCaseId: pipelineState.linked_primary_case_id ?? null,
+                        // Any OPEN decree_request_requirements row for this case —
+                        // e.g. a previous finalize attempt that failed on the SMC
+                        // site ("max entries reached" etc). See comment above
+                        // reviewAttemptsRes: the backend currently leaves
+                        // document_review_status='approved' on failure instead of
+                        // moving the case to a distinct error state, so without
+                        // this the operator has no way to tell "just approved,
+                        // never finalized" apart from "already failed once" —
+                        // both look identical in this queue otherwise.
+                        openRequirements: smcRequirementsByCase.get(a.case_id) || [],
+                    };
+                })
+                // a 'primary' row with no review_url has nothing to mount
+                // yet — shouldn't happen, but don't render a dead button
+                // if it does. 'linked'/'approved_pending_finalize' rows
+                // don't need one (nothing left to review for either).
+                .filter(r => r.kind !== 'primary' || r.reviewUrl);
+
+            // Defensive UI deduplication for legacy duplicate attempts: only
+            // one actual document-review card is shown per patient. Sibling
+            // rows remain informational, but never create a second review
+            // action for the same PDF.
+            const seenReviewPatients = new Set();
+            smcReviewRows = smcReviewRows.filter(r => {
+                if (r.kind !== 'primary' && r.kind !== 'approved_pending_finalize') return true;
+                const key = r.nationalId || `patient:${r.patientName}`;
+                if (seenReviewPatients.has(key)) return false;
+                seenReviewPatients.add(key);
+                return true;
+            });
+
+            // Task 5 (frontend): build per-patient groups so the review queue
+            // can show all of a patient's pending entries under one card.
+            // Key = nationalId (preferred) or patient name as fallback.
+            smcReviewGroupsByPatient = new Map();
+            smcReviewRows.forEach(r => {
+                const key = r.nationalId || `patient:${r.patientName}`;
+                if (!smcReviewGroupsByPatient.has(key)) smcReviewGroupsByPatient.set(key, []);
+                smcReviewGroupsByPatient.get(key).push(r);
+            });
+
 
             // FIXED: use resolvePlanForCase() here too (previously this
             // used the raw FK lookup directly, which is the call site
@@ -932,25 +1146,93 @@
         if (!root || !wrap) return;
         if (!smcReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
         wrap.classList.remove('hidden');
+
+        const primaryCount = smcReviewRows.filter(r => r.kind === 'primary').length;
+        const approvedRows = smcReviewRows.filter(r => r.kind === 'approved_pending_finalize');
+
+        // Master-key bar: one button walks through every 'primary' row in
+        // a single dialog (label + approve each, back to back, no
+        // closing/reopening in between); once approved cases pile up
+        // (from that flow OR from reviewing them individually earlier),
+        // a second button sends all of them to finalize in one go.
+        const controlsHtml = `
+            <div class="flex items-center gap-2 flex-wrap mb-2">
+                ${primaryCount > 0 ? `
+                    <button data-action="smc-master-review" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-700 text-white hover:bg-indigo-800 font-semibold">
+                        <i class="ri-key-2-line"></i> مراجعة وترخيص الكل (${primaryCount})
+                    </button>` : ''}
+                ${approvedRows.length > 0 ? `
+                    <button data-action="smc-finalize-approved-all" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">
+                        <i class="ri-send-plane-2-fill"></i> إرسال كل الموافق عليها للتوقيع (${approvedRows.length})
+                    </button>` : ''}
+            </div>`;
+
+        // Task 5 (frontend): render grouped by patient — all of a patient's
+        // pending entries appear under one card so the operator sees the
+        // full picture (e.g. "3 entries for this patient, one PDF to review").
         // 'linked' rows (same-patient siblings of a 'primary' row already
-        // in this list) get a plain informational badge instead of the
-        // review button — there is nothing to review a second time, it
-        // finishes automatically once the primary case is approved.
-        root.innerHTML = smcReviewRows.map(r => `
-            <div class="dre-card p-4 mb-2 flex items-center justify-between gap-3 flex-wrap" style="background:${r.kind === 'linked' ? '#f8fafc' : '#eff6ff'};">
+        // in this list) get a plain informational badge — nothing to
+        // review a second time, it finishes automatically once the
+        // primary case is approved. 'approved_pending_finalize' rows were
+        // already labeled/approved (individually or via the master-key
+        // flow) but haven't been sent for signing yet — get their own
+        // "send" button, so choosing "one by one" after the master flow
+        // is always possible, not just "all at once".
+        const patientGroupCards = [];
+        smcReviewGroupsByPatient.forEach((groupRows, _patientKey) => {
+            // The primary/approved row drives the card; linked rows are shown
+            // as sub-items underneath it.
+            const primaryRow = groupRows.find(r => r.kind === 'primary' || r.kind === 'approved_pending_finalize') || groupRows[0];
+            const linkedRows = groupRows.filter(r => r !== primaryRow);
+            const r = primaryRow;
+            const bg = r.kind === 'linked' ? '#f8fafc' : r.kind === 'approved_pending_finalize' ? '#ecfdf5' : '#eff6ff';
+            let action;
+            if (r.kind === 'linked') {
+                action = `<span class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-500">
+                               <i class="ri-time-line"></i> بانتظار مراجعة مستند المريض${r.linkedPrimaryCaseId ? ` (طلب #${Number(r.linkedPrimaryCaseId)})` : ''} — سيُستكمل تلقائياً
+                           </span>`;
+            } else if (r.kind === 'approved_pending_finalize') {
+                action = `<span class="px-2 py-1 rounded text-xs bg-emerald-100 text-emerald-700 font-semibold">تمت الموافقة</span>
+                           <button data-action="smc-finalize-approved-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700">
+                               <i class="ri-send-plane-2-line"></i> إرسال للتوقيع
+                           </button>`;
+            } else {
+                action = `<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                               <i class="ri-file-search-line"></i> مراجعة المستند
+                           </button>`;
+            }
+            // Show sibling count badge if this patient has multiple entries
+            const siblingBadge = (groupRows.length > 1)
+                ? `<span class="ml-1 px-2 py-0.5 rounded-full text-xs bg-indigo-100 text-indigo-700 font-semibold" title="عدد الطلبات لهذا المريض في هذه الدفعة">${groupRows.length} طلبات</span>`
+                : '';
+            // Linked sibling sub-items
+            const linkedHtml = linkedRows.map(lr => `
+                <div class="mt-1.5 pr-3 border-r-2 border-slate-200 text-xs text-slate-500">
+                    <i class="ri-links-line"></i>
+                    طلب #${Number(lr.caseId)}${lr.preRequestId ? ` · MDT ${escapeHtml(lr.preRequestId)}` : ''}
+                    ${lr.kind === 'linked' ? '— سيُستكمل تلقائياً بعد الموافقة على المستند' : ''}
+                    ${lr.kind === 'approved_pending_finalize' ? `<button data-action="smc-finalize-approved-one" data-case-id="${Number(lr.caseId)}" class="mr-2 px-2 py-0.5 rounded text-xs bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-send-plane-2-line"></i> إرسال</button>` : ''}
+                </div>`).join('');
+            patientGroupCards.push(`
+            <div class="dre-card p-4 mb-2 flex items-start justify-between gap-3 flex-wrap" style="background:${bg};">
                 <div class="flex-1 min-w-[240px]">
-                    <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
+                    <div class="font-bold text-slate-800 flex items-center flex-wrap gap-2">
+                        <span>${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}${siblingBadge}</span>
+                        ${r.nationalId ? `<button type="button" data-action="smc-copy-national-id" data-value="${escapeHtml(r.nationalId)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${escapeHtml(r.nationalId)}</button>` : ''}
+                    </div>
                     <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumorType) || r.tumorType || '')}${r.preRequestId ? ` · طلب MDT رقم ${escapeHtml(r.preRequestId)}` : ''}</div>
+                    ${r.openRequirements && r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
+                    ${linkedHtml}
                 </div>
-                ${r.kind === 'linked'
-                    ? `<span class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-500">
-                           <i class="ri-time-line"></i> بانتظار مراجعة مستند المريض${r.linkedPrimaryCaseId ? ` (طلب #${Number(r.linkedPrimaryCaseId)})` : ''} — سيُستكمل تلقائياً
-                       </span>`
-                    : `<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
-                           <i class="ri-file-search-line"></i> مراجعة المستند
-                       </button>`}
-            </div>
-        `).join('');
+                <div class="flex items-center gap-2">
+                    ${action}
+                    <button data-action="smc-dismiss-review" data-attempt-id="${Number(r.attemptId)}" data-case-id="${Number(r.caseId)}" title="تجاهل هذا الطلب من قائمة المراجعة وإعادته إلى قائمة الجاهزين للإرسال من جديد" class="px-2 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-400 hover:bg-rose-50 hover:text-rose-600">
+                        <i class="ri-close-line"></i>
+                    </button>
+                </div>
+            </div>`);
+        });
+        root.innerHTML = controlsHtml + patientGroupCards.join('');
     }
 
     function closeReviewModal() {
@@ -958,61 +1240,98 @@
         if (el) el.remove();
     }
 
-    async function openReviewModal(caseId) {
-        const row = smcReviewRows.find(r => Number(r.caseId) === Number(caseId));
-        if (!row) { toast('تعذر العثور على بيانات هذا الطلب — حدّث القائمة وحاول مرة أخرى.', 'error'); return; }
+    // Opens one review dialog. Approval only marks the shared document as
+    // approved; it does NOT start finalization. This lets the operator review
+    // every patient PDF first, then finalize all approved requests together or
+    // one at a time.
+    function openReviewModal(caseId, options = {}) {
+        const { autoFinalize = false } = options;
+        return new Promise(async (resolve) => {
+            const row = smcReviewRows.find(r => Number(r.caseId) === Number(caseId));
+            if (!row) {
+                toast('تعذر العثور على بيانات هذا الطلب — حدّث القائمة وحاول مرة أخرى.', 'error');
+                resolve({ approved: false, reason: 'missing' });
+                return;
+            }
 
-        closeReviewModal();
-        const overlay = document.createElement('div');
-        overlay.id = 'smcReviewModal';
-        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
-        overlay.innerHTML = `
-            <div class="dre-card" style="width:96vw;height:92vh;max-width:1600px;background:#fff;position:relative;display:flex;flex-direction:column;padding:14px;">
-                <button id="smcReviewClose" style="position:absolute;top:10px;left:10px;z-index:1;" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600"><i class="ri-close-line"></i></button>
-                <div id="smcReviewMountPoint" style="flex:1;min-height:0;"><div class="text-center text-slate-400 py-10">جارِ التحميل…</div></div>
-            </div>`;
-        document.body.appendChild(overlay);
-        overlay.addEventListener('click', (e) => { if (e.target === overlay) closeReviewModal(); });
-        overlay.querySelector('#smcReviewClose').addEventListener('click', closeReviewModal);
+            closeReviewModal();
+            const overlay = document.createElement('div');
+            overlay.id = 'smcReviewModal';
+            overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+            overlay.innerHTML = `
+                <div class="dre-card" style="width:96vw;height:92vh;max-width:1600px;background:#fff;position:relative;display:flex;flex-direction:column;padding:14px;">
+                    <button id="smcReviewClose" style="position:absolute;top:10px;left:10px;z-index:1;" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600"><i class="ri-close-line"></i></button>
+                    <div id="smcReviewMountPoint" style="flex:1;min-height:0;"><div class="text-center text-slate-400 py-10">جارِ التحميل…</div></div>
+                </div>`;
+            document.body.appendChild(overlay);
+            let settled = false;
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                resolve(result);
+            };
+            const closeAndCancel = () => { closeReviewModal(); finish({ approved: false, reason: 'closed' }); };
+            overlay.addEventListener('click', (e) => { if (e.target === overlay) closeAndCancel(); });
+            overlay.querySelector('#smcReviewClose').addEventListener('click', closeAndCancel);
 
-        try {
-            await ensureDocReviewDeps();
-        } catch (e) {
-            overlay.querySelector('#smcReviewMountPoint').innerHTML =
-                `<div class="p-4 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${escapeHtml(e.message)}</div>`;
-            return;
-        }
+            try {
+                await ensureDocReviewDeps();
+            } catch (e) {
+                overlay.querySelector('#smcReviewMountPoint').innerHTML =
+                    `<div class="p-4 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${escapeHtml(e.message)}</div>`;
+                finish({ approved: false, reason: 'dependencies' });
+                return;
+            }
 
-        global.DocumentReview.mount(overlay.querySelector('#smcReviewMountPoint'), {
-            caseId: row.caseId,
-            reviewUrl: row.reviewUrl,
-            nationalId: row.nationalId,
-            onApproved: () => {
-                closeReviewModal();
-                finalizeAfterApproval(row.caseId);
-            },
+            global.DocumentReview.mount(overlay.querySelector('#smcReviewMountPoint'), {
+                caseId: row.caseId,
+                reviewUrl: row.reviewUrl,
+                nationalId: row.nationalId,
+                onApproved: () => {
+                    closeReviewModal();
+                    finish({ approved: true, caseId: row.caseId });
+                    if (autoFinalize) finalizeAfterApproval(row.caseId);
+                    else loadSmcSubmissionData();
+                },
+            });
         });
     }
 
-    // Called right after document-review.js's own uploadAndApprove()
-    // succeeds (document_review_status is already 'approved' server-side
-    // at this point) — fires the SAME phase="finalize" call the module's
-    // "موافقة ومتابعة" button was always meant to make, then refreshes
-    // both lists so the case reappears as submitted once the run lands.
-    async function finalizeAfterApproval(caseId) {
-        if (smcFinalizing) return;
+    async function reviewAllPendingDocuments() {
+        const rows = smcReviewRows.filter(r => r.kind === 'primary' && r.reviewUrl);
+        if (!rows.length || smcFinalizing) return;
+        if (!global.confirm(`سيتم فتح ${rows.length} ملفاً للمراجعة بالتتابع. بعد اعتماد كل ملف سيُرفع إلى التخزين السحابي، ولن يبدأ التوقيع والتقديم إلا بعد اختيارك زر الإرسال لاحقاً. هل تريد المتابعة؟`)) return;
+        for (const row of rows) {
+            const result = await openReviewModal(row.caseId, { autoFinalize: false });
+            if (!result.approved) break;
+            // Give the approval PATCH/upload a moment to settle before the
+            // next dialog; the next patient still uses its own shared PDF.
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        await loadSmcSubmissionData();
+        toast('انتهت مراجعة الملفات المتاحة. اختر الإرسال الفردي أو إرسال الموافق عليها كلها.', 'success');
+    }
+
+    async function finalizeApprovedCases(caseIds) {
+        const ids = [...new Set((caseIds || []).map(Number).filter(Number.isFinite))];
+        if (!ids.length || smcFinalizing) return;
+        if (!global.confirm(`سيبدأ الآن التوقيع والتقديم لعدد ${ids.length} من الطلبات التي تمت الموافقة على مستنداتها. هل تريد المتابعة؟`)) return;
         smcFinalizing = true;
-        showSmcMessage('تمت الموافقة على المستند — جارٍ بدء التوقيع والتقديم على موقع المجالس الطبيه…', 'partial');
+        let succeeded = 0;
+        let failed = 0;
         try {
-            const res = await axios.post(
-                `${SUPABASE_URL}/functions/v1/submit-decree-requests`,
-                { phase: 'finalize', case_ids: [Number(caseId)] },
-                { headers: getHeaders() },
-            );
-            showSmcMessage(`<strong>تم بدء التوقيع والتقديم.</strong> ${escapeHtml(res.data?.message || 'حدّث القائمة خلال دقيقة لمتابعة النتيجة.')}`, 'success');
-            toast('تم بدء إكمال الطلب بعد الموافقة على المستند', 'success');
-        } catch (error) {
-            showSmcMessage(`تعذر بدء التوقيع والتقديم بعد الموافقة: ${escapeHtml(error.response?.data?.error || error.message)}. المستند معتمد بالفعل — يمكنك إعادة المحاولة من نفس الطلب.`, 'error');
+            for (const caseId of ids) {
+                try {
+                    await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`,
+                        { phase: 'finalize', case_ids: [caseId] }, { headers: getHeaders() });
+                    succeeded += 1;
+                } catch (error) {
+                    failed += 1;
+                    console.warn('[smc-submissions] finalize failed', caseId, error);
+                }
+            }
+            showSmcMessage(`تم بدء التوقيع والتقديم لـ ${succeeded} طلب${failed ? `، وفشل بدء ${failed} طلب — يمكنك إعادة المحاولة منفرداً` : ''}.`, failed ? 'partial' : 'success');
+            toast(failed ? `اكتمل ${succeeded} واحتاج ${failed} إلى إعادة المحاولة` : 'تم بدء كل طلبات التوقيع والتقديم', failed ? 'partial' : 'success');
         } finally {
             smcFinalizing = false;
             setTimeout(loadSmcSubmissionData, 8000);
@@ -1020,8 +1339,63 @@
         }
     }
 
+    async function dismissReviewAttempt(attemptId, caseId) {
+        if (!attemptId || !caseId) return;
+        if (!global.confirm('سيُزال هذا الملف من قائمة المراجعة وتُعاد الحالة إلى جاهز للتقديم. يمكنك تشغيل الإرسال من جديد لاحقاً ليُنشأ طلب مراجعة جديد عند الحاجة. هل تريد المتابعة؟')) return;
+        try {
+            // FIXED (false "removed" toast): PostgREST returns a plain 204
+            // success for a PATCH even when a row-level-security policy (or
+            // a stale id that no longer matches anything) silently filters
+            // the update down to zero affected rows — with
+            // Prefer: return=minimal there is no body to tell the two apart,
+            // so the old code always showed the success toast even when
+            // nothing in the database actually changed, which is exactly
+            // the "cancel says success but it's still there" symptom.
+            // return=representation makes PostgREST echo back the row(s) it
+            // actually touched, so an empty array here means the update was
+            // blocked (RLS, permissions, or the id is already gone) and we
+            // surface that as a real error instead of a false success.
+            const attemptRes = await axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_attempts?id=eq.${attemptId}`,
+                { document_review_status: 'not_required' }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+            if (!Array.isArray(attemptRes.data) || attemptRes.data.length === 0) {
+                throw new Error('لم يتم تحديث محاولة المراجعة — الصلاحيات قد تمنع هذا التعديل (RLS) أو المحاولة لم تعد موجودة.');
+            }
+            const caseRes = await axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_cases?id=eq.${caseId}`,
+                { case_status: 'READY_TO_SUBMIT' }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+            if (!Array.isArray(caseRes.data) || caseRes.data.length === 0) {
+                throw new Error('لم يتم تحديث حالة الطلب — الصلاحيات قد تمنع هذا التعديل (RLS) أو الطلب لم يعد موجوداً.');
+            }
+            toast('تمت إزالة محاولة المراجعة القديمة وإعادة الطلب إلى قائمة الجاهزين.', 'success');
+            await loadSmcSubmissionData();
+        } catch (error) {
+            showSmcMessage(`تعذر إزالة محاولة المراجعة: ${escapeHtml(error.response?.data?.message || error.message)}`, 'error');
+        }
+    }
+
+    // Kept for compatibility with older callers; approval no longer
+    // finalizes automatically in the new batch-review workflow.
+    async function finalizeAfterApproval(caseId) {
+        return finalizeApprovedCases([caseId]);
+    }
+
+    // Renders the tab bar with a live count per tab, and highlights
+    // whichever tab is currently active. Called on every panel render so
+    // the counts stay accurate as data loads/changes/moves between tabs.
+    function renderSmcTabBar() {
+        const bar = getSection()?.querySelector('#smcTabBar');
+        if (!bar) return;
+        bar.innerHTML = getSmcTabMeta().map(t => {
+            const count = getRowsForTab(t.key).length;
+            const active = t.key === smcActiveTab;
+            return `<button type="button" data-action="smc-switch-tab" data-tab="${t.key}" class="smc-tab-btn ${active ? 'smc-tab-active' : ''}">
+                <i class="${t.icon}"></i> ${escapeHtml(t.label)} <span class="smc-tab-count">${count}</span>
+            </button>`;
+        }).join('');
+    }
+
     function renderSmcSubmissionPanel() {
         renderSmcReviewQueue();
+        renderSmcTabBar();
         const section = getSection();
         const root = section?.querySelector('#smcResults');
         const summaryEl = section?.querySelector('#smcSummary');
@@ -1033,26 +1407,34 @@
         if (!root) return;
         const readyCount = smcCaseRows.filter(r => r.ready).length;
         const blockedCount = smcCaseRows.length - readyCount;
+        const errorRowCount = smcCaseRows.filter(r => r.errorTab).length;
         if (summaryEl) {
             summaryEl.textContent = smcCaseRows.length
-                ? `${smcCaseRows.length} طلب بحالة "جاهز للتقديم" · ${readyCount} جاهز فعلياً للإرسال${blockedCount ? ` · ${blockedCount} يحتاج مراجعة قبل الإرسال` : ''}`
+                ? `${smcCaseRows.length} طلب بحالة "جاهز للتقديم" · ${readyCount} جاهز فعلياً للإرسال${blockedCount ? ` · ${blockedCount} يحتاج مراجعة قبل الإرسال` : ''}${errorRowCount ? ` · ${errorRowCount} تم نقلها إلى تبويبات الأخطاء بعد محاولة سابقة` : ''}`
                 : 'لا توجد طلبات بحالة "جاهز للتقديم" حالياً.';
         }
-        if (!smcCaseRows.length) {
+
+        // The current tab's own rows (before search/date/status filters),
+        // used for the tab-specific empty state and the "N من M" count.
+        const tabRows = getRowsForTab(smcActiveTab);
+        const activeTabLabel = getSmcTabMeta().find(t => t.key === smcActiveTab)?.label || '';
+
+        if (!tabRows.length) {
             if (countEl) countEl.textContent = '';
             if (submitBtn) submitBtn.disabled = true;
             if (sendSelectedBtn) { sendSelectedBtn.disabled = true; sendSelectedBtn.innerHTML = '<i class="ri-checkbox-multiple-line"></i> إرسال المحدد (0)'; }
             if (selectAllCb) { selectAllCb.checked = false; selectAllCb.disabled = true; }
             if (selectedHintEl) selectedHintEl.textContent = '';
-            root.innerHTML = '<div class="text-center text-slate-400 py-10">لا توجد طلبات جاهزة للمراجعة الآن.</div>';
+            root.innerHTML = `<div class="text-center text-slate-400 py-10">لا توجد طلبات ضمن "${escapeHtml(activeTabLabel)}" حالياً.</div>`;
             return;
         }
 
         // getFilteredSmcCaseRows() reflects exactly whatever was applied
-        // by the last "بحث" click (plus the always-live sort) — this is
-        // the ONLY set every button/checkbox below acts on, so "send all"
-        // and "select all" can never reach past the filtered rows shown
-        // here into the full underlying smcCaseRows.
+        // by the last "بحث" click (plus the always-live sort), scoped to
+        // the active tab — this is the ONLY set every button/checkbox
+        // below acts on, so "send all" and "select all" can never reach
+        // past the filtered rows shown here into another tab or the full
+        // underlying smcCaseRows.
         const data = getFilteredSmcCaseRows();
         const filtersActive = Boolean(smcAppliedFilters.idQuery || smcAppliedFilters.planQuery || smcAppliedFilters.dateFrom || smcAppliedFilters.dateTo || smcAppliedFilters.statusFilter !== 'all');
         const filteredReadyIds = data.filter(r => r.ready).map(r => Number(r.id));
@@ -1060,7 +1442,7 @@
         if (countEl) {
             countEl.textContent = !filtersActive
                 ? ''
-                : (data.length === 0 ? 'لا توجد طلبات مطابقة للفلاتر المطبّقة' : `${data.length} من ${smcCaseRows.length} طلب مطابق للفلاتر المطبّقة (${filteredReadyIds.length} جاهز للإرسال)`);
+                : (data.length === 0 ? 'لا توجد طلبات مطابقة للفلاتر المطبّقة ضمن هذا التبويب' : `${data.length} من ${tabRows.length} طلب مطابق للفلاتر المطبّقة ضمن "${escapeHtml(activeTabLabel)}" (${filteredReadyIds.length} جاهز للإرسال)`);
         }
 
         if (submitBtn) {
@@ -1095,7 +1477,10 @@
                         ? `<input type="checkbox" class="smc-row-checkbox mt-1" data-action="smc-select-row" data-case-id="${Number(r.id)}" ${smcSelectedIds.has(Number(r.id)) ? 'checked' : ''}>`
                         : `<span class="mt-1 w-[1.05rem]"></span>`}
                     <div class="flex-1">
-                        <div class="font-bold text-slate-800">${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</div>
+                        <div class="font-bold text-slate-800 flex items-center flex-wrap gap-2">
+                            <span>${escapeHtml(r.patientName)}${r.patientFileNumber ? ` <span class="dre-muted font-normal">· ملف ${escapeHtml(r.patientFileNumber)}</span>` : ''}</span>
+                            ${r.nationalId ? `<button type="button" data-action="smc-copy-national-id" data-value="${escapeHtml(r.nationalId)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${escapeHtml(r.nationalId)}</button>` : ''}
+                        </div>
                         <div class="text-sm text-slate-600 mt-0.5">${escapeHtml(r.planName)}</div>
                         <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(TUMOR_TYPE_LABELS.get(r.tumor_type) || r.tumor_type || 'بلا نوع ورم محدد')}</div>
                         ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
@@ -1138,7 +1523,7 @@
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
             showSmcMessage(`<strong>تم بدء الإرسال.</strong> ${escapeHtml(res.data?.message || 'سيتم تحديث حالة كل طلب تلقائياً عند انتهاء المعالجة.')}`, 'success');
-            toast('تم إرسال أمر البدء إلى GitHub Actions', 'success');
+            toast('تم إرسال أمر البدء ', 'success');
             setTimeout(loadSmcSubmissionData, 8000);
             setTimeout(loadSmcSubmissionData, 30000);
         } catch (error) {
@@ -1158,17 +1543,35 @@
         }
         section.classList.remove('hidden');
 
-        const role = await getRoleName();
-        if (!ALLOWED_ROLES.includes(role)) {
-            section.innerHTML = `
-                <div class="p-6 rounded-xl border-2 border-rose-300 bg-rose-50 text-rose-800">
-                    <i class="ri-shield-cross-line text-lg"></i>
-                    هذه الصفحة متاحة للمشرفين (admin) فقط.
-                </div>`;
-            return;
-        }
-
+        // BUGFIX (sort/filter bar "disappears after a second"): the role
+        // check used to re-run and rebuild section.innerHTML on EVERY call
+        // to loadSmcSubmissions(), not just the first. Since this function
+        // re-fires on every navigation back to this tab, a second call's
+        // getRoleName() can resolve a beat behind the first — any
+        // transient/racy read (a network round trip inside
+        // global.getSharedRole() that hasn't settled yet) then wipes the
+        // ALREADY-RENDERED shell (filter bar, sort dropdown, results — all
+        // of it, since it's one section.innerHTML write) and replaces it
+        // with the "admins only" block. That's exactly the "options show
+        // for a second then vanish" symptom. Fix: gate the role check
+        // behind `initialized` too, so access is verified exactly once per
+        // page session — after that, this module owns the shell for good
+        // (per the renderShell comment) and every later call only unhides
+        // it and refreshes #smcResults.
         if (!initialized) {
+            const role = await getRoleName();
+            if (!ALLOWED_ROLES.includes(role)) {
+                section.innerHTML = `
+                    <div class="p-6 rounded-xl border-2 border-rose-300 bg-rose-50 text-rose-800">
+                        <i class="ri-shield-cross-line text-lg"></i>
+                        هذه الصفحة متاحة للمشرفين (admin) فقط.
+                    </div>`;
+                // Deliberately NOT setting initialized = true here — a
+                // role check that failed because getSharedRole() hadn't
+                // resolved yet should get a real retry on the next
+                // navigation, not be stuck showing this screen forever.
+                return;
+            }
             renderShell(section);
             initialized = true;
         }

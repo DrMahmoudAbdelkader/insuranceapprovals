@@ -177,13 +177,18 @@
         return `<span class="px-2 py-0.5 rounded-full text-xs font-medium ${css}">${escapeHtml(status || 'غير معروف')}</span>`;
     }
 
-    /* ─── Pending requests (up to 2 per patient) ────────────────────
-     * Reads the new `pending_requests` array the backend sends (one
-     * entry per currently-open request, patient-wide, max 2 -- the
-     * site's own limit). Falls back to the old single
-     * pending_request_* scalar fields if the row came from a backend
-     * that hasn't been redeployed with that array yet, so this never
-     * regresses to blank while the two are rolled out together. */
+    /* ─── Pending requests (no confirmed cap) ───────────────────────
+     * !! BUG FIX (2026-09-12, see decree_requests_inspction_mannually.har) !!
+     * This used to assume the site caps a patient at 2 concurrently
+     * open requests -- a manual HAR capture on a real patient proved
+     * that wrong (4 simultaneously open requests, no submission
+     * block). Reads the `pending_requests` array the backend sends
+     * (one entry per currently-open request, patient-wide, now
+     * uncapped -- see queue_value_left_scan.py REVISION 2). Falls
+     * back to the old single pending_request_* scalar fields if the
+     * row came from a backend that hasn't been redeployed with that
+     * array yet, so this never regresses to blank while the two are
+     * rolled out together. */
     function pendingRequestsForRow(row) {
         if (Array.isArray(row.pending_requests)) return row.pending_requests;
         if (row.has_pending_request) {
@@ -203,9 +208,15 @@
         if (!list.length) {
             return '<span class="text-xs text-gray-400">لا يوجد طلب معلق حاليًا</span>';
         }
+        // !! BUG FIX (2026-09-12) !! No longer claims a submission
+        // block at 2 -- that cap was disproven (see
+        // pendingRequestsForRow's comment above). This is now purely
+        // informational: just flags that there's more than one open
+        // request at once, with no claim about whether a new one can
+        // still be filed.
         const capNote = list.length >= 2
-            ? `<div class="text-xs text-red-700 font-medium mb-1.5 flex items-center gap-1">
-                   <span>⚠</span><span>تم الوصول للحد الأقصى (طلبان معلقان) — لا يمكن تقديم طلب جديد لهذا المريض حتى تُحسم هذه الطلبات</span>
+            ? `<div class="text-xs text-indigo-700 font-medium mb-1.5 flex items-center gap-1">
+                   <span>ℹ</span><span>${list.length} طلبات معلقة حاليًا لهذا المريض</span>
                </div>`
             : '';
         const cards = list.map((req) => `
@@ -224,15 +235,20 @@
     /* ─── Admin-letter notices (ADDITIVE — last piece, never a
      * replacement for pendingRequestsBlockHtml above) ────────────────
      * Reads row.admin_letter_notices, written by
-     * queue_value_left_scan.fetch_patient_admin_letter_notices() from
-     * decree_admin_letter_details (populated by request_status_sync.py's
-     * admin-letter fetch step). A request only ever lands here once its
+     * queue_value_left_scan.fetch_patient_admin_letter_notices() from a
+     * LIVE fetch made during that scan itself (SendRequestStatusJson +
+     * a fresh _PrintLetters pull per candidate request) -- NOT from
+     * decree_admin_letter_details. That table is now only a best-effort
+     * write-through target the same function pushes to afterward for
+     * any other page that still reads it directly; this scan's own
+     * decision never depends on what's sitting in that table. A request
+     * only ever lands here once its
      * status IS an admin letter (خطاب ادارى / خطاب إداري) -- which
      * means queue_value_left_scan.REQUEST_FINAL_STATUSES already treats
      * it as CLOSED and it will never appear in pendingRequestsBlockHtml
      * above. This block exists purely to answer "wait, why doesn't this
      * patient have a pending request for something that still needs
-     * attention?" -- the likely answer, within the last ~20 days, is
+     * attention?" -- the likely answer, within the last ~10 days, is
      * "they just got declined/redirected, here's what the letter said". */
     function adminLetterNoticesForRow(row) {
         return Array.isArray(row.admin_letter_notices) ? row.admin_letter_notices : [];
@@ -623,7 +639,11 @@
             const flagged = rows.filter(r => r.needs_attention);
             const trueGaps = flagged.filter(r => !r.has_pending_request);
             const distinctPatients = new Set(rows.map(r => r.patient_id)).size;
-            const atCapPatients = new Set(
+            // !! BUG FIX (2026-09-12) !! Was "atCapPatients" / "reached
+            // the max of 2" -- that cap was disproven (see
+            // pendingRequestsForRow's comment). Purely a count now, no
+            // claim about a limit.
+            const multiPendingPatients = new Set(
                 rows.filter(r => pendingRequestsForRow(r).length >= 2).map(r => r.patient_id)
             ).size;
             setStatus(`نتائج يوم ${scanDateIso} — ${rows.length} صف عبر ${distinctPatients} مريض.`);
@@ -633,7 +653,7 @@
                     <div class="px-4 py-2 bg-blue-50 rounded-lg border border-blue-200">عدد المرضى: <b>${distinctPatients}</b></div>
                     <div class="px-4 py-2 bg-amber-50 rounded-lg border border-amber-200">يحتاج متابعة: <b>${flagged.length}</b></div>
                     <div class="px-4 py-2 bg-red-50 rounded-lg border border-red-200">فجوة حقيقية (بلا طلب): <b>${trueGaps.length}</b></div>
-                    <div class="px-4 py-2 bg-purple-50 rounded-lg border border-purple-200">وصلوا للحد الأقصى من الطلبات (2): <b>${atCapPatients}</b></div>
+                    <div class="px-4 py-2 bg-purple-50 rounded-lg border border-purple-200">لديهم أكثر من طلب معلق: <b>${multiPendingPatients}</b></div>
                 </div>
             `);
             attentionOnly = false;
