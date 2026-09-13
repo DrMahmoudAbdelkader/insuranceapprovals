@@ -424,7 +424,10 @@
   . راجع كل طلب أدناه قبل الإرسال — أي طلب ناقص بيانات يظهر عليه سبب واضح ولا يمكن إرساله حتى تُحل المشكلة. ستتحدث حالة كل طلب هنا تلقائياً بعد الإرسال.
                 </div>
                 <div id="smcReviewSection" class="hidden mb-4">
-                    <h3 class="text-sm font-bold text-indigo-800 mb-2"><i class="ri-file-search-line"></i> بانتظار مراجعة المستند قبل الإرسال</h3>
+                    <div class="flex items-center justify-between flex-wrap gap-2 mb-2">
+                        <h3 class="text-sm font-bold text-indigo-800"><i class="ri-file-search-line"></i> بانتظار مراجعة المستند قبل الإرسال</h3>
+                        <button id="smcReviewExportBtn" class="px-3 py-1.5 rounded-lg text-xs bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>
+                    </div>
                     <div id="smcReviewResults"></div>
                 </div>
                 <div id="smcTabBar" class="smc-tab-bar"></div>
@@ -432,6 +435,7 @@
                     <div id="smcSummary" class="dre-muted"></div>
                     <div class="flex gap-2">
                         <button id="smcRefreshBtn" class="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200"><i class="ri-refresh-line"></i> تحديث القائمة</button>
+                        <button id="smcExportBtn" class="px-3 py-2 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>
                         <button id="smcSubmitReadyBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"><i class="ri-send-plane-fill"></i> إرسال كل الجاهز الظاهر بعد الفلترة</button>
                         <button id="smcSendSelectedBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed" disabled><i class="ri-checkbox-multiple-line"></i> إرسال المحدد (0)</button>
                     </div>
@@ -479,6 +483,8 @@
             </div>
         `;
         section.querySelector('#smcRefreshBtn').addEventListener('click', loadSmcSubmissionData);
+        section.querySelector('#smcExportBtn').addEventListener('click', exportSmcResults);
+        section.querySelector('#smcReviewExportBtn').addEventListener('click', exportSmcReviewQueue);
         // "إرسال كل الجاهز الظاهر بعد الفلترة": sends ONLY the ready rows
         // that are actually in front of the user right now (i.e. after
         // the currently-applied search/date-range/status rule), never the
@@ -640,6 +646,33 @@
         });
         const comparator = SMC_SORT_COMPARATORS[sortBy] || SMC_SORT_COMPARATORS.date_desc;
         return filtered.slice().sort(comparator);
+    }
+
+    // Exports exactly what's currently on screen — same tab, same
+    // search/date-range/status filters, same sort order as
+    // getFilteredSmcCaseRows() — so there's never a mismatch between what
+    // the user is looking at and what lands in the sheet. Mirrors the
+    // XLSX export pattern already used in decree-request-entry.js.
+    function exportSmcResults() {
+        const rows = getFilteredSmcCaseRows();
+        if (!rows.length) return toast('لا توجد بيانات لتصديرها ضمن الفلاتر الحالية', 'error');
+        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+        const tabLabel = getSmcTabMeta().find(t => t.key === smcActiveTab)?.label || smcActiveTab;
+        const exportRows = rows.map(r => ({
+            'اسم المريض': r.patientName || '',
+            'رقم الملف': r.patientFileNumber || '',
+            'الرقم القومي': r.nationalId || '',
+            'الخطة العلاجية': r.planName || '',
+            'نص الخطة': r.planText || '',
+            'تاريخ الإنشاء': r.created_at || '',
+            'جاهز للإرسال؟': r.ready ? 'جاهز' : 'يحتاج مراجعة',
+            'أسباب عدم الجاهزية': (r.issues || []).join(' | '),
+            'متطلبات مفتوحة': (r.openRequirements || []).join(' | '),
+        }));
+        const ws = global.XLSX.utils.json_to_sheet(exportRows);
+        const wb = global.XLSX.utils.book_new();
+        global.XLSX.utils.book_append_sheet(wb, ws, String(tabLabel).slice(0, 30) || 'SMC');
+        global.XLSX.writeFile(wb, `smc_submission_${smcActiveTab}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     }
 
     // ─── server-side search fallback ───────────────────────────────────
@@ -1233,6 +1266,35 @@
             </div>`);
         });
         root.innerHTML = controlsHtml + patientGroupCards.join('');
+    }
+
+    // Exports the review-queue card list (document-review-pending cases) —
+    // a separate data source (smcReviewRows) from the tabbed submission
+    // panel below it, so it gets its own export button/function rather
+    // than being folded into exportSmcResults().
+    function exportSmcReviewQueue() {
+        if (!smcReviewRows.length) return toast('لا توجد طلبات بانتظار المراجعة حالياً', 'error');
+        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+        const kindLabels = {
+            primary: 'بانتظار مراجعة المستند',
+            linked: 'مرتبط — سيُستكمل تلقائياً',
+            approved_pending_finalize: 'تمت الموافقة — بانتظار الإرسال للتوقيع',
+        };
+        const exportRows = smcReviewRows.map(r => ({
+            'اسم المريض': r.patientName || '',
+            'رقم الملف': r.patientFileNumber || '',
+            'الرقم القومي': r.nationalId || '',
+            'رقم الطلب (الحالة)': r.caseId ?? '',
+            'رقم طلب MDT': r.preRequestId || '',
+            'الحالة': kindLabels[r.kind] || r.kind || '',
+            'مرتبط بطلب رقم': r.linkedPrimaryCaseId ?? '',
+            'نوع الورم': TUMOR_TYPE_LABELS.get(r.tumorType) || r.tumorType || '',
+            'محاولات سابقة فشلت': (r.openRequirements || []).join(' | '),
+        }));
+        const ws = global.XLSX.utils.json_to_sheet(exportRows);
+        const wb = global.XLSX.utils.book_new();
+        global.XLSX.utils.book_append_sheet(wb, ws, 'ReviewQueue');
+        global.XLSX.writeFile(wb, `smc_review_queue_${new Date().toISOString().slice(0, 10)}.xlsx`);
     }
 
     function closeReviewModal() {

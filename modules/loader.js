@@ -42,6 +42,7 @@
         revenueCycleClosing: false,
         decreeValueLeft: false,
         decreeDailyScan: false,
+        decreeStatusTracking: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -375,6 +376,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -413,7 +415,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','decreestatustracking','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -474,6 +476,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             hisaudit:         'hisMonthlyAuditSection',
             decreevalueleft: 'decreeValueLeftSection',
             decreedailyscan: 'decreeDailyScanSection',
+            decreestatustracking: 'decreeStatusTrackingSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -566,6 +569,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
+        if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
     }
     window._rcmNavigate = navigateTo;
 
@@ -781,6 +785,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
+            ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
@@ -830,6 +835,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
             if (window.decreeValueLeftReady)        ensureSection('decreeValueLeftSection',         'القيمة المتبقية بقرارات المريض');
             if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'متابعة حجز المرضي بالداي كير');
+            if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
 
             await renderSidebar();
 
