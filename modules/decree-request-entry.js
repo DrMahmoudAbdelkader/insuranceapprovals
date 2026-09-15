@@ -3812,18 +3812,28 @@
         }
     }
 
+    function formatDDMMYYYY(dateStr) {
+        if (!dateStr) return 'تاريخ غير معروف';
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return 'تاريخ غير معروف';
+        const dd = String(d.getDate()).padStart(2, '0');
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const yyyy = d.getFullYear();
+        return `${dd}-${mm}-${yyyy}`;
+    }
+
     function buildDuplicateWarningMessage(matches) {
         const lines = matches.map(m => {
             const label = DUPLICATE_MATCH_LABELS[m.match_type] || m.match_type;
             const plan = m.treatment_plan || 'غير محدد';
             const status = m.status_raw || '—';
-            return `• ${label} (رقم ${m.request_number || 'بدون رقم'}) — خطة: ${plan} — الحالة: ${status} — منذ ${m.days_ago ?? '?'} يوم`;
+            return `• ${label} (رقم ${m.request_number || 'بدون رقم'}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
         }).join('\n');
         const needsWebsiteCheck = matches.some(m => m.match_type === 'final' && m.status_bucket === 'Admin_Letter');
         return (
             `⚠️ تنبيه: يوجد لهذا المريض ${matches.length} طلب سابق:\n${lines}\n\n` +
             `يرجى التأكد أن هذا الطلب ليس تكراراً لطلب سابق` +
-            (needsWebsiteCheck ? '، ويُفضّل مراجعة موقع المجال الطبية المتخصصة للاطلاع على آخر تحديث قبل الإرسال' : '') +
+            (needsWebsiteCheck ? '، ويُفضّل مراجعة موقع المجالس الطبية المتخصصة للاطلاع على آخر تحديث قبل إنشاء الطلب' : '') +
             `.\n\nهل تريد المتابعة وإنشاء الطلب رغم ذلك؟`
         );
     }
