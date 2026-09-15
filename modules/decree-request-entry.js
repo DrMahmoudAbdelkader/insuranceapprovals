@@ -3827,7 +3827,7 @@
             const label = DUPLICATE_MATCH_LABELS[m.match_type] || m.match_type;
             const plan = m.treatment_plan || 'غير محدد';
             const status = m.status_raw || '—';
-            return `• ${label} (رقم ${m.request_number || 'بدون رقم'}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
+            return `• ${label} ( ${m.request_number || ''}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
         }).join('\n');
         const needsWebsiteCheck = matches.some(m => m.match_type === 'final' && m.status_bucket === 'Admin_Letter');
         return (
