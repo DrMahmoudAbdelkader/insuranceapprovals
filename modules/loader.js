@@ -43,6 +43,7 @@
         decreeValueLeft: false,
         decreeDailyScan: false,
         decreeStatusTracking: false,
+        caseManagement: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -155,6 +156,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="archive_group"] .rcm-group-header { border-right-color: #475569; }
 .rcm-group[data-g="settings_group"].rcm-group-header,
 .rcm-group[data-g="settings_group"] .rcm-group-header { border-right-color: #db2777; }
+.rcm-group[data-g="case_management_group"] .rcm-group-header { border-right-color: #dc2626; }
 
 .rcm-group-icon {
     font-size: 18px;
@@ -170,6 +172,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-icon { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-icon { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-icon { color: #db2777; }
+.rcm-group[data-g="case_management_group"] .rcm-group-icon { color: #dc2626; }
 
 .rcm-group-label {
     flex: 1;
@@ -188,6 +191,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-label { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-label { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-label { color: #db2777; }
+.rcm-group[data-g="case_management_group"] .rcm-group-label { color: #dc2626; }
 
 .rcm-chevron {
     font-size: 16px;
@@ -236,6 +240,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="pharmacy_group"] .rcm-item.active  { background:#ccfbf1; color:#0f766e; border-right-color:#0d9488; font-weight:600; }
 .rcm-group[data-g="archive_group"] .rcm-item.active  { background:#f1f5f9; color:#1e293b; border-right-color:#475569; font-weight:600; }
 .rcm-group[data-g="settings_group"] .rcm-item.active { background:#fce7f3; color:#9d174d; border-right-color:#db2777; font-weight:600; }
+.rcm-group[data-g="case_management_group"] .rcm-item.active { background:#fee2e2; color:#991b1b; border-right-color:#dc2626; font-weight:600; }
 
 .rcm-item-icon {
     font-size: 18px;
@@ -377,6 +382,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        { id: 'casemanagement', title: 'Case Mnagement', icon: 'ri-clipboard-line', allowedRoles: ['admin','manager','supervisor','staff'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -446,6 +452,17 @@ html, body { overflow: hidden !important; height: 100% !important; }
             label: 'الإعدادات والإدارة',
             icon: 'ri-settings-3-line',
             ids: ['userManagement','changepassword','patientscleanup','mrcodeimporter'],
+        },
+        // Standalone group — case-management.js is its own distinct
+        // workflow (case-manager incident tracking, replacing the old KPI/
+        // tracker Excel sheets) and doesn't share purpose with any group
+        // above, so it gets its own top-level tab rather than being folded
+        // into an unrelated one.
+        {
+            id: 'case_management_group',
+            label: 'Case Mnagement',
+            icon: 'ri-clipboard-line',
+            ids: ['casemanagement'],
         },
     ];
 
@@ -570,6 +587,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
+        if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
     }
     window._rcmNavigate = navigateTo;
 
@@ -786,6 +804,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
+            ['caseManagement',         'modules/case-management.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));

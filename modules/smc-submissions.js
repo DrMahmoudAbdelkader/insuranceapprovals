@@ -1238,13 +1238,27 @@
             const siblingBadge = (groupRows.length > 1)
                 ? `<span class="ml-1 px-2 py-0.5 rounded-full text-xs bg-indigo-100 text-indigo-700 font-semibold" title="عدد الطلبات لهذا المريض في هذه الدفعة">${groupRows.length} طلبات</span>`
                 : '';
-            // Linked sibling sub-items
+            // Linked sibling sub-items. FIXED: previously these had no
+            // cancel control at all — only the card's single "display" row
+            // (primaryRow) got the dismiss button. If that display row
+            // ever got resolved elsewhere and a group ended up with ONLY
+            // orphaned 'linked' rows left (no primary/approved row to pick
+            // as primaryRow), the fallback `groupRows[0]` became the
+            // display row and every OTHER linked row in that group stayed
+            // permanently un-cancellable — no button anywhere reached
+            // them. Every entry now gets its own dismiss button so any one
+            // of them can be forced back to the queue individually.
             const linkedHtml = linkedRows.map(lr => `
-                <div class="mt-1.5 pr-3 border-r-2 border-slate-200 text-xs text-slate-500">
-                    <i class="ri-links-line"></i>
-                    طلب #${Number(lr.caseId)}${lr.preRequestId ? ` · MDT ${escapeHtml(lr.preRequestId)}` : ''}
-                    ${lr.kind === 'linked' ? '— سيُستكمل تلقائياً بعد الموافقة على المستند' : ''}
-                    ${lr.kind === 'approved_pending_finalize' ? `<button data-action="smc-finalize-approved-one" data-case-id="${Number(lr.caseId)}" class="mr-2 px-2 py-0.5 rounded text-xs bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-send-plane-2-line"></i> إرسال</button>` : ''}
+                <div class="mt-1.5 pr-3 border-r-2 border-slate-200 text-xs text-slate-500 flex items-center gap-2 flex-wrap">
+                    <span>
+                        <i class="ri-links-line"></i>
+                        طلب #${Number(lr.caseId)}${lr.preRequestId ? ` · MDT ${escapeHtml(lr.preRequestId)}` : ''}
+                        ${lr.kind === 'linked' ? '— سيُستكمل تلقائياً بعد الموافقة على المستند' : ''}
+                    </span>
+                    ${lr.kind === 'approved_pending_finalize' ? `<button data-action="smc-finalize-approved-one" data-case-id="${Number(lr.caseId)}" class="px-2 py-0.5 rounded text-xs bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-send-plane-2-line"></i> إرسال</button>` : ''}
+                    <button data-action="smc-dismiss-review" data-attempt-id="${Number(lr.attemptId)}" data-case-id="${Number(lr.caseId)}" title="تجاهل هذا الطلب تحديداً وإعادته لقائمة الجاهزين" class="px-1.5 py-0.5 rounded text-xs bg-slate-100 text-slate-400 hover:bg-rose-50 hover:text-rose-600">
+                        <i class="ri-close-line"></i>
+                    </button>
                 </div>`).join('');
             patientGroupCards.push(`
             <div class="dre-card p-4 mb-2 flex items-start justify-between gap-3 flex-wrap" style="background:${bg};">
@@ -1403,31 +1417,42 @@
 
     async function dismissReviewAttempt(attemptId, caseId) {
         if (!attemptId || !caseId) return;
-        if (!global.confirm('سيُزال هذا الملف من قائمة المراجعة وتُعاد الحالة إلى جاهز للتقديم. يمكنك تشغيل الإرسال من جديد لاحقاً ليُنشأ طلب مراجعة جديد عند الحاجة. هل تريد المتابعة؟')) return;
+        if (!global.confirm('سيُزال هذا الملف من قائمة المراجعة. إذا كان الطلب لا يزال بانتظار المراجعة فعلاً سيعود إلى قائمة الجاهزين للإرسال من جديد؛ وإذا كان قد تقدّم بالفعل (تم إرساله مثلاً) فسيُزال فقط من قائمة الانتظار دون المساس بحالته الحالية. هل تريد المتابعة؟')) return;
         try {
-            // FIXED (false "removed" toast): PostgREST returns a plain 204
-            // success for a PATCH even when a row-level-security policy (or
-            // a stale id that no longer matches anything) silently filters
-            // the update down to zero affected rows — with
-            // Prefer: return=minimal there is no body to tell the two apart,
-            // so the old code always showed the success toast even when
-            // nothing in the database actually changed, which is exactly
-            // the "cancel says success but it's still there" symptom.
-            // return=representation makes PostgREST echo back the row(s) it
-            // actually touched, so an empty array here means the update was
-            // blocked (RLS, permissions, or the id is already gone) and we
-            // surface that as a real error instead of a false success.
-            const attemptRes = await axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_attempts?id=eq.${attemptId}`,
-                { document_review_status: 'not_required' }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
-            if (!Array.isArray(attemptRes.data) || attemptRes.data.length === 0) {
-                throw new Error('لم يتم تحديث محاولة المراجعة — الصلاحيات قد تمنع هذا التعديل (RLS) أو المحاولة لم تعد موجودة.');
+            // FIXED: the old version did this as two separate PATCHes over
+            // the RLS-constrained REST API (clear the attempt, then flip
+            // the case back to READY_TO_SUBMIT). That's exactly what broke
+            // for "ghost" entries whose case had already moved on (e.g. an
+            // orphaned linked-sibling row whose primary was resolved a
+            // different way): the first PATCH would succeed, the second
+            // would get silently blocked by RLS and throw — which stopped
+            // the function before the toast/reload, so the ghost kept
+            // showing and gave the exact same error on every retry even
+            // though half the reset had already gone through.
+            //
+            // cancel_review_attempt() is a SECURITY DEFINER Postgres
+            // function: it always clears the attempt, and only resets the
+            // case's status if the case is still genuinely stuck in
+            // PENDING/DRAFT — bypassing RLS entirely, so this now works
+            // for ANY entry regardless of its current state. Use this same
+            // call for any future "force this back into the queue"
+            // emergency case too.
+            const res = await axios.post(
+                `${SUPABASE_URL}/rest/v1/rpc/cancel_review_attempt`,
+                { p_attempt_id: attemptId, p_case_id: caseId },
+                { headers: getHeaders() }
+            );
+            const row = Array.isArray(res.data) ? res.data[0] : res.data;
+            if (!row || !row.attempt_cleared) {
+                throw new Error('تعذر إيجاد محاولة المراجعة لإزالتها — قد تكون أُزيلت بالفعل من مكان آخر.');
             }
-            const caseRes = await axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_cases?id=eq.${caseId}`,
-                { case_status: 'READY_TO_SUBMIT' }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
-            if (!Array.isArray(caseRes.data) || caseRes.data.length === 0) {
-                throw new Error('لم يتم تحديث حالة الطلب — الصلاحيات قد تمنع هذا التعديل (RLS) أو الطلب لم يعد موجوداً.');
+            if (row.case_reset) {
+                toast('تمت إزالة محاولة المراجعة وإعادة الطلب إلى قائمة الجاهزين.', 'success');
+            } else if (row.case_status_after) {
+                toast(`تمت إزالة محاولة المراجعة من قائمة الانتظار. حالة الطلب حالياً "${row.case_status_after}" ولم تتغيّر.`, 'success');
+            } else {
+                toast('تمت إزالة محاولة المراجعة (الطلب نفسه لم يعد موجوداً).', 'success');
             }
-            toast('تمت إزالة محاولة المراجعة القديمة وإعادة الطلب إلى قائمة الجاهزين.', 'success');
             await loadSmcSubmissionData();
         } catch (error) {
             showSmcMessage(`تعذر إزالة محاولة المراجعة: ${escapeHtml(error.response?.data?.message || error.message)}`, 'error');

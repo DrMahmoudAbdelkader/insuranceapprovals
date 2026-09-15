@@ -2180,43 +2180,47 @@
     // A handful of cancer types are pinned to the top of the dropdown, in
     // this exact order, because they're what staff pick most often;
     // everything else still appears below them, sorted alphabetically as
-    // before. Two entries are MERGED buckets — several raw
-    // `cancer_type_group` catalog values collapsed into one dropdown
-    // option/label because they're treated as a single category
-    // operationally (e.g. same category code on the website).
+    // before.
     //
-    // Merge policy (confirmed by user): group raw catalog values whose
-    // WORDING reflects the same underlying cancer type/site, so a search
-    // under one bucket finds every related treatment plan. Deliberately
-    // NOT merged: raw groups that read as distinct SMC decree/insurance
-    // categories even though they share a keyword (different eligibility
-    // criteria, pre/post-op status, benign vs malignant, screening vs
-    // treatment, or a comorbidity-specific workup) — see the "NOT merged
-    // (review list)" note below renderCancerTypeOptions for the full list
-    // of borderline groups left as-is pending your confirmation.
+    // UN-MERGED (2026-09-13): this used to have two MERGED buckets —
+    // 'امراض الدم' (blood diseases: lymphoma / plasma-cell cancer /
+    // malignant bone-marrow tumors / treatment-resistant anemia w/
+    // suspected tumor) and 'اورام المخ والغدد الصماء' (brain & endocrine:
+    // brain / malignant endocrine / adrenal / neuroendocrine) — several
+    // raw `cancer_type_group` catalog values collapsed into one synthetic
+    // dropdown label, purely so a plan search under one bucket would find
+    // every related treatment plan.
+    //
+    // That synthetic label is exactly what broke submission: whichever
+    // bucket key the user picked in dropdown #1 ("1. نوع السرطان *") was
+    // stored verbatim as the patient's cancer type and fed straight into
+    // deriveTumorTypeFromCancerGroup() below — but that function (and the
+    // TUMOR_TYPES / CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL tables it
+    // matches against) only know the real, raw `cancer_type_group` text
+    // from the catalog. 'امراض الدم' and 'اورام المخ والغدد الصماء' are
+    // not raw catalog values and were never registered anywhere as
+    // submission labels, so every case recorded under either bucket
+    // silently fell through to OTHER_CUSTOM — reported by
+    // smc-submissions.js as "needs review" — even though the patient's
+    // actual diagnosis was a perfectly normal, already-catalogued cancer
+    // type. Worse, the four raw groups under each merged bucket map to
+    // FOUR DIFFERENT English submission labels, so even resolving the
+    // bucket key to "one" underlying raw group wouldn't have been safe —
+    // there is no single correct answer once the specific raw type has
+    // been discarded.
+    //
+    // Fix: every dropdown #1 option is now a single raw cancer_type_group
+    // value again (all entries below have key === their one raw group),
+    // so whatever the user picks always matches
+    // CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL exactly and never lands on
+    // OTHER_CUSTOM. This does cost the "search across the whole bucket at
+    // once" convenience for those two categories — staff picking between
+    // e.g. lymphoma vs. plasma-cell cancer now need to know which
+    // specific one applies, same as every other cancer type on this list.
     const CANCER_TYPE_PINNED_BUCKETS = [
         { key: 'سرطان الثدي (شامل المبادرة)', label: null, groups: ['سرطان الثدي (شامل المبادرة)'] },
-        { key: 'امراض الدم', label: 'امراض الدم', groups: [
-            'اورام ليمفاويه',            // lymphoma
-            'سرطان بالخلايا البلازميه',  // plasma-cell cancer / multiple myeloma
-            'اورام خبيثة بالنخاع',       // malignant bone-marrow tumors (leukemia-type)
-            'انيميا نقص الحديد غير مستجيبه للعلاج واشتباة وجود اورام', // treatment-resistant iron-deficiency anemia w/ suspected tumor — hematology workup
-        ] },
         { key: 'سرطان البنكرياس', label: null, groups: ['سرطان البنكرياس'] },
         { key: 'سرطان القولون', label: null, groups: ['سرطان القولون'] },
-        // Renamed from "اورام المخ والغدة النخامية" (brain & pituitary) to
-        // "اورام المخ والغدد الصماء" (brain & endocrine glands) now that the
-        // bucket also covers adrenal + other neuroendocrine-gland groups —
-        // "الغدة النخامية" specifically would have been a mislabel once
-        // adrenal/neuroendocrine entries were folded in. Flag if you'd
-        // rather keep the narrower pituitary-only name and a separate
-        // gland bucket instead.
-        { key: 'اورام المخ والغدد الصماء', label: 'اورام المخ والغدد الصماء', groups: [
-            'تصلب تليفي مع اورام بالمخ',                              // brain
-            'اورام خبيثة بالغدد الصماء',                              // malignant endocrine-gland tumors (incl. pituitary)
-            'سرطان بالغده الكظريه',                                   // adrenal gland cancer — endocrine gland
-            'ورم سرطانى بالغدد العصبيه مرتجع غير مستجيب للعلاج',      // recurrent, treatment-resistant neuroendocrine-gland cancer
-        ] },
     ];
     // raw cancer_type_group -> bucket key (only set for grouped values;
     // everything else maps to itself, i.e. is its own "bucket").
@@ -3781,6 +3785,63 @@
         hint?.classList.toggle('hidden', !n);
     }
 
+    // Duplicate-request warning (submit-time). Reads ONLY from data the
+    // nightly decree_status_and_letters_sync.py run already wrote to
+    // decree_request_attempts/decree_request_cases via check_decree_duplicate_risk()
+    // — no live SMC call, so this stays fast enough to run synchronously
+    // before every submission. See decree_duplicate_check_and_view_fix.sql.
+    const DUPLICATE_MATCH_LABELS = {
+        pending: 'طلب قيد المراجعة',
+        final: 'طلب صدر له قرار',
+        unsubmitted: 'طلب لم يُرسل للموقع بعد',
+    };
+
+    async function checkDuplicateDecreeRisk(patientId) {
+        try {
+            const response = await axios.post(
+                `${SUPABASE_URL}/rest/v1/rpc/check_decree_duplicate_risk`,
+                { p_patient_id: Number(patientId) },
+                { headers: getHeaders() }
+            );
+            return Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            // Never let a failed duplicate-check block a real submission —
+            // log it and let the user proceed with no warning shown.
+            console.error('checkDuplicateDecreeRisk failed', error);
+            return [];
+        }
+    }
+
+    function buildDuplicateWarningMessage(matches) {
+        const lines = matches.map(m => {
+            const label = DUPLICATE_MATCH_LABELS[m.match_type] || m.match_type;
+            const plan = m.treatment_plan || 'غير محدد';
+            const status = m.status_raw || '—';
+            return `• ${label} (رقم ${m.request_number || 'بدون رقم'}) — خطة: ${plan} — الحالة: ${status} — منذ ${m.days_ago ?? '?'} يوم`;
+        }).join('\n');
+        const needsWebsiteCheck = matches.some(m => m.match_type === 'final' && m.status_bucket === 'Admin_Letter');
+        return (
+            `⚠️ تنبيه: يوجد لهذا المريض ${matches.length} طلب سابق:\n${lines}\n\n` +
+            `يرجى التأكد أن هذا الطلب ليس تكراراً لطلب سابق` +
+            (needsWebsiteCheck ? '، ويُفضّل مراجعة موقع المجال الطبية المتخصصة للاطلاع على آخر تحديث قبل الإرسال' : '') +
+            `.\n\nهل تريد المتابعة وإنشاء الطلب رغم ذلك؟`
+        );
+    }
+
+    async function recordDuplicateWarningAck(attemptId, matches) {
+        if (!attemptId) return;
+        try {
+            await axios.post(
+                `${SUPABASE_URL}/rest/v1/rpc/record_decree_duplicate_warning`,
+                { p_attempt_id: Number(attemptId), p_details: { matches } },
+                { headers: getHeaders() }
+            );
+        } catch (error) {
+            // KPI-tracking only — never surfaced to the user, never retried.
+            console.error('recordDuplicateWarningAck failed', error);
+        }
+    }
+
     async function submitCase() {
         if (submitting) return;
         const section = getSection();
@@ -3796,6 +3857,17 @@
         if (!currentPayload && !hasQueue) return;
         const batch = currentPayload ? [...queuedRequests, currentPayload] : [...queuedRequests];
         if (!batch.length) return showSubmitError('أضف طلباً واحداً على الأقل قبل الإنشاء');
+
+        // Duplicate-request warning — fast DB-only check (see
+        // check_decree_duplicate_risk), synchronous with submission since
+        // it never calls SMC live. If matches are found, gate on an
+        // explicit yes/no; declining aborts the whole submission with no
+        // side effects.
+        const duplicateMatches = await checkDuplicateDecreeRisk(selectedPatient.id);
+        if (duplicateMatches.length) {
+            const proceed = global.confirm(buildDuplicateWarningMessage(duplicateMatches));
+            if (!proceed) return;
+        }
 
         submitting = true;
         const button = section.querySelector('#dreSubmitBtn');
@@ -3816,6 +3888,9 @@
                     outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
                 } else {
                     outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}` });
+                    if (duplicateMatches.length && result?.attempt_id) {
+                        await recordDuplicateWarningAck(result.attempt_id, duplicateMatches);
+                    }
                 }
             } catch (error) {
                 const raw = error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر إنشاء الطلب';

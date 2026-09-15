@@ -33,6 +33,48 @@
  *     ADD COLUMN IF NOT EXISTS audit_recovered_amount numeric DEFAULT 0,
  *     ADD COLUMN IF NOT EXISTS audit_recovered_note text;
  *
+ * REQUIRES (new) one more column — fixes the card/table desync and the
+ * "zeroed value comes back" bug described below. Run this once too:
+ *
+ *   ALTER TABLE monthly_revenue_periods
+ *     ADD COLUMN IF NOT EXISTS accruals_carried_forward boolean DEFAULT false;
+ *
+ * ── Bug fixes in this revision ──────────────────────────────────────────
+ * 1. Card showed stale/missing values vs. the raw table for the same
+ *    category+month, and a value you deliberately zeroed out (to mean
+ *    "nothing owed anymore") would reappear later showing its old amount.
+ *    Root causes, both fixed:
+ *      a. Carry-forward only ran when the period had ZERO accrued rows at
+ *         all. The moment you saved ONE new accrual this month, that guard
+ *         tripped for the whole period — every OTHER category's prior
+ *         balance silently never got copied in, so the card (which fell
+ *         back to showing the prior period's number when it found nothing
+ *         in the current period) displayed a number that didn't actually
+ *         exist as a row yet. Saving "the same" value from the card then
+ *         created a second, genuinely duplicate row alongside whatever was
+ *         already there. Fixed by tracking carry-forward completion with
+ *         its own flag (accruals_carried_forward) instead of inferring it
+ *         from "does this period have any accrued rows" — it now runs
+ *         exactly once per period, covers every category in one pass, and
+ *         never re-runs (so it can never resurrect something you cleared).
+ *      b. The card's per-field value used "show the prior period's number
+ *         whenever the current period has no row for this month" as its
+ *         display rule. That rule can't tell "never touched yet" apart
+ *         from "deleted on purpose" — after (a) is fixed, every category's
+ *         prior balance already exists as a real row the moment the period
+ *         opens, so the card no longer needs to guess; it now reads only
+ *         from the current period's actual rows, so a deleted/zeroed value
+ *         shows as gone, permanently, exactly like the table.
+ * 2. origin_month values were compared with exact string equality in a few
+ *    places (new-accrual-this-month totals, reconciliation). A row whose
+ *    origin_month wasn't stored as a clean first-of-month value (a stray
+ *    time component, a legacy import quirk) would silently fall outside
+ *    those totals while still counting in category grand totals — a real
+ *    calculation mismatch between "Category Total" and "New Accrual This
+ *    Month". All origin_month values are now normalized to first-of-month
+ *    the moment they're read from the database, so every comparison in the
+ *    module works off the same canonical value.
+ *
  * ── What's new in this revision ─────────────────────────────────────────
  * 1. Category totals + cross-month history: the Accrued Breakdown table
  *    now shows a live per-category total (sum across every origin month
@@ -86,6 +128,40 @@
         'BMT', 'icu SF', 'Private Cash', 'Mersal',
         'HIO Out/InPatient', 'inpatient SF', 'Invoices on dashboard',
     ];
+
+
+    // One canonical key for accrued categories.  Historical labels may differ
+    // only by case/spacing; all new writes and calculations use this key.
+    function normalizeAccruedCategory(value) {
+        return String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    }
+
+    // Canonicalize any origin_month value to a plain 'YYYY-MM-01' string,
+    // regardless of whether it came in with a time component, a non-first
+    // day (legacy import quirk), or as null/empty. Comparing origin_month
+    // by exact string equality only works if every row that means "the
+    // same month" is ACTUALLY the same string — this is what guarantees
+    // that everywhere in this module.
+    function normalizeOriginMonth(value) {
+        if (!value) return null;
+        const s = String(value).trim();
+        const m = s.match(/^(\d{4})-(\d{2})/);
+        return m ? `${m[1]}-${m[2]}-01` : null;
+    }
+
+    // Central chokepoint: every read of accrued/manual line items goes
+    // through getLineItems(), which calls this. Normalizing here means
+    // every downstream comparison (card rendering, totals, reconciliation,
+    // history) automatically works off the same canonical category_name +
+    // origin_month, without having to remember to normalize at every call
+    // site individually.
+    function normalizeAccruedRows(rows) {
+        return (rows || []).map(r => ({
+            ...r,
+            category_name: normalizeAccruedCategory(r.category_name),
+            origin_month: r.line_type === 'accrued_category' ? normalizeOriginMonth(r.origin_month) : r.origin_month,
+        }));
+    }
 
     /* ── Config you need to fill in ──────────────────────────────────────
      * financial_categories.category_name -> which legacy bucket it rolls
@@ -151,38 +227,58 @@
     }
 
     async function ensureAccrualsCarriedForward(period) {
-        // Idempotent by construction: only acts when this period has ZERO
-        // accrued_category rows yet, so calling it every time a period is
-        // opened for editing is always safe — it's a no-op once the month
-        // has any accrued data of its own (typed, edited, or previously
-        // carried forward). This is what makes carry-forward work equally
-        // for a brand-new period AND for a period row that already existed
-        // as an empty shell (e.g. seeded ahead of time with no accrued
-        // rows) — openPeriod() alone can't tell those two cases apart,
-        // this check can.
+        // Gated on its OWN flag (accruals_carried_forward), not on "does
+        // this period have any accrued rows" — that old guard tripped the
+        // moment ANY single category got a row this month, permanently
+        // skipping carry-forward for every OTHER category's prior balance.
+        // The flag means this runs exactly once per period, covers every
+        // category in that one pass, and — crucially — never runs again,
+        // so deleting/zeroing a value later this period can't get silently
+        // reintroduced by a later page load.
         if (period.status !== 'open') return; // don't touch closed history
-        const existing = await axios.get(
-            `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${period.id}&line_type=eq.accrued_category&select=id&limit=1`,
-            { headers: headers() }
-        );
-        if (existing.data && existing.data.length) return; // already has accrued data — don't overwrite edits
+        if (period.accruals_carried_forward) return;
 
         const prior = await getLatestClosedPriorPeriod(period.period_month);
         if (prior) await carryForwardAccruals(prior.id, period.id);
+
+        await axios.patch(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_periods?id=eq.${period.id}`,
+            { accruals_carried_forward: true },
+            { headers: headers() }
+        );
+        period.accruals_carried_forward = true; // keep the in-memory copy in sync so this call is a true no-op on the next check
     }
 
     async function carryForwardAccruals(fromPeriodId, toPeriodId) {
-        const res = await axios.get(
+        const priorItems = normalizeAccruedRows((await axios.get(
             `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${fromPeriodId}&line_type=eq.accrued_category&select=category_name,origin_month,amount`,
             { headers: headers() }
-        );
-        const rows = (res.data || [])
-            .filter(r => r.amount > 0) // no point carrying forward a bucket that's already fully claimed
+        )).data || []);
+
+        // Rows that already exist in the TARGET period on the natural key
+        // (period_id, line_type, category_name, origin_month). Needed
+        // because accruals_carried_forward defaults to false for every
+        // period retroactively when that column is first added — including
+        // periods that already have accrued rows in them (typed manually,
+        // or carried forward under old logic before this flag existed).
+        // Without this check, the very first load of one of those periods
+        // tries to insert a row that's already there and 409s on
+        // uq_line_items_natural. Skipping existing combos makes this safe
+        // to call no matter how the flag got reset.
+        const existingInTarget = normalizeAccruedRows((await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${toPeriodId}&line_type=eq.accrued_category&select=category_name,origin_month`,
+            { headers: headers() }
+        )).data || []);
+        const existingKeys = new Set(existingInTarget.map(r => `${r.category_name}::${r.origin_month || ''}`));
+
+        const rows = priorItems
+            .filter(r => Number(r.amount) > 0) // no point carrying forward a bucket that's already fully claimed
+            .filter(r => !existingKeys.has(`${r.category_name}::${r.origin_month || ''}`)) // don't re-insert what's already there
             .map(r => ({
                 period_id: toPeriodId,
                 line_type: 'accrued_category',
-                category_name: r.category_name,
-                origin_month: r.origin_month,
+                category_name: r.category_name, // already normalized by normalizeAccruedRows
+                origin_month: r.origin_month,    // already normalized by normalizeAccruedRows
                 amount: r.amount,
                 entry_source: 'auto', // carried forward — distinguishes from what the person actually typed this month
             }));
@@ -259,6 +355,8 @@
     /* ── Line items (accrued + manual extras) ────────────────────────── */
 
     async function setLineItem(periodId, lineType, categoryName, amount, originMonth) {
+        categoryName = lineType === 'accrued_category' ? normalizeAccruedCategory(categoryName) : categoryName;
+        if (lineType === 'accrued_category') originMonth = normalizeOriginMonth(originMonth);
         // Find-then-patch/post on the natural key (period_id, line_type,
         // category_name, origin_month). NOT a Prefer: resolution=merge-
         // duplicates upsert — the unique index in 01_migration.sql is built
@@ -266,16 +364,36 @@
         // PostgREST's on_conflict param can only target a plain column list,
         // so that upsert would 409 on every call. This works regardless of
         // how the underlying constraint is expressed.
-        const originFilter = originMonth ? `&origin_month=eq.${originMonth}` : `&origin_month=is.null`;
-        const findUrl = `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items` +
-            `?period_id=eq.${periodId}&line_type=eq.${lineType}` +
-            `&category_name=eq.${encodeURIComponent(categoryName)}${originFilter}&select=id`;
-        const existing = await axios.get(findUrl, { headers: headers() });
+        const existing = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${periodId}&line_type=eq.${lineType}` +
+            `&select=id,category_name,origin_month`,
+            { headers: headers() }
+        );
+        const matches = (existing.data || []).filter(r =>
+            normalizeAccruedCategory(r.category_name) === categoryName &&
+            (lineType === 'accrued_category' ? normalizeOriginMonth(r.origin_month) : r.origin_month || null) === (originMonth || null)
+        );
 
-        if (existing.data && existing.data.length) {
+        // A zero balance means the origin-month bucket no longer exists.
+        // Delete it rather than leaving a visible zero row behind.
+        if (Number(amount) === 0) {
+            for (const row of matches) {
+                await axios.delete(
+                    `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${row.id}`,
+                    { headers: headers() }
+                );
+            }
+        } else if (matches.length) {
+            const keeper = matches[0];
+            for (const duplicate of matches.slice(1)) {
+                await axios.delete(
+                    `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${duplicate.id}`,
+                    { headers: headers() }
+                );
+            }
             await axios.patch(
-                `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${existing.data[0].id}`,
-                { amount },
+                `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${keeper.id}`,
+                { category_name: categoryName, amount },
                 { headers: headers() }
             );
         } else {
@@ -304,6 +422,39 @@
             { actual_revenue_total: amount },
             { headers: headers() }
         );
+    }
+
+
+    // One-time data repair. For each (period, type, canonical category,
+    // origin month), keep one row, sum duplicate balances, and delete extras.
+    // It is intentionally explicit/user-triggered rather than silently running
+    // during page load.
+    async function normalizeAccruedCategoryData() {
+        const res = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?line_type=eq.accrued_category&select=*`,
+            { headers: headers() }
+        );
+        const groups = new Map();
+        for (const row of (res.data || [])) {
+            const key = [row.period_id, normalizeAccruedCategory(row.category_name), row.origin_month || '0001-01-01'].join('|');
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(row);
+        }
+        let changed = 0, removed = 0;
+        for (const rows of groups.values()) {
+            const canonical = normalizeAccruedCategory(rows[0].category_name);
+            const keeper = rows[0];
+            const total = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+            for (const duplicate of rows.slice(1)) {
+                await axios.delete(`${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${duplicate.id}`, { headers: headers() });
+                removed++;
+            }
+            await axios.patch(`${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?id=eq.${keeper.id}`,
+                { category_name: canonical, amount: total }, { headers: headers() });
+            changed += (keeper.category_name !== canonical || rows.length > 1) ? 1 : 0;
+        }
+        await loadAccruedCategories();
+        return { changed, removed };
     }
 
     async function getPeriodById(id) {
@@ -358,7 +509,7 @@
             `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?period_id=eq.${periodId}&select=*`,
             { headers: headers() }
         );
-        return res.data || [];
+        return normalizeAccruedRows(res.data || []);
     }
 
     /* ── Shared accrual-flow computation ─────────────────────────────────
@@ -695,7 +846,7 @@
         openPeriod, getPeriod, carryForwardAccruals, ensureAccrualsCarriedForward, getLatestClosedPriorPeriod,
         computeLiveActualRevenue,
         setAccruedCategory, setManualExtra, setBilledTotal, getLineItems,
-        setAuditRecovery, getAdjustedClaimed, computeCategoryTotals, computeCategoryHistory,
+        setAuditRecovery, getAdjustedClaimed, computeCategoryTotals, computeCategoryHistory, normalizeAccruedCategoryData,
         validateReconciliation, closePeriod, getMonthTotal, reopenPeriod,
         MANUAL_EXTRA_CATEGORIES, LIVE_CUTOFF,
     };
@@ -724,8 +875,8 @@
                 `${SUPABASE_URL}/rest/v1/monthly_revenue_line_items?line_type=eq.accrued_category&select=category_name`,
                 { headers: headers() }
             );
-            const seen = new Set((res.data || []).map(r => r.category_name).filter(Boolean));
-            DEFAULT_ACCRUED_CATEGORIES.forEach(c => seen.add(c));
+            const seen = new Set((res.data || []).map(r => normalizeAccruedCategory(r.category_name)).filter(Boolean));
+            DEFAULT_ACCRUED_CATEGORIES.forEach(c => seen.add(normalizeAccruedCategory(c)));
             _accruedCategories = [...seen].sort((a, b) => a.localeCompare(b));
         } catch (e) {
             console.warn('[revenue-cycle-closing] failed to load accrued categories', e);
@@ -760,6 +911,7 @@
                     <button onclick="window.rccShowClosureReport()" class="bg-gray-100 text-gray-700 px-4 py-2 rounded-lg">
                         <i class="ri-file-list-3-line"></i> Closure Report (All Months)
                     </button>
+                    <button onclick="window.rccNormalizeCategories()" class="bg-amber-100 text-amber-800 px-4 py-2 rounded-lg"><i class="ri-magic-line"></i> Merge Case-Duplicate Categories</button>
                     <span id="rccPeriodStatusBadge"></span>
                 </div>
                 <p class="text-xs text-gray-500 mt-2">
@@ -776,6 +928,76 @@
         mainContainer.appendChild(section);
         console.log('✅ Revenue cycle closing section created');
         return true;
+    }
+
+
+    function monthLabel(originMonth) {
+        // "2026-06-01" -> "Jun 2026", for a friendlier field label than the raw ISO month.
+        const d = new Date(originMonth + 'T00:00:00');
+        return isNaN(d) ? originMonth : d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+    }
+
+    function buildAccrualCategoryCards(items, priorItems, period, isClosed) {
+        const current = normalizeAccruedRows(items).filter(r => r.line_type === 'accrued_category');
+        const prior = normalizeAccruedRows(priorItems || []).filter(r => r.line_type === 'accrued_category');
+        const categories = [...new Set([...prior, ...current].map(r => normalizeAccruedCategory(r.category_name)))].sort();
+        const value = (rows, cat, origin) => rows.filter(r => normalizeAccruedCategory(r.category_name) === cat && (r.origin_month || null) === (origin || null)).reduce((n, r) => n + (Number(r.amount) || 0), 0);
+        if (!categories.length) return '<div class="p-6 text-center text-gray-400 border border-dashed rounded-xl">No accrued categories yet. Add the first one below.</div>';
+        return `<div class="grid md:grid-cols-2 xl:grid-cols-3 gap-4">${categories.map(cat => {
+            // Source of truth is `current` only. Every nonzero prior balance
+            // was already copied into `current` once, the first time this
+            // period was opened (see ensureAccrualsCarriedForward) — so a
+            // month missing here means it was genuinely never accrued or
+            // was deliberately cleared this period, not "ask `prior` instead".
+            const origins = [...new Set(current
+                .filter(r => normalizeAccruedCategory(r.category_name) === cat)
+                .map(r => r.origin_month)
+                .filter(Boolean))].sort();
+            const currentOrigin = period.period_month;
+            if (!origins.includes(currentOrigin)) origins.push(currentOrigin);
+            const priorTotal = origins.reduce((n, o) => n + value(prior, cat, o), 0);
+            const currentTotal = origins.reduce((n, o) => n + value(current, cat, o), 0);
+            const delta = currentTotal - priorTotal;
+            const fields = origins.map(origin => {
+                const row = current.find(r => normalizeAccruedCategory(r.category_name) === cat && (r.origin_month || null) === origin);
+                const inputValue = row ? row.amount : '';
+                const badge = origin === currentOrigin
+                    ? '<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600">This month</span>'
+                    : row?.entry_source === 'auto'
+                        ? '<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-500">Carried</span>'
+                        : row
+                            ? '<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-600">Edited</span>'
+                            : '<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-400">Cleared</span>';
+                return `
+                    <div class="flex items-center gap-2 mb-2">
+                        <label class="text-xs text-gray-600 w-16 shrink-0">${monthLabel(origin)}</label>
+                        ${badge}
+                        <input ${isClosed ? 'disabled' : ''} type="number" step="0.01" data-rcc-accrual="1" data-category="${cat}" data-origin="${origin}"
+                               value="${inputValue}" placeholder="0"
+                               class="flex-1 min-w-0 p-2 border rounded-lg text-sm focus:ring-2 focus:ring-indigo-200 focus:border-indigo-400 outline-none transition">
+                        ${!isClosed ? `<button type="button" title="Clear — zero this month out, then Save to remove it" onclick="this.previousElementSibling.value=0" class="text-gray-300 hover:text-red-500 transition px-1"><i class="ri-close-circle-line"></i></button>` : ''}
+                    </div>`;
+            }).join('');
+            return `
+                <article class="border rounded-xl p-4 bg-white shadow-sm hover:shadow-md transition">
+                    <div class="flex justify-between items-start mb-3">
+                        <div>
+                            <h4 class="font-bold text-indigo-900">${cat}</h4>
+                            <p class="text-xs text-gray-500">Prior balance: <b>${formatMoney(priorTotal)}</b></p>
+                        </div>
+                        <span class="text-xs px-2 py-1 rounded-full font-medium ${currentTotal > priorTotal ? 'bg-red-50 text-red-700' : currentTotal < priorTotal ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-50 text-gray-500'}">
+                            ${formatMoney(currentTotal)}
+                        </span>
+                    </div>
+                    ${fields}
+                    <div class="text-xs text-gray-500 mt-2 pt-2 border-t">Change vs. prior: <b class="${delta > 0 ? 'text-red-600' : delta < 0 ? 'text-emerald-600' : 'text-gray-500'}">${delta > 0 ? '+' : ''}${formatMoney(delta)}</b></div>
+                </article>`;
+        }).join('')}</div>`;
+    }
+
+    async function getPriorItems(period) {
+        const prior = await getLatestClosedPriorPeriod(period.period_month);
+        return prior ? getLineItems(prior.id) : [];
     }
 
     async function renderPeriodBody() {
@@ -802,7 +1024,7 @@
                </div>`
             : '';
 
-        const [items, monthTotal] = await Promise.all([getLineItems(period.id), getMonthTotal(period.id)]);
+        const [items, monthTotal, priorItems] = await Promise.all([getLineItems(period.id), getMonthTotal(period.id), getPriorItems(period)]);
         const accrued = items.filter(r => r.line_type === 'accrued_category');
         const manualExtras = items.filter(r => r.line_type === 'manual_extra');
         const disabledAttr = isClosed ? 'disabled' : '';
@@ -926,9 +1148,9 @@
             </div>
 
             <div class="bg-white rounded-xl shadow p-6 mb-6">
-                <h3 class="font-bold mb-3">Accrued Breakdown</h3>
-
-                <div class="overflow-x-auto mb-4">
+                <div class="flex items-center justify-between mb-2"><div><h3 class="font-bold">Accrued Breakdown by Category</h3><p class="text-xs text-gray-500">Every nonzero prior balance is copied in automatically once, the first time you open this month — you only need to touch what actually moved. <span class="text-indigo-600 font-medium">This month</span> is new activity, <span class="text-gray-500 font-medium">Carried</span> is untouched from last month, <span class="text-amber-600 font-medium">Edited</span> is something you've changed. Use ⓧ (or type 0) and Save to remove a month that's now fully claimed — it disappears for good, it won't come back on its own.</p></div>${!isClosed ? '<button onclick="window.rccSaveAccrualCards(this)" class="bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition">Save Accrual Changes</button>' : ''}</div>
+                <div class="mb-5">${buildAccrualCategoryCards(items, priorItems, period, isClosed)}</div>
+                <details class="mb-4"><summary class="cursor-pointer text-sm text-gray-600">Show raw accrual rows</summary><div class="overflow-x-auto mt-3">
                     <table class="w-full border-collapse">
                         <thead><tr class="bg-gray-50">
                             <th class="p-2 border text-sm">Category</th>
@@ -939,7 +1161,7 @@
                         </tr></thead>
                         <tbody>${accruedRows}${categoryTotalRows}</tbody>
                     </table>
-                </div>
+                </div></details>
                 <div id="rccCategoryHistoryPanel" class="mb-4"></div>
                 ${!isClosed ? `
                 <div class="grid md:grid-cols-4 gap-3 items-end p-3 bg-gray-50 rounded-lg">
@@ -1209,11 +1431,45 @@
         });
     };
 
+
+    window.rccNormalizeCategories = async function () {
+        if (!confirm('Merge category rows that differ only by case or spacing? Duplicate balances will be summed into one uppercase category name.')) return;
+        try {
+            const result = await normalizeAccruedCategoryData();
+            if (_currentPeriod) await renderPeriodBody();
+            window.showToast && window.showToast(`Category cleanup complete: ${result.removed} duplicate row(s) merged`, 'success');
+        } catch (e) {
+            window.showToast && window.showToast('Category cleanup failed: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    };
+
+    window.rccSaveAccrualCards = async function (btn) {
+        if (!_currentPeriod || _currentPeriod.status === 'closed') return;
+        const fields = [...document.querySelectorAll('[data-rcc-accrual="1"]')];
+        const originalLabel = btn ? btn.innerHTML : null;
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Saving...'; }
+        try {
+            // Every field targets a distinct (category, origin) key by
+            // construction, so these writes never collide — safe to fire
+            // together instead of waiting on each one in turn.
+            await Promise.all(fields.map(field =>
+                setAccruedCategory(_currentPeriod.id, field.dataset.category, field.dataset.origin, Number(field.value) || 0)
+            ));
+            // Re-fetch after all writes so the visible raw table and the cards are
+            // always rendered from the same canonical current-period state.
+            await renderPeriodBody();
+            window.showToast && window.showToast('All category accrual changes saved', 'success');
+        } catch (e) {
+            window.showToast && window.showToast('Failed to save accrual changes: ' + (e.response?.data?.message || e.message), 'error');
+            if (btn) { btn.disabled = false; btn.innerHTML = originalLabel; }
+        }
+    };
+
     window.rccSaveAccrued = async function () {
         if (!_currentPeriod) return;
         const selectVal = document.getElementById('rccAccruedCategory')?.value;
         const customVal = document.getElementById('rccAccruedCategoryCustom')?.value?.trim();
-        const category = selectVal === '__custom__' ? customVal : selectVal;
+        const category = normalizeAccruedCategory(selectVal === '__custom__' ? customVal : selectVal);
         const originMonthVal = document.getElementById('rccAccruedOriginMonth')?.value; // "YYYY-MM"
         const amount = Number(document.getElementById('rccAccruedAmount')?.value) || 0;
         if (!category) {
