@@ -10,9 +10,9 @@
  *   'legacy_manual' (Jun 2025 - Feb 2026) — everything was typed once from
  *      the old tracker (see 02_seed_legacy_data.sql). Nothing here writes
  *      to those periods; they're historical record.
- *   'live_auto' (Mar 2026 onward) — billed_total (and, once you fill in
- *      CATEGORY_TO_BUCKET below, the per-category billed split) is pulled
- *      live from revenue_entries. Accrued categories and the two manual
+ *   'live_auto' (Mar 2026 onward) — billed_total (and, via classifyBucket
+ *      below, the per-category billed split) is pulled live from
+ *      revenue_entries. Accrued categories and the two manual
  *      extras are STILL entered by hand at month-end, every month — that
  *      part never becomes automatic, because nothing in revenue_entries
  *      tells you what's still unclaimed.
@@ -38,6 +38,12 @@
  *
  *   ALTER TABLE monthly_revenue_periods
  *     ADD COLUMN IF NOT EXISTS accruals_carried_forward boolean DEFAULT false;
+ *
+ * REQUIRES monthly_revenue_audit_findings (see
+ * audit_findings_migration_and_load.sql) plus its bucket_name column (see
+ * audit_findings_bucket_migration.sql) for the per-bucket audit-recovered
+ * subtraction in computeClaimedVsLiveByBucket / the bucket-assignment
+ * dropdown in the Audit Findings Breakdown panel.
  *
  * ── Bug fixes in this revision ──────────────────────────────────────────
  * 1. Card showed stale/missing values vs. the raw table for the same
@@ -99,6 +105,17 @@
  *    buildMonthAnalysis()/renderMonthAnalysis() for a full written
  *    breakdown per month (claimed vs. adjusted vs. revenue vs. accrual
  *    movement, per-category deltas, audit note, and flags).
+ * 4. "Preview current value" no longer builds a multi-line string for
+ *    alert()/showToast() — renderLiveRevenuePreviewHTML() renders it as a
+ *    real per-bucket table (same toggle/cache pattern as the reconciliation
+ *    button), with a share-of-total bar per row.
+ * 5. Audit-recovered findings can now be assigned a bucket (see the dropdown
+ *    in the Audit Findings Breakdown panel, backed by the new bucket_name
+ *    column). computeClaimedVsLiveByBucket subtracts each bucketed finding
+ *    from that bucket's Predicted Revenue specifically, instead of only
+ *    netting audit-recovered amounts out in aggregate — an unassigned
+ *    finding still reduces the reconciliation table's Total row so the
+ *    numbers keep adding up, it just isn't attributed to a bucket yet.
  */
 (function (global) {
     'use strict';
@@ -115,10 +132,11 @@
 
     let _currentPeriod = null;      // period object currently loaded in the UI
     let _accruedCategories = [];    // cached list of known accrued-revenue category names
+    let _bucketReconciliationCache = null; // { periodMonth, result } — avoids re-fetching revenue_entries on every toggle
 
     /* Seed list — the accrued-revenue categories, NOT financial_categories
      * (that table is payer-type billing categories: State Fund/HIO/etc,
-     * used only for CATEGORY_TO_BUCKET below). Casing matches what's
+     * used only for classifyBucket below). Casing matches what's
      * already stored in monthly_revenue_line_items from the legacy import.
      * This is only a fallback for an empty/fresh table — loadAccruedCategories()
      * below always prefers whatever category_name values already exist in
@@ -163,17 +181,138 @@
         }));
     }
 
-    /* ── Config you need to fill in ──────────────────────────────────────
-     * financial_categories.category_name -> which legacy bucket it rolls
-     * up into. Unmapped categories fall into 'Unmapped' so nothing silently
-     * disappears; fix the map instead of ignoring the warning.
-     * Fill this from your real financial_categories table before relying
-     * on the live billed-category split (the single billed_total figure
-     * works today without this).
+    /* ── Bucket classification (replaces the old flat CATEGORY_TO_BUCKET) ──
+     * A flat category_name -> bucket map can't express these rules: State
+     * Fund and HIO both split further by WHICH DEPARTMENT the entry was
+     * submitted under (O.R = waiting list, BMT = its own bucket), so the
+     * bucket a row belongs to depends on (financial_category_id, department_id)
+     * together, not the category alone. Classified by id, not category_name,
+     * because category_name has real trailing-space/casing quirks in the
+     * table (e.g. 'UHIA ') that make string keys fragile.
+     *
+     * IDs below are from the live financial_categories / departments tables
+     * (checked 2026-09-15, both tables confirmed against real exports —
+     * departments 3/BMT and 9/O.R match what was assumed earlier):
+     *   financial_categories: 1=التأمين الصحي الحكومي (HIO), 2=اقتصادي (Private/Economy),
+     *     4=نفقة الدوله (State Fund), 6=تأمين صحي شامل (UHIA)
+     *   departments: 3=زرع النخاع (BMT), 9=العمليات (O.R)
+     *
+     * Rules (as given):
+     *   - State Fund      = fc=SF minus fc=SF submitted under O.R
+     *   - SF Waiting List = fc=SF submitted under O.R
+     *   - HIO Waiting List= fc=HIO submitted under O.R
+     *   - HIO BMT         = fc=HIO submitted under BMT dept
+     *   - HIO Out/InPatient = fc=HIO, excluding O.R and BMT depts
+     *   - UHIA            = all fc=UHIA
+     *   - Private Cash    = all fc=Private/Economy
+     *   - Named contractors = their own specific financial_category id
+     *   - Any other financial_category (not one of the above, and not a
+     *     named contractor) is collectively bucketed as 'Other Contractors' —
+     *     for months where the claimed sheet lists a contractor name that
+     *     doesn't correspond 1:1 to a known category.
      */
-    const CATEGORY_TO_BUCKET = {
-        // 'category_name from financial_categories': 'State Fund' | 'HIO' | 'Waiting List' | 'Private' | 'Others',
+    const FC = { HIO: 1, PRIVATE: 2, STATE_FUND: 4, UHIA: 6 };
+    const DEPT = { BMT: 3, OR: 9 };
+
+    // Named-contractor financial_category_id -> claimed-sheet label.
+    // The 8 ids Shaya gave explicitly, plus 3 more (14, 18, 19) that follow
+    // the same direct name<->category mapping and already appear as their
+    // own line items in the claimed sheet (MERSAL, Medical Syndicate, Next
+    // Care) — flagged here in case that assumption needs correcting.
+    const CONTRACTOR_CATEGORY_IDS = {
+        12: 'Ezz Steel',
+        10: 'Beni Suef University',
+        7: 'Seha One',
+        11: 'Globemed',
+        22: 'TV',
+        15: 'El Gamarek',
+        5: 'Enayt Misr',
+        16: 'Medright',
+        14: 'MERSAL',       // not in Shaya's explicit id list — same direct-mapping assumption
+        18: 'Medical Syndicate', // not in Shaya's explicit id list — same direct-mapping assumption
+        19: 'Next Care',    // not in Shaya's explicit id list — same direct-mapping assumption
     };
+
+    // Classify one revenue_entries row into its claimed-sheet bucket name.
+    function classifyBucket(financialCategoryId, departmentId) {
+        const fc = Number(financialCategoryId);
+        const dept = Number(departmentId);
+        if (fc === FC.STATE_FUND) return dept === DEPT.OR ? 'SF Waiting List' : 'State Fund';
+        if (fc === FC.HIO) {
+            if (dept === DEPT.OR) return 'HIO Waiting List';
+            if (dept === DEPT.BMT) return 'HIO BMT';
+            return 'HIO Out/InPatient';
+        }
+        if (fc === FC.UHIA) return 'UHIA';
+        if (fc === FC.PRIVATE) return 'Private Cash';
+        if (CONTRACTOR_CATEGORY_IDS[fc]) return CONTRACTOR_CATEGORY_IDS[fc];
+        if (!fc) return 'Unmapped'; // missing/null financial_category_id — data issue, not a real bucket
+        return 'Other Contractors'; // any category not covered above
+    }
+
+    // Every real claimed-sheet bucket name, in the same order the claimed
+    // sheet lists them — used for the audit-finding bucket-assignment
+    // dropdown (see auditFindingsBlock) and anywhere else a fixed bucket
+    // picklist is needed. Deliberately excludes 'Unmapped' (a data-quality
+    // bucket, not something an audit finding should ever be assigned to).
+    const ALL_BUCKET_NAMES = [
+        'State Fund', 'SF Waiting List',
+        'HIO Out/InPatient', 'HIO BMT', 'HIO Waiting List', 'UHIA',
+        'Private Cash', ...Object.values(CONTRACTOR_CATEGORY_IDS),
+        'Other Contractors',
+    ];
+
+    /* ── Accrued-category -> bucket mapping ──────────────────────────────
+     * Same bucket names classifyBucket() produces, so the accrual side of
+     * the identity (below) can be grouped by bucket and combined with
+     * live revenue_entries and Claimed for a true end-to-end check —
+     * not just Claimed-vs-Revenue in aggregate, which hides which bucket
+     * an accrual movement actually belongs to.
+     *
+     * Mapping reasoning (matches the Excel accrued table's own grouping):
+     *   BMT                    -> HIO BMT (زرع النخاع is billed under HIO)
+     *   icu SF                 -> State Fund (ICU dept, not O.R -> not waiting list)
+     *   inpatient SF            -> State Fund (نفقة الدوله داخلى — non-O.R state fund)
+     *   Invoices on dashboard   -> State Fund (نفقة الدولة داش بورد — same payer)
+     *   Private Cash            -> Private Cash
+     *   Mersal                  -> MERSAL (contractor bucket)
+     *   HIO Out/InPatient       -> HIO Out/InPatient
+     * Any category typed in that isn't one of these (a new accrued
+     * category someone starts using) falls into 'Unclassified Accrual' —
+     * flagged the same way Unmapped/Other Contractors are, rather than
+     * silently dropped from the bucket-level identity.
+     */
+    const ACCRUED_CATEGORY_TO_BUCKET = {
+        'BMT': 'HIO BMT',
+        'ICU SF': 'State Fund',
+        'INPATIENT SF': 'State Fund',
+        'INVOICES ON DASHBOARD': 'State Fund',
+        'PRIVATE CASH': 'Private Cash',
+        'MERSAL': 'MERSAL',
+        'HIO OUT/INPATIENT': 'HIO Out/InPatient',
+    };
+
+    function classifyAccruedBucket(categoryName) {
+        const key = normalizeAccruedCategory(categoryName);
+        return ACCRUED_CATEGORY_TO_BUCKET[key] || 'Unclassified Accrual';
+    }
+
+    // Same per-category accrual flow as computeAccrualFlow, grouped into
+    // buckets instead of read out category-by-category. Used only by the
+    // end-to-end per-bucket check (computeClaimedVsLiveByBucket) — the
+    // existing per-category reconciliation (validateReconciliation) is
+    // untouched and still runs against the raw category list.
+    async function computeBucketAccrualFlow(priorPeriodId, currentPeriodId) {
+        const { perCategory } = await computeAccrualFlow(priorPeriodId, currentPeriodId);
+        const byBucket = {};
+        for (const c of perCategory) {
+            const bucket = classifyAccruedBucket(c.category);
+            if (!byBucket[bucket]) byBucket[bucket] = { newAccrual: 0, claimedFromOld: 0 };
+            byBucket[bucket].newAccrual += c.newAccrual;
+            byBucket[bucket].claimedFromOld += c.claimed;
+        }
+        return byBucket;
+    }
 
     const MANUAL_EXTRA_CATEGORIES = ['Satellite Daycare', 'Cash On Hand'];
     const LIVE_CUTOFF = '2026-03-01'; // first month billed_total comes from revenue_entries instead of manual entry
@@ -312,7 +451,7 @@
         let all = [];
         for (let page = 0; page < maxPages; page++) {
             const res = await axios.get(
-                `${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value,department_id,sub_department_id,financial_categories(category_name)` +
+                `${SUPABASE_URL}/rest/v1/revenue_entries?select=total_value,department_id,sub_department_id,financial_category_id,financial_categories(category_name)` +
                 `&revenue_date=gte.${from}&revenue_date=lte.${to}` +
                 `&order=id.asc&limit=${pageSize}&offset=${offset}`,
                 { headers: headers() }
@@ -334,22 +473,154 @@
         // Counting them here double-counts every cross-tracked transaction,
         // so only direct rows go into the monthly total.
         const rows = entries.filter(r => r.department_id === r.sub_department_id);
-        const byBucket = { 'State Fund': 0, HIO: 0, 'Waiting List': 0, Private: 0, Others: 0, Unmapped: 0 };
+        const byBucket = {}; // built up dynamically — see classifyBucket for the fixed bucket names
         let total = 0;
         for (const r of rows) {
             const val = Number(r.total_value) || 0;
             total += val;
-            const catName = r.financial_categories?.category_name;
-            const bucket = CATEGORY_TO_BUCKET[catName] || 'Unmapped';
-            byBucket[bucket] += val;
+            const bucket = classifyBucket(r.financial_category_id, r.department_id);
+            byBucket[bucket] = (byBucket[bucket] || 0) + val;
         }
         if (byBucket.Unmapped > 0) {
             console.warn(
                 `[revenue-cycle-closing] ${byBucket.Unmapped.toLocaleString()} EGP fell into` +
-                ` "Unmapped" for ${periodMonth} — add the missing category name(s) to CATEGORY_TO_BUCKET.`
+                ` "Unmapped" for ${periodMonth} — these rows have a null/missing financial_category_id.`
+            );
+        }
+        if (byBucket['Other Contractors'] > 0) {
+            console.warn(
+                `[revenue-cycle-closing] ${byBucket['Other Contractors'].toLocaleString()} EGP fell into` +
+                ` "Other Contractors" for ${periodMonth} — compare this collectively against any claimed` +
+                ` contractor line that doesn't match a known category (see CONTRACTOR_CATEGORY_IDS).`
             );
         }
         return { total, byBucket };
+    }
+
+    /* ── Claimed-vs-Live per-bucket comparison (end-to-end) ──────────────
+     * This is the real drill-down tool: for each bucket, checks the SAME
+     * identity validateMonthConsistency checks in aggregate —
+     *   Revenue(bucket) = Claimed(bucket) - ClaimedFromOld(bucket) + NewAccrual(bucket)
+     * — instead of naively comparing Claimed to Revenue bucket-by-bucket,
+     * which would flag a bucket as "wrong" even when it's just legitimate
+     * accrual movement (old accrued money getting billed this month, or
+     * this month's activity not billed yet). ClaimedFromOld/NewAccrual
+     * come from computeBucketAccrualFlow against the prior CLOSED period,
+     * same source as the aggregate check, just grouped by bucket instead
+     * of summed across all of them — so this is the actual per-bucket gap,
+     * not a false positive from accrual timing.
+     *
+     * Both `diff` (end-to-end, accrual-adjusted — what to actually chase)
+     * and `rawDiff` (naive Claimed - Revenue, for reference/debugging) are
+     * returned on every row.
+     */
+    async function fetchClaimedBreakdown(periodMonth) {
+        const res = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_claimed_breakdown?period_month=eq.${periodMonth}` +
+            `&select=bucket_name,claimed_amount`,
+            { headers: headers() }
+        );
+        const byBucket = {};
+        for (const r of (res.data || [])) {
+            byBucket[r.bucket_name] = Number(r.claimed_amount) || 0;
+        }
+        return byBucket;
+    }
+
+    // Itemized audit findings for one month — documentation only (what
+    // specifically made up that month's Audit-Recovered Amount). Never
+    // fed into any calculation directly; monthly_revenue_periods.audit_recovered_amount
+    // is what the reconciliation math actually reads, this is just the
+    // human-readable "why" behind that number, kept in sync at load time.
+    async function fetchAuditFindings(periodMonth) {
+        const res = await axios.get(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_audit_findings?period_month=eq.${periodMonth}` +
+            `&select=*&order=id.asc`,
+            { headers: headers() }
+        );
+        return res.data || [];
+    }
+
+    // Audit-recovered findings grouped by bucket (see monthly_revenue_audit_findings
+    // .bucket_name, added by 03_audit_findings_bucket_migration.sql). A finding
+    // with no bucket_name assigned yet (or one that doesn't match a known
+    // bucket) falls into `unclassifiedTotal` instead of guessing — it still
+    // needs to reduce the OVERALL total (so the per-bucket table's Total row
+    // keeps matching the aggregate Adjusted Claimed check upstream), it's
+    // just not attributed to any single bucket until someone assigns it one
+    // from the UI (see rccSetAuditFindingBucket).
+    function summarizeAuditFindingsByBucket(findings) {
+        const byBucket = {};
+        let unclassifiedTotal = 0;
+        for (const f of findings) {
+            const amt = Number(f.amount) || 0;
+            if (f.bucket_name && ALL_BUCKET_NAMES.includes(f.bucket_name)) {
+                byBucket[f.bucket_name] = (byBucket[f.bucket_name] || 0) + amt;
+            } else {
+                unclassifiedTotal += amt;
+            }
+        }
+        return { byBucket, unclassifiedTotal };
+    }
+
+    async function computeClaimedVsLiveByBucket(periodMonth) {
+        const period = await getPeriod(periodMonth);
+        if (!period) throw new Error(`No period found for ${periodMonth} — open it first.`);
+
+        const prior = await getLatestClosedPriorPeriod(periodMonth);
+        const [claimedByBucket, live, bucketAccrual, auditFindings] = await Promise.all([
+            fetchClaimedBreakdown(periodMonth),
+            computeLiveActualRevenue(periodMonth),
+            prior ? computeBucketAccrualFlow(prior.id, period.id) : Promise.resolve({}),
+            fetchAuditFindings(periodMonth),
+        ]);
+        const liveByBucket = live.byBucket;
+        const { byBucket: auditByBucket, unclassifiedTotal: unclassifiedAuditRecovered } =
+            summarizeAuditFindingsByBucket(auditFindings);
+
+        // Union of every bucket name seen anywhere (Claimed, live Revenue,
+        // accrual movement, or a bucketed audit finding), so a bucket that's
+        // silent on one side but present on another still shows up rather
+        // than disappearing.
+        const allBuckets = new Set([
+            ...Object.keys(claimedByBucket),
+            ...Object.keys(liveByBucket),
+            ...Object.keys(bucketAccrual),
+            ...Object.keys(auditByBucket),
+        ]);
+        allBuckets.delete('Unmapped'); // live-only data-quality bucket, not a claimed-sheet concept
+
+        const rows = [...allBuckets].map(bucket => {
+            const claimed = claimedByBucket[bucket] || 0;
+            const revenue = liveByBucket[bucket] || 0;
+            const newAccrual = bucketAccrual[bucket]?.newAccrual || 0;
+            const claimedFromOld = bucketAccrual[bucket]?.claimedFromOld || 0;
+            const auditRecovered = auditByBucket[bucket] || 0;
+            // Same identity as before, now also netting out audit-recovered
+            // claims attributed to this bucket — audit-recovered money is old
+            // activity surfacing late, not this month's real billing, exactly
+            // like the aggregate Adjusted Claimed calc already treats it.
+            const predictedRevenue = claimed - claimedFromOld + newAccrual - auditRecovered;
+            return {
+                bucket, claimed, revenue, newAccrual, claimedFromOld, auditRecovered, predictedRevenue,
+                diff: predictedRevenue - revenue,   // end-to-end, accrual- and audit-adjusted — the real gap
+                rawDiff: claimed - revenue,          // naive, for reference only
+            };
+        }).sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+        const totalClaimed = rows.reduce((s, r) => s + r.claimed, 0);
+        const totalRevenue = rows.reduce((s, r) => s + r.revenue, 0);
+        // Unclassified audit-recovered amounts aren't attached to any row
+        // above, but still have to come off the total or the Total row
+        // would silently overstate predicted revenue by exactly that amount.
+        const totalPredicted = rows.reduce((s, r) => s + r.predictedRevenue, 0) - unclassifiedAuditRecovered;
+        return {
+            rows, totalClaimed, totalRevenue,
+            totalDiff: totalPredicted - totalRevenue,   // end-to-end total gap
+            totalRawDiff: totalClaimed - totalRevenue,
+            hadPrior: !!prior,
+            unclassifiedAuditRecovered,
+        };
     }
 
     /* ── Line items (accrued + manual extras) ────────────────────────── */
@@ -485,6 +756,49 @@
             { audit_recovered_amount: amount, audit_recovered_note: note || null },
             { headers: headers() }
         );
+    }
+
+    // Assigns (or clears, if bucketName is '') which claimed-sheet bucket one
+    // audit finding belongs to, so computeClaimedVsLiveByBucket can subtract
+    // it from that bucket's Predicted Revenue instead of leaving it
+    // unclassified. See ALL_BUCKET_NAMES for the valid values.
+    async function setAuditFindingBucket(findingId, bucketName) {
+        await axios.patch(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_audit_findings?id=eq.${findingId}`,
+            { bucket_name: bucketName || null },
+            { headers: headers() }
+        );
+    }
+
+    // Full CRUD on individual findings — the breakdown was originally
+    // load-once/documentation-only (values could only be changed in bulk via
+    // the single Audit-Recovered Amount field), which meant there was no way
+    // to fix a wrong item, remove one that shouldn't count, or add a new one
+    // discovered later without going around the app entirely. These make
+    // each row (label, amount, note) editable in place and deletable, and
+    // let a new blank row be added for the current period.
+    async function updateAuditFinding(findingId, fields) {
+        await axios.patch(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_audit_findings?id=eq.${findingId}`,
+            fields,
+            { headers: headers() }
+        );
+    }
+
+    async function deleteAuditFinding(findingId) {
+        await axios.delete(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_audit_findings?id=eq.${findingId}`,
+            { headers: headers() }
+        );
+    }
+
+    async function createAuditFinding(periodMonth, fields) {
+        const res = await axios.post(
+            `${SUPABASE_URL}/rest/v1/monthly_revenue_audit_findings`,
+            { period_month: periodMonth, label: 'New finding', amount: 0, note: null, bucket_name: null, ...fields },
+            { headers: { ...headers(), Prefer: 'return=representation' } }
+        );
+        return (res.data && res.data[0]) || null;
     }
 
     function getAdjustedClaimed(period) {
@@ -844,9 +1158,9 @@
 
     global.RevenueCycleClosing = {
         openPeriod, getPeriod, carryForwardAccruals, ensureAccrualsCarriedForward, getLatestClosedPriorPeriod,
-        computeLiveActualRevenue,
+        computeLiveActualRevenue, computeClaimedVsLiveByBucket,
         setAccruedCategory, setManualExtra, setBilledTotal, getLineItems,
-        setAuditRecovery, getAdjustedClaimed, computeCategoryTotals, computeCategoryHistory, normalizeAccruedCategoryData,
+        setAuditRecovery, setAuditFindingBucket, updateAuditFinding, deleteAuditFinding, createAuditFinding, getAdjustedClaimed, computeCategoryTotals, computeCategoryHistory, normalizeAccruedCategoryData,
         validateReconciliation, closePeriod, getMonthTotal, reopenPeriod,
         MANUAL_EXTRA_CATEGORIES, LIVE_CUTOFF,
     };
@@ -863,6 +1177,171 @@
 
     function formatMoney(n) {
         return (Number(n) || 0).toLocaleString('en-US') + ' EGP';
+    }
+
+    // Severity styling for one reconciliation row, scaled to the bucket's
+    // own Claimed size (a 20k diff means something very different on a
+    // 30M State Fund bucket vs. a 3k Medright bucket) rather than a flat
+    // EGP threshold that would flag every small contractor as "critical".
+    function diffSeverity(diff, claimed) {
+        const scale = Math.abs(claimed) > 1000 ? Math.abs(claimed) : Math.max(Math.abs(diff), 1);
+        const pct = Math.abs(diff) / scale;
+        if (pct < 0.02) return { pill: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200', bar: 'bg-emerald-400', row: '' };
+        if (pct < 0.10) return { pill: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200', bar: 'bg-amber-400', row: '' };
+        return { pill: 'bg-red-50 text-red-700 ring-1 ring-red-200', bar: 'bg-red-500', row: 'bg-red-50/40' };
+    }
+
+    /* ── Bucket reconciliation table (renders computeClaimedVsLiveByBucket's
+     * output as an actual comparison table, not a toast/alert) ─────────
+     * Pure render function — takes the already-computed result, no fetch,
+     * so it's safe to call from a cache when re-opening the same period. */
+    function renderBucketReconciliationHTML(result) {
+        const { rows, totalClaimed, totalRevenue, totalDiff, hadPrior, unclassifiedAuditRecovered } = result;
+        if (!rows.length) {
+            return `<div class="bg-gray-50 border border-gray-200 rounded-lg p-4 text-sm text-gray-500">
+                No Claimed breakdown loaded for this month yet — load <code>monthly_revenue_claimed_breakdown</code> for this period first.
+            </div>`;
+        }
+        const maxAbsDiff = Math.max(...rows.map(r => Math.abs(r.diff)), 1);
+        const priorWarning = !hadPrior ? `
+            <div class="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-lg p-3 mb-3 text-xs text-amber-800">
+                <i class="ri-error-warning-line mt-0.5"></i>
+                <div>No closed prior period found — accrual movement (old accrual claimed / new accrual) is assumed 0 for every bucket below, so these diffs may be understated.</div>
+            </div>` : '';
+        const unclassifiedAuditWarning = unclassifiedAuditRecovered > 0 ? `
+            <div class="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-lg p-3 mb-3 text-xs text-amber-800">
+                <i class="ri-error-warning-line mt-0.5"></i>
+                <div>${formatMoney(unclassifiedAuditRecovered)} of this month's audit-recovered findings ${!hadPrior ? 'also ' : ''}${unclassifiedAuditRecovered ? "aren't" : "isn't"} assigned to a bucket yet — it's subtracted from the Total row below so the numbers still add up, but doesn't reduce any single bucket's Predicted Revenue. Assign a bucket to each finding in the Audit Findings Breakdown above to localize it.</div>
+            </div>` : '';
+
+        const bodyRows = rows.map(r => {
+            const sev = diffSeverity(r.diff, r.claimed);
+            const accrualParts = [];
+            if (r.newAccrual || r.claimedFromOld) accrualParts.push(`&minus;${formatMoney(r.claimedFromOld)} old &nbsp;+${formatMoney(r.newAccrual)} new`);
+            if (r.auditRecovered) accrualParts.push(`&minus;${formatMoney(r.auditRecovered)} audit`);
+            const accrualNote = accrualParts.length
+                ? `<div class="text-[11px] text-gray-400 mt-0.5 whitespace-nowrap">${accrualParts.join(' &nbsp;')}</div>`
+                : '';
+            const flag = r.bucket === 'Unclassified Accrual'
+                ? ` <span class="text-amber-500" title="Accrued category with no bucket mapping">⚠</span>`
+                : (r.bucket === 'Other Contractors' ? ` <span class="text-gray-400 text-xs" title="Collective catch-all bucket">(catch-all)</span>` : '');
+            const barPct = Math.min(100, (Math.abs(r.diff) / maxAbsDiff) * 100);
+            return `
+                <tr class="${sev.row} hover:bg-gray-50 transition-colors">
+                    <td class="py-2.5 px-3 text-sm font-medium text-gray-800 whitespace-nowrap">${r.bucket}${flag}</td>
+                    <td class="py-2.5 px-3 text-sm text-right tabular-nums text-gray-700">${formatMoney(r.claimed)}${accrualNote}</td>
+                    <td class="py-2.5 px-3 text-sm text-right tabular-nums text-gray-700">${formatMoney(r.predictedRevenue)}</td>
+                    <td class="py-2.5 px-3 text-sm text-right tabular-nums text-gray-700">${formatMoney(r.revenue)}</td>
+                    <td class="py-2.5 px-3 text-right">
+                        <div class="inline-flex flex-col items-end gap-1">
+                            <span class="px-2 py-0.5 rounded-full text-xs font-semibold tabular-nums whitespace-nowrap ${sev.pill}">${r.diff >= 0 ? '+' : ''}${formatMoney(r.diff)}</span>
+                            <span class="h-1 w-20 bg-gray-100 rounded-full overflow-hidden"><span class="block h-full ${sev.bar}" style="width:${barPct}%"></span></span>
+                        </div>
+                    </td>
+                </tr>`;
+        }).join('');
+
+        const totalSev = diffSeverity(totalDiff, totalClaimed);
+        return `
+            ${priorWarning}
+            ${unclassifiedAuditWarning}
+            <div class="border border-gray-200 rounded-xl overflow-hidden">
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse">
+                        <thead>
+                            <tr class="bg-gray-50 border-b border-gray-200">
+                                <th class="py-2.5 px-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Bucket</th>
+                                <th class="py-2.5 px-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Claimed</th>
+                                <th class="py-2.5 px-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Predicted Revenue</th>
+                                <th class="py-2.5 px-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Actual Revenue</th>
+                                <th class="py-2.5 px-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Diff</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                            ${bodyRows}
+                        </tbody>
+                        <tfoot>
+                            <tr class="bg-indigo-50/70 border-t-2 border-indigo-100 font-semibold">
+                                <td class="py-3 px-3 text-sm text-indigo-900">Total</td>
+                                <td class="py-3 px-3 text-sm text-right tabular-nums text-indigo-900">${formatMoney(totalClaimed)}</td>
+                                <td class="py-3 px-3 text-sm text-right tabular-nums text-indigo-900">${formatMoney(rows.reduce((s, r) => s + r.predictedRevenue, 0))}</td>
+                                <td class="py-3 px-3 text-sm text-right tabular-nums text-indigo-900">${formatMoney(totalRevenue)}</td>
+                                <td class="py-3 px-3 text-right">
+                                    <span class="px-2 py-0.5 rounded-full text-xs font-bold tabular-nums whitespace-nowrap ${totalSev.pill}">${totalDiff >= 0 ? '+' : ''}${formatMoney(totalDiff)}</span>
+                                </td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-4 mt-2 text-[11px] text-gray-400">
+                <span><span class="inline-block w-2 h-2 rounded-full bg-emerald-400 mr-1"></span>&lt;2% of bucket</span>
+                <span><span class="inline-block w-2 h-2 rounded-full bg-amber-400 mr-1"></span>2&ndash;10%</span>
+                <span><span class="inline-block w-2 h-2 rounded-full bg-red-500 mr-1"></span>&gt;10% &mdash; investigate first</span>
+                <span class="ml-auto">Sorted by largest discrepancy first &middot; "Predicted Revenue" = Claimed &minus; old accrual claimed + new accrual &minus; bucketed audit recovered</span>
+            </div>`;
+    }
+
+    /* ── Live-revenue preview table (replaces the old alert()/showToast()
+     * message-string version) ────────────────────────────────────────────
+     * Same "real table, not a toast" treatment as renderBucketReconciliationHTML,
+     * scaled down for a simpler view: just this month's live actual revenue,
+     * ordered and split by bucket the same way the claimed sheet lists them,
+     * with a share-of-total bar per row so the biggest buckets are visually
+     * obvious at a glance. Pure render function — takes the already-computed
+     * { total, byBucket }, no fetch, so it's cheap to re-render on toggle. */
+    function renderLiveRevenuePreviewHTML(total, byBucket) {
+        // Ordered the same way the claimed sheet lists them, so this reads
+        // side-by-side against that sheet. 'Unmapped' goes last — it's a
+        // live-only data-quality bucket, not a claimed-sheet concept, but
+        // still worth surfacing here if it's non-zero.
+        const order = [...ALL_BUCKET_NAMES, 'Unmapped'];
+        const rows = order
+            .map(name => ({ name, amount: byBucket[name] || 0 }))
+            .filter(r => r.amount);
+        if (!rows.length) {
+            return `<div class="bg-gray-50 border border-gray-200 rounded-lg p-4 text-sm text-gray-500">No live revenue entries found for this month yet.</div>`;
+        }
+        const maxAmount = Math.max(...rows.map(r => r.amount), 1);
+        const bodyRows = rows.map(r => {
+            const pct = Math.min(100, (r.amount / maxAmount) * 100);
+            const isDataQuality = r.name === 'Unmapped' || r.name === 'Other Contractors';
+            return `
+                <tr class="hover:bg-gray-50 transition-colors">
+                    <td class="py-2 px-3 text-sm font-medium text-gray-800 whitespace-nowrap">
+                        ${r.name}
+                        ${r.name === 'Unmapped' ? ` <span class="text-amber-500" title="Missing financial_category_id — a data-entry issue, not a real bucket">⚠</span>` : ''}
+                    </td>
+                    <td class="py-2 px-3 w-1/2">
+                        <span class="block h-1.5 rounded-full overflow-hidden bg-gray-100"><span class="block h-full ${isDataQuality ? 'bg-amber-300' : 'bg-emerald-400'} rounded-full" style="width:${pct}%"></span></span>
+                    </td>
+                    <td class="py-2 px-3 text-sm text-right tabular-nums text-gray-700 whitespace-nowrap">${formatMoney(r.amount)}</td>
+                </tr>`;
+        }).join('');
+
+        return `
+            <div class="border border-gray-200 rounded-xl overflow-hidden">
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse">
+                        <thead>
+                            <tr class="bg-gray-50 border-b border-gray-200">
+                                <th class="py-2 px-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Bucket</th>
+                                <th class="py-2 px-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Share</th>
+                                <th class="py-2 px-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Live Revenue</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">${bodyRows}</tbody>
+                        <tfoot>
+                            <tr class="bg-emerald-50/70 border-t-2 border-emerald-100 font-semibold">
+                                <td class="py-2.5 px-3 text-sm text-emerald-900">Total</td>
+                                <td></td>
+                                <td class="py-2.5 px-3 text-sm text-right tabular-nums text-emerald-900">${formatMoney(total)}</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>
+            <p class="text-[11px] text-gray-400 mt-2">Not saved yet — this is a live preview; it's saved automatically when the period is closed.</p>`;
     }
 
     async function loadAccruedCategories() {
@@ -1024,13 +1503,93 @@
                </div>`
             : '';
 
-        const [items, monthTotal, priorItems] = await Promise.all([getLineItems(period.id), getMonthTotal(period.id), getPriorItems(period)]);
+        const [items, monthTotal, priorItems, auditFindings] = await Promise.all([
+            getLineItems(period.id), getMonthTotal(period.id), getPriorItems(period), fetchAuditFindings(period.period_month),
+        ]);
         const accrued = items.filter(r => r.line_type === 'accrued_category');
         const manualExtras = items.filter(r => r.line_type === 'manual_extra');
         const disabledAttr = isClosed ? 'disabled' : '';
 
         const adjustedClaimedNow = getAdjustedClaimed(period);
         const auditAmount = Number(period.audit_recovered_amount) || 0;
+
+        // Itemized audit findings — documentation only, doesn't feed any
+        // calculation directly (audit_recovered_amount above is what the
+        // math reads), but flags loudly if the two have drifted apart
+        // (e.g. someone edited the amount by hand after the breakdown
+        // was loaded), so numbers don't quietly go out of sync between months.
+        const auditFindingsTotal = auditFindings.reduce((s, f) => s + (Number(f.amount) || 0), 0);
+        const auditFindingsMismatch = auditFindings.length > 0 && Math.abs(auditFindingsTotal - auditAmount) > 1;
+        const auditFindingsRowsHTML = auditFindings.map(f => `
+            <tr>
+                <td class="p-2 align-top">
+                    <input type="text" ${disabledAttr} value="${(f.label || '').replace(/"/g, '&quot;')}"
+                           onblur="window.rccUpdateAuditFinding(${f.id}, 'label', this.value)"
+                           class="w-full text-xs border-b border-transparent hover:border-gray-300 focus:border-amber-400 focus:outline-none bg-transparent text-gray-700 py-0.5">
+                    <input type="text" ${disabledAttr} value="${(f.note || '').replace(/"/g, '&quot;')}" placeholder="note (optional)"
+                           onblur="window.rccUpdateAuditFinding(${f.id}, 'note', this.value)"
+                           class="w-full text-[11px] border-b border-transparent hover:border-gray-300 focus:border-amber-400 focus:outline-none bg-transparent text-gray-400 py-0.5 mt-0.5">
+                </td>
+                <td class="p-2 text-right align-top">
+                    <input type="number" ${disabledAttr} value="${f.amount}"
+                           onblur="window.rccUpdateAuditFinding(${f.id}, 'amount', this.value)"
+                           class="w-28 text-right text-xs font-medium text-gray-800 tabular-nums border-b border-transparent hover:border-gray-300 focus:border-amber-400 focus:outline-none bg-transparent py-0.5">
+                </td>
+                <td class="p-2 text-right align-top">
+                    <select ${disabledAttr} onchange="window.rccSetAuditFindingBucket(${f.id}, this.value)"
+                            class="text-xs border rounded px-1.5 py-1 ${f.bucket_name ? 'text-gray-700' : 'text-amber-600 border-amber-300'}">
+                        <option value="" ${!f.bucket_name ? 'selected' : ''}>— unassigned —</option>
+                        ${ALL_BUCKET_NAMES.map(b => `<option value="${b}" ${f.bucket_name === b ? 'selected' : ''}>${b}</option>`).join('')}
+                    </select>
+                </td>
+                <td class="p-2 align-top text-center">
+                    ${!isClosed ? `<button onclick="window.rccDeleteAuditFinding(${f.id})" title="Remove this finding" class="text-gray-300 hover:text-red-500 transition"><i class="ri-delete-bin-line"></i></button>` : ''}
+                </td>
+            </tr>`).join('');
+
+        const auditFindingsBlock = `
+            <details class="mt-3 text-xs group" ${auditFindings.length ? 'open' : ''}>
+                <summary class="cursor-pointer text-amber-800 font-medium select-none list-none flex items-center gap-1">
+                    <i class="ri-arrow-right-s-line group-open:rotate-90 transition-transform"></i>
+                    <i class="ri-file-list-3-line"></i> Audit Findings Breakdown (${auditFindings.length} item${auditFindings.length === 1 ? '' : 's'} — editable, feeds the per-bucket reconciliation once bucketed)
+                </summary>
+                <div class="mt-2 border border-amber-200 rounded-lg overflow-hidden bg-white">
+                    <table class="w-full text-xs">
+                        <thead>
+                            <tr class="bg-amber-50/60 text-[10px] uppercase tracking-wide text-amber-700">
+                                <th class="p-2 text-left font-medium">Finding</th>
+                                <th class="p-2 text-right font-medium">Amount</th>
+                                <th class="p-2 text-right font-medium">Bucket (for the reconciliation table)</th>
+                                <th class="p-2"></th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-amber-100">
+                            ${auditFindingsRowsHTML || `<tr><td colspan="4" class="p-3 text-center text-gray-400">No itemized findings for this month yet.</td></tr>`}
+                        </tbody>
+                        <tfoot>
+                            <tr class="bg-amber-50 border-t border-amber-200">
+                                <td class="p-2 font-semibold text-amber-800">Total</td>
+                                <td class="p-2 text-right font-semibold text-amber-800 tabular-nums">${formatMoney(auditFindingsTotal)}</td>
+                                <td class="p-2" colspan="2"></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+                <div class="flex items-center justify-between mt-1.5">
+                    <p class="text-[11px] text-amber-700/80">Assigning a bucket is what lets the Reconciliation table below subtract this finding from the right bucket instead of only the overall total. Edit any field in place; the trash icon removes a finding entirely.</p>
+                    ${!isClosed ? `<button onclick="window.rccAddAuditFinding()" class="shrink-0 ml-3 text-amber-700 hover:text-amber-900 font-medium whitespace-nowrap"><i class="ri-add-line"></i> Add finding</button>` : ''}
+                </div>
+                ${auditFindingsMismatch ? `
+                    <div class="flex items-center justify-between gap-2 text-red-600 mt-1.5 bg-red-50 border border-red-200 rounded-lg p-2">
+                        <div class="flex items-start gap-1">
+                            <i class="ri-error-warning-line mt-0.5"></i>
+                            <span>Breakdown total (${formatMoney(auditFindingsTotal)}) doesn't match the Audit-Recovered Amount above (${formatMoney(auditAmount)}) — one was edited after the other.</span>
+                        </div>
+                        ${!isClosed ? `<button onclick="window.rccSyncAuditRecoveredToBreakdown()" class="shrink-0 bg-red-600 text-white px-2 py-1 rounded whitespace-nowrap">Sync to ${formatMoney(auditFindingsTotal)}</button>` : ''}
+                    </div>` : ''}
+            </details>
+        `;
+
         const claimedBox = `
             <div class="flex items-end gap-3 mb-3">
                 <div class="flex-1">
@@ -1066,18 +1625,24 @@
                     <span class="font-semibold">${formatMoney(period.billed_total)} - ${formatMoney(auditAmount)} = ${formatMoney(adjustedClaimedNow)}</span>
                     ${auditAmount > (Number(period.billed_total) || 0) ? '<span class="text-red-600 font-semibold"> — Audit amount exceeds Claimed, check entry</span>' : ''}
                 </div>
+                ${auditFindingsBlock}
             </div>
         `;
 
         const revenueBox = isLive ? `
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between flex-wrap gap-3">
                 <div>
                     <div class="text-sm text-gray-500">Actual Revenue (auto-calculated from direct daily entries)</div>
                     <div class="text-2xl font-bold text-emerald-700">${period.actual_revenue_total != null ? formatMoney(period.actual_revenue_total) : 'Not calculated yet'}</div>
                 </div>
-                ${!isClosed ? `<button onclick="window.rccPreviewLiveActualRevenue()" class="bg-gray-100 px-3 py-2 rounded-lg text-sm"><i class="ri-refresh-line"></i> Preview current value</button>` : ''}
+                <div class="flex flex-wrap gap-2">
+                    ${!isClosed ? `<button id="rccLiveRevenuePreviewBtn" onclick="window.rccPreviewLiveActualRevenue()" class="bg-gray-100 px-3 py-2 rounded-lg text-sm hover:bg-gray-200 transition"><i class="ri-refresh-line"></i> Preview current value</button>` : ''}
+                    <button id="rccBucketReconciliationBtn" onclick="window.rccPreviewClaimedVsLiveByBucket()" class="bg-indigo-50 text-indigo-700 px-3 py-2 rounded-lg text-sm font-medium hover:bg-indigo-100 transition"><i class="ri-bar-chart-grouped-line"></i> Show Claimed vs Revenue Reconciliation</button>
+                </div>
             </div>
             <p class="text-xs text-gray-500 mt-2">Calculated and saved automatically when closing the period if not already calculated. Cross-department tracking rows are excluded.</p>
+            <div id="rccLiveRevenuePreviewContainer" class="hidden mt-4"></div>
+            <div id="rccBucketReconciliationContainer" class="hidden mt-4"></div>
         ` : `
             <div class="flex items-end gap-3">
                 <div class="flex-1">
@@ -1389,6 +1954,95 @@
         window.showToast && window.showToast('Audit-recovered amount saved — Adjusted Claimed updated', 'success');
     };
 
+    window.rccSetAuditFindingBucket = async function (findingId, bucketName) {
+        try {
+            await setAuditFindingBucket(findingId, bucketName);
+            // Findings feed the per-bucket reconciliation, so a stale cached
+            // result would keep showing the old (unclassified) split.
+            _bucketReconciliationCache = null;
+            await renderPeriodBody();
+            window.showToast && window.showToast(
+                bucketName ? `Finding assigned to "${bucketName}"` : 'Finding unassigned',
+                'success'
+            );
+        } catch (e) {
+            window.showToast && window.showToast(`Failed to save bucket assignment: ${(e && e.message) || e}`, 'error');
+        }
+    };
+
+    // field is 'label' | 'amount' | 'note'. Fires on blur from the inline
+    // inputs in the Audit Findings Breakdown table — lets any single value
+    // be corrected, lowered, or raised without touching the others or going
+    // around the app to edit the database directly.
+    window.rccUpdateAuditFinding = async function (findingId, field, rawValue) {
+        try {
+            let value = rawValue;
+            if (field === 'amount') {
+                value = Number(rawValue);
+                if (!Number.isFinite(value) || value < 0) {
+                    window.showToast && window.showToast('Amount must be a non-negative number', 'error');
+                    await renderPeriodBody(); // revert the input to the last saved value
+                    return;
+                }
+            } else if (field === 'note') {
+                value = rawValue.trim() || null;
+            } else if (field === 'label') {
+                value = rawValue.trim();
+                if (!value) {
+                    window.showToast && window.showToast('Finding label cannot be empty', 'error');
+                    await renderPeriodBody();
+                    return;
+                }
+            }
+            await updateAuditFinding(findingId, { [field]: value });
+            _bucketReconciliationCache = null; // amount/label changes affect the reconciliation totals too
+            await renderPeriodBody();
+        } catch (e) {
+            window.showToast && window.showToast(`Failed to save: ${(e && e.message) || e}`, 'error');
+        }
+    };
+
+    window.rccDeleteAuditFinding = async function (findingId) {
+        if (!confirm('Remove this audit finding? This only removes the itemized line — remember to update the Audit-Recovered Amount total afterward if needed.')) return;
+        try {
+            await deleteAuditFinding(findingId);
+            _bucketReconciliationCache = null;
+            await renderPeriodBody();
+            window.showToast && window.showToast('Finding removed', 'success');
+        } catch (e) {
+            window.showToast && window.showToast(`Failed to remove finding: ${(e && e.message) || e}`, 'error');
+        }
+    };
+
+    window.rccAddAuditFinding = async function () {
+        if (!_currentPeriod) return;
+        try {
+            await createAuditFinding(_currentPeriod.period_month, { label: 'New finding', amount: 0 });
+            await renderPeriodBody();
+            window.showToast && window.showToast('New finding added — edit its label and amount below', 'success');
+        } catch (e) {
+            window.showToast && window.showToast(`Failed to add finding: ${(e && e.message) || e}`, 'error');
+        }
+    };
+
+    // One-click fix for the "breakdown total doesn't match Audit-Recovered
+    // Amount" warning — sets the period's aggregate figure to exactly match
+    // the sum of the itemized findings, since the itemized breakdown is the
+    // more granular, more recently-edited source of truth in that situation.
+    window.rccSyncAuditRecoveredToBreakdown = async function () {
+        if (!_currentPeriod) return;
+        try {
+            const findings = await fetchAuditFindings(_currentPeriod.period_month);
+            const total = findings.reduce((s, f) => s + (Number(f.amount) || 0), 0);
+            await setAuditRecovery(_currentPeriod.id, total, 'Audit findings breakdown — see monthly_revenue_audit_findings');
+            _bucketReconciliationCache = null;
+            await renderPeriodBody();
+            window.showToast && window.showToast(`Audit-Recovered Amount synced to ${formatMoney(total)}`, 'success');
+        } catch (e) {
+            window.showToast && window.showToast(`Failed to sync: ${(e && e.message) || e}`, 'error');
+        }
+    };
+
     window.rccSaveActualRevenueTotal = async function () {
         const input = document.getElementById('rccActualRevenueInput');
         if (!input || !_currentPeriod) return;
@@ -1400,9 +2054,72 @@
 
     window.rccPreviewLiveActualRevenue = async function () {
         if (!_currentPeriod) return;
-        const { total } = await computeLiveActualRevenue(_currentPeriod.period_month);
-        const msg = `Current actual revenue: ${formatMoney(total)} (not saved yet — will be saved automatically on close)`;
-        window.showToast ? window.showToast(msg, 'success') : alert(msg);
+        const container = document.getElementById('rccLiveRevenuePreviewContainer');
+        const btn = document.getElementById('rccLiveRevenuePreviewBtn');
+        if (!container) return;
+
+        const currentlyShown = !container.classList.contains('hidden') && container.innerHTML.trim();
+        if (currentlyShown) {
+            container.classList.add('hidden');
+            if (btn) btn.innerHTML = '<i class="ri-refresh-line"></i> Preview current value';
+            return;
+        }
+
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Calculating…'; }
+        container.classList.remove('hidden');
+        container.innerHTML = `<div class="text-sm text-gray-400 p-4 text-center">Pulling this month's revenue entries…</div>`;
+        try {
+            const { total, byBucket } = await computeLiveActualRevenue(_currentPeriod.period_month);
+            container.innerHTML = renderLiveRevenuePreviewHTML(total, byBucket);
+            if (btn) btn.innerHTML = '<i class="ri-refresh-line"></i> Hide preview';
+        } catch (e) {
+            container.innerHTML = `<div class="text-sm text-red-600 p-4">Failed to compute live revenue: ${(e && e.message) || e}</div>`;
+            if (btn) btn.innerHTML = '<i class="ri-refresh-line"></i> Retry';
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    };
+
+    // Drill-down: Claimed (from monthly_revenue_claimed_breakdown) vs. live
+    // Revenue (classifyBucket), accrual-adjusted, bucket by bucket — rendered
+    // as an actual table in the page (renderBucketReconciliationHTML),
+    // not a toast/alert. Toggles show/hide on repeat clicks; caches the
+    // computed result per period_month so re-showing doesn't re-fetch/
+    // re-page through revenue_entries unnecessarily.
+    window.rccPreviewClaimedVsLiveByBucket = async function () {
+        if (!_currentPeriod) return;
+        const container = document.getElementById('rccBucketReconciliationContainer');
+        const btn = document.getElementById('rccBucketReconciliationBtn');
+        if (!container) return;
+
+        const currentlyShown = !container.classList.contains('hidden') && container.innerHTML.trim();
+        if (currentlyShown) {
+            container.classList.add('hidden');
+            if (btn) btn.innerHTML = '<i class="ri-bar-chart-grouped-line"></i> Show Claimed vs Revenue Reconciliation';
+            return;
+        }
+
+        if (_bucketReconciliationCache && _bucketReconciliationCache.periodMonth === _currentPeriod.period_month) {
+            container.innerHTML = renderBucketReconciliationHTML(_bucketReconciliationCache.result);
+            container.classList.remove('hidden');
+            if (btn) btn.innerHTML = '<i class="ri-bar-chart-grouped-line"></i> Hide Reconciliation';
+            return;
+        }
+
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Calculating…'; }
+        container.classList.remove('hidden');
+        container.innerHTML = `<div class="text-sm text-gray-400 p-4 text-center">Pulling revenue entries and accrual history — this can take a few seconds…</div>`;
+        try {
+            const result = await computeClaimedVsLiveByBucket(_currentPeriod.period_month);
+            _bucketReconciliationCache = { periodMonth: _currentPeriod.period_month, result };
+            container.innerHTML = renderBucketReconciliationHTML(result);
+            if (btn) btn.innerHTML = '<i class="ri-bar-chart-grouped-line"></i> Hide Reconciliation';
+        } catch (e) {
+            container.innerHTML = `<div class="text-sm text-red-600 p-4">Failed to compute reconciliation: ${(e && e.message) || e}</div>`;
+            if (btn) btn.innerHTML = '<i class="ri-refresh-line"></i> Retry';
+        } finally {
+            if (btn) btn.disabled = false;
+        }
     };
 
     window.rccToggleCustomCategory = function () {

@@ -3796,6 +3796,40 @@
         unsubmitted: 'طلب لم يُرسل للموقع بعد',
     };
 
+    // Only past entries made within this many days of "now" are considered
+    // at all (for either the hard block or the soft warning below). Older
+    // entries are ignored completely, as if they didn't exist.
+    const DUPLICATE_LOOKBACK_DAYS = 30;
+
+    // A match is only allowed to HARD-BLOCK a new submission when it's a
+    // successfully accepted prior request — "قرار نهائي" / FINAL_APPROVED
+    // (case_status FINAL_APPROVED, Arabic label "مقبول نهائي"). Everything
+    // else (ADMIN_LETTER/"خطاب إداري" = already refused so a new attempt is
+    // fine, PENDING, SUBMITTED, RESUBMISSION, FINAL_DECLINED, or a match
+    // with no resolved current status) must only ever produce the
+    // dismissable warning further down — never block.
+    //
+    // Confirmed against check_decree_duplicate_risk()'s SQL: for a final
+    // match (match_type: 'final'), status_bucket is a.smc_status_normalized
+    // and is literally 'Approved' for an accepted decree, or 'Admin_Letter'
+    // for a refusal — so we match on that exact value, with the raw Arabic
+    // text as a defensive fallback only.
+    function isFinalApprovedMatch(m) {
+        const bucket = String(m?.status_bucket || '');
+        const raw = String(m?.status_raw || '');
+        return bucket === 'Approved'
+            || raw.includes('مقبول نهائي')
+            || raw.includes('قرار نهائ');
+    }
+
+    function isWithinLookbackWindow(dateStr) {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return false;
+        const cutoff = Date.now() - DUPLICATE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+        return d.getTime() >= cutoff;
+    }
+
     async function checkDuplicateDecreeRisk(patientId) {
         try {
             const response = await axios.post(
@@ -3803,7 +3837,10 @@
                 { p_patient_id: Number(patientId) },
                 { headers: getHeaders() }
             );
-            return Array.isArray(response.data) ? response.data : [];
+            const all = Array.isArray(response.data) ? response.data : [];
+            // Entries older than the lookback window are treated as if they
+            // don't exist at all — for both the hard block and the warning.
+            return all.filter(m => isWithinLookbackWindow(m.reference_date));
         } catch (error) {
             // Never let a failed duplicate-check block a real submission —
             // log it and let the user proceed with no warning shown.
@@ -3838,6 +3875,19 @@
         );
     }
 
+    function buildBlockedMessage(matches) {
+        const lines = matches.map(m => {
+            const plan = m.treatment_plan || 'غير محدد';
+            const status = m.status_raw || '—';
+            return `• (${m.request_number || ''}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
+        }).join('\n');
+        return (
+            `⚠️ لا يمكن إنشاء طلب جديد لهذا المريض:\n${lines}\n\n` +
+            `يوجد طلب سابق صدر له قرار نهائي بالقبول خلال آخر ${DUPLICATE_LOOKBACK_DAYS} يوماً، ` +
+            `ولا داعي لتقديم طلب آخر لنفس الحالة.`
+        );
+    }
+
     async function recordDuplicateWarningAck(attemptId, matches) {
         if (!attemptId) return;
         try {
@@ -3868,14 +3918,27 @@
         const batch = currentPayload ? [...queuedRequests, currentPayload] : [...queuedRequests];
         if (!batch.length) return showSubmitError('أضف طلباً واحداً على الأقل قبل الإنشاء');
 
-        // Duplicate-request warning — fast DB-only check (see
+        // Duplicate-request check — fast DB-only check (see
         // check_decree_duplicate_risk), synchronous with submission since
-        // it never calls SMC live. If matches are found, gate on an
-        // explicit yes/no; declining aborts the whole submission with no
-        // side effects.
+        // it never calls SMC live. Only past entries within
+        // DUPLICATE_LOOKBACK_DAYS are considered at all (checkDuplicateDecreeRisk
+        // already filters those out). Of what's left:
+        //   - a prior request that already received a final approval
+        //     ("قرار نهائي" / FINAL_APPROVED) HARD-BLOCKS this submission —
+        //     no override, since a second request for an already-approved
+        //     case is never needed.
+        //   - anything else (admin-letter/"خطاب إداري" refusal — a new
+        //     attempt is expected and fine, still-pending, submitted with
+        //     no resolved status yet, or another prior decree in general)
+        //     only shows the existing dismissable warning.
         const duplicateMatches = await checkDuplicateDecreeRisk(selectedPatient.id);
-        if (duplicateMatches.length) {
-            const proceed = global.confirm(buildDuplicateWarningMessage(duplicateMatches));
+        const blockingMatches = duplicateMatches.filter(isFinalApprovedMatch);
+        const warnOnlyMatches = duplicateMatches.filter(m => !isFinalApprovedMatch(m));
+        if (blockingMatches.length) {
+            return showSubmitError(buildBlockedMessage(blockingMatches));
+        }
+        if (warnOnlyMatches.length) {
+            const proceed = global.confirm(buildDuplicateWarningMessage(warnOnlyMatches));
             if (!proceed) return;
         }
 
@@ -3898,8 +3961,8 @@
                     outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
                 } else {
                     outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}` });
-                    if (duplicateMatches.length && result?.attempt_id) {
-                        await recordDuplicateWarningAck(result.attempt_id, duplicateMatches);
+                    if (warnOnlyMatches.length && result?.attempt_id) {
+                        await recordDuplicateWarningAck(result.attempt_id, warnOnlyMatches);
                     }
                 }
             } catch (error) {

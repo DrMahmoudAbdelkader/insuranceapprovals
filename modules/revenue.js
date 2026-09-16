@@ -29,6 +29,7 @@
         'زرع النخاع', 'زراعة النخاع', 'زراعة نخاع',
         'العناية المركزة', 'العنايه المركزه',
         'الرعاية المركزة', 'الرعايه المركزه',
+        'الرعاية', 'الرعايه',   // I.C.U recorded under its short name (dept 4)
     ];
 
     // ── Service type → providing department mapping ───────────────────────────
@@ -42,7 +43,10 @@
     //     actually dispensed the medication (a pharmacy dept can't be inferred
     //     from the service type alone).
     //   - Every other mapped service type auto-fills a single fixed dept —
-    //     no user choice, nothing to get wrong.
+    //     no user choice, nothing to get wrong. 'رعايه' (critical care) is
+    //     one of these: it always resolves to الرعايه / I.C.U (dept 4), so an
+    //     Economy or Surgery bill for I.C.U care is attributed to the I.C.U
+    //     without anyone having to pick a department by hand.
     //   - Service types NOT in this map (مستلزمات / إقامة / رسوم مرافق /
     //     أتعاب طبيب / رسوم خدمة تمريضية / رسوم إشراف طبي / أخرى) are fees
     //     inherent to the treating department itself — there is no separate
@@ -55,13 +59,27 @@
     //   15 = صيدلية الداخلي (Inpatient Pharmacy)   12 = الأشعه التداخليه (INTRV)
     //                                          16 = بنك الدم (Blood Bank)
     //                                          17 = باثولوجي (Pathology)
+    //                                          9  = العمليات (Operations / OR)
+    //                                          4  = الرعايه (I.C.U / Critical Care)
     const PHARMACY_DEPT_IDS = [2, 13, 15];
+
+    // I.C.U / الرعايه — department id 4 in the departments table.
+    // Declared as a named constant because it is referenced in three places
+    // below (the service-type map, the service-type-department check, and the
+    // cross-revenue keyword check) and an id is immune to the ة/ه spelling
+    // variants that the name-based lists have to work around.
+    const ICU_DEPT_ID = 4;
+
     const SERVICE_TYPE_DEPT_ID_MAP = {
         'تحليل دم':      10, // المعمل / LAB
         'أشعة':          11, // الأشعه / SCAN
         'أشعه تداخليه':  12, // الأشعه التداخليه / INTRV
         'باثولوجي':      17, // باثولوجي / PA
         'بنك الدم':      16, // بنك الدم / BB
+        'عمليات':        9,  // العمليات / OR
+        'رعايه':         ICU_DEPT_ID, // الرعايه / I.C.U — critical-care service
+                                      // physically delivered by the I.C.U, whoever
+                                      // collected the money (Economy, Surgery, ER…).
         // 'دواء' handled separately in onServiceTypeChange — user picks
         // among PHARMACY_DEPT_IDS rather than a single fixed value.
     };
@@ -79,6 +97,7 @@
     const SERVICE_TYPE_DEPT_KEYWORDS = [
         'العناية المركزة', 'العنايه المركزه',
         'الرعاية المركزة', 'الرعايه المركزه',
+        'الرعاية', 'الرعايه',   // I.C.U recorded under its short name (dept 4)
         'زرع النخاع', 'زراعة النخاع', 'زراعة نخاع',
         'العمليات',
         'الطوارئ',
@@ -88,12 +107,18 @@
         'قسم الداخلي اورام', 'الداخلي أورام', 'داخلي اورام',
         'العيادات الخارجية', 'العيادات الخارجيه',
     ];
+    // Departments that ALWAYS take a service type, matched by id rather than
+    // by name. Belt-and-braces next to the keyword list above: if dept 4 is
+    // ever renamed in the departments table, the dropdown keeps appearing.
+    const SERVICE_TYPE_DEPT_IDS = [ICU_DEPT_ID];
     const SERVICE_TYPES = [
         'دواء', 'تحليل دم', 'أشعة', 'أشعه تداخليه', 'باثولوجي',
-        'بنك الدم', 'مستلزمات', 'إقامة', 'رسوم مرافق', 'أتعاب طبيب',
+        'بنك الدم', 'عمليات', 'رعايه', 'مستلزمات', 'إقامة', 'رسوم مرافق', 'أتعاب طبيب',
         'رسوم خدمة تمريضية', 'رسوم إشراف طبي', 'أخرى',
     ];
-    function isServiceTypeDept(deptName) {
+    function isServiceTypeDept(deptName, deptId) {
+        if (deptId !== null && deptId !== undefined && deptId !== ''
+            && SERVICE_TYPE_DEPT_IDS.includes(Number(deptId))) return true;
         if (!deptName) return false;
         return SERVICE_TYPE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
@@ -1591,7 +1616,7 @@
         // ── Service-type dropdown: for all mixed-service departments,
         //    including the 3 cross-revenue departments (mandatory for them). ──
         const serviceTypeSection = document.getElementById('serviceTypeSection');
-        const needsServiceType   = dept && isServiceTypeDept(dept.name_ar);
+        const needsServiceType   = dept && isServiceTypeDept(dept.name_ar, dept.id);
         if (serviceTypeSection) {
             if (needsServiceType) {
                 serviceTypeSection.classList.remove('hidden');

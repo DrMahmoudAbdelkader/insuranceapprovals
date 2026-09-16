@@ -35,6 +35,16 @@
     // The 8 departments where a single bill can carry different service types
     // (ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology,
     // Outpatient Clinics — see revenue.js "نوع الخدمة" field).
+    // ── Departments table (verified against actual export, all 18 rows) ────
+    // id 4 = العناية المركزة (I.C.U — this is the exact name_ar; "الرعايه" is
+    // only how staff refer to it in speech, never how it's stored).
+    // id 6 = الجراحات (Surgeries) — note the plural ت: earlier code below had
+    // the singular 'الجراحة', which is NOT a substring/exact match of
+    // 'الجراحات' and would have silently reported 0, same bug class as the
+    // 'الأطفال' fix noted above. Fixed here + covered by resolveDept's alias
+    // fallback either way.
+    const ICU_DEPT_ID = 4;
+
     const SERVICE_TYPE_DEPTS = [
         'العناية المركزة', 'زرع النخاع', 'العمليات',
         'الطوارئ', 'الاقتصادي',
@@ -44,7 +54,7 @@
         // match departments.name_ar resolves to id=null and its whole row
         // reports 0 revenue with NO error — see the console.warn added
         // below, which now catches this class of bug automatically.
-        'الجراحة', 'طب الأطفال', 'قسم الداخلي أورام',
+        'الجراحات', 'طب الأطفال', 'قسم الداخلي أورام',
     ];
     // Ordinary pharmacy departments, labeled individually (not lumped together)
     // so the new breakdown table can show each one on its own row.
@@ -73,6 +83,11 @@
     // SUPPORTED_DEPTS) when economy-class inpatient tracking is built.
     const ADMISSIONS_DEPT_KEYS = {
         'العناية المركزة': 'ICU',
+        'العنايه المركزه': 'ICU',
+        'الرعاية المركزة': 'ICU',
+        'الرعايه المركزه': 'ICU',
+        'الرعاية':         'ICU',
+        'الرعايه':         'ICU',
         'زرع النخاع':      'BMT',
     };
 
@@ -340,6 +355,54 @@
     function isEconomyDept(name) { return (name || '').includes('الاقتصادي'); }
     function deptColor(idx)  { return PALETTE[idx % PALETTE.length]; }
     function deptName(id)    { const d = depts.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
+
+    /* ── Department lookup by name, spelling-tolerant ──────────────────────
+     * The departments table writes ة/ه, أ/إ/آ/ا and ى/ي inconsistently, and a
+     * department can be renamed (I.C.U is written both 'العناية المركزة' and
+     * 'الرعايه'). Exact string matching is what made 'الأطفال' silently report
+     * 0 revenue for months. resolveDept() tries, in order:
+     *   1. an explicit id override  — authoritative, immune to any rename
+     *   2. an exact name match
+     *   3. a normalized name match  (ة→ه, أإآ→ا, ى→ي, collapsed spaces)
+     *   4. a normalized match against known alias spellings
+     * Returns the department object, or null (callers already console.warn).
+     * ──────────────────────────────────────────────────────────────────── */
+    function normAr(s) {
+        return (s || '').toString().trim()
+            .replace(/[أإآ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .replace(/\s+/g, ' ');
+    }
+    // Configured name -> known department id. Takes priority over any name
+    // matching, so a rename in the DB can never silently zero a row.
+    const DEPT_ID_OVERRIDES = {
+        'العناية المركزة': ICU_DEPT_ID,   // I.C.U / الرعايه — id 4
+    };
+    // Configured name -> other spellings the same department may be stored as.
+    const DEPT_NAME_ALIASES = {
+        'العناية المركزة': ['الرعاية المركزة', 'الرعاية', 'العناية', 'I.C.U', 'ICU'],
+        'الجراحة':         ['الجراحات'],
+        'قسم الداخلي أورام': ['الداخلي أورام', 'داخلي اورام', 'قسم الداخلي اورام'],
+    };
+    function resolveDept(nameAr) {
+        const overrideId = DEPT_ID_OVERRIDES[nameAr];
+        if (overrideId != null) {
+            const byId = depts.find(d => d.id === overrideId);
+            if (byId) return byId;
+        }
+        let d = depts.find(x => x.name_ar === nameAr);
+        if (d) return d;
+        const target = normAr(nameAr);
+        d = depts.find(x => normAr(x.name_ar) === target);
+        if (d) return d;
+        for (const alias of (DEPT_NAME_ALIASES[nameAr] || [])) {
+            const a = normAr(alias);
+            d = depts.find(x => normAr(x.name_ar) === a);
+            if (d) return d;
+        }
+        return null;
+    }
     function catName(id)     { const c = cats.find(c => c.id === id); return c ? c.category_name : 'Uncategorized'; }
     function fmt(n)          { return Math.round(n || 0).toLocaleString('en-US'); }
     function fmtF(n)         { return (n || 0).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
@@ -565,6 +628,26 @@
                 // total (below, in deptList) can include it without ever
                 // double-counting the money anywhere.
                 //
+                // Concrete example — an Economy patient billed for 'رعايه'
+                // (service_type → economy_actual_department_id = 4 / I.C.U,
+                // see revenue.js): the EGP amount is counted once in
+                // totalRevenue (under Economy's bucket, deptId 8), and
+                // mirrored (not re-added) into economyContribByDept[4] so
+                // the I.C.U card can show its full delivered-work total
+                // (direct I.C.U entries + this contribution). Sum every
+                // department's `revenue` field in deptList and you will NOT
+                // get more than totalRevenue, because economyContribByDept
+                // is never itself summed into totalRevenue — see deptList's
+                // construction below, and the `revenue: isEcon ? d.revenue
+                // : d.revenue + contribution` line in particular.
+                //
+                // This function (computeMetrics) is the ONLY place this
+                // logic lives — it is also what runCompare() calls once per
+                // period (see mA = computeMetrics(entA), mB =
+                // computeMetrics(entB) below), so I.C.U's merged total is
+                // automatically correct in the two-period comparison too,
+                // with no separate code path to keep in sync.
+                //
                 // Two cases, in priority order:
                 //  1. economy_actual_department_id is set (tagged, either via
                 //     the live tagging feature or a manual data-fix pass on
@@ -761,7 +844,7 @@
         const medByDept = [];
 
         PHARMACY_DEPTS.forEach(pd => {
-            const deptObj = depts.find(d => d.name_ar === pd.key);
+            const deptObj = resolveDept(pd.key);
             const id   = deptObj ? deptObj.id : null;
             if (!deptObj) {
                 console.warn(
@@ -779,7 +862,7 @@
         });
 
         SERVICE_TYPE_DEPTS.forEach(deptNameAr => {
-            const deptObj = depts.find(d => d.name_ar === deptNameAr);
+            const deptObj = resolveDept(deptNameAr);
             const id   = deptObj ? deptObj.id : null;
             // Guard: a name in SERVICE_TYPE_DEPTS that doesn't exactly match
             // departments.name_ar used to fail silently and just report 0
