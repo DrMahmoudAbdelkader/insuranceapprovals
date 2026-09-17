@@ -517,6 +517,13 @@
         const economyContribByDept = {};     // realDeptId -> revenue sum
         const economyContribPatsByDept = {}; // realDeptId -> Set(patient_id)
         const economyContribDayPatsByDept = {}; // realDeptId -> {date -> Set(patient_id)}, for visits
+        // Same money as the three buckets above, additionally split by
+        // financial category — realDeptId -> { catKey -> {revenue, patients:Set, dayPats} }.
+        // Exists so buildCatBreakdown() below can merge economy-attributed
+        // entries into a real department's category table the same way
+        // revenue/patients are already merged — see the 2026-09-17 fix note
+        // on buildCatBreakdown for why this was missing before.
+        const economyContribCatByDept = {};
         // Per-department × financial-category breakdown of that department's
         // OWN entries (economy entries bucket under the Economy dept's own id
         // here, same as deptMap — this is what powers the Economy card's
@@ -667,6 +674,30 @@
                     if (!economyContribDayPatsByDept[realId]) economyContribDayPatsByDept[realId] = {};
                     if (!economyContribDayPatsByDept[realId][date]) economyContribDayPatsByDept[realId][date] = new Set();
                     if (pid) economyContribDayPatsByDept[realId][date].add(pid);
+
+                    // 2026-09-17 FIX: this entry's financial category was never
+                    // being recorded anywhere reachable from the real delivering
+                    // department, so that department's catBreakdown (the
+                    // "Financial category detail" table — dashboard deep-dive
+                    // AND the pptx-export "Patients & Revenue by Financial
+                    // Category" slide) silently excluded every economy-attributed
+                    // patient. Since economy-routed patients are almost always
+                    // tagged 'اقتصادي', that specific row was the one gutted —
+                    // exactly the "12 → 0, -100%" pattern reported against real
+                    // September submissions. Mirror it here, keyed the same way
+                    // catByDept already is, so buildCatBreakdown() can merge it.
+                    if (catId) {
+                        const cKey = normalizedCatName(catId);
+                        if (!economyContribCatByDept[realId]) economyContribCatByDept[realId] = {};
+                        if (!economyContribCatByDept[realId][cKey]) {
+                            economyContribCatByDept[realId][cKey] = { revenue: 0, patients: new Set(), dayPats: {} };
+                        }
+                        const cb = economyContribCatByDept[realId][cKey];
+                        cb.revenue += val;
+                        if (pid) cb.patients.add(pid);
+                        if (!cb.dayPats[date]) cb.dayPats[date] = new Set();
+                        if (pid) cb.dayPats[date].add(pid);
+                    }
                 }
 
                 dayMap[date].revenue += val;
@@ -692,16 +723,42 @@
             .sort((a, b) => b.value - a.value);
         const economyBreakdownTotal = economyBreakdown.reduce((s, r) => s + r.value, 0);
 
-        // Builds the "by financial category" table for a given department's
-        // OWN entries (used by every deep-dive, including the Economy dept's
-        // own — this reflects Economy's own bucket, not money re-attributed
-        // to real departments).
-        function buildCatBreakdown(deptId) {
-            const src = catByDept[deptId];
-            if (!src) return [];
-            return Object.entries(src).map(([cKey, c]) => {
-                const visits = Object.values(c.dayPats).reduce((s, set) => s + set.size, 0);
-                return { name: cKey, revenue: c.revenue, patients: c.patients.size, visits };
+        // Builds the "by financial category" table for a given department —
+        // used by every deep-dive, including the Economy dept's own, AND by
+        // pptx-export.js's per-department "Financial Category" slide.
+        //
+        // For a normal (non-Economy) department this is `catByDept[deptId]`
+        // (its own direct entries) MERGED with `economyContribCatByDept[deptId]`
+        // (economy-attributed entries this department actually delivered) —
+        // same shape, same dedup rule as the revenue/patients merge just above
+        // (Set union for patients/visits, plain sum for revenue), so the
+        // category table always foots to the same numbers as the headline
+        // cards it sits under. For the Economy department itself, isEcon=true
+        // skips the merge: those exact entries are already Economy's own
+        // direct rows in catByDept[deptId], and economyContribCatByDept can
+        // itself contain a self-attributed slice (e.g. 'إقامة' tagged
+        // economy_actual_department_id = Economy's own id) — merging both
+        // here would double both the revenue and the patient counts.
+        function buildCatBreakdown(deptId, isEcon) {
+            const own    = catByDept[deptId] || {};
+            const contrib = (!isEcon && economyContribCatByDept[deptId]) || {};
+            const cKeys  = new Set([...Object.keys(own), ...Object.keys(contrib)]);
+            return Array.from(cKeys).map(cKey => {
+                const o = own[cKey], c = contrib[cKey];
+                const revenue = (o ? o.revenue : 0) + (c ? c.revenue : 0);
+                const patSet  = new Set();
+                if (o) o.patients.forEach(p => patSet.add(p));
+                if (c) c.patients.forEach(p => patSet.add(p));
+                const dayPatsMerged = {};
+                [o, c].forEach(bucket => {
+                    if (!bucket) return;
+                    Object.entries(bucket.dayPats).forEach(([dt, set]) => {
+                        if (!dayPatsMerged[dt]) dayPatsMerged[dt] = new Set();
+                        set.forEach(p => dayPatsMerged[dt].add(p));
+                    });
+                });
+                const visits = Object.values(dayPatsMerged).reduce((s, set) => s + set.size, 0);
+                return { name: cKey, revenue, patients: patSet.size, visits };
             }).sort((a, b) => b.revenue - a.revenue);
         }
 
@@ -757,7 +814,7 @@
                     economyContribPatients: economyContribPatsByDept[nid] ? economyContribPatsByDept[nid].size : 0,
                     economyBreakdown: isEcon ? economyBreakdown : null,
                     economyBreakdownTotal: isEcon ? economyBreakdownTotal : null,
-                    catBreakdown: buildCatBreakdown(nid),
+                    catBreakdown: buildCatBreakdown(nid, isEcon),
                 };
             });
 
@@ -784,7 +841,7 @@
                     economyContribution: contribution,
                     economyContribPatients: economyContribPatsByDept[realId] ? economyContribPatsByDept[realId].size : 0,
                     economyBreakdown: null, economyBreakdownTotal: null,
-                    catBreakdown: [],
+                    catBreakdown: buildCatBreakdown(realId, false),
                 });
             }
         });
@@ -1723,10 +1780,14 @@ ${state.compareMode ? `
 
         /* ── Every department (including Economy itself): breakdown by
            financial category — revenue + visits + unique patients. For a
-           normal department this covers ITS OWN direct entries only (not
-           merged with economy-attributed money, so these rows sum to
-           "Own Direct Revenue", not to the combined total above the fold —
-           labeled explicitly below to avoid confusion). ─────────────────── */
+           normal department this now covers direct entries MERGED with
+           economy-attributed money (same dedup rule as the headline
+           revenue/patients figures — see buildCatBreakdown), so these rows
+           sum to the combined total above the fold, not just direct
+           revenue. Fixed 2026-09-17: it silently excluded economy-attributed
+           patients/revenue before, which zeroed out categories (chiefly
+           'اقتصادي') that are almost exclusively populated via Economy
+           attribution — see [[smc-revenue-dashboard]]. ─────────────────── */
         const catBreakdown = dept.catBreakdown || [];
         const catTableHtml = `
         <div class="mb-5">
@@ -1734,7 +1795,7 @@ ${state.compareMode ? `
                 <i class="ri-price-tag-3-line text-violet-500"></i>
                 Breakdown by Financial Category
                 <span class="text-xs text-gray-400 font-normal ml-1">
-                    (${dept.isEconomy ? "this department's own entries" : "own direct entries only — excludes any Economy-attributed amount shown above"})
+                    (${dept.isEconomy ? "this department's own entries" : "includes any Economy-attributed amount shown above, merged in by category"})
                 </span>
             </h4>
             <div class="overflow-y-auto border border-gray-100 rounded-lg" style="max-height:320px">

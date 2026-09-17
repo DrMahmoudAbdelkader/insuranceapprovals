@@ -1,80 +1,142 @@
 /**
- * SESSION MANAGER — Fixes the "app becomes unresponsive after 2-3 min idle" problem
+ * SESSION MANAGER — Fixes "session doesn't survive refresh / new tab"
  *
- * ROOT CAUSE:
- *   Supabase JWT tokens expire. If the app doesn't refresh them proactively,
- *   any API call made after the token expires will silently fail or return 401.
- *   When a user tries to submit a revenue entry after being idle, the token
- *   has expired and Supabase rejects the request — but the app shows no error,
- *   just freezes or requires re-login.
+ * IMPORTANT: this app does NOT use the supabase-js SDK. index.html talks to
+ * Supabase directly with axios (POST /auth/v1/token, GET/POST /rest/v1/...)
+ * and keeps access_token / refresh_token in localStorage by hand — see
+ * login() and attemptSessionRestore() in index.html. So this file must not
+ * assume a `supabase` client object with `.auth.*` methods; there isn't one.
  *
- * HOW TO USE:
- *   Add this file to your /modules/ folder.
- *   In your index.html, load it BEFORE other modules:
- *     <script src="/modules/session_manager.js"></script>
+ * WHAT INDEX.HTML ACTUALLY CALLS (this is the contract this file must meet):
+ *   window.SessionManager.start(handleSessionExpired)   // in _bootAppShell()
+ *   window.SessionManager.refreshAccessToken()          // in attemptSessionRestore()
  *
- *   Then in loader.js (or wherever you init Supabase), call:
- *     SessionManager.init(supabase);
+ * ROOT CAUSE of the "always back at login on refresh / new tab" bug:
+ *   login() stores refresh_token in localStorage but nothing, anywhere in
+ *   the app, ever POSTs it to Supabase's grant_type=refresh_token endpoint.
+ *   So once the short-lived access_token expires, every subsequent request
+ *   (including the profile fetch in attemptSessionRestore()) gets a 401.
+ *   The previous version of this file only exposed init/safeQuery/
+ *   showConnectingOverlay — no start(), no refreshAccessToken() — so both
+ *   `typeof window.SessionManager.start === 'function'` and the
+ *   refreshAccessToken check in index.html were silently false, the token
+ *   was never refreshed, and attemptSessionRestore() fell into its catch
+ *   block and wiped localStorage, dumping the user back on the login form.
  *
- * WHAT IT DOES (safely):
- *   1. Listens for auth state changes (token expiry, logout)
- *   2. Refreshes the token proactively before it expires
- *   3. Detects user activity — resets idle timer on any mouse/key/touch event
- *   4. Shows a warning after 25 min of inactivity ("Your session will expire soon")
- *   5. After 55 min idle, gracefully signs out with a clear message
- *   6. After ANY failed API request with 401/403, auto-retries once with refreshed token
- *   7. Shows a "Reconnecting..." toast on cold-start delays instead of silent timeout
+ * WHAT THIS FILE DOES NOW:
+ *   1. refreshAccessToken() — exchanges the stored refresh_token for a new
+ *      access_token via POST {SUPABASE_URL}/auth/v1/token?grant_type=refresh_token,
+ *      and writes the new tokens back to localStorage. Returns true/false;
+ *      never clears localStorage itself (index.html decides what to do on
+ *      failure, same as today).
+ *   2. start(onExpiredCallback) — called once after a successful login or
+ *      session restore:
+ *        - proactively refreshes the access token on an interval (well
+ *          inside typical JWT lifetimes) so it never gets a chance to expire
+ *          under an active user
+ *        - tracks activity (mouse/key/touch/scroll/click)
+ *        - shows a warning banner after 25 min fully idle
+ *        - after 55 min fully idle, stops the timers and calls
+ *          onExpiredCallback() — index.html's handleSessionExpired() owns
+ *          clearing localStorage and reloading, this file never does that
+ *          itself, so there's exactly one place that forces the login
+ *          screen back up
+ *   3. safeQuery(axiosCallFn) — optional helper: wraps any axios call and,
+ *      on 401/403, refreshes the token and retries once.
+ *   4. showConnectingOverlay() — unchanged, cosmetic helper.
  */
 
 const SessionManager = (() => {
-  let _supabase = null;
+  // Same public anon key already hardcoded in keepalive.js — safe to
+  // duplicate, it's the anon key, not a secret.
+  const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+  const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdzc3FicWVmanl4a2Vnc2ZkbmZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwOTExNjAsImV4cCI6MjA5MzY2NzE2MH0.z0urhFj7denStUvzQ-oU-7-l6XrMvHCoU0jPjr3x5Ic';
+
   let _idleTimer = null;
   let _warnTimer = null;
+  let _refreshInterval = null;
   let _isRefreshing = false;
+  let _onExpired = null;
+  let _started = false;
 
-  const IDLE_WARN_MS = 25 * 60 * 1000;   // warn at 25 min idle
-  const IDLE_LOGOUT_MS = 55 * 60 * 1000; // logout at 55 min idle
-  const REFRESH_INTERVAL_MS = 20 * 60 * 1000; // refresh token every 20 min
+  const IDLE_WARN_MS = 25 * 60 * 1000;        // warn at 25 min idle
+  const IDLE_LOGOUT_MS = 55 * 60 * 1000;      // hand off to onExpired at 55 min idle
+  const REFRESH_INTERVAL_MS = 4 * 60 * 1000;  // proactively refresh every 4 min
   const ACTIVITY_EVENTS = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'];
 
-  function init(supabaseClient) {
-    _supabase = supabaseClient;
-
-    _supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
-        _onSignIn(session);
-      } else if (event === 'SIGNED_OUT' || event === 'TOKEN_EXPIRED') {
-        _onSignOut(event === 'TOKEN_EXPIRED');
-      }
-    });
-
-    _supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) _onSignIn(session);
-    });
-
-    console.log('[SessionManager] Initialized');
+  function _http() {
+    // The rest of the app loads axios globally (see index.html) — reuse it
+    // instead of pulling in a second HTTP mechanism.
+    if (typeof window !== 'undefined' && window.axios) return window.axios;
+    return null;
   }
 
-  function _onSignIn(session) {
-    console.log('[SessionManager] Session active — starting monitors');
+  /**
+   * Exchanges the stored refresh_token for a new access_token.
+   * Returns true on success (localStorage already updated), false on
+   * failure (localStorage left untouched — caller decides what to do,
+   * exactly like the `if (!refreshed) throw err;` in index.html today).
+   */
+  async function refreshAccessToken() {
+    const refreshToken = localStorage.getItem('refresh_token');
+    if (!refreshToken) return false;
+
+    const axiosLib = _http();
+    if (!axiosLib) {
+      console.warn('[SessionManager] axios not available — cannot refresh token');
+      return false;
+    }
+
+    if (_isRefreshing) {
+      // Avoid firing two refresh calls in parallel (e.g. the proactive
+      // interval and a 401 retry landing at the same time) — wait briefly
+      // and re-check localStorage instead of racing Supabase.
+      await new Promise(res => setTimeout(res, 300));
+      return !!localStorage.getItem('access_token');
+    }
+
+    _isRefreshing = true;
+    try {
+      const resp = await axiosLib.post(
+        `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
+        { refresh_token: refreshToken },
+        { headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' } }
+      );
+      if (!resp.data || !resp.data.access_token) return false;
+
+      localStorage.setItem('access_token', resp.data.access_token);
+      localStorage.setItem('refresh_token', resp.data.refresh_token || refreshToken);
+      console.log('[SessionManager] access token refreshed');
+      return true;
+    } catch (e) {
+      console.warn('[SessionManager] token refresh failed:', e.message);
+      return false;
+    } finally {
+      _isRefreshing = false;
+    }
+  }
+
+  /**
+   * Call once after login / session restore succeeds. onExpiredCallback is
+   * index.html's handleSessionExpired — this file only ever calls it after
+   * IDLE_LOGOUT_MS of true inactivity; it never clears storage or reloads
+   * on its own.
+   */
+  function start(onExpiredCallback) {
+    _onExpired = typeof onExpiredCallback === 'function' ? onExpiredCallback : null;
+    if (_started) { // re-start (e.g. after re-login) instead of stacking timers/listeners
+      stop();
+    }
+    _started = true;
     _startActivityMonitor();
     _startTokenRefresh();
-    _hideSessionWarning();
   }
 
-  function _onSignOut(wasExpired = false) {
+  function stop() {
     _stopActivityMonitor();
     _stopTokenRefresh();
-    if (wasExpired) {
-      _showToast(
-        'انتهت صلاحية الجلسة. سيتم تسجيل خروجك الآن.',
-        'warning',
-        3000
-      );
-      setTimeout(() => {
-        window.location.href = '/';
-      }, 3000);
-    }
+    _hideSessionWarning();
+    _started = false;
   }
 
   function _startActivityMonitor() {
@@ -101,41 +163,16 @@ const SessionManager = (() => {
     if (_idleTimer) clearTimeout(_idleTimer);
     if (_warnTimer) clearTimeout(_warnTimer);
 
-    _warnTimer = setTimeout(() => {
-      _showSessionWarning();
-    }, IDLE_WARN_MS);
-
+    _warnTimer = setTimeout(_showSessionWarning, IDLE_WARN_MS);
     _idleTimer = setTimeout(() => {
-      _forceLogout();
+      stop();
+      if (_onExpired) _onExpired();
     }, IDLE_LOGOUT_MS);
   }
 
-  async function _forceLogout() {
-    _stopActivityMonitor();
-    _stopTokenRefresh();
-    _showToast('تم تسجيل الخروج تلقائياً بسبب عدم النشاط.', 'info', 4000);
-    await _supabase.auth.signOut();
-    setTimeout(() => { window.location.href = '/'; }, 4000);
-  }
-
-  let _refreshInterval = null;
-
   function _startTokenRefresh() {
     _stopTokenRefresh();
-    _refreshInterval = setInterval(async () => {
-      if (_isRefreshing) return;
-      _isRefreshing = true;
-      try {
-        const { data, error } = await _supabase.auth.refreshSession();
-        if (error) {
-          console.warn('[SessionManager] Token refresh failed:', error.message);
-        } else {
-          console.log('[SessionManager] Token refreshed successfully');
-        }
-      } finally {
-        _isRefreshing = false;
-      }
-    }, REFRESH_INTERVAL_MS);
+    _refreshInterval = setInterval(() => { refreshAccessToken(); }, REFRESH_INTERVAL_MS);
   }
 
   function _stopTokenRefresh() {
@@ -157,13 +194,13 @@ const SessionManager = (() => {
         direction: rtl; cursor: pointer;
       `;
       banner.innerHTML = `
-        ⚠️ جلستك على وشك الانتهاء بسبب عدم النشاط. 
+        ⚠️ جلستك على وشك الانتهاء بسبب عدم النشاط.
         <strong>انقر هنا أو تحرك لتجديدها.</strong>
       `;
       banner.addEventListener('click', () => {
         _hideSessionWarning();
         _resetIdleTimers();
-        _supabase.auth.refreshSession();
+        refreshAccessToken();
       });
       document.body.prepend(banner);
     }
@@ -176,19 +213,13 @@ const SessionManager = (() => {
   }
 
   function _showToast(message, type = 'info', duration = 3000) {
-    const colors = {
-      info: '#3b82f6',
-      warning: '#f59e0b',
-      error: '#ef4444',
-      success: '#10b981'
-    };
+    const colors = { info: '#3b82f6', warning: '#f59e0b', error: '#ef4444', success: '#10b981' };
     const toast = document.createElement('div');
     toast.style.cssText = `
       position: fixed; bottom: 24px; right: 24px; z-index: 99999;
       background: ${colors[type]}; color: white;
       padding: 14px 20px; border-radius: 8px; font-size: 14px;
       direction: rtl; max-width: 380px; box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-      animation: slideIn 0.3s ease;
     `;
     toast.textContent = message;
     document.body.appendChild(toast);
@@ -196,36 +227,30 @@ const SessionManager = (() => {
   }
 
   /**
-   * SAFE API WRAPPER — Wraps any Supabase query.
-   * If it returns a 401/403, refreshes the token and retries ONCE.
-   * 
-   * Usage:
-   *   const { data, error } = await SessionManager.safeQuery(() =>
-   *     supabase.from('revenue_entries').select('*').limit(50)
+   * Optional helper for modules that want auto-retry-on-401 around a raw
+   * axios call, e.g.:
+   *   const data = await SessionManager.safeQuery(() =>
+   *     axios.get(url, { headers: getHeaders() })
    *   );
    */
-  async function safeQuery(queryFn) {
-    const result = await queryFn();
-
-    if (result.error && (result.error.code === '401' || result.status === 401 ||
-        result.error.message?.includes('JWT') || result.error.message?.includes('expired'))) {
-      console.warn('[SessionManager] Auth error detected — refreshing token and retrying');
-      const { error: refreshError } = await _supabase.auth.refreshSession();
-      if (refreshError) {
-        _showToast('انتهت صلاحية الجلسة. يرجى تسجيل الدخول مرة أخرى.', 'error');
-        setTimeout(() => _supabase.auth.signOut(), 2000);
-        return result;
+  async function safeQuery(axiosCallFn) {
+    try {
+      return await axiosCallFn();
+    } catch (err) {
+      const status = err.response && err.response.status;
+      if (status === 401 || status === 403) {
+        console.warn('[SessionManager] auth error — refreshing token and retrying');
+        const ok = await refreshAccessToken();
+        if (!ok) {
+          _showToast('انتهت صلاحية الجلسة. يرجى تسجيل الدخول مرة أخرى.', 'error');
+          throw err;
+        }
+        return await axiosCallFn();
       }
-      return await queryFn();
+      throw err;
     }
-
-    return result;
   }
 
-  /**
-   * RECONNECT DETECTOR — Shows "Connecting..." overlay during slow cold-start
-   * Call this before the login form is submitted.
-   */
   function showConnectingOverlay() {
     let overlay = document.getElementById('__connecting-overlay');
     if (!overlay) {
@@ -248,16 +273,14 @@ const SessionManager = (() => {
             قد يستغرق الاتصال الأول بضع ثوانٍ. يرجى الانتظار.
           </div>
         </div>
-        <style>
-          @keyframes spin { to { transform: rotate(360deg); } }
-        </style>
+        <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
       `;
       document.body.appendChild(overlay);
     }
     overlay.style.display = 'flex';
 
     const timeout = setTimeout(() => {
-      overlay.querySelector('div > div:nth-child(2)').textContent = 
+      overlay.querySelector('div > div:nth-child(2)').textContent =
         'جاري الاتصال... (الاتصال الأول يستغرق أطول وقتاً)';
     }, 3000);
 
@@ -267,7 +290,7 @@ const SessionManager = (() => {
     };
   }
 
-  return { init, safeQuery, showConnectingOverlay };
+  return { start, stop, refreshAccessToken, safeQuery, showConnectingOverlay };
 })();
 
 if (typeof window !== 'undefined') {

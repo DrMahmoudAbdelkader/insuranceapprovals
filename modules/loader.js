@@ -589,7 +589,50 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
     }
-    window._rcmNavigate = navigateTo;
+
+    /* ─── Router wiring ─────────────────────────────────────────────────────── *
+     * navigateTo() above is the pure "render this id" function. Every call
+     * site that wants a real navigation (sidebar clicks, programmatic jumps)
+     * should go through window._rcmNavigate(), which now delegates to
+     * AppRouter.go(). That's what keeps the URL hash, the browser's
+     * back/forward history, and what's on screen all in sync — go() renders
+     * AND updates the hash in one place, instead of navigateTo() running
+     * without the URL ever finding out.
+     * Falls back to calling navigateTo() directly if router.js didn't load
+     * for some reason, so the app still works, just without the URL sync. */
+    window._rcmNavigate = function (id) {
+        if (window.AppRouter) {
+            window.AppRouter.go(id);
+        } else {
+            navigateTo(id);
+        }
+    };
+
+    /* Called from the onclick on every sidebar <a href="#id">. A plain left
+     * click does the normal fast in-page navigation (preventDefault + go()).
+     * Ctrl/Cmd/Shift-click, middle-click, or right-click all want the
+     * browser's native "open in new tab / new window" behavior instead — we
+     * detect those and return true so the click is NOT intercepted and the
+     * href takes over exactly like it would on any other website. */
+    window._rcmHandleNavClick = function (event, id) {
+        const wantsNativeBehavior =
+            event.button === 1 ||        // middle-click
+            event.ctrlKey || event.metaKey || event.shiftKey;
+        if (wantsNativeBehavior) return true; // let the browser open the new tab/window
+        event.preventDefault();
+        window._rcmNavigate(id);
+        return false;
+    };
+
+    /* Register every sidebar id with the router once, so AppRouter.go(id)
+     * and AppRouter.restoreFromUrl() (typed URL, bookmark, refresh, a link
+     * opened in a new tab) both know how to render it. Safe to call more
+     * than once — register() just overwrites the same id with the same
+     * function. */
+    function _registerRoutes() {
+        if (!window.AppRouter) return;
+        SIDEBAR_BUTTONS.forEach(b => window.AppRouter.register(b.id, () => navigateTo(b.id)));
+    }
 
     /* ─── Inject toggle button into top nav ─────────────────────────────────── */
     function injectToggleBtn() {
@@ -655,11 +698,17 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
             const items = visible.map(id => {
                 const b = btnMap[id]; if (!b) return '';
-                return `<button class="rcm-item sidebar-btn" data-id="${id}" data-tip="${b.title}"
-                                onclick="window._rcmNavigate('${id}')">
+                // A real <a href="#id"> (not a <button onclick>) is what gives
+                // the browser something to act on: right-click → "open in new
+                // tab" / "copy link", middle-click, and ctrl/cmd-click all work
+                // natively because there's an actual link target. A plain left
+                // click is intercepted below so it still does the instant
+                // in-page navigation instead of a full page reload.
+                return `<a class="rcm-item sidebar-btn" data-id="${id}" data-tip="${b.title}"
+                                href="#${id}" onclick="return window._rcmHandleNavClick(event, '${id}')">
                     <i class="rcm-item-icon ${b.icon}"></i>
                     <span class="rcm-item-label">${b.title}</span>
-                </button>`;
+                </a>`;
             }).join('');
 
             const openClass = i === 0 ? ' open' : '';
@@ -820,7 +869,25 @@ html, body { overflow: hidden !important; height: 100% !important; }
             console.warn('pdfjsLib failed to load — document review canvas rendering will not work.');
         }
 
-        setTimeout(async () => {
+        // THIS is the actual fix for "new tab / refresh lands on the
+        // dashboard instead of the module in the URL": the block below
+        // (ensureSection calls, renderSidebar(), and critically
+        // _registerRoutes()) used to run inside a bare, un-awaited
+        // setTimeout(..., 2000). initializeModules() returned right after
+        // the Promise.all above, LONG before this ran — so by the time
+        // index.html's attemptSessionRestore() called
+        // AppRouter.restoreFromUrl('decreerequestentry') (or whatever the
+        // URL hash was), `routes` was still completely empty. restoreFromUrl
+        // found no match, go() had nothing registered for the fallback id
+        // either, and it silently gave up — leaving whatever the static
+        // HTML happened to show by default on screen (the dashboard
+        // section), with the URL untouched, which is exactly what the
+        // screenshot showed. Wrapping this in a Promise that
+        // initializeModules() awaits means the function genuinely doesn't
+        // resolve until every route is registered, so restoreFromUrl()
+        // always runs against a fully-populated route table.
+        await new Promise((resolve) => {
+            setTimeout(async () => {
             if (window.enhancedMonitorReady)       ensureSection('enhancedMonitorSection',  'متابعة القرارات المغلقة');
             if (window.financialClaimsReady)       ensureSection('claimsSection',            'المطالبات المالية');
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
@@ -858,9 +925,20 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
             await renderSidebar();
 
+            // Wire every sidebar id into AppRouter now that SIDEBAR_BUTTONS and
+            // navigateTo() both exist. This was previously defined but never
+            // called, which meant AppRouter.go()/restoreFromUrl() had nothing
+            // registered and silently did nothing. index.html calls
+            // AppRouter.restoreFromUrl('dashboard') right after
+            // initializeModules() resolves, so routes must be registered
+            // before this function returns.
+            _registerRoutes();
+
             if (document.getElementById('revenueByDeptChart')) initializeCharts();
             console.log('🎉 All modules ready');
-        }, 2000);
+                resolve();
+            }, 2000);
+        });
     }
 
     window.addEventListener('resize', () => {
