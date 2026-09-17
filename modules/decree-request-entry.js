@@ -3801,13 +3801,19 @@
     // entries are ignored completely, as if they didn't exist.
     const DUPLICATE_LOOKBACK_DAYS = 30;
 
-    // A match is only allowed to HARD-BLOCK a new submission when it's a
-    // successfully accepted prior request — "قرار نهائي" / FINAL_APPROVED
-    // (case_status FINAL_APPROVED, Arabic label "مقبول نهائي"). Everything
-    // else (ADMIN_LETTER/"خطاب إداري" = already refused so a new attempt is
-    // fine, PENDING, SUBMITTED, RESUBMISSION, FINAL_DECLINED, or a match
-    // with no resolved current status) must only ever produce the
-    // dismissable warning further down — never block.
+    // This front-end check is informational only — it NEVER denies a
+    // submission on its own, no matter what the match is (a successfully
+    // accepted prior request, ADMIN_LETTER/"خطاب إداري" = already refused so
+    // a new follow-up attempt is expected and normal, PENDING, SUBMITTED,
+    // RESUBMISSION, FINAL_DECLINED, or a match with no resolved current
+    // status). Every case just goes into the same dismissable "here's the
+    // history for this patient, continue anyway?" warning below; the user
+    // clicks OK and the new entry gets created regardless.
+    //
+    // isFinalApprovedMatch() is kept only to word the warning more strongly
+    // when a prior request already has a final approval on file (a case
+    // where a second request is almost certainly unnecessary) — it no
+    // longer gates whether submission is allowed.
     //
     // Confirmed against check_decree_duplicate_risk()'s SQL: for a final
     // match (match_type: 'final'), status_bucket is a.smc_status_normalized
@@ -3867,24 +3873,19 @@
             return `• ${label} ( ${m.request_number || ''}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
         }).join('\n');
         const needsWebsiteCheck = matches.some(m => m.match_type === 'final' && m.status_bucket === 'Admin_Letter');
+        // A prior FINAL_APPROVED match doesn't stop submission — it just
+        // earns a stronger caution line, since a second request for an
+        // already-approved case is almost always unnecessary (but the
+        // person submitting may know something the history doesn't show,
+        // e.g. a fresh recurrence), so it's still their call.
+        const hasFinalApproved = matches.some(isFinalApprovedMatch);
         return (
             `⚠️ تنبيه: يوجد لهذا المريض ${matches.length} طلب سابق:\n${lines}\n\n` +
-            `يرجى التأكد أن هذا الطلب ليس تكراراً لطلب سابق` +
+            (hasFinalApproved
+                ? 'يوجد من بين هذه الطلبات طلب سابق صدر له قرار نهائي بالقبول — يُرجى التأكد أن هذا الطلب الجديد ليس تكراراً لنفس الحالة قبل المتابعة'
+                : 'يرجى التأكد أن هذا الطلب ليس تكراراً لطلب سابق') +
             (needsWebsiteCheck ? '، ويُفضّل مراجعة موقع المجالس الطبية المتخصصة للاطلاع على آخر تحديث قبل إنشاء الطلب' : '') +
             `.\n\nهل تريد المتابعة وإنشاء الطلب رغم ذلك؟`
-        );
-    }
-
-    function buildBlockedMessage(matches) {
-        const lines = matches.map(m => {
-            const plan = m.treatment_plan || 'غير محدد';
-            const status = m.status_raw || '—';
-            return `• (${m.request_number || ''}) — خطة: ${plan} — الحالة: ${status} — بتاريخ ${formatDDMMYYYY(m.reference_date)}`;
-        }).join('\n');
-        return (
-            `⚠️ لا يمكن إنشاء طلب جديد لهذا المريض:\n${lines}\n\n` +
-            `يوجد طلب سابق صدر له قرار نهائي بالقبول خلال آخر ${DUPLICATE_LOOKBACK_DAYS} يوماً، ` +
-            `ولا داعي لتقديم طلب آخر لنفس الحالة.`
         );
     }
 
@@ -3922,23 +3923,15 @@
         // check_decree_duplicate_risk), synchronous with submission since
         // it never calls SMC live. Only past entries within
         // DUPLICATE_LOOKBACK_DAYS are considered at all (checkDuplicateDecreeRisk
-        // already filters those out). Of what's left:
-        //   - a prior request that already received a final approval
-        //     ("قرار نهائي" / FINAL_APPROVED) HARD-BLOCKS this submission —
-        //     no override, since a second request for an already-approved
-        //     case is never needed.
-        //   - anything else (admin-letter/"خطاب إداري" refusal — a new
-        //     attempt is expected and fine, still-pending, submitted with
-        //     no resolved status yet, or another prior decree in general)
-        //     only shows the existing dismissable warning.
+        // already filters those out). This NEVER denies submission by
+        // itself — admin-letter/"خطاب إداري" refusals expect a follow-up
+        // request, and even a still-pending or already-approved prior
+        // request is just shown to the user as context. The user reviews
+        // the case history in the dialog and clicks OK to proceed, or
+        // Cancel to go fix something first — either way it's their call.
         const duplicateMatches = await checkDuplicateDecreeRisk(selectedPatient.id);
-        const blockingMatches = duplicateMatches.filter(isFinalApprovedMatch);
-        const warnOnlyMatches = duplicateMatches.filter(m => !isFinalApprovedMatch(m));
-        if (blockingMatches.length) {
-            return showSubmitError(buildBlockedMessage(blockingMatches));
-        }
-        if (warnOnlyMatches.length) {
-            const proceed = global.confirm(buildDuplicateWarningMessage(warnOnlyMatches));
+        if (duplicateMatches.length) {
+            const proceed = global.confirm(buildDuplicateWarningMessage(duplicateMatches));
             if (!proceed) return;
         }
 
@@ -3961,8 +3954,8 @@
                     outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
                 } else {
                     outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}` });
-                    if (warnOnlyMatches.length && result?.attempt_id) {
-                        await recordDuplicateWarningAck(result.attempt_id, warnOnlyMatches);
+                    if (duplicateMatches.length && result?.attempt_id) {
+                        await recordDuplicateWarningAck(result.attempt_id, duplicateMatches);
                     }
                 }
             } catch (error) {
