@@ -176,11 +176,25 @@
     // (i.e. it genuinely belongs in the plain "ready to submit" tab).
     function classifySmcErrorTab(openRequirements) {
         const texts = openRequirements || [];
-        for (const text of texts) {
-            const hit = SMC_ERROR_TABS.find(t => t.match(text));
-            if (hit) return hit.key;
-        }
-        return texts.length ? SMC_OTHER_ERRORS_TAB.key : null;
+        if (!texts.length) return null;
+        // FIXED: only the MOST RECENT open requirement decides the tab.
+        // texts[0] is the latest one because loadSmcSubmissionData()
+        // fetches decree_request_requirements ordered by
+        // created_at.desc, so per-case arrays come out newest-first.
+        // The old code looped over every open requirement (oldest
+        // included) and returned the first one that matched a known
+        // signature — so a case whose newest failure was a NEW/
+        // unrecognized reason kept getting classified under an older,
+        // already-open requirement's tab as long as that older one
+        // matched something in SMC_ERROR_TABS. That's exactly why a
+        // case would log the new error but never actually move: an
+        // older still-open requirement (never closed) was winning the
+        // match. Now only the latest requirement's text is checked —
+        // if it matches a known signature it goes there, otherwise it
+        // goes straight to "other_errors" (not to any older match).
+        const latest = texts[0];
+        const hit = SMC_ERROR_TABS.find(t => t.match(latest));
+        return hit ? hit.key : SMC_OTHER_ERRORS_TAB.key;
     }
 
     function getSmcTabMeta() {
