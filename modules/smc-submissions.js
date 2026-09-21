@@ -1061,9 +1061,27 @@
     // too; a genuinely custom plan is C<id>. The identity check against
     // smcOfficialCatalog matters: custom and official ids are separate
     // sequences and can collide numerically.
+    // Looks up an official catalog row's protocol code by id. Two different
+    // catalog rows (different `id`) can be the SAME real SMC-approved
+    // protocol — e.g. ids 3470 and 3532 both carry website_protocol_code
+    // '6579', just entered as two separate rows with slightly different
+    // reception_display_name text. Keying duplicate-detection off the raw
+    // catalog id therefore misses these as "different plans" even though
+    // they are the same protocol. See smcPlanKeyForCase()/
+    // resolveOtherCasePlanKey() below, which prefer this over the id.
+    function officialProtocolCode(id) {
+        const p = smcOfficialCatalog.find(x => Number(x.id) === Number(id));
+        return p?.website_protocol_code || null;
+    }
+
     function smcPlanKeyForCase(c, plan) {
-        if (c.plan_source === 'OFFICIAL') return `O${c.treatment_plan_id}`;
-        if (plan && smcOfficialCatalog.includes(plan)) return `O${plan.id}`;
+        if (c.plan_source === 'OFFICIAL') {
+            const code = officialProtocolCode(c.treatment_plan_id);
+            return code ? `P${code}` : `O${c.treatment_plan_id}`;
+        }
+        if (plan && smcOfficialCatalog.includes(plan)) {
+            return plan.website_protocol_code ? `P${plan.website_protocol_code}` : `O${plan.id}`;
+        }
         return `C${c.custom_treatment_plan_id}`;
     }
 
@@ -1083,12 +1101,18 @@
     // against smcOfficialCatalog here, the same way the module's own rows
     // already do, is what makes the two match again.
     function resolveOtherCasePlanKey(o) {
-        if (o.plan_source === 'OFFICIAL') return `O${o.treatment_plan_id}`;
+        if (o.plan_source === 'OFFICIAL') {
+            const code = officialProtocolCode(o.treatment_plan_id);
+            return code ? `P${code}` : `O${o.treatment_plan_id}`;
+        }
         const customRow = smcOtherCustomPlanById[o.custom_treatment_plan_id] || null;
         const targetName = normalizePlanName(customRow?.reception_display_name);
         if (targetName) {
             const byName = smcOfficialCatalog.filter(p => normalizePlanName(p.reception_display_name) === targetName);
-            if (byName.length) return `O${byName[0].id}`;
+            if (byName.length) {
+                const code = byName[0].website_protocol_code;
+                return code ? `P${code}` : `O${byName[0].id}`;
+            }
         }
         return `C${o.custom_treatment_plan_id}`;
     }
@@ -2362,7 +2386,7 @@
         const planById = new Map();
         const planIds = [...new Set(withPlan.map(r => Number(r.decree_treatment_plan_id)))];
         for (const ids of chunkArray(planIds, 100)) {
-            const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,cancer_type_group,default_request_category,mdt_treatment_plan_text,medical_report_treatment_plan_text,diagnosis_required,diagnosis_codes,diagnosis_names,is_active&id=in.(${ids.join(',')})`, { headers: getHeaders() });
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,cancer_type_group,default_request_category,mdt_treatment_plan_text,medical_report_treatment_plan_text,diagnosis_required,diagnosis_codes,diagnosis_names,is_active,website_protocol_code&id=in.(${ids.join(',')})`, { headers: getHeaders() });
             (res.data || []).forEach(p => planById.set(Number(p.id), p));
         }
 
@@ -2391,7 +2415,7 @@
                 const officialById = new Map(planById);
                 const missingOfficial = [...new Set(cases.filter(c => c.plan_source === 'OFFICIAL' && c.treatment_plan_id && !officialById.has(Number(c.treatment_plan_id))).map(c => Number(c.treatment_plan_id)))];
                 for (const ids of chunkArray(missingOfficial, 100)) {
-                    const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text&id=in.(${ids.join(',')})`, { headers: getHeaders() });
+                    const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_protocol_code&id=in.(${ids.join(',')})`, { headers: getHeaders() });
                     (res.data || []).forEach(p => officialById.set(Number(p.id), p));
                 }
                 const customById = new Map();
@@ -2411,6 +2435,11 @@
                         id: Number(c.id), status: c.case_status, createdAt: c.created_at,
                         isCustom: !isOfficial,
                         officialPlanId: isOfficial ? Number(c.treatment_plan_id) : null,
+                        // Real-world protocol identity, when the catalog row has one —
+                        // see officialProtocolCode()'s comment: two different catalog
+                        // ids can be the same approved protocol, so this (not the raw
+                        // id) is what "same plan" should really key off of below.
+                        protocolCode: p?.website_protocol_code || null,
                         planName, planNameKey: normalizePlanName(planName),
                         planMdt: p?.mdt_treatment_plan_text || '',
                         ignored: SMC_DUP_IGNORED_STATUSES.has(c.case_status),
@@ -2448,13 +2477,20 @@
                 else row.blocked = 'الخطة تتطلب كود تشخيص ولا توجد أكواد مسموحة لها في الكتالوج';
             }
             // The patient's requests of the last 30 days, each marked "same plan" or not.
-            // Same plan = the same official plan id, or a CUSTOM-plan request whose plan NAME
-            // equals this plan's name (a custom plan later tied to an official one keeps
-            // plan_source='CUSTOM' — see resolveOtherCasePlanKey for the same reasoning).
+            // Same plan = the same protocol code when both sides have one (this is the
+            // REAL identity — two catalog rows with different ids, like 3470 and 3532,
+            // can both be protocol 6579), else falls back to the same official plan id,
+            // or a CUSTOM-plan request whose plan NAME equals this plan's name (a custom
+            // plan later tied to an official one keeps plan_source='CUSTOM' — see
+            // resolveOtherCasePlanKey for the same reasoning).
             const planNameKey = plan ? normalizePlanName(plan.reception_display_name) : '';
             row.history = (historyByPatient.get(Number(entry.patient_id)) || []).map(h => ({
                 ...h,
-                samePlan: !!plan && (h.officialPlanId === Number(plan.id) || (h.isCustom && !!planNameKey && h.planNameKey === planNameKey)),
+                samePlan: !!plan && (
+                    (!!plan.website_protocol_code && !!h.protocolCode && h.protocolCode === plan.website_protocol_code) ||
+                    h.officialPlanId === Number(plan.id) ||
+                    (h.isCustom && !!planNameKey && h.planNameKey === planNameKey)
+                ),
             }));
             if (!row.blocked) {
                 row.dupExisting = row.history.filter(h => h.samePlan && !h.ignored);
