@@ -4,6 +4,19 @@
  * This is intentionally separate from modules/decree-renewal.js. The existing
  * module handles decree-renewal operations; this module tracks the patients
  * submitted from Revenue as needing a renewal.
+ *
+ * Each row is shown in the SAME design a decree request has in
+ * decree-request-entry.js / smc-submissions.js: cancer type, request category
+ * (Scan / Surgery / blank), MDT form text and medical-report text — all
+ * resolved from the treatment plan the revenue user chose (revenue.js stores
+ * decree_treatment_plan_id + the chosen cancer type). "تصدير ملف التقديم"
+ * writes the exact 5-column, header-less sheet the submission script reads
+ * (same as decree-request-entry.js exportSubmissionOnly()).
+ *
+ * ONE row per request: a cross-revenue submission is stored as a direct row
+ * plus a linked cross-tracking row (department_id != sub_department_id) with
+ * the same patient/plan/date. Only the direct row is a request, so cross rows
+ * are excluded completely (see loadData()).
  */
 (function () {
     'use strict';
@@ -12,6 +25,99 @@
     const SECTION_ID = 'decreeRenewalPatientTrackerSection';
     const READY_FLAG = 'decreeRenewalPatientTrackerReady';
     const DATE_INPUT_OPTIONS = { year: 'numeric', month: '2-digit', day: '2-digit' };
+
+    // ── Submission design (kept in sync with decree-request-entry.js) ───────
+    // Raw catalog cancer_type_group (Arabic) -> the exact English label the
+    // submission script resolves in Column C. Same table as
+    // CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL there; keep them in step (a shared
+    // constants file is the real fix).
+    const CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL = new Map([
+        ['اشتباه سرطان ثدي تحت التشخيص - مبادرة', 'Suspected Breast Cancer Under Diagnosis (Initiative)'],
+        ['اورام بالوجه', 'Facial Tumor'],
+        ['سرطان الرئة', 'Lung Cancer'],
+        ['سرطان بالجلد', 'Skin Cancer'],
+        ['سرطان الكلي', 'Kidney Cancer'],
+        ['سرطان بعنق الرحم', 'Cervical Cancer'],
+        ['اورام بالفك', 'Jaw Tumor'],
+        ['اورام ليمفاويه', 'Lymphoma'],
+        ['ثانويات سرطانيه غير معلومه المصدر', 'Spreaded Tumor'],
+        ['سرطان بالحالب', 'Ureteral Cancer'],
+        ['سرطان  بالعظام', 'Bone Cancer'],
+        ['سرطان الانسجه الرخوه', 'Soft Tissue Sarcoma'],
+        ['سرطان البنكرياس', 'Pancreatic Cancer'],
+        ['سرطان الثدي', 'Breast Cancer'],
+        ['سرطان القنوات المراريه', 'Bile Duct Cancer'],
+        ['سرطان القولون', 'Colon Cancer'],
+        ['سرطان الكبد', 'Liver Cancer'],
+        ['سرطان المثانه البوليه', 'Bladder Cancer'],
+        ['سرطان المرىء', 'Esophageal Cancer'],
+        ['سرطان المعده', 'Gastric Cancer'],
+        ['سرطان بالبلعوم', 'Pharyngeal Cancer'],
+        ['سرطان بالثدي (مبادرة)', 'Breast Cancer'],
+        ['سرطان بالحنجره', 'Laryngeal Cancer'],
+        ['سرطان بالحوض', 'Pelvic Cancer'],
+        ['سرطان بالخصيه', 'Testicular Cancer'],
+        ['سرطان بالغشاء البللوري', 'Pleural Mesothelioma'],
+        ['سرطان بالخلايا البلازميه', 'Plasma Cell Cancer'],
+        ['سرطان باللسان', 'Tongue Cancer'],
+        ['اورام بالصدر', 'Chest Tumor'],
+        ['اورام خبيثة بالنخاع', 'Malignant Bone Marrow Tumor'],
+        ['ما بعد استئصال ورم سرطاني بالمثانه', 'Bladder Cancer, Status Post Resection'],
+        ['انيميا نقص الحديد غير مستجيبه للعلاج واشتباة وجود اورام', 'Treatment-Resistant Iron-Deficiency Anemia with Suspected Tumor'],
+        ['سرطان بالغده الكظريه', 'Adrenal Gland Cancer'],
+        ['سرطان بالجيوب الانفيه', 'Paranasal Sinus Cancer'],
+        ['سرطان بالفم', 'Oral Cavity Cancer'],
+        ['سرطان بالخلايا العصبيه', 'Neural Cell Cancer'],
+        ['مريض سرطان يحتاج نقل دم ومشتقاته', 'Cancer Requiring Blood Transfusion'],
+        ['سرطان بالرأس والرقبه', 'Head and Neck Cancer'],
+        ['سرطان بالشرج', 'Anal Cancer'],
+        ['سرطان بالعقد العصبيه (Neuoroblastoma)', 'Neuroblastoma'],
+        ['سرطان بالغده اللعابيه', 'Salivary Gland Cancer'],
+        ['سرطان بداخل الانف', 'Nasal Cavity Cancer'],
+        ['سرطان سقف الفم', 'Palate Cancer'],
+        ['ورم سرطانى بالغدد العصبيه مرتجع غير مستجيب للعلاج', 'Recurrent Treatment-Resistant Neuroendocrine Tumor'],
+        ['اورام بالاذن', 'Ear Tumor'],
+        ['اورام بالساق', 'Leg Tumor'],
+        ['اورام بالعين', 'Eye Tumor'],
+        ['اورام باللثه', 'Gum Tumor'],
+        ['اورام خبيثة بالغدد الصماء', 'Malignant Endocrine Gland Tumor'],
+        ['تصلب تليفي مع اورام بالمخ', 'Fibrous Sclerosis with Brain Tumors'],
+        ['التهاب كبدي سي واشتباه بؤره سرطانيه بالكبد', 'Hepatitis C with Suspected Hepatic Focal Lesion'],
+        ['تليف كبدي وسكر بالدم وتضخم بالطحال واشتباه بؤره سرطانيه بالكبد', 'Liver Cirrhosis with Suspected Hepatic Focal Lesion'],
+        ['سرطان الشفه', 'Lip Cancer'],
+        ['سرطان بالبظر', 'Clitoral Cancer'],
+        ['تليف كبدي+استسقاء+اورام كبد', 'Liver Cirrhosis with Ascites and Liver Tumors'],
+        ['اورام حميده بالعظام', 'Benign Bone Tumor'],
+        ['اورام بالعقد الليمفاويه بالبطن', 'Abdominal Lymph Node Tumor'],
+        ['كشف مبكر اورام الرئه (مبادره)', 'Early Lung Cancer Detection (Initiative)'],
+        ['كشف مبكر اورام بروستاتا (مبادره)', 'Early Prostate Cancer Detection (Initiative)'],
+        ['سرطان بالجلد (.M.F)', 'Mycosis Fungoides'],
+        ['ما بعد استئصال ورم سرطاني بالفك مع تشوه بعظام الفك', 'Jaw Tumor, Status Post Resection with Bone Deformity'],
+        ['سرطان مستقيم + ضيق بالقولون', 'Rectal Cancer with Colonic Stricture'],
+        ['سرطان المبيض', 'Ovarian Cancer'],
+        ['سرطان الثدي (شامل المبادرة)', 'Breast Cancer']
+    ]);
+    function submissionCancerTypeLabel(group) {
+        return CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL.get((group || '').trim()) || null;
+    }
+    // Column D: the script only distinguishes Surgery / Scan; everything else is blank.
+    const CATEGORY_LABELS = {
+        scan: 'أشعة', medication: 'علاج دوائي', surgery: 'جراحة', radiotherapy: 'علاج إشعاعي',
+        intervention: 'Intervention', pathology: 'باثولوجي', other: 'أخرى',
+    };
+    function categoryLabel(cat) { return CATEGORY_LABELS[(cat || '').toLowerCase()] || cat || '-'; }
+    function submissionCategoryValue(cat) {
+        const key = (cat || '').toLowerCase();
+        return key === 'scan' ? 'Scan' : key === 'surgery' ? 'Surgery' : '';
+    }
+    const CASE_STATUS_LABELS = {
+        READY_TO_SUBMIT: 'جاهز للتقديم', PENDING: 'معلق', ADMIN_LETTER: 'خطاب إداري', RESUBMISSION: 'إعادة تقديم',
+        FINAL_APPROVED: 'مقبول نهائي', FINAL_DECLINED: 'مرفوض نهائي', SUBMITTED: 'تم الإرسال', CLOSED: 'مغلق', CANCELLED: 'ملغي',
+    };
+
+    // Plans / cases resolved for the rows currently loaded (see loadData()).
+    let planById = new Map();
+    let caseById = new Map();
 
     let rows = [];
     let departments = [];
@@ -105,6 +211,9 @@
                             <button id="decreeRenewalTrackerExport" class="px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700">
                                 <i class="ri-file-excel-2-line"></i> تصدير Excel
                             </button>
+                            <button id="decreeRenewalTrackerExportSubmission" class="px-4 py-2 rounded-lg bg-sky-600 text-white hover:bg-sky-700" title="ملف بدون صف عناوين بنفس تصميم ملف التقديم الذي يقرؤه سكربت الإرسال">
+                                <i class="ri-send-plane-line"></i> تصدير ملف التقديم
+                            </button>
                         </div>
                     </div>
                     <div class="mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm">
@@ -115,7 +224,7 @@
                 <div id="decreeRenewalTrackerSummary" class="grid grid-cols-1 md:grid-cols-4 gap-4"></div>
 
                 <div class="bg-white rounded-xl shadow p-6">
-                    <div class="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+                    <div class="grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
                         <div>
                             <label class="block text-sm font-semibold mb-1">من تاريخ</label>
                             <input id="decreeRenewalTrackerStart" type="date" value="${monthStartIso()}" class="w-full p-2 border rounded-lg">
@@ -139,13 +248,21 @@
                             </select>
                         </div>
                         <div>
+                            <label class="block text-sm font-semibold mb-1">طلب القرار</label>
+                            <select id="decreeRenewalTrackerCaseFilter" class="w-full p-2 border rounded-lg">
+                                <option value="all">الكل</option>
+                                <option value="with_case">له طلب قرار (في SMC)</option>
+                                <option value="no_case">بدون طلب قرار</option>
+                            </select>
+                        </div>
+                        <div>
                             <button id="decreeRenewalTrackerApply" class="w-full px-4 py-2 rounded-lg bg-slate-700 text-white hover:bg-slate-800">
                                 <i class="ri-search-line"></i> بحث
                             </button>
                         </div>
                     </div>
                     <div class="mt-3">
-                        <input id="decreeRenewalTrackerSearch" type="search" placeholder="بحث باسم المريض أو الرقم القومي أو رقم الملف أو اسم القرار..." class="w-full p-2 border rounded-lg">
+                        <input id="decreeRenewalTrackerSearch" type="search" placeholder="بحث باسم المريض أو الرقم القومي أو رقم الملف أو اسم القرار أو نوع السرطان..." class="w-full p-2 border rounded-lg">
                     </div>
                 </div>
 
@@ -163,6 +280,8 @@
         document.getElementById('decreeRenewalTrackerRefresh').onclick = loadData;
         document.getElementById('decreeRenewalTrackerApply').onclick = loadData;
         document.getElementById('decreeRenewalTrackerExport').onclick = exportExcel;
+        document.getElementById('decreeRenewalTrackerExportSubmission').onclick = exportSubmissionFile;
+        document.getElementById('decreeRenewalTrackerCaseFilter').onchange = renderResults;
         document.getElementById('decreeRenewalTrackerSearch').oninput = renderResults;
         // Delegated once here (not re-attached in renderResults, which
         // rebuilds this container's innerHTML on every search/filter
@@ -245,7 +364,14 @@
             if (filters.departmentId !== 'all') query.set('department_id', `eq.${filters.departmentId}`);
 
             const response = await axios.get(`${SUPABASE_URL}/rest/v1/revenue_entries?${query.toString()}`, { headers: headers() });
-            rows = response.data || [];
+            // ONE row per request. A cross-revenue submission is stored as a
+            // direct row (department_id === sub_department_id) plus a linked
+            // cross-tracking row (department_id !== sub_department_id) with the
+            // same patient, plan and date. Only the direct row is the request —
+            // cross rows are excluded completely so nothing shows twice. (Done
+            // here because PostgREST can't compare two columns in a filter.)
+            rows = (response.data || []).filter(r => Number(r.department_id) === Number(r.sub_department_id));
+            await resolvePlansAndCases(rows);
 
             if (typeof window.fetchUserNamesBatch === 'function' && rows.length) {
                 const ids = rows.map(r => r.created_by).filter(Boolean);
@@ -262,15 +388,59 @@
         }
     }
 
+    // Loads the treatment plans and linked decree-request cases behind the
+    // loaded rows so each row can be shown in the decree-request design.
+    // Non-fatal: rows still render (name only) if either lookup fails.
+    async function resolvePlansAndCases(list) {
+        planById = new Map();
+        caseById = new Map();
+        const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+        const planIds = [...new Set(list.map(r => r.decree_treatment_plan_id).filter(Boolean))];
+        const caseIds = [...new Set(list.map(r => r.decree_request_case_id).filter(Boolean))];
+        try {
+            for (const ids of chunk(planIds, 150)) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,cancer_type_group,default_request_category,mdt_treatment_plan_text,medical_report_treatment_plan_text&id=in.(${ids.join(',')})`, { headers: headers() });
+                (res.data || []).forEach(p => planById.set(Number(p.id), p));
+            }
+        } catch (error) { console.warn('Could not load decree plans for tracker', error); }
+        try {
+            for (const ids of chunk(caseIds, 150)) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,case_status&id=in.(${ids.join(',')})`, { headers: headers() });
+                (res.data || []).forEach(c => caseById.set(Number(c.id), c));
+            }
+        } catch (error) { console.warn('Could not load decree request cases for tracker', error); }
+        list.forEach(r => {
+            const plan = planById.get(Number(r.decree_treatment_plan_id)) || null;
+            // The cancer type is the chosen catalog plan's own cancer type
+            // (revenue only allows catalog choices — nothing custom).
+            const group = plan?.cancer_type_group || '';
+            r._plan = plan;
+            r._cancerGroup = group;
+            r._cancerLabel = group ? submissionCancerTypeLabel(group) : null;      // English (Column C)
+            r._category = plan ? submissionCategoryValue(plan.default_request_category) : '';  // Surgery / Scan / '' (Column D)
+            r._categoryAr = plan ? categoryLabel(plan.default_request_category) : '-';
+            r._mdt = (plan?.mdt_treatment_plan_text || '').trim();                  // Column E
+            r._report = (plan?.medical_report_treatment_plan_text || plan?.reception_display_name || '').trim(); // Column B
+            r._case = r.decree_request_case_id ? (caseById.get(Number(r.decree_request_case_id)) || { id: r.decree_request_case_id, case_status: null }) : null;
+        });
+    }
+
     function visibleRows() {
         const query = (document.getElementById('decreeRenewalTrackerSearch')?.value || '').trim().toLowerCase();
-        if (!query) return rows;
-        return rows.filter(r => [
+        const caseFilter = document.getElementById('decreeRenewalTrackerCaseFilter')?.value || 'all';
+        let list = rows;
+        if (caseFilter === 'with_case') list = list.filter(r => !!r.decree_request_case_id);
+        if (caseFilter === 'no_case') list = list.filter(r => !r.decree_request_case_id);
+        if (!query) return list;
+        return list.filter(r => [
             r.patients?.name,
             r.patients?.national_id,
             r.patients?.patient_file_number,
             r.decree_number,
             r.decree_renewal_name,
+            r._cancerGroup,
+            r._cancerLabel,
+            r._plan?.reception_display_name,
             departments.find(d => Number(d.id) === Number(r.department_id))?.name_ar,
         ].filter(Boolean).join(' ').toLowerCase().includes(query));
     }
@@ -373,7 +543,10 @@
                     <thead class="bg-gray-100"><tr>
                         <th class="p-2 border"><input type="checkbox" id="decreeRenewalTrackerSelectAll" ${allSelected ? 'checked' : ''}></th>
                         <th class="p-2 border">التاريخ</th><th class="p-2 border">المريض</th><th class="p-2 border">الرقم القومي</th>
-                        <th class="p-2 border">رقم الملف</th><th class="p-2 border">القسم</th><th class="p-2 border">اسم القرار</th>
+                        <th class="p-2 border">رقم الملف</th><th class="p-2 border">القسم</th>
+                        <th class="p-2 border">نوع السرطان</th><th class="p-2 border">الفئة</th><th class="p-2 border">اسم القرار / الخطة</th>
+                        <th class="p-2 border">نص MDT</th><th class="p-2 border">نص التقرير الطبي</th>
+                        <th class="p-2 border">طلب القرار (SMC)</th>
                         <th class="p-2 border">رقم القرار</th><th class="p-2 border">الحالة</th><th class="p-2 border">تاريخ المعالجة</th><th class="p-2 border">الإجراء</th>
                     </tr></thead>
                     <tbody>${data.map(r => {
@@ -387,7 +560,16 @@
                             <td class="p-2 border font-mono">${escapeHtml(r.patients?.national_id || '-')}</td>
                             <td class="p-2 border font-mono">${escapeHtml(r.patients?.patient_file_number || '-')}</td>
                             <td class="p-2 border">${escapeHtml(dept)}</td>
-                            <td class="p-2 border font-semibold">${escapeHtml(r.decree_renewal_name || '-')}</td>
+                            <td class="p-2 border">${r._cancerLabel
+                                ? `<div>${escapeHtml(r._cancerGroup)}</div><div class="text-xs text-gray-400 font-mono">${escapeHtml(r._cancerLabel)}</div>`
+                                : (r._cancerGroup ? `<span title="لا يوجد اسم تقديم مطابق لهذا النوع في السكربت" class="text-amber-700">${escapeHtml(r._cancerGroup)} ⚠</span>` : '<span class="text-gray-400">-</span>')}</td>
+                            <td class="p-2 border whitespace-nowrap">${r._plan ? `${escapeHtml(r._categoryAr)} <span class="text-xs text-gray-400">(${escapeHtml(r._category || 'فارغ')})</span>` : '<span class="text-gray-400">-</span>'}</td>
+                            <td class="p-2 border font-semibold">${escapeHtml(r._plan?.reception_display_name || r.decree_renewal_name || '-')}</td>
+                            <td class="p-2 border max-w-[220px] truncate" title="${escapeHtml(r._mdt)}">${r._mdt ? escapeHtml(r._mdt) : (r._plan ? '<span class="text-amber-700">✗ ناقص</span>' : '<span class="text-gray-400">-</span>')}</td>
+                            <td class="p-2 border max-w-[220px] truncate" title="${escapeHtml(r._report)}">${r._report ? escapeHtml(r._report) : '<span class="text-gray-400">-</span>'}</td>
+                            <td class="p-2 border whitespace-nowrap">${r._case
+                                ? `<span class="px-2 py-1 rounded-full text-xs bg-sky-100 text-sky-700">#${escapeHtml(r._case.id)} · ${escapeHtml(CASE_STATUS_LABELS[r._case.case_status] || r._case.case_status || '-')}</span>`
+                                : '<span class="text-xs text-gray-400">بدون طلب</span>'}</td>
                             <td class="p-2 border font-mono">${escapeHtml(r.decree_number || '-')}</td>
                             <td class="p-2 border"><span class="px-2 py-1 rounded-full text-xs ${processed ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">${processed ? 'تمت المعالجة' : 'لم تتم المعالجة'}</span></td>
                             <td class="p-2 border whitespace-nowrap">${escapeHtml(formatDate(r.decree_renewal_processed_at))}</td>
@@ -466,7 +648,15 @@
                 'الرقم القومي': r.patients?.national_id || '-',
                 'رقم الملف': r.patients?.patient_file_number || '-',
                 'القسم الرئيسي': departments.find(d => Number(d.id) === Number(r.department_id))?.name_ar || '-',
-                'اسم القرار المطلوب تجديده': r.decree_renewal_name || '-',
+                'نوع السرطان': r._cancerGroup || '-',
+                'نوع السرطان (اسم التقديم)': r._cancerLabel || '-',
+                'الفئة': r._plan ? r._categoryAr : '-',
+                'فئة التقديم (Surgery/Scan/فارغ)': r._plan ? r._category : '',
+                'اسم القرار المطلوب تجديده': r._plan?.reception_display_name || r.decree_renewal_name || '-',
+                'نص خطة MDT': r._mdt || '',
+                'نص التقرير الطبي': r._report || '',
+                'رقم طلب القرار': r._case ? r._case.id : '',
+                'حالة طلب القرار': r._case ? (CASE_STATUS_LABELS[r._case.case_status] || r._case.case_status || '') : 'بدون طلب',
                 'رقم القرار': r.decree_number || '-',
                 'الحالة': r.decree_renewal_processed === true ? 'تمت المعالجة' : 'لم تتم المعالجة',
                 'تاريخ المعالجة': processedParts.date,
@@ -482,6 +672,53 @@
         const end = document.getElementById('decreeRenewalTrackerEnd')?.value || todayIso();
         XLSX.writeFile(wb, `decree_renewal_patients_${start}_${end}.xlsx`);
         showToast('تم تصدير بيانات طلبات التجديد بنجاح', 'success');
+    }
+
+    // The lean, submission-only sheet — the SAME 5 columns, in the SAME order,
+    // with NO header row, that decree-request-entry.js exportSubmissionOnly()
+    // writes and the submission script reads:
+    //   A national ID | B medical-report text (falls back to plan name)
+    //   C English cancer-type label | D Surgery / Scan / blank | E MDT text
+    // Rows the script would fail are skipped with a count instead of being
+    // exported with blank/wrong data. Rows that already have a real decree
+    // request case (visible in SMC submissions) can be excluded so the same
+    // request is not submitted twice.
+    function exportSubmissionFile() {
+        const base = visibleRows();
+        let data = selectedIds.size ? base.filter(r => selectedIds.has(Number(r.id))) : base;
+        if (!data.length) { showToast('لا توجد بيانات لتصديرها', 'error'); return; }
+        if (!window.XLSX) { showToast('مكتبة Excel غير متاحة', 'error'); return; }
+        const withCase = data.filter(r => r.decree_request_case_id);
+        let excludedWithCase = 0;
+        if (withCase.length) {
+            const exclude = window.confirm(
+                `${withCase.length} من ${data.length} طلب لديه طلب قرار قائم بالفعل في وحدة الإرسال إلى SMC.\n` +
+                `تصديرها هنا ثم إرسالها يدوياً سيُنشئ طلباً مكرراً لنفس المريض والخطة.\n\n` +
+                `موافق = استبعادها من الملف (موصى به)\nإلغاء = تضمينها`);
+            if (exclude) { data = data.filter(r => !r.decree_request_case_id); excludedWithCase = withCase.length; }
+        }
+        const skipped = { noPlan: 0, noId: 0, noMdt: 0, noCancer: 0 };
+        const out = [];
+        data.forEach(r => {
+            if (!r._plan) { skipped.noPlan++; return; }
+            if (!r.patients?.national_id) { skipped.noId++; return; }
+            if (!r._mdt) { skipped.noMdt++; return; }
+            if (!r._cancerLabel) { skipped.noCancer++; return; }
+            out.push([r.patients.national_id, r._report, r._cancerLabel, r._category, r._mdt]);
+        });
+        if (!out.length) { showToast('لا توجد طلبات صالحة للتصدير ضمن الفلتر الحالي', 'error'); return; }
+        // aoa_to_sheet (not json_to_sheet): json_to_sheet writes a header row,
+        // which the script would process as a patient.
+        const ws = XLSX.utils.aoa_to_sheet(out);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Submission');
+        XLSX.writeFile(wb, `decree_submission_from_revenue_${todayIso()}.xlsx`);
+        const skippedTotal = skipped.noPlan + skipped.noId + skipped.noMdt + skipped.noCancer;
+        showToast(
+            `تم تصدير ${out.length} طلب (بدون صف عناوين)` +
+            (excludedWithCase ? ` — استُبعد ${excludedWithCase} لديه طلب قائم` : '') +
+            (skippedTotal ? ` — تم تخطي ${skippedTotal} (${skipped.noPlan} بدون خطة، ${skipped.noId} بدون رقم قومي، ${skipped.noMdt} بدون نص MDT، ${skipped.noCancer} نوع سرطان غير مطابق)` : ''),
+            skippedTotal ? 'info' : 'success');
     }
 
     window.loadDecreeRenewalPatientTracker = async function () {

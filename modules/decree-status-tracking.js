@@ -2,16 +2,21 @@
  * decree-status-tracking.js
  *
  * Standalone module — daily-updated LIVE tracking of every decree request
- * this app has already submitted to SMC (decree_request_cases.case_status =
- * 'SUBMITTED'), until each one reaches a final status.
+ * this app has already submitted to SMC, until each one reaches a final
+ * status (قرار نهائى / خطاب ادارى / ملغى) — and afterwards it stays listed
+ * under its final tab, with the admin-letter response text.
  *
- * Does NOT re-implement any scraping. request_status_sync.py already runs
- * daily (GitHub Actions) and re-checks every open request's real SMC status
- * until it reaches قرار نهائى (approved) / خطاب ادارى (admin letter) /
- * a cancellation status — see PENDING_REQUEST_STATUSES / REQUEST_FINAL_STATUSES
- * in queue_value_left_scan.py. This module only READS the view
- * decree_smc_status_tracking (see decree_smc_status_tracking.sql), which
- * joins that daily feed back onto the cases this app itself submitted.
+ * Does NOT re-implement any scraping. The daily GitHub Action
+ * (decree-status-sync.yml -> decree_status_and_letters_sync.py) re-checks
+ * every open attempt's real SMC status, writes it to
+ * decree_request_attempts (smc_status_raw / smc_status_normalized /
+ * response_text) and advances decree_request_cases.case_status when a
+ * final status is reached. This module only READS the view
+ * decree_smc_status_tracking. That view must be the version from
+ * decree_smc_status_tracking_FIX.sql — the original only returned cases
+ * still at case_status='SUBMITTED', which is why the final tabs were
+ * empty (see the fallback note below, which covers the gap until the fix
+ * is applied).
  *
  * Requires: axios, XLSX, shared-utils.js (getHeaders/showToast/fetchAllPages
  * if present), and decree_smc_status_tracking.sql run once in Supabase.
@@ -55,6 +60,74 @@
         { key: 'cancelled', label: 'ملغى', badgeClass: 'dst-badge-cancelled' },
         { key: 'awaiting_first_sync', label: 'بانتظار أول مزامنة', badgeClass: 'dst-badge-waiting' },
     ];
+
+    // ─── fallback for the confirmed decree_smc_status_tracking gap ──────────
+    // Root cause (confirmed against the actual view SQL and the actual sync
+    // script — decree_status_and_letters_sync.py / decree-status-sync.yml):
+    // decree_smc_status_tracking's WHERE clause required
+    // decree_request_cases.case_status = 'SUBMITTED'. But the daily sweep is
+    // exactly what ADVANCES case_status the moment a request reaches a final
+    // SMC outcome, via that script's own BUCKET_TO_CASE_STATUS map:
+    //     Approved                              -> FINAL_APPROVED
+    //     Admin_Letter (خطاب ادارى, a refusal)   -> FINAL_DECLINED  (see
+    //         note below — NOT the literal case_status value 'ADMIN_LETTER')
+    //     Cancelled / Cancelled_For_Edit /
+    //     Cancelled_By_Request                  -> CANCELLED
+    // So the instant a row would need to move into "معتمد (قرار نهائى)" /
+    // "خطاب إدارى" / "ملغى", the view's own WHERE clause had already
+    // excluded it — that's why those tabs showed (0) while
+    // decree-request-entry.js, which reads case_status straight off the
+    // table instead of through this view, correctly showed the same rows.
+    //
+    // IMPORTANT: decree_request_cases.case_status ALSO independently allows
+    // a literal 'ADMIN_LETTER' value (it's still in the column's own CHECK
+    // constraint, and decree-request-entry.js's manual "تحديث الحالة" panel
+    // can set it directly) — that is a DIFFERENT path from the automated
+    // sync's Admin_Letter outcome, which lands on FINAL_DECLINED instead
+    // specifically so it doesn't keep reading as "in progress" (see the
+    // sync script's comment on BUCKET_TO_CASE_STATUS). Both are genuinely
+    // "خطاب إدارى" from a user's point of view, so both need to land in the
+    // 'admin_letter' bucket here — see resolveFallbackBucket() below,
+    // which is why this can't be a flat case_status -> bucket map.
+    //
+    // The real fix is the view itself: decree_smc_status_tracking_FIX.sql
+    // (delivered alongside this file) drops the case_status='SUBMITTED'
+    // restriction entirely — the tracking_bucket CASE expression inside the
+    // view was ALREADY correct (it keys off the attempt's own
+    // smc_status_normalized, not case_status), it just never got the chance
+    // to run for a finished request. Once that SQL is applied, the view
+    // covers these cases itself and this fallback becomes a no-op for them
+    // (see the seenCaseIds de-dupe in loadData()) — it's kept here as
+    // defense-in-depth for whenever the SQL hasn't been (re-)applied yet.
+    const FALLBACK_CASE_STATUSES = ['ADMIN_LETTER', 'FINAL_APPROVED', 'FINAL_DECLINED', 'CANCELLED'];
+    const FALLBACK_LIVE_STATUS_LABEL = {
+        ADMIN_LETTER: 'خطاب ادارى',
+        FINAL_APPROVED: 'قرار نهائى',
+        CANCELLED: 'ملغى',
+        // FINAL_DECLINED has no single label here — resolveFallbackBucket()
+        // only ever routes it to 'admin_letter' (the one outcome this app's
+        // pipeline currently stamps FINAL_DECLINED for), so it always shows
+        // "خطاب ادارى" too. See resolveFallbackBucket()'s own comment for
+        // the (currently theoretical) case of a FINAL_DECLINED that isn't.
+    };
+
+    // A case_status alone doesn't always say which bucket a case belongs in
+    // (see the FINAL_DECLINED note above) — this also needs the latest
+    // attempt's smc_status_normalized to disambiguate.
+    function resolveFallbackBucket(caseStatus, smcStatusNormalized) {
+        if (caseStatus === 'ADMIN_LETTER') return 'admin_letter';
+        if (caseStatus === 'FINAL_APPROVED') return 'approved';
+        if (caseStatus === 'CANCELLED') return 'cancelled';
+        if (caseStatus === 'FINAL_DECLINED') {
+            // Today BUCKET_TO_CASE_STATUS only ever produces FINAL_DECLINED
+            // for the Admin_Letter bucket, so this is effectively always
+            // true — but check smc_status_normalized rather than assuming,
+            // in case a future case_status_check addition or a manual edit
+            // ever routes something else there.
+            return smcStatusNormalized === 'Admin_Letter' ? 'admin_letter' : null;
+        }
+        return null;
+    }
 
     let allRows = [];
     let dataLoaded = false;
@@ -283,10 +356,109 @@
         return res.data || [];
     }
 
+    // Raw fetch for the fallback: every case sitting at one of the
+    // case_statuses the view drops (see FALLBACK_CASE_STATUSES above), with
+    // the patient fields the table needs and every attempt so the latest one
+    // (by created_at) can supply the SMC request number / response text /
+    // submitted date / smc_status_normalized — mirrors what
+    // decree_smc_status_tracking itself would have joined.
+    async function fetchFallbackFinalRows() {
+        const statuses = FALLBACK_CASE_STATUSES.join(',');
+        const url = `${SUPABASE_URL}/rest/v1/decree_request_cases`
+            + `?select=id,case_status,created_at,patients(name,national_id,patient_file_number),`
+            + `decree_request_attempts(website_request_id,response_text,submitted_at,created_at,smc_status_normalized)`
+            + `&case_status=in.(${statuses})&order=created_at.desc&limit=${ROW_LIMIT}`;
+        const res = await global.axios.get(url, { headers: getHeaders() });
+        return res.data || [];
+    }
+
+    // Turns the raw fallback cases into rows shaped exactly like
+    // decree_smc_status_tracking's own output, so rowHtml()/getFilteredRows()/
+    // exportActiveTab() don't need to know a fallback exists at all.
+    async function buildFallbackRows(rawCases, seenCaseIds) {
+        const filtered = (rawCases || []).filter(c => !seenCaseIds.has(Number(c.id)));
+        if (!filtered.length) return [];
+
+        const withLatestAttempt = filtered.map(c => {
+            const attempts = Array.isArray(c.decree_request_attempts) ? c.decree_request_attempts.slice() : [];
+            attempts.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+            return { c, latest: attempts[0] || {}, bucket: resolveFallbackBucket(c.case_status, (attempts[0] || {}).smc_status_normalized) };
+        }).filter(x => x.bucket); // drops the theoretical FINAL_DECLINED-but-not-Admin_Letter case — see resolveFallbackBucket()
+
+        // Committee date has no source anywhere in THIS app's own pipeline
+        // (decree_status_and_letters_sync.py never extracts one — see
+        // decree_smc_status_tracking_FIX.sql's comment). decree_admin_letter_details
+        // belongs to a different repo's pipeline (request_status_sync.py) that
+        // may or may not be running against this same Supabase project, so
+        // it's used here only as an OPTIONAL bonus for committee_date when it
+        // happens to have a matching row — never for response_text, since
+        // decree_request_attempts.response_text (the same field this view
+        // itself already exposes, and the same field decree-request-entry.js's
+        // "تحديث الحالة" panel fills in) is this app's own authoritative
+        // source and always takes priority below.
+        const adminLetterReqIds = [...new Set(
+            withLatestAttempt
+                .filter(x => x.bucket === 'admin_letter' && x.latest.website_request_id)
+                .map(x => String(x.latest.website_request_id))
+        )];
+        const letterDetailsByReq = new Map();
+        if (adminLetterReqIds.length) {
+            try {
+                const res = await global.axios.get(
+                    `${SUPABASE_URL}/rest/v1/decree_admin_letter_details`
+                    + `?select=request_number,committee_date,response_text`
+                    + `&request_number=in.(${adminLetterReqIds.join(',')})`,
+                    { headers: getHeaders() }
+                );
+                (res.data || []).forEach(d => letterDetailsByReq.set(String(d.request_number), d));
+            } catch (error) {
+                // Best-effort and expected to fail if that other pipeline isn't
+                // set up here — committee_date just stays blank, exactly like
+                // the view's own hardcoded null.
+                console.warn('[decree-status-tracking] decree_admin_letter_details not available for the committee-date bonus (fine if that pipeline isn\'t set up here)',
+                    error.response?.data?.message || error.message);
+            }
+        }
+
+        return withLatestAttempt.map(({ c, latest, bucket }) => {
+            const patient = c.patients || {};
+            const letterDetails = letterDetailsByReq.get(String(latest.website_request_id)) || null;
+            return {
+                case_id: c.id,
+                tracking_bucket: bucket,
+                live_status: FALLBACK_LIVE_STATUS_LABEL[c.case_status] || c.case_status,
+                patient_name: patient.name || '',
+                national_id: patient.national_id || '',
+                patient_file_number: patient.patient_file_number || '',
+                request_number: latest.website_request_id || '',
+                submitted_at: latest.submitted_at || latest.created_at || c.created_at,
+                admin_letter_response_text: latest.response_text || (letterDetails && letterDetails.response_text) || '',
+                admin_letter_committee_date: (letterDetails && letterDetails.committee_date) || '',
+                smc_request_date: latest.submitted_at || c.created_at,
+                treatment_plan_text: '', // not available without a further plan lookup; left blank rather than guessed
+            };
+        });
+    }
+
     async function loadData(isManualRefresh) {
         const root = document.getElementById('dstResults');
         try {
-            allRows = await fetchRows();
+            const viewRows = await fetchRows();
+            let fallbackRows = [];
+            try {
+                const seenCaseIds = new Set(viewRows.map(r => Number(r.case_id)));
+                const rawFallback = await fetchFallbackFinalRows();
+                fallbackRows = await buildFallbackRows(rawFallback, seenCaseIds);
+            } catch (fallbackError) {
+                // Best-effort: if the fallback query itself fails (e.g. RLS,
+                // or the patients/decree_request_attempts embed rejected for
+                // some reason) the view's own rows still render as before —
+                // this only ever adds coverage, never removes it.
+                console.warn('[decree-status-tracking] fallback fetch for admin_letter/approved/cancelled failed',
+                    fallbackError.response?.data?.message || fallbackError.message);
+            }
+            allRows = viewRows.concat(fallbackRows)
+                .sort((a, b) => new Date(b.submitted_at || 0) - new Date(a.submitted_at || 0));
             dataLoaded = true;
             renderTabs();
             renderActiveTab();

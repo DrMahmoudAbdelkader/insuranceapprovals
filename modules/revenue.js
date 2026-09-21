@@ -159,16 +159,32 @@
     }
 
     // ── Structured decree request state (Task 3) ─────────────────────────────
-    // When a user answers "نعم" to the decree renewal question, we now also
-    // collect the tumor type and the specific decree/plan from the catalog,
-    // so the saved data has the exact same shape as a request created natively
-    // in decree-request-entry.js. These are stored in two new columns on
-    // revenue_entries: decree_tumor_type (text, matches TUMOR_TYPES codes) and
-    // decree_treatment_plan_id (integer FK to decree_treatment_plans.id).
-    // Both are optional/nullable — existing entries without them still work.
-    let _decreeStructuredTumorType = '';       // e.g. 'BREAST_CANCER'
-    let _decreeStructuredTumorTypeCustom = ''; // raw cancer_type_group text
-    let _decreeStructuredPlanId = null;        // decree_treatment_plans.id
+    // When a user answers "نعم" to the decree renewal question they make
+    // exactly TWO choices — cancer type, then treatment plan — and NOTHING
+    // else is ever added to this form for decrees. Every other property of a
+    // decree request (tumor code, request category Scan/Surgery/blank, MDT
+    // form text, medical-report text, website code, diagnosis codes...) is a
+    // property of the chosen plan row in decree_treatment_plans, so it is
+    // resolved from that plan, exactly like decree-request-entry.js does.
+    //
+    // On save, a REAL decree request case is created through the very same
+    // RPC decree-request-entry.js uses (create_decree_request_case_v2) — see
+    // syncRevenueDecreeRequestCase() below — which is what makes it visible
+    // to smc-submissions.js like any other request. The case id is stored on
+    // the revenue row in revenue_entries.decree_request_case_id (this is also
+    // how the other modules tell revenue-originated requests apart).
+    //
+    // NO custom cancer types and NO custom treatment plans, ever: the user can
+    // only pick from what the official catalog offers. Nothing free-typed can
+    // reach the request, so it can't disturb the submission process.
+    //
+    // revenue_entries columns used: decree_tumor_type, decree_treatment_plan_id,
+    // decree_request_case_id (see
+    // decree_revenue_link_migration.sql).
+    // All nullable — older entries without them still work.
+    let _decreeStructuredCancerGroup = '';     // choice #1: raw catalog cancer_type_group (Arabic)
+    let _decreeStructuredTumorType = '';       // derived from choice #1, e.g. 'BREAST_CANCER'
+    let _decreeStructuredPlanId = null;        // choice #2: decree_treatment_plans.id
     let _decreeStructuredPlanName = '';        // display name for the selected plan
 
     // Tumor types list — same as decree-request-entry.js TUMOR_TYPES.
@@ -187,6 +203,7 @@
         ['BONE_SOFT_TISSUE', 'أورام العظام والأنسجة الرخوة'],
         ['BONE_CANCER', 'سرطان بالعظام'],
         ['SOFT_TISSUE_SARCOMA', 'سرطان بالانسجه الرخوه'],
+        ['OVARIAN_CANCER', 'سرطان المبيض'],
         ['COLON_CANCER', 'سرطان القولون'],
         ['RECTAL_CANCER_WITH_COLONIC_STRICTURE', 'سرطان مستقيم + ضيق بالقولون'],
         ['CERVICAL_CANCER', 'سرطان بعنق الرحم'],
@@ -223,6 +240,124 @@
         ['OTHER_ONCOLOGY', 'ورم أخر بالأورام'],
         ['OTHER_CUSTOM', 'أخرى / مخصص'],
     ];
+
+    // ── Tumor-type derivation — MUST stay identical to decree-request-entry.js ──
+    // decree-request-entry.js never lets staff pick the coarse tumor code
+    // separately: it derives it (deriveTumorTypeFromCancerGroup) from the raw
+    // catalog `cancer_type_group` chosen in dropdown #1 and sends that as
+    // p_tumor_type / p_tumor_type_custom. The revenue module must send the
+    // exact same values or its cases would be classified differently from
+    // every other case (and could land on OTHER_CUSTOM => "needs review" in
+    // smc-submissions.js). Kept in sync manually with that file's
+    // TUMOR_TYPES / CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL (a shared
+    // constants file is the real fix).
+    function _normalizeArabicForMatch(t) {
+        if (!t) return '';
+        return t.replace(/ى/g, 'ي').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه')
+            .replace(/\([^)]*\)/g, '')
+            .replace(/\s+/g, ' ').trim();
+    }
+    const _DECREE_TUMOR_CODE_BY_NORMALIZED_LABEL = new Map(
+        DECREE_TUMOR_TYPES.map(([code, label]) => [_normalizeArabicForMatch(label), code])
+    );
+    // Raw cancer_type_group values the submission script can resolve (the
+    // KEYS of CANCER_TYPE_GROUP_TO_SUBMISSION_LABEL in decree-request-entry.js).
+    const _DECREE_KNOWN_SUBMISSION_GROUPS = new Set([
+        'اشتباه سرطان ثدي تحت التشخيص - مبادرة',
+        'اورام بالوجه',
+        'سرطان الرئة',
+        'سرطان بالجلد',
+        'سرطان الكلي',
+        'سرطان بعنق الرحم',
+        'اورام بالفك',
+        'اورام ليمفاويه',
+        'ثانويات سرطانيه غير معلومه المصدر',
+        'سرطان بالحالب',
+        'سرطان  بالعظام',
+        'سرطان الانسجه الرخوه',
+        'سرطان البنكرياس',
+        'سرطان الثدي',
+        'سرطان القنوات المراريه',
+        'سرطان القولون',
+        'سرطان الكبد',
+        'سرطان المثانه البوليه',
+        'سرطان المرىء',
+        'سرطان المعده',
+        'سرطان بالبلعوم',
+        'سرطان بالثدي (مبادرة)',
+        'سرطان بالحنجره',
+        'سرطان بالحوض',
+        'سرطان بالخصيه',
+        'سرطان بالغشاء البللوري',
+        'سرطان بالخلايا البلازميه',
+        'سرطان باللسان',
+        'اورام بالصدر',
+        'اورام خبيثة بالنخاع',
+        'ما بعد استئصال ورم سرطاني بالمثانه',
+        'انيميا نقص الحديد غير مستجيبه للعلاج واشتباة وجود اورام',
+        'سرطان بالغده الكظريه',
+        'سرطان بالجيوب الانفيه',
+        'سرطان بالفم',
+        'سرطان بالخلايا العصبيه',
+        'مريض سرطان يحتاج نقل دم ومشتقاته',
+        'سرطان بالرأس والرقبه',
+        'سرطان بالشرج',
+        'سرطان بالعقد العصبيه (Neuoroblastoma)',
+        'سرطان بالغده اللعابيه',
+        'سرطان بداخل الانف',
+        'سرطان سقف الفم',
+        'ورم سرطانى بالغدد العصبيه مرتجع غير مستجيب للعلاج',
+        'اورام بالاذن',
+        'اورام بالساق',
+        'اورام بالعين',
+        'اورام باللثه',
+        'اورام خبيثة بالغدد الصماء',
+        'تصلب تليفي مع اورام بالمخ',
+        'التهاب كبدي سي واشتباه بؤره سرطانيه بالكبد',
+        'تليف كبدي وسكر بالدم وتضخم بالطحال واشتباه بؤره سرطانيه بالكبد',
+        'سرطان الشفه',
+        'سرطان بالبظر',
+        'تليف كبدي+استسقاء+اورام كبد',
+        'اورام حميده بالعظام',
+        'اورام بالعقد الليمفاويه بالبطن',
+        'كشف مبكر اورام الرئه (مبادره)',
+        'كشف مبكر اورام بروستاتا (مبادره)',
+        'سرطان بالجلد (.M.F)',
+        'ما بعد استئصال ورم سرطاني بالفك مع تشوه بعظام الفك',
+        'سرطان مستقيم + ضيق بالقولون',
+        'سرطان المبيض',
+        'سرطان الثدي (شامل المبادرة)'
+    ]);
+    function deriveDecreeTumorFromCancerGroup(cancerTypeGroup) {
+        const raw = (cancerTypeGroup || '').trim();
+        if (!raw) return { tumorType: 'OTHER_CUSTOM', customTumor: '' };
+        const code = _DECREE_TUMOR_CODE_BY_NORMALIZED_LABEL.get(_normalizeArabicForMatch(raw));
+        if (code) return { tumorType: code, customTumor: raw };
+        if (_DECREE_KNOWN_SUBMISSION_GROUPS.has(raw)) return { tumorType: 'OTHER_ONCOLOGY', customTumor: raw };
+        return { tumorType: 'OTHER_CUSTOM', customTumor: raw };
+    }
+
+    // A cancer type may be offered/used ONLY if it is a real, recognised one
+    // (i.e. it never derives to OTHER_CUSTOM). Catalog groups the submission
+    // script can't resolve are simply not selectable here.
+    function isAllowedDecreeCancerGroup(group) {
+        const g = (group || '').trim();
+        return !!g && deriveDecreeTumorFromCancerGroup(g).tumorType !== 'OTHER_CUSTOM';
+    }
+
+    // Request category (a property of the chosen plan): same labels and same
+    // submission mapping (blank / Surgery / Scan) as decree-request-entry.js.
+    const DECREE_CATEGORY_LABELS = {
+        scan: 'أشعة', medication: 'علاج دوائي', surgery: 'جراحة', radiotherapy: 'علاج إشعاعي',
+        intervention: 'Intervention', pathology: 'باثولوجي', other: 'أخرى',
+    };
+    const DECREE_CATEGORY_SUBMISSION_VALUE = { scan: 'Scan', surgery: 'Surgery' };
+    function decreeCategoryLabel(cat) {
+        return DECREE_CATEGORY_LABELS[(cat || '').toLowerCase()] || cat || 'غير مصنف';
+    }
+    function decreeCategorySubmissionValue(cat) {
+        return DECREE_CATEGORY_SUBMISSION_VALUE[(cat || '').toLowerCase()] || '';
+    }
 
     // Most-common decree names — used ONLY as an offline fallback if the
     // live catalog fetch below fails (e.g. network hiccup on load). The
@@ -285,23 +420,11 @@
         // second query, any custom plan typed in over there never appeared
         // as a suggestion here, so the two modules drifted out of sync on
         // exactly the plans that need it most (brand-new/unreviewed ones).
+        // Official catalog ONLY — custom treatment plans are never suggested.
         const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=reception_display_name&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=1000`;
-        const customUrl = `${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=reception_display_name&is_active=eq.true&order=reception_display_name.asc&limit=1000`;
         try {
-            const [catalogRes, customRes] = await Promise.all([
-                axios.get(catalogUrl, { headers }),
-                axios.get(customUrl, { headers }).catch(e => {
-                    // Non-fatal: the field still works with just the
-                    // official catalog if this fails (e.g. an RLS policy
-                    // blocking read access on decree_custom_treatment_plans).
-                    console.error('Error loading custom decree treatment plan names:', e);
-                    return { data: [] };
-                }),
-            ]);
-            const names = [...new Set([
-                ...(catalogRes.data || []).map(p => p.reception_display_name),
-                ...(customRes.data || []).map(p => p.reception_display_name),
-            ].filter(Boolean))];
+            const catalogRes = await axios.get(catalogUrl, { headers });
+            const names = [...new Set((catalogRes.data || []).map(p => p.reception_display_name).filter(Boolean))];
             if (names.length) DECREE_RENEWAL_NAMES = names;
         } catch (e) {
             console.error('Error loading decree treatment plan names (using fallback list):', e);
@@ -325,6 +448,8 @@
     let _isSavingRevenue = false; // guards saveRevenueEntry() against double-submit (slow-network double-clicks)
     let editingLinkedCrossId = null; // when editing a cross-revenue dept entry, the id of its linked pair row
     let editingOriginalRevenueDate = null; // the revenue_date this entry had BEFORE editing started (see validateRevenueDate)
+    let editingDecreeCaseId = null;        // decree_request_cases.id already created from the entry being edited (never created twice)
+    let editingLegacyDecree = false;       // entry was saved as needs_decree_renewal=true BEFORE the two-choice flow (has a name only)
 
     // ── Revenue-date guardrails ────────────────────────────────────────────────
     // Three rules, enforced on every save (new entry AND edit):
@@ -681,21 +806,21 @@
                                  style="top: 100%; left: 0; right: 0;"></div>
                             <p class="text-xs text-rose-600 mt-1">اختر من القائمة أو اكتب اسماً غير موجود بها.</p>
                         </div>
-                        <!-- Task 3: Structured decree request fields — tumor type + plan picker.
-                             Shown after the user selects "نعم" for decree renewal.
-                             Saves decree_tumor_type and decree_treatment_plan_id to revenue_entries
-                             so downstream modules (tracker, SMC submissions) treat this entry
-                             identically to a request created in decree-request-entry.js. -->
+                        <!-- Structured decree request — EXACTLY two choices: cancer type, then
+                             treatment plan. Nothing else is asked here. Category (Scan/Surgery/blank),
+                             MDT text, medical-report text and the tumor code all come from the chosen
+                             plan, and on save a real decree request case is created (same RPC as
+                             decree-request-entry.js) so smc-submissions.js reads it like any other. -->
                         <div id="revenueDecreeStructuredBox" class="hidden mt-3 p-3 rounded-lg bg-rose-50 border border-rose-200">
-                            <p class="text-xs text-rose-700 font-semibold mb-2">لتسريع معالجة الطلب، حدد نوع الورم والخطة المحددة (اختياري لكن موصى به):</p>
+                            <p class="text-xs text-rose-700 font-semibold mb-2">اختر نوع السرطان ثم الخطة العلاجية — باقي بيانات الطلب (الفئة، نص MDT، نص التقرير الطبي) تُؤخذ تلقائياً من الخطة.</p>
                             <div class="mb-2">
-                                <label class="block text-xs font-bold mb-1 text-rose-700">نوع الورم</label>
+                                <label class="block text-xs font-bold mb-1 text-rose-700">١. نوع السرطان *</label>
                                 <select id="revenueDecreeTumorType" class="w-full p-2 border rounded-lg text-sm" onchange="onRevenueTumorTypeChange()">
-                                    <option value="">اختر نوع الورم (اختياري)</option>
+                                    <option value="">اختر نوع السرطان</option>
                                 </select>
                             </div>
                             <div id="revenueDecreePlanBox" class="hidden">
-                                <label class="block text-xs font-bold mb-1 text-rose-700">الخطة العلاجية المحددة</label>
+                                <label class="block text-xs font-bold mb-1 text-rose-700">٢. الخطة العلاجية *</label>
                                 <div class="relative">
                                     <input type="text" id="revenueDecreePlanSearch" placeholder="ابحث في الخطط المعتمدة..."
                                            class="w-full p-2 border rounded-lg text-sm" autocomplete="off"
@@ -1302,6 +1427,8 @@
                 editingRevenueId = entry.id;
                 editingLinkedCrossId = linkedEntry ? linkedEntry.id : null;
                 editingOriginalRevenueDate = entry.revenue_date; // baseline for the "unchanged old date" exception in validateRevenueDate
+                editingDecreeCaseId = entry.decree_request_case_id || null;
+                editingLegacyDecree = !!entry.needs_decree_renewal && !entry.decree_treatment_plan_id && !entry.decree_request_case_id;
 
                 document.getElementById('revenuePatientId').value = entry.patient_id;
                 document.getElementById('revenuePatientSearch').value = `${entry.patients?.name} (${entry.patients?.national_id})`;
@@ -1366,27 +1493,9 @@
                     if (entry.needs_decree_renewal && entry.decree_renewal_name) {
                         document.getElementById('revenueDecreeRenewalName').value = entry.decree_renewal_name;
                     }
-                    // Task 3: restore structured decree request fields if present.
-                    if (entry.needs_decree_renewal && entry.decree_tumor_type) {
-                        _decreeStructuredTumorType = entry.decree_tumor_type;
-                        _decreeStructuredTumorTypeCustom = entry.decree_tumor_type_custom || '';
-                        const tumorSel = document.getElementById('revenueDecreeTumorType');
-                        if (tumorSel) {
-                            populateRevenueTumorTypeDropdown();
-                            tumorSel.value = entry.decree_tumor_type;
-                            onRevenueTumorTypeChange();
-                        }
-                    }
+                    // Restore both structured choices (cancer type + plan).
                     if (entry.needs_decree_renewal && entry.decree_treatment_plan_id) {
-                        _decreeStructuredPlanId = entry.decree_treatment_plan_id;
-                        // Fetch the plan name for display
-                        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-                        const hdrs = window.getHeaders ? window.getHeaders() : {};
-                        axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=reception_display_name&id=eq.${entry.decree_treatment_plan_id}`, { headers: hdrs })
-                            .then(res => {
-                                const name = res.data?.[0]?.reception_display_name || '';
-                                if (name) selectRevenuePlan(entry.decree_treatment_plan_id, name);
-                            }).catch(() => {});
+                        await _restoreDecreeStructuredFromEntry(entry);
                     }
                 }
 
@@ -1568,6 +1677,8 @@
         editingRevenueId = null;
         editingLinkedCrossId = null;
         editingOriginalRevenueDate = null;
+        editingDecreeCaseId = null;
+        editingLegacyDecree = false;
         clearRevenueForm();
         document.getElementById('editModeIndicator').classList.add('hidden');
         document.getElementById('saveRevenueBtn').innerHTML = '<i class="ri-save-line"></i> تسجيل الإيراد';
@@ -1656,6 +1767,7 @@
                 const nameInput = document.getElementById('revenueDecreeRenewalName');
                 if (nameInput) nameInput.value = '';
                 document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
+                _clearDecreeStructuredState();
             }
         }
 
@@ -1744,52 +1856,30 @@
         document.getElementById('revenueDecreeRenewalNameDropdown')?.classList.add('hidden');
     }
 
-    // ── Task 3: Structured decree request helpers ─────────────────────────────
-    // Populates the tumor-type dropdown in the structured decree request box.
-    function populateRevenueTumorTypeDropdown() {
-        const sel = document.getElementById('revenueDecreeTumorType');
-        if (!sel || sel.options.length > 1) return; // already populated
-        DECREE_TUMOR_TYPES.forEach(([code, label]) => {
-            const opt = document.createElement('option');
-            opt.value = code;
-            opt.textContent = label;
-            sel.appendChild(opt);
-        });
-    }
+    // ── Structured decree request helpers ─────────────────────────────────────
+    // Exactly two choices: (1) cancer type = a raw catalog cancer_type_group
+    // (the same list the decree-requests module's first dropdown shows),
+    // (2) treatment plan from that cancer type. Category, MDT text, medical
+    // report text and the tumor code are read from the plan / derived from the
+    // cancer type — never typed here.
 
-    // Called when the tumor type dropdown changes — shows/hides the plan search.
-    function onRevenueTumorTypeChange() {
-        const sel = document.getElementById('revenueDecreeTumorType');
-        const planBox = document.getElementById('revenueDecreePlanBox');
-        const code = sel?.value || '';
-        _decreeStructuredTumorType = code;
-        _decreeStructuredTumorTypeCustom = code ? (DECREE_TUMOR_TYPES.find(([c]) => c === code)?.[1] || '') : '';
-        _decreeStructuredPlanId = null;
-        _decreeStructuredPlanName = '';
-        const planInput = document.getElementById('revenueDecreePlanSearch');
-        if (planInput) planInput.value = '';
-        document.getElementById('revenueDecreePlanSelected')?.classList.add('hidden');
-        document.getElementById('revenueDecreePlanDropdown')?.classList.add('hidden');
-        if (planBox) {
-            if (code) planBox.classList.remove('hidden');
-            else planBox.classList.add('hidden');
-        }
-    }
-
-    // Cached plan catalog for the revenue module's decree plan picker.
-    // Loaded lazily the first time the user opens the structured box.
+    // Cached plan catalog, loaded lazily the first time the box is opened.
+    // Only columns that decree-request-entry.js / smc-submissions.js also read.
     let _revenuePlanCatalog = null;
     async function _ensureRevenuePlanCatalog() {
         if (_revenuePlanCatalog) return _revenuePlanCatalog;
         const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
-            // Fetch all active plans — same table decree-request-entry.js uses.
-            // Paginate with Range header to avoid the 1000-row server cap.
+            // Paginate with the Range header — the catalog is well past the
+            // 1000-row server cap (same reason decree-request-entry.js pages).
+            const cols = 'id,reception_display_name,cancer_type_group,default_request_category,'
+                + 'diagnosis_required,diagnosis_codes,diagnosis_names,'
+                + 'mdt_treatment_plan_text,medical_report_treatment_plan_text';
             let offset = 0, rows = [];
             for (;;) {
                 const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,cancer_type_group,default_request_category&is_active=eq.true&order=reception_display_name.asc`,
+                    `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=${cols}&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc`,
                     { headers: { ...headers, 'Range-Unit': 'items', Range: `${offset}-${offset + 999}` } }
                 );
                 const page = res.data || [];
@@ -1804,71 +1894,150 @@
             _revenuePlanCatalog = rows;
         } catch (e) {
             console.error('Error loading decree plan catalog for revenue module:', e);
-            _revenuePlanCatalog = [];
+            _revenuePlanCatalog = null; // don't cache a failure — retry next time the box is used
+            return [];
         }
         return _revenuePlanCatalog;
     }
 
-    // Filters the plan catalog by the selected tumor type and the search query.
+    function _getSelectedRevenuePlan() {
+        if (!_decreeStructuredPlanId || !_revenuePlanCatalog) return null;
+        return _revenuePlanCatalog.find(p => Number(p.id) === Number(_decreeStructuredPlanId)) || null;
+    }
+
+    // Postgres arrays normally arrive as JSON arrays; tolerate a "{a,b}" string too.
+    function _decreeAsArray(v) {
+        if (Array.isArray(v)) return v;
+        if (typeof v === 'string' && v.startsWith('{') && v.endsWith('}')) {
+            return v.slice(1, -1).split(',').map(x => x.replace(/^"|"$/g, '').trim()).filter(Boolean);
+        }
+        return [];
+    }
+
+    // Choice #1 dropdown: every distinct raw cancer_type_group in the catalog.
+    async function populateRevenueTumorTypeDropdown() {
+        const sel = document.getElementById('revenueDecreeTumorType');
+        if (!sel) return;
+        const catalog = await _ensureRevenuePlanCatalog();
+        const groups = [...new Set(catalog.map(p => p.cancer_type_group).filter(isAllowedDecreeCancerGroup))]
+            .sort((a, b) => a.localeCompare(b, 'ar'));
+        if (sel.options.length - 1 === groups.length) return; // already populated
+        const keep = _decreeStructuredCancerGroup;
+        sel.innerHTML = '';
+        const first = document.createElement('option');
+        first.value = ''; first.textContent = 'اختر نوع السرطان';
+        sel.appendChild(first);
+        groups.forEach(g => {
+            const opt = document.createElement('option');
+            opt.value = g; opt.textContent = g;
+            sel.appendChild(opt);
+        });
+        if (keep && groups.includes(keep)) sel.value = keep;
+    }
+
+    // Cancer type changed: derive the tumor code exactly like the decree
+    // module does, reset the plan choice, reveal the plan picker.
+    function onRevenueTumorTypeChange() {
+        const sel = document.getElementById('revenueDecreeTumorType');
+        const planBox = document.getElementById('revenueDecreePlanBox');
+        const group = sel?.value || '';
+        _decreeStructuredCancerGroup = group;
+        _decreeStructuredTumorType = group && isAllowedDecreeCancerGroup(group)
+            ? deriveDecreeTumorFromCancerGroup(group).tumorType : '';
+        _decreeStructuredPlanId = null;
+        _decreeStructuredPlanName = '';
+        const planInput = document.getElementById('revenueDecreePlanSearch');
+        if (planInput) planInput.value = '';
+        const nameInput = document.getElementById('revenueDecreeRenewalName');
+        if (nameInput) nameInput.value = '';
+        document.getElementById('revenueDecreePlanSelected')?.classList.add('hidden');
+        document.getElementById('revenueDecreePlanDropdown')?.classList.add('hidden');
+        if (planBox) planBox.classList.toggle('hidden', !group);
+    }
+
+    // Choice #2: ONLY the catalog plans of the chosen cancer type, narrowed by
+    // what's typed. There is no search outside the chosen cancer type and no
+    // way to type a plan of your own — the plan's cancer type therefore always
+    // equals the cancer type chosen above.
     async function filterRevenuePlanSearch() {
         const input = document.getElementById('revenueDecreePlanSearch');
         const dropdown = document.getElementById('revenueDecreePlanDropdown');
         if (!input || !dropdown) return;
         const query = input.value.trim().toLowerCase();
         const catalog = await _ensureRevenuePlanCatalog();
-        const tumorCode = _decreeStructuredTumorType;
-        // Filter: if a tumor type is selected, prefer plans whose cancer_type_group
-        // matches it; show all plans if no tumor type is selected or no match found.
-        let filtered = catalog;
-        if (tumorCode && tumorCode !== 'OTHER_CUSTOM' && tumorCode !== 'OTHER_ONCOLOGY') {
-            const tumorLabel = DECREE_TUMOR_TYPES.find(([c]) => c === tumorCode)?.[1] || '';
-            const byTumor = catalog.filter(p => {
-                const g = (p.cancer_type_group || '').toLowerCase();
-                return g.includes(tumorLabel.toLowerCase()) || tumorLabel.toLowerCase().includes(g);
-            });
-            if (byTumor.length > 0) filtered = byTumor;
-        }
-        if (query.length >= 2) {
-            filtered = filtered.filter(p =>
-                (p.reception_display_name || '').toLowerCase().includes(query)
-            );
-        }
-        if (!filtered.length) {
-            dropdown.innerHTML = '<div class="p-2 text-sm text-gray-400">لا توجد نتائج — جرب كلمة أخرى</div>';
+        const group = _decreeStructuredCancerGroup;
+        let list = catalog.filter(p => p.cancer_type_group === group);
+        if (query.length >= 2) list = list.filter(p => (p.reception_display_name || '').toLowerCase().includes(query));
+        if (!list.length) {
+            dropdown.innerHTML = '<div class="p-2 text-sm text-gray-400">لا توجد نتائج ضمن هذا النوع — اختر من القائمة فقط</div>';
             dropdown.classList.remove('hidden');
             return;
         }
-        dropdown.innerHTML = filtered.slice(0, 50).map(p => `
+        const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        dropdown.innerHTML = list.slice(0, 50).map(p => `
             <div class="p-2 text-sm hover:bg-indigo-50 cursor-pointer border-b last:border-b-0"
-                 onclick="selectRevenuePlan(${p.id}, '${(p.reception_display_name || '').replace(/'/g, "\\'")}')">
-                ${p.reception_display_name || '-'}
-                ${p.cancer_type_group ? `<span class="text-xs text-gray-400 mr-1">(${p.cancer_type_group})</span>` : ''}
+                 onclick="selectRevenuePlan(${Number(p.id)})">
+                ${esc(p.reception_display_name || '-')}
+                <span class="text-xs text-gray-400 mr-1">(${esc(decreeCategoryLabel(p.default_request_category))})</span>
+                ${p.diagnosis_required ? '<span class="text-xs text-amber-600 mr-1">⚠ كود تشخيص</span>' : ''}
             </div>`).join('');
         dropdown.classList.remove('hidden');
     }
 
-    function selectRevenuePlan(planId, planName) {
-        _decreeStructuredPlanId = planId;
-        _decreeStructuredPlanName = planName;
+    function selectRevenuePlan(planId) {
+        const plan = (_revenuePlanCatalog || []).find(p => Number(p.id) === Number(planId));
+        if (!plan) return;
+        // Guard: only a catalog plan of the chosen cancer type can be selected.
+        if (_decreeStructuredCancerGroup && plan.cancer_type_group !== _decreeStructuredCancerGroup) return;
+        _decreeStructuredPlanId = Number(plan.id);
+        _decreeStructuredPlanName = plan.reception_display_name || '';
         const input = document.getElementById('revenueDecreePlanSearch');
-        if (input) input.value = planName;
+        if (input) input.value = _decreeStructuredPlanName;
         document.getElementById('revenueDecreePlanDropdown')?.classList.add('hidden');
-        const selectedBox = document.getElementById('revenueDecreePlanSelected');
-        if (selectedBox) {
-            selectedBox.textContent = `✓ تم اختيار: ${planName}`;
-            selectedBox.classList.remove('hidden');
-        }
-        // Also update the free-text decree name field to match the selected plan,
-        // so both fields stay consistent (the free-text field is still saved for
-        // backward compatibility with the tracker module).
+        // The legacy free-text name box is permanently hidden and mirrors the
+        // chosen plan. ALWAYS overwrite (it used to keep the first plan's name
+        // if the user changed their mind, which fed a stale name to the tracker).
         const nameInput = document.getElementById('revenueDecreeRenewalName');
-        if (nameInput && !nameInput.value.trim()) nameInput.value = planName;
+        if (nameInput) nameInput.value = _decreeStructuredPlanName;
+
+        // Read-only preview of what the request will carry — all from the plan.
+        const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const sub = decreeCategorySubmissionValue(plan.default_request_category);
+        const hasMdt = !!(plan.mdt_treatment_plan_text || '').trim();
+        const hasReport = !!(plan.medical_report_treatment_plan_text || '').trim();
+        const codes = _decreeAsArray(plan.diagnosis_codes);
+        let notes = '';
+        if (!hasMdt) notes += '<div class="mt-1 text-amber-700">⚠ هذه الخطة لا تحتوي نص MDT — سيظهر الطلب في وحدة SMC "يحتاج مراجعة" حتى يُستكمل من كتالوج الخطط.</div>';
+        if (plan.diagnosis_required && codes.length !== 1) notes += '<div class="mt-1 text-amber-700">⚠ هذه الخطة تتطلب تأكيد كود التشخيص — لا يمكن إنشاء الطلب تلقائياً من الإيرادات، سيلزم إدخاله من وحدة طلبات القرارات.</div>';
+        const box = document.getElementById('revenueDecreePlanSelected');
+        if (box) {
+            box.innerHTML = `✓ ${esc(_decreeStructuredPlanName)}`
+                + `<div class="mt-1 text-emerald-700">الفئة: ${esc(decreeCategoryLabel(plan.default_request_category))} (${esc(sub || 'فارغ')})`
+                + ` · نص MDT: ${hasMdt ? '✓' : '✗'} · نص التقرير الطبي: ${hasReport ? '✓' : '✗'}</div>` + notes;
+            box.classList.remove('hidden');
+        }
+    }
+
+    // Restores both choices when an existing entry is opened for editing.
+    // The cancer type is always the chosen plan's own catalog cancer_type_group
+    // (nothing custom is stored). Entries without a catalog plan restore nothing.
+    async function _restoreDecreeStructuredFromEntry(entry) {
+        const catalog = await _ensureRevenuePlanCatalog();
+        await populateRevenueTumorTypeDropdown();
+        const plan = entry.decree_treatment_plan_id
+            ? catalog.find(p => Number(p.id) === Number(entry.decree_treatment_plan_id)) : null;
+        const sel = document.getElementById('revenueDecreeTumorType');
+        if (!sel) return;
+        const groups = [...sel.options].map(o => o.value).filter(Boolean);
+        const group = plan?.cancer_type_group || '';
+        if (group && groups.includes(group)) { sel.value = group; onRevenueTumorTypeChange(); }
+        if (plan) selectRevenuePlan(plan.id);
     }
 
     // Resets the structured decree request state (called from clearRevenueForm).
     function _clearDecreeStructuredState() {
+        _decreeStructuredCancerGroup = '';
         _decreeStructuredTumorType = '';
-        _decreeStructuredTumorTypeCustom = '';
         _decreeStructuredPlanId = null;
         _decreeStructuredPlanName = '';
         const sel = document.getElementById('revenueDecreeTumorType');
@@ -1879,6 +2048,103 @@
         document.getElementById('revenueDecreePlanDropdown')?.classList.add('hidden');
         document.getElementById('revenueDecreePlanBox')?.classList.add('hidden');
         document.getElementById('revenueDecreeStructuredBox')?.classList.add('hidden');
+    }
+
+    // ── Create the REAL decree request case for a saved revenue entry ─────────
+    // Calls the same SECURITY DEFINER RPC decree-request-entry.js uses, with the
+    // same 14 parameters (PostgREST matches the FULL parameter list, so adding
+    // or dropping one breaks the call — deliberately NOT extended here). The
+    // request therefore lands in decree_request_cases like any other and is
+    // read by smc-submissions.js unchanged. The revenue row keeps the case id
+    // in decree_request_case_id, which is how the other modules recognise
+    // revenue-originated requests without any change to the RPC or views.
+    //
+    // `snap` is captured BEFORE the form is cleared (clearRevenueForm() wipes
+    // the state right after a save): { plan, cancerGroup }.
+    // Never throws — the revenue entry is already saved; this only reports.
+    const DECREE_CREATE_ERRORS = {
+        NOT_AUTHORIZED: 'ليس لديك صلاحية إنشاء طلبات القرارات.',
+        PATIENT_NOT_FOUND: 'المريض غير موجود.',
+        PLAN_NOT_FOUND: 'الخطة غير موجودة أو غير مفعلة.',
+        DIAGNOSIS_CONFIRMATION_REQUIRED: 'هذه الخطة تحتاج تأكيد كود التشخيص.',
+        DIAGNOSIS_CODE_NOT_ALLOWED: 'كود التشخيص لا ينتمي إلى هذه الخطة.',
+    };
+    async function syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId) {
+        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        try {
+            // Editing an entry that already produced a case: never create a
+            // second one (it may already be reviewed/submitted).
+            if (existingCaseId) return { status: 'already_linked', caseId: existingCaseId };
+            if (!snap || !snap.plan || !snap.cancerGroup) return { status: 'skipped' };
+            const plan = snap.plan;
+            // Catalog-only guard (defence in depth; the form already enforces it).
+            if (plan.cancer_type_group !== snap.cancerGroup || !isAllowedDecreeCancerGroup(snap.cancerGroup)) {
+                return { status: 'error', message: 'نوع السرطان أو الخطة غير معتمد — لا يُسمح بأنواع أو خطط مخصصة.' };
+            }
+            const { tumorType, customTumor } = deriveDecreeTumorFromCancerGroup(snap.cancerGroup);
+
+            // Plans that need a diagnosis code: only automatable when the plan
+            // has exactly one allowed code (nothing to choose). Otherwise the
+            // request has to be completed from the decree requests module —
+            // this form must not grow extra fields.
+            let diagnosisCode = null;
+            if (plan.diagnosis_required) {
+                const codes = _decreeAsArray(plan.diagnosis_codes);
+                if (codes.length === 1) diagnosisCode = codes[0];
+                else return { status: 'needs_diagnosis' };
+            }
+
+            const submittedBy = window.currentUserProfile?.full_name
+                || window.currentUser?.user?.email?.split('@')[0] || null;
+            // Same body shape as decree-request-entry.js buildPayloadFromCurrentForm()
+            const rpcBody = {
+                p_patient_id: Number(patientId),
+                p_treatment_plan_id: Number(plan.id),
+                p_tumor_type: tumorType,
+                p_tumor_type_custom: customTumor,
+                p_diagnosis_code: diagnosisCode,
+                p_notes: null,
+                p_website_request_id: null,
+                p_custom_plan_name: null,
+                p_custom_website_plan_name: null,
+                p_custom_website_protocol_code: null,
+                p_custom_full_value: null,
+                p_custom_cycle_category: null,
+                p_needs_document_update: false,
+                p_submitted_by: submittedBy,
+            };
+            const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody,
+                { headers: { ...headers, Prefer: 'return=representation' } });
+            const result = Array.isArray(res.data) ? res.data[0] : res.data;
+            // An open request for the same patient + plan already exists: the
+            // RPC refuses to create another. Nothing is linked (the existing
+            // case belongs to whoever created it), the user is told.
+            if (result?.duplicate) return { status: 'duplicate', caseId: result.case_id };
+            const caseId = result?.case_id;
+            if (!caseId) return { status: 'error', message: 'لم يتم إرجاع رقم الحالة من الخادم.' };
+            try {
+                await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${revenueEntryId}`,
+                    { decree_request_case_id: caseId }, { headers });
+            } catch (linkErr) {
+                console.error('Decree case created but could not be linked to the revenue entry:', linkErr);
+                return { status: 'created_unlinked', caseId };
+            }
+            return { status: 'created', caseId };
+        } catch (e) {
+            const raw = e.response?.data?.message || e.response?.data?.hint || e.message || 'تعذر إنشاء طلب القرار';
+            return { status: 'error', message: DECREE_CREATE_ERRORS[raw] || raw };
+        }
+    }
+
+    function reportDecreeSyncResult(r) {
+        if (!r) return;
+        const t = (msg, kind) => window.showToast(msg, kind);
+        if (r.status === 'created') t(`✅ تم إنشاء طلب القرار (رقم الحالة ${r.caseId}) — سيظهر في وحدة الإرسال إلى SMC`, 'success');
+        else if (r.status === 'created_unlinked') t(`تم إنشاء طلب القرار (رقم ${r.caseId}) لكن تعذر ربطه بقيد الإيراد — تأكد من تشغيل decree_revenue_link_migration.sql`, 'error');
+        else if (r.status === 'duplicate') t(`لم يتم إنشاء طلب جديد: يوجد طلب قرار مفتوح بالفعل لنفس المريض والخطة (رقم الحالة ${r.caseId})`, 'info');
+        else if (r.status === 'needs_diagnosis') t('تم حفظ الإيراد، لكن هذه الخطة تحتاج كود تشخيص — أنشئ طلبها من وحدة طلبات القرارات', 'info');
+        else if (r.status === 'error') t(`تم حفظ الإيراد لكن تعذر إنشاء طلب القرار: ${r.message}`, 'error');
     }
 
     // ── Called when the service-type dropdown changes ─────────────────────────
@@ -2158,9 +2424,22 @@
                 window.showToast('الرجاء تحديد ما إذا كان المريض يحتاج الي تجديد قرار', 'error');
                 return;
             }
-            if (needsDecreeRenewal === 'نعم' && !decreeRenewalName) {
-                window.showToast('الرجاء اختيار أو كتابة اسم القرار المطلوب تجديده', 'error');
-                return;
+            if (needsDecreeRenewal === 'نعم') {
+                // The two choices (cancer type + plan) are what produces the
+                // decree request, so both are mandatory. Only an OLD entry that
+                // was saved before this flow existed (name only, no case) may
+                // still be edited without them.
+                const legacyOk = !!editingRevenueId && editingLegacyDecree
+                    && !_decreeStructuredCancerGroup && !_decreeStructuredPlanId && !!decreeRenewalName;
+                if (!legacyOk) {
+                    if (!_decreeStructuredCancerGroup) { window.showToast('الرجاء اختيار نوع السرطان لطلب القرار', 'error'); return; }
+                    if (!_decreeStructuredPlanId)      { window.showToast('الرجاء اختيار الخطة العلاجية لطلب القرار', 'error'); return; }
+                    // Catalog only — no custom cancer type, no custom plan.
+                    const chosenPlan = _getSelectedRevenuePlan();
+                    if (!chosenPlan || chosenPlan.cancer_type_group !== _decreeStructuredCancerGroup || !isAllowedDecreeCancerGroup(_decreeStructuredCancerGroup)) {
+                        window.showToast('يجب اختيار نوع السرطان والخطة من القوائم المعتمدة فقط', 'error'); return;
+                    }
+                }
             }
         }
         if (contractorSectionVisible && !contractorName) {
@@ -2189,35 +2468,44 @@
         if (economyPrescriptionNumber) baseData.economy_prescription_number = economyPrescriptionNumber;
 
         // ── Decree-renewal columns ───────────────────────────────────────────
+        // Deliberately NOT part of baseData: baseData is spread into BOTH rows
+        // of a cross-revenue pair, and a decree request belongs to exactly
+        // ONE of them — the direct row (main=sub). Spreading these onto the
+        // cross-tracking row is what used to create the phantom duplicate
+        // (same patient / plan / date) in the tracker and SMC lists. They
+        // are merged into the direct/standard row only; the cross row gets
+        // NO_DECREE_FIELDS (all null, which also cleans legacy cross rows on edit).
+        //
         // needs_decree_renewal: true/false when the question applied to this
         // dept, null otherwise. decree_renewal_name is only ever set when the
         // answer was "نعم". decree_renewal_processed defaults to false on
         // every new "نعم" entry so it shows up as pending in the tracker
-        // module below; left untouched on edits so a previously-processed
-        // renewal doesn't silently reset to pending.
-        baseData.needs_decree_renewal = revenueDecreeRenewalQuestionVisible ? (needsDecreeRenewal === 'نعم') : null;
-        baseData.decree_renewal_name  = (revenueDecreeRenewalQuestionVisible && needsDecreeRenewal === 'نعم') ? decreeRenewalName : null;
-        if (!editingRevenueId && baseData.needs_decree_renewal) {
-            baseData.decree_renewal_processed = false;
+        // module; left untouched on edits so a previously-processed renewal
+        // doesn't silently reset to pending.
+        const wantsDecree = revenueDecreeRenewalQuestionVisible && needsDecreeRenewal === 'نعم';
+        const NO_DECREE_FIELDS = {
+            needs_decree_renewal: null,
+            decree_renewal_name: null,
+            decree_tumor_type: null,
+            decree_treatment_plan_id: null,
+        };
+        const decreeFields = {
+            needs_decree_renewal: revenueDecreeRenewalQuestionVisible ? wantsDecree : null,
+            decree_renewal_name:  wantsDecree ? decreeRenewalName : null,
+            decree_tumor_type: null,
+            decree_treatment_plan_id: null,
+        };
+        if (!editingRevenueId && wantsDecree) decreeFields.decree_renewal_processed = false;
+        if (wantsDecree) {
+            // Structured fields: same shape decree-request-entry.js records.
+            if (_decreeStructuredCancerGroup) decreeFields.decree_tumor_type = _decreeStructuredTumorType;
+            if (_decreeStructuredPlanId) decreeFields.decree_treatment_plan_id = _decreeStructuredPlanId;
         }
-        // Task 3: structured decree request fields — same shape as decree-request-entry.js.
-        // Only set when the user answered "نعم" AND selected a tumor type / plan.
-        // These columns (decree_tumor_type, decree_treatment_plan_id) must exist on
-        // revenue_entries — see SQL migration note in the MR description.
-        if (revenueDecreeRenewalQuestionVisible && needsDecreeRenewal === 'نعم') {
-            if (_decreeStructuredTumorType) {
-                baseData.decree_tumor_type = _decreeStructuredTumorType;
-                baseData.decree_tumor_type_custom = _decreeStructuredTumorTypeCustom || null;
-            }
-            if (_decreeStructuredPlanId) {
-                baseData.decree_treatment_plan_id = _decreeStructuredPlanId;
-            }
-        } else {
-            // Clear structured fields when decree renewal is not applicable.
-            baseData.decree_tumor_type = null;
-            baseData.decree_tumor_type_custom = null;
-            baseData.decree_treatment_plan_id = null;
-        }
+        // Snapshot for syncRevenueDecreeRequestCase() — clearRevenueForm() wipes
+        // the live state right after a successful save.
+        const decreeSnap = (wantsDecree && _decreeStructuredPlanId && _decreeStructuredCancerGroup)
+            ? { plan: _getSelectedRevenuePlan(), cancerGroup: _decreeStructuredCancerGroup } : null;
+        const decreeExistingCaseId = editingDecreeCaseId;
 
         // ── Contractor column ────────────────────────────────────────────────
         // Only set for Satellite Daycare entries; null for every other
@@ -2247,7 +2535,7 @@
                 const providingDeptIdInt  = parseInt(providingDeptId);
                 const providingDeptName  = departments.find(d => d.id === providingDeptIdInt)?.name_ar || '';
 
-                const directEntry = { ...baseData,
+                const directEntry = { ...baseData, ...decreeFields,
                     department_id:            mainDeptId,
                     sub_department_id:        mainDeptId,
                     total_value:              numericValue,
@@ -2256,7 +2544,7 @@
                     economy_actual_department_id: null,
                     providing_department_id:  providingDeptIdInt,
                 };
-                const crossEntry = { ...baseData,
+                const crossEntry = { ...baseData, ...NO_DECREE_FIELDS,
                     department_id:            providingDeptIdInt,
                     sub_department_id:        mainDeptId,
                     total_value:              numericValue,
@@ -2303,6 +2591,12 @@
                     clearRevenueForm();
                 }
 
+                // Decree request: created ONCE, for the direct row only (savedEntryId
+                // is the direct row in both the new and the edit branch above).
+                if (decreeFields.needs_decree_renewal && savedEntryId) {
+                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId));
+                }
+
                 // Lets prescription-import-revenue.js know this exact
                 // service-type group is now actually persisted, so it can
                 // lock that row instead of relying on a timing guess.
@@ -2345,6 +2639,7 @@
                 //    "actual department" tag). ──────────────────────────────────
                 const revenueData = {
                     ...baseData,
+                    ...decreeFields,
                     department_id:     mainDeptId,
                     sub_department_id: mainDeptId,
                     total_value:       numericValue,
@@ -2389,6 +2684,12 @@
                     savedEntryId = revenueRes.data?.[0]?.id || null;
                     window.showToast('تم تسجيل الإيراد بنجاح', 'success');
                     clearRevenueForm();
+                }
+
+                // Decree request: create the real case (same RPC as the decree
+                // requests module) so smc-submissions.js can read it.
+                if (decreeFields.needs_decree_renewal && savedEntryId) {
+                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId));
                 }
 
                 // Lets prescription-import-revenue.js know this exact

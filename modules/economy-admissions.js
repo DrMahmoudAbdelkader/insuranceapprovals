@@ -1,4 +1,19 @@
-/* economy-admissions.js — v2 (full rebuild)
+/* economy-admissions.js — v2 (full rebuild) + v4 HIS-lookup rework
+ *
+ * v4 CHANGES (works with edge function import-sync-economy-patient v2):
+ *  - Edge function now reads name / phone / birth date / financial category /
+ *    nationality from the HMIS search-results table and the national ID from
+ *    CMIS (latest visit). Extras live under raw_his.hmis / raw_his.cmis.
+ *  - Phone, nationality and financial category ("نفقة" -> financial dropdown)
+ *    are now filled into the form; an unmatched financial category shows a
+ *    visible hint instead of silently staying empty.
+ *  - FIXED cross-patient contamination: searching patient B after A used to
+ *    leave A's phone/ID/nationality in any field B had no value for.
+ *  - Cached registry rows written by the old function (raw_his.schema_v < 2),
+ *    rows without a national ID, and rows older than 14 days are re-synced
+ *    automatically; "🔄 تحديث من HIS" forces it. If HIS is down the cached
+ *    copy is shown with a warning.
+ *  - Returned MR must equal the requested MR or the result is rejected.
  * Daily economy-department admissions + HIS patient registry sync.
  * Requires: axios, window.getHeaders(), authenticated Supabase session.
  *
@@ -292,6 +307,72 @@
   function normalizeNationality(value) {
     const s = String(value || '').trim().toLowerCase();
     return DEMONYM_TO_COUNTRY[s] || s;
+  }
+
+  /* ============================================================
+   * v4: HIS (HMIS + CMIS) LOOKUP HELPERS
+   * ============================================================ */
+  // Must match SCHEMA_VERSION in the edge function. Registry rows written by
+  // an older edge-function version (raw_his.schema_v missing/lower) may hold
+  // wrong-patient data, so they are silently re-synced on first lookup.
+  const HIS_SCHEMA_V = 2;
+  const HIS_REFRESH_AFTER_DAYS = 14;
+
+  // 'نفقة' must match 'نفقه' / 'النفقة' etc.
+  function normalizeArabic(s) {
+    return String(s || '').toLowerCase()
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+      .replace(/[إأآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ').trim();
+  }
+
+  // Exact (normalized) match first; otherwise a single unambiguous
+  // "contains" match. Returns null rather than guessing between several.
+  function matchFinancialCategory(hisValue, options) {
+    const needle = normalizeArabic(hisValue);
+    if (!needle) return null;
+    const list = (options || []).map(o => ({ o, n: normalizeArabic(o.label) })).filter(x => x.n);
+    const exact = list.find(x => x.n === needle);
+    if (exact) return exact.o;
+    if (needle.length < 3) return null;
+    const partial = list.filter(x => x.n.includes(needle) || (x.n.length >= 3 && needle.includes(x.n)));
+    return partial.length === 1 ? partial[0].o : null;
+  }
+
+  function registryNeedsRefresh(row) {
+    const raw = row.raw_his || {};
+    if (!raw.schema_v || raw.schema_v < HIS_SCHEMA_V) return true;      // written by the old, unreliable function
+    if (!row.national_id) return true;                                   // the required field is still missing
+    const t = Date.parse(row.last_synced_at || '');
+    return !t || (Date.now() - t) > HIS_REFRESH_AFTER_DAYS * 864e5;
+  }
+
+  const HIS_WARNING_AR = {
+    CMIS_NO_VISITS:           'لا يوجد سجل أو زيارات لهذا المريض في CMIS فلا يتوفر الرقم القومي — أدخله يدويًا.',
+    CMIS_FAILED:              'تعذر الاتصال بـ CMIS فلم يُجلب الرقم القومي — أدخله يدويًا أو اضغط «تحديث من HIS» لإعادة المحاولة.',
+    NID_NOT_IN_CMIS:          'لا يوجد رقم قومي مسجّل للمريض في CMIS — أدخله يدويًا.',
+    NID_UNVERIFIED:           'تعذر التحقق من الرقم القومي عبر CMIS.',
+    NID_FORMAT:               'الرقم القومي ليس 14 رقمًا — راجعه.',
+    BIRTHDATE_SOURCES_DIFFER: 'تاريخ الميلاد في HMIS يختلف عنه في CMIS — راجعه.',
+    BIRTHDATE_NID_MISMATCH:   'تاريخ الميلاد لا يطابق التاريخ المُشفّر في الرقم القومي — راجعه.'
+  };
+  function hisWarningsText(warnings) {
+    return (warnings || []).map(w => HIS_WARNING_AR[w.code] || w.message).filter(Boolean).join(' ');
+  }
+  function hisErrorText(e) {
+    const d = e?.response?.data;
+    if (!d) return 'تعذر الاتصال بخدمة المزامنة. تحقق من الاتصال وأعد المحاولة.';
+    const ref = d.request_id ? ` (رمز الطلب: ${d.request_id})` : '';
+    switch (d.code) {
+      case 'NOT_FOUND':   return 'المريض غير موجود في HIS.';
+      case 'AMBIGUOUS': {
+        const list = (d.candidates || []).map(c => `${c.mr}${c.name ? ' - ' + c.name : ''}`).join(' | ');
+        return `هذا الرقم القومي مسجّل على أكثر من ملف في HIS (${list}). ابحث برقم HIS (MR) بدلًا منه.`;
+      }
+      case 'MISMATCH':    return `تعارض بين HMIS وCMIS في الرقم القومي — لم يُحفظ أي شيء، راجع الملف يدويًا${ref}.`;
+      case 'BAD_REQUEST': return d.error || 'رقم البحث غير صالح.';
+      default:            return `تعذر جلب البيانات من HIS حاليًا، أعد المحاولة بعد لحظات${ref}.`;
+    }
   }
 
   /* ============================================================
@@ -1020,7 +1101,10 @@
               <input id="econAdmissionDate" type="date" class="ea-input" value="${today()}">
             </div>
             <div class="ea-field" style="justify-content:flex-end;">
-              <button id="econSearchBtn" class="ea-search-btn">🔍 بحث ومزامنة</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="econSearchBtn" type="button" class="ea-search-btn">🔍 بحث ومزامنة</button>
+                <button id="econRefreshBtn" type="button" class="ea-search-btn" style="background:#64748b;" title="تجاهل النسخة المحلية وإعادة الجلب من HIS">🔄 تحديث من HIS</button>
+              </div>
             </div>
           </div>
           <div id="econStatus" class="ea-status"></div>
@@ -1136,27 +1220,41 @@
   /* ============================================================
    * PATIENT LOOKUP
    * ============================================================ */
+  // Wipes everything a PREVIOUS patient left in the patient-derived fields.
+  // (set() below only writes non-empty values, so without this a patient
+  // whose phone/nationality is blank would silently inherit the last one's.)
+  function clearPatientFields() {
+    ['econHisMr','econLocalPatientId','econArabicName','econEnglishName','econNationalId','econPhone','econBirthDate','econLastVisit']
+      .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+    if (combos.nationality) combos.nationality.clear();
+    if (combos.financial) combos.financial.clear();
+  }
+
   function applyRegistryToForm(row) {
-    const set = (id, v) => { const el = document.getElementById(id); if (el && v != null && v !== '') el.value = v; };
-    set('econHisMr', row.his_mr);
-    set('econLocalPatientId', row.id);
-    set('econArabicName', row.arabic_name);
-    set('econEnglishName', row.english_name);
-    set('econNationalId', row.national_id);
-    set('econPhone', row.phone);
-    set('econBirthDate', fmtDate(row.birth_date));
-    set('econLastVisit', fmtDate(row.last_visit_date));
-
-    const badgeBox = document.getElementById('econPatientBadges');
-    if (badgeBox) {
-      const parts = [];
-      if (row.hospital_code) parts.push(`كود المستشفى: ${esc(row.hospital_code)}`);
-      if (row.visit_number != null) parts.push(`رقم الزيارة: ${esc(row.visit_number)}`);
-      if (row.last_synced_at) parts.push(`آخر مزامنة: ${esc(fmtDateTime(row.last_synced_at))}`);
-      badgeBox.innerHTML = parts.map(p => `<span class="ea-badge">${p}</span>`).join('');
-    }
-
     const raw = row.raw_his || {};
+    const hmis = raw.hmis || {};
+    const cmis = raw.cmis || {};
+    const mr = String(row.his_mr || raw.mr || '');
+    const loadedMr = (document.getElementById('econHisMr') || {}).value || '';
+    if (!loadedMr || loadedMr !== mr) clearPatientFields();   // different patient => start clean
+
+    const set = (id, v) => { const el = document.getElementById(id); if (el && v != null && v !== '') el.value = v; };
+    set('econHisMr', mr);
+    set('econLocalPatientId', row.id);
+    set('econArabicName', row.arabic_name || raw.arabic_name);
+    set('econEnglishName', row.english_name || raw.english_name);
+    set('econNationalId', row.national_id || raw.national_id);
+    set('econPhone', row.phone || raw.phone);
+    set('econBirthDate', fmtDate(row.birth_date) || ddmmyyyyToIso(raw.birth_date));
+    set('econLastVisit', fmtDate(row.last_visit_date) || ddmmyyyyToIso(hmis.last_visit_date));
+
+    const badges = [];
+    const hospital = row.hospital_code || cmis.hospital_code || hmis.hospital_code;
+    const visit = row.visit_number != null ? row.visit_number : cmis.visit_number;
+    if (hospital) badges.push(`كود المستشفى: ${esc(hospital)}`);
+    if (visit != null && visit !== '') badges.push(`رقم الزيارة: ${esc(visit)}`);
+    if (row.last_synced_at) badges.push(`آخر مزامنة: ${esc(fmtDateTime(row.last_synced_at))}`);
+
     const nationality = pick(raw, 'nationality', 'Nationality', 'NATIONALITY', 'nationality_ar');
     if (nationality && combos.nationality) {
       const opts = combos.nationality.getOptionsList();
@@ -1165,10 +1263,24 @@
       if (match) combos.nationality.setSelected(match.id, match.label);
       else combos.nationality.setSelected(null, String(nationality));
     }
+
+    // Financial category ("نفقة", ...) -> the financial-status dropdown.
+    const finCat = pick(raw, 'financial_category') || hmis.financial_category;
+    let finHint = '';
+    if (finCat && combos.financial) {
+      const m = matchFinancialCategory(finCat, combos.financial.getOptionsList());
+      if (m) combos.financial.setSelected(m.id, m.label);
+      else finHint = `<span class="ea-badge" style="background:#fffbeb;border-color:#f59e0b;color:#92400e;">الحالة المالية في HIS: ${esc(finCat)} — غير موجودة في القائمة، اختر الحالة المناسبة يدويًا</span>`;
+    }
+
+    const badgeBox = document.getElementById('econPatientBadges');
+    if (badgeBox) badgeBox.innerHTML = badges.map(p => `<span class="ea-badge">${p}</span>`).join('') + finHint;
     document.getElementById('econSyncHint').style.display = 'none';
   }
 
-  async function lookupPatient() {
+  // opts.force === true  ->  skip the local copy and re-read from HIS.
+  async function lookupPatient(opts) {
+    const force = !!(opts && opts.force === true);   // click handlers pass an Event here; only an explicit flag counts
     const type = document.getElementById('econSearchType').value;
     const value = document.getElementById('econSearchValue').value.trim();
     if (!value) return notify('أدخل رقم HIS أو الرقم القومي أولاً', 'error');
@@ -1176,38 +1288,53 @@
     setLookupStatus('جارٍ البحث في سجل المرضى المحلي...', 'loading');
 
     const column = type === 'mr' ? 'his_mr' : 'national_id';
+    let localRow = null;
     try {
       const r = await axios.get(`${SUPABASE_URL}/rest/v1/${T_REGISTRY}?select=*&${column}=eq.${encodeURIComponent(value)}&limit=1`, { headers: headers() });
       if (r.data && r.data.length) {
-        applyRegistryToForm(r.data[0]);
-        setLookupStatus('✓ تم العثور على المريض في السجل المحلي', 'success');
-        // Fire-and-forget: repairs the patients-table link for registry
-        // rows saved before this sync existed, or where a prior sync
-        // attempt failed. Never blocks the UI on this.
-        syncPatientsTable(r.data[0]).catch(() => {});
-        return;
+        localRow = r.data[0];
+        if (!force && !registryNeedsRefresh(localRow)) {
+          applyRegistryToForm(localRow);
+          setLookupStatus('✓ تم العثور على المريض في السجل المحلي', 'success');
+          // Repairs the patients-table link for older rows; never blocks the UI.
+          syncPatientsTable(localRow).catch(() => {});
+          return;
+        }
       }
     } catch (e) { console.warn('registry lookup failed', e?.response?.data || e.message); }
 
-    await syncFromHIS(type, value);
+    await syncFromHIS(type, value, localRow);
   }
 
-  async function syncFromHIS(type, value) {
-    setLookupStatus('غير موجود محليًا — جارٍ الجلب من نظام HIS ومزامنته...', 'loading');
+  // localRow (optional) = the cached copy we fall back to if HIS can't be reached.
+  async function syncFromHIS(type, value, localRow) {
+    setLookupStatus(localRow ? 'جارٍ تحديث بيانات المريض من نظام HIS...' : 'غير موجود محليًا — جارٍ الجلب من نظام HIS ومزامنته...', 'loading');
     try {
-      // system: 'hmis' is required here — without it the edge function
-      // silently falls back to the old CMIS flow, which never touches
-      // economy_patient_registry/patients the way the HMIS path does.
-      const r = await axios.post(EDGE_URL, { search_type: type, search_value: value, system: 'hmis' }, { headers: headers() });
+      const r = await axios.post(EDGE_URL, { search_type: type, search_value: value }, { headers: headers(), timeout: 70000 });
       const raw = r.data.patient || r.data;
+
+      // Belt and braces: never accept data for a different MR than requested.
+      if (type === 'mr' && String(raw.mr || '').replace(/^0+/, '') !== String(value).replace(/^0+/, '')) {
+        throw { response: { data: { code: 'MISMATCH', request_id: r.data.meta && r.data.meta.request_id } } };
+      }
+
       const registryRow = await upsertRegistry(raw, type, value);
       await syncPatientsTable(registryRow || raw);
       applyRegistryToForm(registryRow || raw);
-      setLookupStatus('✓ تم جلب بيانات المريض من HIS وحفظها في السجل المحلي', 'success');
+
+      const warn = hisWarningsText(r.data.warnings);
+      setLookupStatus('✓ تم جلب بيانات المريض من HIS وحفظها في السجل المحلي' + (warn ? ` ⚠ ${warn}` : ''), 'success');
     } catch (e) {
       console.error('HIS sync failed', e?.response?.data || e);
-      setLookupStatus(e?.response?.data?.error || 'تعذر العثور على المريض في HIS.', 'error');
-      document.getElementById('econSyncHint').style.display = 'block';
+      const msg = hisErrorText(e);
+      if (localRow) {
+        // HIS unavailable/unsure: keep working with the cached copy, but say so.
+        applyRegistryToForm(localRow);
+        setLookupStatus(`⚠ ${msg} — تم عرض النسخة المحلية المحفوظة (قد تكون غير محدّثة).`, 'error');
+      } else {
+        setLookupStatus(msg, 'error');
+        if (e?.response?.data?.code === 'NOT_FOUND') document.getElementById('econSyncHint').style.display = 'block';
+      }
     }
   }
 
@@ -2009,7 +2136,8 @@
     document.getElementById('econFilterUserSlot').outerHTML = `<div id="econFilterUserSlot">${plainSelect('econFilterUser', 'أُدخلت بواسطة', userProfiles)}</div>`;
 
     // Wire static buttons.
-    document.getElementById('econSearchBtn').onclick = lookupPatient;
+    document.getElementById('econSearchBtn').onclick = () => lookupPatient();
+    document.getElementById('econRefreshBtn').onclick = () => lookupPatient({ force: true });
     document.getElementById('econAdmissionForm').onsubmit = saveAdmission;
     document.getElementById('econResetBtn').onclick = () => { cancelEdit(); resetForm(); };
     document.getElementById('econCancelEditBtn').onclick = () => { cancelEdit(); resetForm(); };
