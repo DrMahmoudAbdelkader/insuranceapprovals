@@ -1114,10 +1114,15 @@
     // own smc_status_normalized says Admin_Letter in both cases. A
     // FINAL_DECLINED case with no such marker is still a refusal with a
     // reason, so its saved response text is shown too.
-    function smcOtherCaseStatusInfo(o) {
-        const tracking = smcOtherCaseTrackingById.get(Number(o.id));
-        const attempt = smcOtherCaseLatestAttemptById.get(Number(o.id)) || {};
-        const attemptText = smcOtherCaseAttemptTextById.get(Number(o.id)) || '';
+    //
+    // `maps` is optional: { tracking, latestAttempt, attemptText } (each a
+    // Map keyed by Number(case_id)). Omitted = this module's own smcOther*
+    // maps (the main list). The revenue-import dialog passes its own maps,
+    // built by smcLoadCaseStatusMaps(), so it never touches the main list's state.
+    function smcOtherCaseStatusInfo(o, maps) {
+        const tracking = (maps?.tracking || smcOtherCaseTrackingById).get(Number(o.id));
+        const attempt = (maps?.latestAttempt || smcOtherCaseLatestAttemptById).get(Number(o.id)) || {};
+        const attemptText = (maps?.attemptText || smcOtherCaseAttemptTextById).get(Number(o.id)) || '';
         const isAdminLetter = (tracking && tracking.tracking_bucket === 'admin_letter')
             || attempt.smc_status_normalized === 'Admin_Letter'
             || o.case_status === 'ADMIN_LETTER'
@@ -2293,6 +2298,48 @@
         renderSmcSourceBar();
     }
 
+    // Live SMC status + admin-letter text for a set of case ids, returned as
+    // maps (NOT written into the module-level smcOther* state, which belongs
+    // to the main list). Same three sources, same priority, as
+    // loadSmcSourceAndDuplicateContext() — read by smcOtherCaseStatusInfo(o, maps):
+    //   tracking      decree_smc_status_tracking (live status + letter text)
+    //   latestAttempt newest decree_request_attempts row per case (real SMC status + request no.)
+    //   attemptText   newest non-empty attempt response_text (the letter text)
+    // Best-effort: a missing view/table only means coarser status labels.
+    async function smcLoadCaseStatusMaps(caseIds) {
+        const maps = { tracking: new Map(), latestAttempt: new Map(), attemptText: new Map() };
+        const ids = [...new Set((caseIds || []).filter(Boolean).map(Number))];
+        for (const chunk of chunkArray(ids, 100)) {
+            try {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_smc_status_tracking?select=case_id,live_status,tracking_bucket,admin_letter_response_text,admin_letter_committee_date&case_id=in.(${chunk.join(',')})`, { headers: getHeaders() });
+                (res.data || []).forEach(t => maps.tracking.set(Number(t.case_id), t));
+            } catch (error) {
+                console.warn('[smc-submissions] import: could not load live SMC status', error.response?.data?.message || error.message);
+                break;
+            }
+        }
+        for (const chunk of chunkArray(ids, 100)) {
+            try {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=case_id,website_request_id,response_text,smc_status_raw,smc_status_normalized,created_at&case_id=in.(${chunk.join(',')})&order=created_at.desc&limit=5000`, { headers: getHeaders() });
+                (res.data || []).forEach(a => {
+                    const cid = Number(a.case_id);
+                    if (!maps.latestAttempt.has(cid)) {
+                        maps.latestAttempt.set(cid, {
+                            website_request_id: a.website_request_id || '',
+                            smc_status_raw: a.smc_status_raw || '',
+                            smc_status_normalized: a.smc_status_normalized || '',
+                        });
+                    }
+                    if (!maps.attemptText.has(cid) && a.response_text) maps.attemptText.set(cid, a.response_text);
+                });
+            } catch (error) {
+                console.warn('[smc-submissions] import: could not load attempts', error.response?.data?.message || error.message);
+                break;
+            }
+        }
+        return maps;
+    }
+
     // Everything the review modal needs, resolved once per open.
     async function loadRevenueImportCandidates(opts) {
         const entriesUrl = `${SUPABASE_URL}/rest/v1/revenue_entries?select=id,revenue_date,department_id,sub_department_id,patient_id,created_by,decree_treatment_plan_id,decree_renewal_name,decree_renewal_processed,patients(id,name,national_id,patient_file_number)&needs_decree_renewal=eq.true&decree_request_case_id=is.null&order=revenue_date.asc,id.asc`;
@@ -2319,20 +2366,61 @@
             (res.data || []).forEach(p => planById.set(Number(p.id), p));
         }
 
-        // Existing cases of the same patients, for the duplicate flags (best-effort).
-        const existingByKey = new Map();
+        // Every request these patients have in decree_request_cases from the last
+        // SMC_DUP_LOOKBACK_DAYS days — ANY plan, ANY status (including READY_TO_SUBMIT,
+        // which the main list's "other cases" query leaves out because those are
+        // rows of the main list itself). Two uses:
+        //   1. "same plan" ones drive the duplicate flag (cancelled/closed ones are
+        //      shown but never counted — same rule as SMC_DUP_IGNORED_STATUSES);
+        //   2. the full list is shown as text under each row, so a person can
+        //      verify a duplicate — or confirm there is none — without leaving the dialog.
+        // If this lookup FAILS the rows must not look "clean": historyFailed is set
+        // and the dialog says the check could not be made.
+        const historyByPatient = new Map();   // Number(patient_id) -> [history item], newest first
+        let historyFailed = false;
         try {
             const patientIds = [...new Set(withPlan.map(r => Number(r.patient_id)).filter(Boolean))];
+            const cutoffIso = new Date(Date.now() - SMC_DUP_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+            let cases = [];
             for (const ids of chunkArray(patientIds, 100)) {
-                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,case_status&patient_id=in.(${ids.join(',')})&plan_source=eq.OFFICIAL&case_status=neq.CANCELLED`, { headers: getHeaders() });
-                (res.data || []).forEach(c => {
-                    const key = `${c.patient_id}|${c.treatment_plan_id}`;
-                    if (!existingByKey.has(key)) existingByKey.set(key, []);
-                    existingByKey.get(key).push({ id: c.id, status: c.case_status });
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,custom_treatment_plan_id,case_status,created_at&patient_id=in.(${ids.join(',')})&created_at=gte.${cutoffIso}&order=created_at.desc`, { headers: getHeaders() });
+                cases = cases.concat(res.data || []);
+            }
+            if (cases.length) {
+                // Plan names + MDT text of those cases (official and custom plans).
+                const officialById = new Map(planById);
+                const missingOfficial = [...new Set(cases.filter(c => c.plan_source === 'OFFICIAL' && c.treatment_plan_id && !officialById.has(Number(c.treatment_plan_id))).map(c => Number(c.treatment_plan_id)))];
+                for (const ids of chunkArray(missingOfficial, 100)) {
+                    const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text&id=in.(${ids.join(',')})`, { headers: getHeaders() });
+                    (res.data || []).forEach(p => officialById.set(Number(p.id), p));
+                }
+                const customById = new Map();
+                const customIds = [...new Set(cases.filter(c => c.plan_source !== 'OFFICIAL' && c.custom_treatment_plan_id).map(c => Number(c.custom_treatment_plan_id)))];
+                for (const ids of chunkArray(customIds, 100)) {
+                    const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text&id=in.(${ids.join(',')})`, { headers: getHeaders() });
+                    (res.data || []).forEach(p => customById.set(Number(p.id), p));
+                }
+                const maps = await smcLoadCaseStatusMaps(cases.map(c => c.id));
+                cases.forEach(c => {
+                    const isOfficial = c.plan_source === 'OFFICIAL';
+                    const p = isOfficial ? officialById.get(Number(c.treatment_plan_id)) : customById.get(Number(c.custom_treatment_plan_id));
+                    const planName = p?.reception_display_name || '';
+                    const pid = Number(c.patient_id);
+                    if (!historyByPatient.has(pid)) historyByPatient.set(pid, []);
+                    historyByPatient.get(pid).push({
+                        id: Number(c.id), status: c.case_status, createdAt: c.created_at,
+                        isCustom: !isOfficial,
+                        officialPlanId: isOfficial ? Number(c.treatment_plan_id) : null,
+                        planName, planNameKey: normalizePlanName(planName),
+                        planMdt: p?.mdt_treatment_plan_text || '',
+                        ignored: SMC_DUP_IGNORED_STATUSES.has(c.case_status),
+                        info: smcOtherCaseStatusInfo(c, maps),
+                    });
                 });
             }
         } catch (error) {
-            console.warn('[smc-submissions] import: could not load existing cases for duplicate flags', error.response?.data?.message || error.message);
+            historyFailed = true;
+            console.warn('[smc-submissions] import: could not load the patients\' recent requests for the duplicate check', error.response?.data?.message || error.message);
         }
 
         // Who created each revenue entry — recorded as the request's submitter.
@@ -2347,7 +2435,7 @@
         const rows = withPlan.map(entry => {
             const plan = planById.get(Number(entry.decree_treatment_plan_id)) || null;
             const patient = entry.patients || null;
-            const row = { entry, plan, patient, blocked: '', dxCodes: [], dxNames: [], dxChoice: '', needsDx: false, dupBatch: null, dupExisting: [], activeExisting: false };
+            const row = { entry, plan, patient, blocked: '', dxCodes: [], dxNames: [], dxChoice: '', needsDx: false, dupBatch: null, dupExisting: [], activeExisting: false, history: [], historyFailed };
             if (!plan || plan.is_active === false) row.blocked = 'الخطة غير موجودة أو غير مفعلة في الكتالوج';
             else if (!patient) row.blocked = 'لم يتم العثور على بيانات المريض';
             else if (!patient.national_id) row.blocked = 'لا يوجد رقم قومي للمريض — لا يمكن تقديم الطلب';
@@ -2359,25 +2447,40 @@
                 else if (row.dxCodes.length > 1) row.needsDx = true;
                 else row.blocked = 'الخطة تتطلب كود تشخيص ولا توجد أكواد مسموحة لها في الكتالوج';
             }
+            // The patient's requests of the last 30 days, each marked "same plan" or not.
+            // Same plan = the same official plan id, or a CUSTOM-plan request whose plan NAME
+            // equals this plan's name (a custom plan later tied to an official one keeps
+            // plan_source='CUSTOM' — see resolveOtherCasePlanKey for the same reasoning).
+            const planNameKey = plan ? normalizePlanName(plan.reception_display_name) : '';
+            row.history = (historyByPatient.get(Number(entry.patient_id)) || []).map(h => ({
+                ...h,
+                samePlan: !!plan && (h.officialPlanId === Number(plan.id) || (h.isCustom && !!planNameKey && h.planNameKey === planNameKey)),
+            }));
             if (!row.blocked) {
-                const existing = existingByKey.get(`${entry.patient_id}|${plan.id}`) || [];
-                row.dupExisting = existing;
-                row.activeExisting = existing.some(c => SMC_ACTIVE_CASE_STATUSES.has(c.status));
+                row.dupExisting = row.history.filter(h => h.samePlan && !h.ignored);
+                row.activeExisting = row.dupExisting.some(c => SMC_ACTIVE_CASE_STATUSES.has(c.status));
             }
             return row;
         });
 
-        // Same patient + same plan twice inside the list itself: only the first
-        // (earliest) is a request, the rest are flagged and left unchecked.
+        importRecomputeBatchDuplicates(rows);
+
+        return { rows, legacy, stats, namesById };
+    }
+
+    // Same patient + same plan twice inside the list itself: only the first
+    // (earliest) is a request, the rest are flagged and left unchecked.
+    // Re-run after a row is cleared so a row is never left pointing at an
+    // entry that is no longer in the list.
+    function importRecomputeBatchDuplicates(rows) {
         const firstByKey = new Map();
         rows.forEach(row => {
+            row.dupBatch = null;
             if (row.blocked) return;
             const key = `${row.entry.patient_id}|${row.plan.id}`;
             if (!firstByKey.has(key)) firstByKey.set(key, row);
             else row.dupBatch = firstByKey.get(key).entry.id;
         });
-
-        return { rows, legacy, stats, namesById };
     }
 
     function importRowCanInject(row) {
@@ -2413,7 +2516,7 @@
                 <div id="smcImportFooter" class="mt-3 pt-3 border-t flex items-center justify-between flex-wrap gap-2"></div>
             </div>`;
         document.body.appendChild(overlay);
-        smcImportState = { rows: [], legacy: [], stats: {}, namesById: {}, selected: new Set(), running: false, progress: 0, total: 0, results: [], loading: true, opts };
+        smcImportState = { rows: [], legacy: [], stats: {}, namesById: {}, selected: new Set(), expanded: new Set(), running: false, progress: 0, total: 0, results: [], loading: true, opts };
 
         overlay.addEventListener('click', (e) => {
             const action = e.target.closest('[data-imp-action]')?.dataset.impAction;
@@ -2424,6 +2527,17 @@
                 renderRevenueImportModal();
             }
             if (action === 'clear' && smcImportState) { smcImportState.selected.clear(); renderRevenueImportModal(); }
+            if (action === 'toggle' && smcImportState) {
+                // Expand/collapse a plan text or admin-letter text under a row. Kept in state
+                // (not just in the DOM) so it survives the re-render every checkbox click causes.
+                const key = e.target.closest('[data-imp-action="toggle"]').dataset.key;
+                if (smcImportState.expanded.has(key)) smcImportState.expanded.delete(key); else smcImportState.expanded.add(key);
+                renderRevenueImportModal();
+            }
+            if (action === 'clear-entry') {
+                const btn = e.target.closest('[data-imp-action="clear-entry"]');
+                clearRevenueEntryFromImport(Number(btn.dataset.entry));
+            }
             if (action === 'link') {
                 const btn = e.target.closest('[data-imp-action="link"]');
                 linkRevenueEntryToCase(Number(btn.dataset.entry), Number(btn.dataset.case));
@@ -2469,6 +2583,59 @@
         }
     }
 
+    // Text list of everything this patient requested in the last SMC_DUP_LOOKBACK_DAYS
+    // days (any plan, any status), shown under each row of the import dialog. Lets a
+    // person check a flagged duplicate really is the same treatment plan — and, on a
+    // row that was NOT flagged, confirm the patient has nothing recent. A line marked
+    // "نفس الخطة" is the one that raised the flag; admin-letter lines can expand to the
+    // letter's response text; the plan text (MDT) expands too so plans can be compared.
+    function importHistoryHtml(st, row) {
+        const eid = Number(row.entry.id);
+        const isOpen = (k) => st.expanded.has(k);
+        const toggle = (k, label) => `<button type="button" data-imp-action="toggle" data-key="${escapeHtml(k)}" class="text-indigo-700 underline">${label}</button>`;
+        if (row.historyFailed) {
+            return `<div class="mt-2 text-xs px-2 py-1 rounded bg-rose-50 border border-rose-200 text-rose-800">⚠ تعذر تحميل طلبات هذا المريض السابقة — لا يمكن التحقق من التكرار. لا تعتبر غياب التنبيه دليلاً على عدم وجود طلب سابق.</div>`;
+        }
+        if (!row.history.length) {
+            return `<div class="mt-2 text-xs text-emerald-700">لا توجد أي طلبات قرارات لهذا المريض خلال آخر ${SMC_DUP_LOOKBACK_DAYS} يوم — لا يوجد تكرار.</div>`;
+        }
+        const tone = (c) => {
+            if (c.ignored) return 'bg-slate-100 text-slate-500';
+            if (c.status === 'FINAL_APPROVED') return 'bg-emerald-100 text-emerald-800';
+            if (c.info.isAdminLetter) return 'bg-rose-100 text-rose-800';
+            return 'bg-sky-100 text-sky-800';
+        };
+        const lines = row.history.map((c, i) => {
+            const planKey = `${eid}-${c.id}-plan`, letterKey = `${eid}-${c.id}-letter`;
+            const canLink = c.samePlan && !c.ignored && !smcRevenueLinks.has(Number(c.id));
+            return `<div class="py-1 ${i ? 'border-t' : ''} ${c.ignored ? 'opacity-60' : ''}">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span class="font-mono">#${c.id}</span>
+                    <span class="text-slate-500">${c.createdAt ? escapeHtml(String(c.createdAt).slice(0, 10)) : '-'}</span>
+                    ${c.samePlan ? '<span class="px-1.5 py-0.5 rounded bg-rose-600 text-white">نفس الخطة</span>' : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">خطة مختلفة</span>'}
+                    <span class="font-semibold text-slate-800">${escapeHtml(c.planName || 'خطة غير معروفة')}</span>
+                    <span class="px-1.5 py-0.5 rounded ${tone(c)}">${escapeHtml(c.info.label)}</span>
+                    ${c.info.requestNumber ? `<span class="text-slate-500">(رقم طلب SMC: ${escapeHtml(c.info.requestNumber)})</span>` : ''}
+                    ${c.ignored ? '<span class="text-slate-500">(لا يُحتسب كتكرار)</span>' : ''}
+                </div>
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                    ${c.planMdt ? toggle(planKey, isOpen(planKey) ? 'إخفاء نص الخطة' : 'عرض نص الخطة') : ''}
+                    ${c.info.isAdminLetter ? toggle(letterKey, isOpen(letterKey) ? 'إخفاء نص الخطاب الإداري' : 'عرض نص الخطاب الإداري') : ''}
+                    ${canLink ? `<button type="button" data-imp-action="link" data-entry="${eid}" data-case="${Number(c.id)}" class="px-2 py-0.5 rounded border border-indigo-300 text-indigo-700 bg-white hover:bg-indigo-50" title="اعتبر الطلب القائم #${escapeHtml(c.id)} هو طلب هذا القيد (ربط فقط، بدون إنشاء طلب جديد)">ربط بالطلب #${escapeHtml(c.id)}</button>` : ''}
+                </div>
+                ${c.planMdt && isOpen(planKey) ? `<div class="mt-1 p-2 rounded bg-slate-50 border text-slate-700" style="white-space:pre-wrap;">${escapeHtml(c.planMdt)}</div>` : ''}
+                ${c.info.isAdminLetter && isOpen(letterKey) ? `<div class="mt-1 p-2 rounded bg-rose-50 border border-rose-200 text-rose-900" style="white-space:pre-wrap;">${c.info.adminLetterText
+                    ? escapeHtml(c.info.adminLetterText) + (c.info.adminLetterDate ? `<div class="text-slate-500 mt-1">تاريخ اللجنة: ${escapeHtml(c.info.adminLetterDate)}</div>` : '')
+                    : 'لا يوجد نص خطاب محفوظ بعد لهذا الطلب — راجعه من وحدة متابعة حالة الطلبات.'}</div>` : ''}
+            </div>`;
+        }).join('');
+        const sameCount = row.history.filter(c => c.samePlan && !c.ignored).length;
+        return `<div class="mt-2 text-xs border rounded bg-white p-2">
+            <div class="font-semibold text-slate-700 mb-1">طلبات المريض خلال آخر ${SMC_DUP_LOOKBACK_DAYS} يوم (${row.history.length})${sameCount ? ` · <span class="text-rose-700">${sameCount} بنفس الخطة</span>` : ''}</div>
+            ${lines}
+        </div>`;
+    }
+
     function renderRevenueImportModal() {
         const overlay = document.getElementById(IMPORT_MODAL_ID);
         const st = smcImportState;
@@ -2493,12 +2660,7 @@
             if (row.blocked) chips.push(`<span class="inline-block text-xs px-2 py-0.5 rounded bg-rose-100 text-rose-800">⛔ ${escapeHtml(row.blocked)}</span>`);
             if (row.dupBatch) chips.push(`<span class="inline-block text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-800">مكرر داخل القائمة — نفس المريض والخطة (قيد #${escapeHtml(row.dupBatch)})</span>`);
             if (row.dupExisting.length) {
-                chips.push(`<span class="inline-block text-xs px-2 py-0.5 rounded ${row.activeExisting ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'}">${row.activeExisting ? '⚠ يوجد طلب قائم' : 'طلب سابق منتهي'} لنفس المريض والخطة: ${row.dupExisting.map(c => `#${escapeHtml(c.id)} (${escapeHtml(SMC_CASE_STATUS_LABELS[c.status] || c.status)})`).join('، ')}</span>`);
-                // If that existing request IS this revenue entry's own request (created
-                // earlier but never linked back), let the user link it instead of
-                // creating another one.
-                row.dupExisting.filter(c => !smcRevenueLinks.has(Number(c.id))).forEach(c => chips.push(
-                    `<button type="button" data-imp-action="link" data-entry="${Number(row.entry.id)}" data-case="${Number(c.id)}" class="text-xs px-2 py-0.5 rounded border border-indigo-300 text-indigo-700 bg-white hover:bg-indigo-50" title="اعتبر الطلب القائم #${escapeHtml(c.id)} هو طلب هذا القيد (ربط فقط، بدون إنشاء طلب جديد)">ربط بالطلب #${escapeHtml(c.id)}</button>`));
+                chips.push(`<span class="inline-block text-xs px-2 py-0.5 rounded ${row.activeExisting ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'}">${row.activeExisting ? '⚠ يوجد طلب قائم' : 'طلب سابق منتهي'} لنفس المريض والخطة: ${row.dupExisting.map(c => `#${escapeHtml(c.id)} (${escapeHtml(c.info.label)})`).join('، ')}</span>`);
             }
             if (!row.blocked && !(row.plan?.mdt_treatment_plan_text || '').trim()) chips.push(`<span class="inline-block text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-800">الخطة بلا نص MDT — سيظهر "يحتاج مراجعة" حتى يُستكمل</span>`);
             if (row.needsDx) chips.push(`<select data-imp-dx="${Number(row.entry.id)}" class="text-xs border rounded px-1 py-0.5"><option value="">اختر كود التشخيص (مطلوب)</option>${row.dxCodes.map((c, i) => `<option value="${escapeHtml(c)}" ${row.dxChoice === c ? 'selected' : ''}>${escapeHtml(c)}${row.dxNames[i] ? ' — ' + escapeHtml(row.dxNames[i]) : ''}</option>`).join('')}</select>`);
@@ -2515,7 +2677,9 @@
                 <td class="p-2"><div class="font-semibold">${escapeHtml(row.patient?.name || `مريض #${row.entry.patient_id}`)}</div><div class="text-xs font-mono text-slate-500">${escapeHtml(row.patient?.national_id || '-')}</div></td>
                 <td class="p-2 text-xs">${escapeHtml(row.plan?.cancer_type_group || '-')}</td>
                 <td class="p-2"><div>${escapeHtml(row.plan?.reception_display_name || row.entry.decree_renewal_name || '-')}</div>${row.plan ? `<div class="text-xs text-slate-400">الفئة: ${escapeHtml(smcCategoryLabel(row.plan.default_request_category) || 'فارغ')} (${escapeHtml(smcCategoryValue(row.plan.default_request_category) || 'فارغ')}) · MDT: ${(row.plan.mdt_treatment_plan_text || '').trim() ? '✓' : '✗'} · التقرير: ${(row.plan.medical_report_treatment_plan_text || '').trim() ? '✓' : '✗'}</div>` : ''}</td>
-                <td class="p-2">${statusChips(row) || '<span class="text-emerald-700 text-xs">جاهز للإدراج</span>'}</td>
+                <td class="p-2" style="min-width:380px;">${statusChips(row) || '<span class="text-emerald-700 text-xs">جاهز للإدراج</span>'}
+                    ${importHistoryHtml(st, row)}
+                    <div class="mt-2"><button type="button" data-imp-action="clear-entry" data-entry="${id}" ${st.running ? 'disabled' : ''} class="text-xs px-2 py-1 rounded border border-emerald-300 text-emerald-800 bg-white hover:bg-emerald-50 disabled:opacity-40" title="اعتبار هذا القيد مُعالَجاً دون إنشاء طلب — لن يظهر في هذه القائمة مرة أخرى">✓ مكرر مؤكد / غير مطلوب — إزالة من القائمة</button></div></td>
             </tr>`;
         }).join('');
 
@@ -2590,6 +2754,46 @@
         global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { linked: 1 } }));
         refreshRevenueImportCount();
         if (initialized) await loadSmcSubmissionData();
+    }
+
+    // Takes a revenue entry OFF this list without creating a request — for when a
+    // person has checked the row(s) under it and the treatment was already
+    // requested, so it must not keep coming back every time the dialog opens.
+    //
+    // It sets decree_renewal_processed = true (+ _at), which is exactly what
+    // "تحديد كمعالج" in the renewal patient tracker sets and what
+    // loadRevenueImportCandidates() already skips ("تمت معالجته في صفحة المتابعة").
+    // So: no new column/migration, the entry shows there as "تمت المعالجة" with the
+    // time, and "إرجاع للمعلّق" over there puts it back on this list. The entry is
+    // not linked to any case, so no request is badged "من الإيرادات" by mistake.
+    async function clearRevenueEntryFromImport(entryId) {
+        const st = smcImportState;
+        if (!st || st.running || !entryId) return;
+        const row = st.rows.find(r => Number(r.entry.id) === Number(entryId));
+        if (!row) return;
+        const sameIds = row.dupExisting.map(c => `#${c.id} (${c.info.label})`).join('، ');
+        const msg = `سيتم اعتبار قيد الإيراد هذا مُعالَجاً دون إنشاء طلب قرار جديد:\n` +
+            `${row.patient?.name || `مريض #${row.entry.patient_id}`} — ${row.plan?.reception_display_name || row.entry.decree_renewal_name || '-'} — ${String(row.entry.revenue_date || '').slice(0, 10)}\n\n` +
+            (sameIds
+                ? `الطلب القائم لنفس الخطة (خلال آخر ${SMC_DUP_LOOKBACK_DAYS} يوم): ${sameIds}\n\n`
+                : `⚠ لم يُعثر على طلب لنفس الخطة خلال آخر ${SMC_DUP_LOOKBACK_DAYS} يوم — تأكد أنه غير مطلوب فعلاً.\n\n`) +
+            `لن يظهر هذا القيد في هذه القائمة مرة أخرى.\nللتراجع: صفحة متابعة تجديد القرارات ← «إرجاع للمعلّق».\n\nمتابعة؟`;
+        if (!global.confirm(msg)) return;
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/revenue_entries?id=eq.${Number(entryId)}`,
+                { decree_renewal_processed: true, decree_renewal_processed_at: new Date().toISOString() }, { headers: getHeaders() });
+        } catch (error) {
+            toast(`تعذرت الإزالة: ${error.response?.data?.message || error.message}`, 'error');
+            return;
+        }
+        st.rows = st.rows.filter(r => Number(r.entry.id) !== Number(entryId));
+        st.selected.delete(Number(entryId));
+        st.stats.processedSkipped = (st.stats.processedSkipped || 0) + 1;
+        importRecomputeBatchDuplicates(st.rows);
+        toast('تمت إزالة القيد من القائمة', 'success');
+        renderRevenueImportModal();
+        global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { cleared: 1 } }));
+        refreshRevenueImportCount();
     }
 
     // One RPC call for one revenue row. Never throws.
