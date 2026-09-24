@@ -336,8 +336,8 @@
 <div id="detailModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white rounded-xl w-full max-w-4xl max-h-[80vh] overflow-y-auto"><div class="p-6"><div class="flex justify-between items-center mb-4"><h3 id="modalTitle" class="text-xl font-bold">التفاصيل</h3><button onclick="closeModal('detailModal')" class="text-gray-500 hover:text-gray-700"><i class="ri-close-line text-2xl"></i></button></div><div id="modalContent"></div></div></div></div>
 
 <script>
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdzc3FicWVmanl4a2Vnc2ZkbmZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwOTExNjAsImV4cCI6MjA5MzY2NzE2MH0.z0urhFj7denStUvzQ-oU-7-l6XrMvHCoU0jPjr3x5Ic';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFheWhrdnRna2ZseHZsaHN0aXV6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxMDYzODQsImV4cCI6MjEwNTY4MjM4NH0.pGpJFXFmMCfKv1ROeEIHRvOiCt_PJau0m35YFQGd6DY';
     
     let currentUser = null, currentUserProfile = null, allPatients = [], allServiceItems = [], serviceTypes = [], cartItems = [], currentReportData = [], currentReportType = 'approvals';
     let predefinedDescriptions = [], selectedPatientForPurchase = null;
