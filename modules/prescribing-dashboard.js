@@ -34,7 +34,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co'; // same project as other modules — update if investigations lives elsewhere
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co'; // same project as other modules — update if investigations lives elsewhere
 
     const PALETTE = [
         '#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6',
@@ -42,35 +42,42 @@
         '#a855f7', '#0ea5e9', '#d946ef', '#64748b', '#f43f5e'
     ];
 
-    /* ── Working-day calendar — SAME rule as the revenue dashboard ──────────
-     * "Working day" = calendar day minus Fridays minus NATIONAL_HOLIDAYS.
-     * Used ONLY as the divisor for normalized ("X/working day") figures —
-     * it never removes any investigation/order from the raw totals, even if
-     * it happened on a Friday or holiday. Keep this list in sync with
-     * dashboard.js's NATIONAL_HOLIDAYS if holiday dates ever change there. */
-    const NATIONAL_HOLIDAYS = new Set([
-        // 2026
-        '2026-01-07', '2026-01-25', '2026-04-25', '2026-05-01',
-        '2026-06-30', '2026-07-23', '2026-10-06',
-        // 2027
-        '2027-01-07', '2027-01-25', '2027-04-25', '2027-05-01',
-        '2027-06-30', '2027-07-23', '2027-10-06',
-        // TODO: Eid al-Fitr, Eid al-Adha, Islamic New Year, Prophet's
-        // Birthday, Sham El Nessim — movable dates, add once known.
+    /* ── Prescription working-day normalization ─────────────────────────
+     * All investigation data originates in outpatient daily prescriptions.
+     * Normalized values therefore use only the outpatient and daycare rules
+     * exposed by dept-normalization.js.  Raw investigation totals are never
+     * filtered out by the divisor.
+     */
+    const FALLBACK_NATIONAL_HOLIDAYS = new Set([
+        '2026-01-07', '2026-01-29', '2026-03-19', '2026-03-20', '2026-03-21', '2026-03-22', '2026-03-23',
+        '2026-04-13', '2026-04-25', '2026-05-07', '2026-05-26', '2026-05-27', '2026-05-28', '2026-05-29',
+        '2026-05-30', '2026-05-31', '2026-06-18', '2026-07-02', '2026-07-23', '2026-08-26', '2026-10-06',
+        '2027-01-07', '2027-01-25', '2027-03-20', '2027-03-21', '2027-03-22', '2027-04-25', '2027-05-03',
+        '2027-05-06', '2027-05-15', '2027-05-16', '2027-05-17', '2027-05-18', '2027-05-19', '2027-06-10',
+        '2027-07-01', '2027-07-23', '2027-08-19', '2027-10-06',
     ]);
-    function isFriday(dateStr) { return new Date(dateStr + 'T00:00:00').getDay() === 5; }
-    function isWorkingDay(dateStr) { return !isFriday(dateStr) && !NATIONAL_HOLIDAYS.has(dateStr); }
-    function computeWorkingDays(from, to) {
+    function localISODate(d) {
+        const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+    function fallbackPrescribingWorkingDays(source, from, to) {
         if (!from || !to) return 1;
+        const daycare = String(source || '').trim().toLowerCase() === 'daycare';
         let count = 0;
-        const cur = new Date(from + 'T00:00:00');
-        const end = new Date(to + 'T00:00:00');
+        const cur = new Date(from + 'T00:00:00'), end = new Date(to + 'T00:00:00');
         while (cur <= end) {
-            const iso = cur.toISOString().slice(0, 10);
-            if (isWorkingDay(iso)) count++;
+            const iso = localISODate(cur);
+            if (cur.getDay() !== 5 && (daycare || !FALLBACK_NATIONAL_HOLIDAYS.has(iso))) count++;
             cur.setDate(cur.getDate() + 1);
         }
         return Math.max(1, count);
+    }
+    function computeWorkingDays(from, to, source) {
+        if (!from || !to) return 1;
+        if (window.DeptNormalization && typeof window.DeptNormalization.computePrescribingWorkingDays === 'function') {
+            return window.DeptNormalization.computePrescribingWorkingDays(source || 'outpatient', from, to);
+        }
+        return fallbackPrescribingWorkingDays(source || 'outpatient', from, to);
     }
 
     /* ── Service-type taxonomy ────────────────────────────────────────────
@@ -140,12 +147,18 @@
     let lastMetrics = null;
     let lastMdtMetrics = null;
     let lastPeriodLabel = '';
+    let lastCompare = null; // { mA, mB, mmA, mmB, wdA, wdB, fromA, toA, fromB, toB, labelA, labelB }
     let state = {
         period: 'month', customFrom: null, customTo: null,
         physicianSearch: '', testSearch: '',
         physicianSort: { col: 'total', dir: 'desc' },
         deepPhysician: null,
         mdtClinicSearch: '', mdtClinicSort: { col: 'total', dir: 'desc' },
+        compareMode: false,
+        cmpA: { from: null, to: null },
+        cmpB: { from: null, to: null },
+        // The only permitted normalization sources for prescribing analytics.
+        compareNormalization: 'outpatient',
     };
 
     /* ── Formatting helpers ── */
@@ -559,8 +572,8 @@
         // same rule as the revenue dashboard. Use the selected period's
         // [from,to] when one was given (explicit period filter); otherwise
         // fall back to the actual min/max dates seen in the data (period='all').
-        const workingDays = (from && to) ? computeWorkingDays(from, to)
-            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate)
+        const workingDays = (from && to) ? computeWorkingDays(from, to, state.compareNormalization)
+            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate, state.compareNormalization)
             : 1;
 
         turnaroundDays.sort((a, b) => a - b);
@@ -719,8 +732,8 @@
         const dayList = Array.from(byDay.values()).sort((a, b) => a.date < b.date ? -1 : 1);
         const clinicList = Array.from(byClinic.values()).map(c => ({ ...c, docRate: pct(c.documented, c.total) }));
 
-        const workingDays = (from && to) ? computeWorkingDays(from, to)
-            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate)
+        const workingDays = (from && to) ? computeWorkingDays(from, to, state.compareNormalization)
+            : (minDate && maxDate) ? computeWorkingDays(minDate, maxDate, state.compareNormalization)
             : 1;
 
         const categoryList = Object.entries(byCategory)
@@ -816,10 +829,51 @@
         </div>
         <button onclick="window._pd.refresh()" class="px-4 py-1.5 rounded-full text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1 shadow-sm">
             <i class="ri-refresh-line"></i> Refresh</button>
+        <button onclick="window._pd.toggleCompare()"
+            class="px-4 py-1.5 rounded-full text-sm font-medium flex items-center gap-1 shadow-sm border ${state.compareMode ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700' : 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50'}">
+            <i class="ri-scales-3-line"></i> Compare Periods</button>
         <button id="pdExportBtn" onclick="window._pd.exportExcel()" class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
     </div>
 </div>
+
+<!-- ══ COMPARE INPUTS ══ -->
+${state.compareMode ? `
+<div class="bg-rose-50 border border-rose-200 rounded-xl p-4 mb-4">
+    <p class="text-xs text-rose-700 font-bold uppercase tracking-wide mb-3 flex items-center gap-1">
+        <i class="ri-scales-3-line"></i> Select Two Periods to Compare
+    </p>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="bg-white rounded-lg p-3 border border-indigo-200">
+            <p class="text-xs text-indigo-600 font-semibold mb-2 uppercase tracking-wide">Period A (baseline)</p>
+            <div class="flex gap-2 items-center flex-wrap">
+                <input type="date" id="pdCmpFromA" value="${state.cmpA.from || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+                <span class="text-gray-400 text-xs">—</span>
+                <input type="date" id="pdCmpToA" value="${state.cmpA.to || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+            </div>
+        </div>
+        <div class="bg-white rounded-lg p-3 border border-rose-200">
+            <p class="text-xs text-rose-600 font-semibold mb-2 uppercase tracking-wide">Period B (comparison)</p>
+            <div class="flex gap-2 items-center flex-wrap">
+                <input type="date" id="pdCmpFromB" value="${state.cmpB.from || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+                <span class="text-gray-400 text-xs">—</span>
+                <input type="date" id="pdCmpToB" value="${state.cmpB.to || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
+            </div>
+        </div>
+    </div>
+    <div class="flex flex-wrap gap-3 items-center mt-3">
+        <label class="text-xs text-gray-600 font-medium">Normalize as
+            <select id="pdCompareNorm" onchange="window._pd.setCompareNormalization(this.value)" class="ml-1 text-xs border border-gray-300 rounded px-2 py-1.5 bg-white">
+                <option value="outpatient" ${state.compareNormalization === 'outpatient' ? 'selected' : ''}>Outpatient — Fridays + national holidays excluded</option>
+                <option value="daycare" ${state.compareNormalization === 'daycare' ? 'selected' : ''}>Daycare — Fridays excluded only</option>
+            </select>
+        </label>
+        <button onclick="window._pd.runCompare()" class="px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 shadow-sm flex items-center gap-1">
+            <i class="ri-bar-chart-grouped-line"></i> Run Comparison</button>
+        <p class="text-xs text-gray-500">All comparison rates use the selected outpatient/daycare working-day divisor; totals remain unchanged.</p>
+    </div>
+</div>
+<div id="pdCompare"></div>` : ''}
 
 <!-- ══ CONTEXT STRIP ══ -->
 <div class="flex flex-wrap gap-4 text-xs text-gray-500 mb-5 ml-3">
@@ -1491,6 +1545,147 @@
         renderMdtClinicTable(m);
     }
 
+    /* ═══════════════════════════ PERIOD COMPARISON ═══════════════════════ */
+    function comparisonPercent(a, b) {
+        if (a === 0 && b === 0) return { text: '—', cls: 'text-gray-400' };
+        if (a === 0) return { text: 'New activity', cls: 'text-emerald-600' };
+        const value = ((b - a) / a) * 100;
+        return { text: `${value >= 0 ? '+' : ''}${value.toFixed(1)}%`, cls: value >= 0 ? 'text-emerald-600' : 'text-rose-600' };
+    }
+
+    function mdtCategoryTotal(mm, code) {
+        const category = (mm.categoryList || []).find(x => x.code === code);
+        return category ? category.total : 0;
+    }
+
+    function comparisonMetricRows(mA, mB, mmA, mmB) {
+        return {
+            requestedRows: [
+                { label: 'All requested investigations', a: mA.total, b: mB.total, note: 'all investigation lines' },
+                { label: 'Requested pathology', a: mA.byType.PA || 0, b: mB.byType.PA || 0, note: 'PA order type' },
+                { label: 'Requested scan / radiology', a: mA.byType.SCAN || 0, b: mB.byType.SCAN || 0, note: 'RAD excluding recognised intervention-radiology tests' },
+                { label: 'Requested intervention radiology', a: mA.byType.IR || 0, b: mB.byType.IR || 0, note: 'recognised IR test list' },
+                { label: 'Requested scan + intervention radiology', a: (mA.byType.SCAN || 0) + (mA.byType.IR || 0), b: (mB.byType.SCAN || 0) + (mB.byType.IR || 0), note: 'all radiology requests' },
+                { label: 'Unique prescribed patients', a: mA.prescribedPatientCount, b: mB.prescribedPatientCount, note: 'non-cancelled, real service type' },
+                { label: 'Scan/IR orders documented same-day', a: mA.docDocumented, b: mB.docDocumented, note: 'medical report cross-link' },
+            ],
+            mdtRowsForCompare: [
+                { label: 'All MDT cases', a: mmA.totalMdtForms, b: mmB.totalMdtForms, note: 'MDT forms in the selected period' },
+                { label: 'MDT cases requesting intervention', a: mmA.totalRequestRows, b: mmB.totalRequestRows, note: 'forms with one or more intervention matches' },
+                { label: 'Requested intervention instances', a: mmA.totalRequestInstances, b: mmB.totalRequestInstances, note: 'a case can request multiple interventions' },
+                { label: 'Porta-Cath requests', a: mmA.portacathTotal, b: mmB.portacathTotal, note: 'insertion or removal' },
+                ...Object.keys(INTERVENTION_TYPES).map(code => ({ label: `Requested: ${INTERVENTION_TYPES[code]}`, a: mdtCategoryTotal(mmA, code), b: mdtCategoryTotal(mmB, code), note: 'MDT outcome keyword detection' })),
+            ],
+        };
+    }
+
+    function buildComparisonState(fromA, toA, fromB, toB) {
+        const mA = computeMetrics(rawRows, fromA, toA);
+        const mB = computeMetrics(rawRows, fromB, toB);
+        const mmA = computeMdtMetrics(mdtRows, fromA, toA);
+        const mmB = computeMdtMetrics(mdtRows, fromB, toB);
+        return {
+            mA, mB, mmA, mmB,
+            wdA: mA.workingDays, wdB: mB.workingDays,
+            fromA, toA, fromB, toB,
+            labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
+        };
+    }
+
+    function comparisonRowHtml(row, wdA, wdB) {
+        const avgA = row.a / wdA, avgB = row.b / wdB;
+        const change = comparisonPercent(avgA, avgB);
+        return `<tr class="border-b border-gray-50 hover:bg-gray-50">
+            <td class="py-2.5 pr-3 text-gray-700 font-medium">${esc(row.label)}${row.note ? `<div class="text-[10px] text-gray-400 font-normal">${esc(row.note)}</div>` : ''}</td>
+            <td class="py-2.5 text-right text-indigo-700">${fmt(row.a)}</td>
+            <td class="py-2.5 text-right text-indigo-700 font-semibold">${fmtF(avgA)}</td>
+            <td class="py-2.5 text-right text-rose-700">${fmt(row.b)}</td>
+            <td class="py-2.5 text-right text-rose-700 font-semibold">${fmtF(avgB)}</td>
+            <td class="py-2.5 text-right font-semibold ${change.cls}">${change.text}</td>
+        </tr>`;
+    }
+
+    function renderComparePanel() {
+        const panel = document.getElementById('pdCompare');
+        if (!panel || !lastCompare) return;
+        const { mA, mB, mmA, mmB, wdA, wdB, labelA, labelB } = lastCompare;
+        const sourceLabel = state.compareNormalization === 'daycare' ? 'Daycare' : 'Outpatient';
+        const { requestedRows, mdtRowsForCompare } = comparisonMetricRows(mA, mB, mmA, mmB);
+        const scanIrRateA = pct(mA.docDocumented, mA.docTotal), scanIrRateB = pct(mB.docDocumented, mB.docTotal);
+        const mdtDocRateA = mmA.docRate, mdtDocRateB = mmB.docRate;
+        const summaryCards = [
+            { label: 'All Investigations / Working Day', a: mA.total / wdA, b: mB.total / wdB, unit: '' },
+            { label: 'Radiology Requests / Working Day', a: ((mA.byType.SCAN || 0) + (mA.byType.IR || 0)) / wdA, b: ((mB.byType.SCAN || 0) + (mB.byType.IR || 0)) / wdB, unit: '' },
+            { label: 'Pathology Requests / Working Day', a: (mA.byType.PA || 0) / wdA, b: (mB.byType.PA || 0) / wdB, unit: '' },
+            { label: 'MDT Intervention Requests / Working Day', a: mmA.totalRequestInstances / wdA, b: mmB.totalRequestInstances / wdB, unit: '' },
+        ];
+
+        panel.innerHTML = `
+<div class="bg-white rounded-xl shadow-sm overflow-hidden mb-5 border border-rose-200">
+    <div class="bg-gradient-to-r from-rose-600 to-pink-600 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="font-bold flex items-center gap-2"><i class="ri-scales-3-line"></i> Prescription Two-Period Comparison</div>
+            <div class="text-xs opacity-85 mt-0.5">${esc(labelA)} vs ${esc(labelB)} · normalized with the ${sourceLabel.toLowerCase()} working-day rule</div>
+        </div>
+        <div class="flex items-center gap-2">
+            <button onclick="window._pd.exportCompareExcel()" class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1"><i class="ri-file-excel-2-line"></i> Export Excel</button>
+            <button onclick="window._pd.closeCompare()" class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1"><i class="ri-close-line"></i> Close</button>
+        </div>
+    </div>
+    <div class="p-4 bg-rose-50/40 border-b border-rose-100 text-xs text-gray-600 flex flex-wrap gap-x-5 gap-y-1">
+        <span><strong class="text-indigo-700">Period A:</strong> ${fmtF(wdA)} ${sourceLabel.toLowerCase()} working days</span>
+        <span><strong class="text-rose-700">Period B:</strong> ${fmtF(wdB)} ${sourceLabel.toLowerCase()} working days</span>
+        <span>Totals include every requested item; working days affect comparison rates only.</span>
+    </div>
+    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 p-4">
+        ${summaryCards.map(c => {
+            const chg = comparisonPercent(c.a, c.b);
+            return `<div class="rounded-xl border border-gray-100 bg-gray-50 p-3">
+                <div class="text-[11px] uppercase tracking-wide text-gray-500">${esc(c.label)}</div>
+                <div class="mt-1 flex items-baseline justify-between gap-2"><span class="text-lg font-bold text-indigo-700">${fmtF(c.a)}</span><span class="text-xs text-gray-400">A</span></div>
+                <div class="flex items-baseline justify-between gap-2"><span class="text-lg font-bold text-rose-700">${fmtF(c.b)}</span><span class="text-xs text-gray-400">B</span></div>
+                <div class="text-xs font-semibold ${chg.cls} mt-1">${chg.text} per working day</div>
+            </div>`;
+        }).join('')}
+    </div>
+    <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 p-4 pt-0">
+        <div class="border border-gray-100 rounded-xl overflow-hidden">
+            <div class="px-3 py-2 bg-indigo-50 border-b border-indigo-100 font-semibold text-sm text-indigo-800">Requested Investigations</div>
+            <div class="overflow-x-auto"><table class="w-full text-xs">
+                <thead><tr class="border-b text-gray-400 uppercase tracking-wide"><th class="py-2 px-3 text-left">Metric</th><th class="py-2 text-right">A Total</th><th class="py-2 text-right">A / WD</th><th class="py-2 text-right">B Total</th><th class="py-2 text-right">B / WD</th><th class="py-2 px-3 text-right">Change</th></tr></thead>
+                <tbody>${requestedRows.map(r => comparisonRowHtml(r, wdA, wdB)).join('')}</tbody>
+            </table></div>
+            <div class="px-3 py-2 text-[11px] text-gray-500 border-t bg-gray-50">Same-day Scan/IR documentation rate: <strong>${scanIrRateA.toFixed(1)}%</strong> in A vs <strong>${scanIrRateB.toFixed(1)}%</strong> in B.</div>
+        </div>
+        <div class="border border-gray-100 rounded-xl overflow-hidden">
+            <div class="px-3 py-2 bg-amber-50 border-b border-amber-100 font-semibold text-sm text-amber-800">MDT Cases and Intervention Requests</div>
+            <div class="overflow-x-auto"><table class="w-full text-xs">
+                <thead><tr class="border-b text-gray-400 uppercase tracking-wide"><th class="py-2 px-3 text-left">Metric</th><th class="py-2 text-right">A Total</th><th class="py-2 text-right">A / WD</th><th class="py-2 text-right">B Total</th><th class="py-2 text-right">B / WD</th><th class="py-2 px-3 text-right">Change</th></tr></thead>
+                <tbody>${mdtRowsForCompare.map(r => comparisonRowHtml(r, wdA, wdB)).join('')}</tbody>
+            </table></div>
+            <div class="px-3 py-2 text-[11px] text-gray-500 border-t bg-gray-50">Same-day MDT intervention documentation rate: <strong>${mdtDocRateA.toFixed(1)}%</strong> in A vs <strong>${mdtDocRateB.toFixed(1)}%</strong> in B.</div>
+        </div>
+    </div>
+    <div class="px-4 pb-4"><div class="border border-gray-100 rounded-xl p-3"><p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Normalized Requested-Service Comparison</p><canvas id="pdCompareChart" height="100"></canvas></div></div>
+</div>`;
+
+        if (charts.compare) { try { charts.compare.destroy(); } catch (e) {} }
+        const canvas = document.getElementById('pdCompareChart');
+        if (canvas && window.Chart) {
+            charts.compare = new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: ['Pathology', 'Scan / Radiology', 'Intervention Radiology', 'MDT Intervention'],
+                    datasets: [
+                        { label: `Period A / working day`, data: [(mA.byType.PA || 0) / wdA, (mA.byType.SCAN || 0) / wdA, (mA.byType.IR || 0) / wdA, mmA.totalRequestInstances / wdA], backgroundColor: '#6366f1', borderRadius: 3 },
+                        { label: `Period B / working day`, data: [(mB.byType.PA || 0) / wdB, (mB.byType.SCAN || 0) / wdB, (mB.byType.IR || 0) / wdB, mmB.totalRequestInstances / wdB], backgroundColor: '#ef4444', borderRadius: 3 },
+                    ],
+                },
+                options: { responsive: true, plugins: { legend: { position: 'top' } }, scales: { y: { beginAtZero: true, title: { display: true, text: 'Requests per working day' } } } },
+            });
+        }
+    }
+
     /* ═══════════════════════════ EXCEL EXPORT ═══════════════════════════ */
     async function ensureExcelJS() {
         if (window.ExcelJS) return window.ExcelJS;
@@ -1632,6 +1827,64 @@
         }
     }
 
+    async function exportCompareWorkbook() {
+        if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
+        const ExcelJS = await ensureExcelJS();
+        if (!ExcelJS) { window.showToast ? window.showToast('Excel export library failed to load', 'error') : alert('Excel export library failed to load'); return; }
+        const { mA, mB, mmA, mmB, wdA, wdB, labelA, labelB } = lastCompare;
+        const { requestedRows, mdtRowsForCompare } = comparisonMetricRows(mA, mB, mmA, mmB);
+        const wb = new ExcelJS.Workbook();
+        wb.creator = 'Prescribing Dashboard'; wb.created = new Date();
+
+        const ws = wb.addWorksheet('Two-Period Summary');
+        ws.mergeCells('A1:G1');
+        ws.getCell('A1').value = 'Prescribing Dashboard — Two-Period Comparison';
+        ws.getCell('A1').font = { bold: true, size: 14 };
+        ws.addRow(['Period A', labelA]);
+        ws.addRow(['Period B', labelB]);
+        ws.addRow(['Normalization source', state.compareNormalization === 'daycare' ? 'Daycare — Fridays excluded only' : 'Outpatient — Fridays and national holidays excluded']);
+        ws.addRow(['Working days — Period A', wdA]);
+        ws.addRow(['Working days — Period B', wdB]);
+        ws.addRow([]);
+        styleHeaderRow(ws.addRow(['Category', 'Metric', 'Period A Total', 'Period A / WD', 'Period B Total', 'Period B / WD', 'Change %']));
+        const addRows = (category, rows) => rows.forEach(r => {
+            const aAvg = r.a / wdA, bAvg = r.b / wdB;
+            const change = r.a === 0 ? (r.b === 0 ? '' : 'New activity') : (((bAvg - aAvg) / aAvg) * 100).toFixed(1);
+            ws.addRow([category, r.label, r.a, Number(aAvg.toFixed(2)), r.b, Number(bAvg.toFixed(2)), change]);
+        });
+        addRows('Requested Investigations', requestedRows);
+        addRows('MDT Cases & Interventions', mdtRowsForCompare);
+        autoWidth(ws, [26, 44, 16, 16, 16, 16, 14]);
+
+        const wsTypes = wb.addWorksheet('Investigation Types');
+        styleHeaderRow(wsTypes.addRow(['Service Type', 'Period A Total', 'Period A / WD', 'Period B Total', 'Period B / WD', 'Change %']));
+        ['LAB', 'PA', 'SCAN', 'IR', 'OTHER'].forEach(type => {
+            const a = mA.byType[type] || 0, b = mB.byType[type] || 0, aAvg = a / wdA, bAvg = b / wdB;
+            wsTypes.addRow([svcLabelBi(type), a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), a === 0 ? (b === 0 ? '' : 'New activity') : Number((((bAvg - aAvg) / aAvg) * 100).toFixed(1))]);
+        });
+        autoWidth(wsTypes, [34, 16, 16, 16, 16, 14]);
+
+        const wsMdt = wb.addWorksheet('MDT Intervention Types');
+        styleHeaderRow(wsMdt.addRow(['Intervention Type', 'Period A Requests', 'Period A / WD', 'Period B Requests', 'Period B / WD', 'Change %']));
+        Object.keys(INTERVENTION_TYPES).forEach(code => {
+            const a = mdtCategoryTotal(mmA, code), b = mdtCategoryTotal(mmB, code), aAvg = a / wdA, bAvg = b / wdB;
+            wsMdt.addRow([INTERVENTION_TYPES[code], a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), a === 0 ? (b === 0 ? '' : 'New activity') : Number((((bAvg - aAvg) / aAvg) * 100).toFixed(1))]);
+        });
+        autoWidth(wsMdt, [36, 18, 16, 18, 16, 14]);
+
+        const buffer = await wb.xlsx.writeBuffer();
+        downloadWorkbookBuffer(buffer, `prescribing_two_period_comparison_${localISODate(new Date())}.xlsx`);
+    }
+
+    async function exportCompareExcel() {
+        try {
+            await exportCompareWorkbook();
+        } catch (e) {
+            console.error('Comparison export failed:', e);
+            window.showToast ? window.showToast('Comparison export failed', 'error') : alert('Comparison export failed: ' + (e.message || e));
+        }
+    }
+
     /* ═══════════════════════════ MAIN RENDER PASS ═══════════════════════════ */
     function renderAll() {
         const { from, to } = getDateRange();
@@ -1657,6 +1910,7 @@
         renderPhysicianTable(m);
         renderTestTable(m);
         renderMdtAll();
+        if (state.compareMode && lastCompare) renderComparePanel();
 
         if (state.deepPhysician) renderDeepDive(state.deepPhysician, m);
     }
@@ -1681,9 +1935,65 @@
             const btn = event?.target?.closest('button');
             if (btn) { btn.disabled = true; }
             await ensureData(true);
+            if (lastCompare) {
+                const { fromA, toA, fromB, toB } = lastCompare;
+                lastCompare = buildComparisonState(fromA, toA, fromB, toB);
+            }
             renderShell();
             renderAll();
             if (btn) { btn.disabled = false; }
+        },
+        toggleCompare() {
+            state.compareMode = !state.compareMode;
+            if (!state.compareMode) {
+                state.cmpA = { from: null, to: null };
+                state.cmpB = { from: null, to: null };
+                lastCompare = null;
+                if (charts.compare) { try { charts.compare.destroy(); } catch (e) {} delete charts.compare; }
+            }
+            renderShell();
+            renderAll();
+        },
+        closeCompare() {
+            state.compareMode = false;
+            state.cmpA = { from: null, to: null };
+            state.cmpB = { from: null, to: null };
+            lastCompare = null;
+            if (charts.compare) { try { charts.compare.destroy(); } catch (e) {} delete charts.compare; }
+            renderShell();
+            renderAll();
+        },
+        setCompareNormalization(source) {
+            state.compareNormalization = source === 'daycare' ? 'daycare' : 'outpatient';
+            if (!lastCompare) return;
+            const { fromA, toA, fromB, toB } = lastCompare;
+            lastCompare = buildComparisonState(fromA, toA, fromB, toB);
+            renderComparePanel();
+        },
+        async runCompare() {
+            const fromA = document.getElementById('pdCmpFromA')?.value;
+            const toA   = document.getElementById('pdCmpToA')?.value;
+            const fromB = document.getElementById('pdCmpFromB')?.value;
+            const toB   = document.getElementById('pdCmpToB')?.value;
+            if (!fromA || !toA || !fromB || !toB) {
+                window.showToast ? window.showToast('Select start and end dates for both periods', 'error') : alert('Select start and end dates for both periods');
+                return;
+            }
+            if (fromA > toA || fromB > toB) {
+                window.showToast ? window.showToast('A period start date cannot be after its end date', 'error') : alert('A period start date cannot be after its end date');
+                return;
+            }
+            state.cmpA = { from: fromA, to: toA };
+            state.cmpB = { from: fromB, to: toB };
+            try {
+                await ensureData(false);
+                lastCompare = buildComparisonState(fromA, toA, fromB, toB);
+                renderComparePanel();
+            } catch (err) {
+                console.error('Prescription comparison error:', err);
+                const panel = document.getElementById('pdCompare');
+                if (panel) panel.innerHTML = `<div class="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-4 text-sm">Comparison failed: ${esc(err.message || String(err))}</div>`;
+            }
         },
         sortPhysicians(col) {
             if (state.physicianSort.col === col) state.physicianSort.dir = state.physicianSort.dir === 'asc' ? 'desc' : 'asc';
@@ -1718,6 +2028,7 @@
             if (panel) panel.classList.add('hidden');
         },
         exportExcel,
+        exportCompareExcel,
     };
 
     /* ═══════════════════════════ ENTRY POINT ═══════════════════════════ */

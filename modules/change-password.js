@@ -165,8 +165,8 @@
         submitBtn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> جاري التغيير...';
         submitBtn.disabled = true;
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
-        const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdzc3FicWVmanl4a2Vnc2ZkbmZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwOTExNjAsImV4cCI6MjA5MzY2NzE2MH0.z0urhFj7denStUvzQ-oU-7-l6XrMvHCoU0jPjr3x5Ic';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFheWhrdnRna2ZseHZsaHN0aXV6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxMDYzODQsImV4cCI6MjEwNTY4MjM4NH0.pGpJFXFmMCfKv1ROeEIHRvOiCt_PJau0m35YFQGd6DY';
         
         try {
             const userEmail = getCurrentUserEmail();

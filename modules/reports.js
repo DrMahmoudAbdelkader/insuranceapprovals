@@ -9,7 +9,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
 
     let currentReportType = 'approvals';
     let currentReportData = [];

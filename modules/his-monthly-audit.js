@@ -24,7 +24,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const HIS_API_BASE = `${SUPABASE_URL}/functions/v1/import-his-prescription`;
     const ITEM_TABLE = 'service_items';
 

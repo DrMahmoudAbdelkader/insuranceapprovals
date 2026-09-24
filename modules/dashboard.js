@@ -23,7 +23,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const MED_KEYWORDS = ['داي كير', 'صيدلية الخارجي', 'صيدلية الداخلي', 'Satellite Daycare'];
     // Any entry tagged with this service_type (from the 8 mixed-service depts —
     // ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology, Outpatient

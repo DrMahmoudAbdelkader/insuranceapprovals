@@ -138,7 +138,7 @@
         
         // Debounce search
         refundSearchDebounceTimer = setTimeout(async () => {
-            const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+            const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
             
             try {
                 // Try to get headers safely
@@ -237,7 +237,7 @@
         const approvalNumber = document.getElementById('refundApprovalSearch').value.trim();
         const dateFrom = document.getElementById('refundDateFrom').value;
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         
         // Show loading state
         const container = document.getElementById('refundResults');
@@ -407,7 +407,7 @@
             return;
         }
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         let headers = {};
         if (window.getHeaders && typeof window.getHeaders === 'function') {
             headers = window.getHeaders();

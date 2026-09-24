@@ -18,7 +18,7 @@
     console.log('🔄 ICU Revenue Cycle Module loading...');
     window.icuRevenueCycleReady = false;
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
 
     // The 10 outsourced services to track from icu_bills.checked_services
     const TRACKED_IDS = ['s2','s6','s7','s8','s9','s11','s20','s28','s29','s30'];

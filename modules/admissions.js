@@ -149,7 +149,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
 
     // Only used as a label for months that have ZERO overlapping admission
     // rows: before this date a zero-row month renders "—" (no tracking yet),

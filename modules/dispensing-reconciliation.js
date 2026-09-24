@@ -129,7 +129,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const PAGE_SIZE_OPTIONS = [50, 100, 200, 500, 1000];
 
     function headers(extra) {

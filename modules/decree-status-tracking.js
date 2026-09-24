@@ -32,7 +32,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const VIEW_NAME = 'decree_smc_status_tracking';
     const SECTION_ID = 'decreeStatusTrackingSection';
     const READY_FLAG = 'decreeStatusTrackingReady';

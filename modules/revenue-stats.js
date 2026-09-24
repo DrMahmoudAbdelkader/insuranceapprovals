@@ -391,7 +391,7 @@
 
     // ── Load reference data ───────────────────────────────────────────────────
     async function loadStatsData() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const [dR, cR] = await Promise.all([
@@ -416,7 +416,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers  = window.getHeaders ? window.getHeaders() : {};
         const viewAll  = await canViewAllData();
         const userId   = getCurrentUserId();

@@ -3,7 +3,7 @@
  * patient_id/patient_record_id and creates cm_incidents_computed).
  */
 (function () {
-  const BASE = "https://gssqbqefjyxkegsfdnfd.supabase.co";
+  const BASE = "https://qayhkvtgkflxvlhstiuz.supabase.co";
   const SECTION_ID = "casemanagementSection";
   const STEPS = [
     "1. استقبال المريض",

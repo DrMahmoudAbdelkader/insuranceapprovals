@@ -528,7 +528,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         const stored = localStorage.getItem('_cachedUserRole');
         if (stored) { cachedUserRole = stored; cachedUserRoleTime = Date.now(); window.currentUserRole = stored; return stored; }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         let uid = null;
         try { const p = JSON.parse(atob((localStorage.getItem('access_token') || '').split('.')[1])); uid = p.sub || p.user_id; } catch (_) {}

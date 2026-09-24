@@ -94,7 +94,7 @@
     }
     
     async function loadUsersList() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         const container = document.getElementById('usersTableContainer');
@@ -257,7 +257,7 @@
 
     async function saveDeptAssignment() {
         if (!_deptAssignUserId) return;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const selected = [...document.querySelectorAll('.dept-assign-check:checked')]
             .map(c => parseInt(c.value));
@@ -276,7 +276,7 @@
     }
     
     async function updateUserRoleField(userId, newRole) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         try {
@@ -297,7 +297,7 @@
     }
     
     async function toggleUserStatusField(userId, newStatus) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         try {
@@ -316,7 +316,7 @@
     async function deleteUserField(userId) {
         if (!confirm('⚠️ هل أنت متأكد من حذف هذا المستخدم؟')) return;
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         try {

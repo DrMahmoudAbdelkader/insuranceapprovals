@@ -61,7 +61,7 @@
 
     window.decreeDailyScanReady = false;
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const POLL_INTERVAL_MS = 3000;
     const POLL_TIMEOUT_MS = 20 * 60 * 1000; // a full-queue scan can take a while
     const XLSX_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';

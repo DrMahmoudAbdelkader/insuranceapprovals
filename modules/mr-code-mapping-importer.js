@@ -24,7 +24,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const CONCURRENCY = 8;
 
     let parsedRows = [];   // [{ mrCode, nationalId }]

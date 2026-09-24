@@ -120,7 +120,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     function headers() { return window.getHeaders ? window.getHeaders() : {}; }
 
     // loader.js checks this flag (after all module scripts load) to decide
@@ -176,7 +176,7 @@
     function normalizeAccruedRows(rows) {
         return (rows || []).map(r => ({
             ...r,
-            category_name: normalizeAccruedCategory(r.category_name),
+            category_name: r.line_type === 'accrued_category' ? normalizeAccruedCategory(r.category_name) : r.category_name,
             origin_month: r.line_type === 'accrued_category' ? normalizeOriginMonth(r.origin_month) : r.origin_month,
         }));
     }
@@ -641,7 +641,7 @@
             { headers: headers() }
         );
         const matches = (existing.data || []).filter(r =>
-            normalizeAccruedCategory(r.category_name) === categoryName &&
+            (lineType === 'accrued_category' ? normalizeAccruedCategory(r.category_name) === categoryName : r.category_name === categoryName) &&
             (lineType === 'accrued_category' ? normalizeOriginMonth(r.origin_month) : r.origin_month || null) === (originMonth || null)
         );
 

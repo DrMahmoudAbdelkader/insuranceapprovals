@@ -16,7 +16,7 @@
     let categoriesCache = [];
     let rowItemsMap = {};
 
-    const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const T_ADMISSIONS = 'economy_daily_admissions';
     const T_PHYSICIANS = 'economy_physicians';
     const T_FINCATS = 'financial_categories';
@@ -895,7 +895,7 @@
     // PRINT
     // ─────────────────────────────────────────────
     async function rxPrintForm(patient, items, orderNumber, orderDate, grandTotal, notes) {
-        const logoUrl = 'https://gssqbqefjyxkegsfdnfd.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
         const printDate = new Date().toLocaleDateString('ar-EG');
 
         // Header data now comes from the ADMISSION snapshot (economy_daily_admissions),

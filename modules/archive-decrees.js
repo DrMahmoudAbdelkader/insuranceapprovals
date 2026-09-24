@@ -81,7 +81,7 @@
         const dateTo = document.getElementById('archiveDecreeDateTo').value;
         const patientName = document.getElementById('archiveDecreePatient').value.trim();
         
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         // Reset NID filter when a new server search is triggered

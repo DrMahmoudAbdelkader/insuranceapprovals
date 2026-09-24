@@ -410,7 +410,7 @@
     let DECREE_RENEWAL_NAMES = [...DECREE_RENEWAL_NAMES_FALLBACK];
 
     async function loadDecreeTreatmentPlanNames() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         // Pulls from BOTH sources the decree-request-entry.js catalog does:
         // the official catalog (decree_treatment_plans) AND custom plans
@@ -540,7 +540,7 @@
         if (!userIds || userIds.length === 0) return {};
         const unique = [...new Set(userIds.filter(Boolean))];
         if (unique.length === 0) return {};
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const response = await axios.get(
@@ -1011,7 +1011,7 @@
 
     // Load departments and financial categories
     async function loadRevenueData() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         // Fired in parallel with the rest of this function — it only
@@ -1115,7 +1115,7 @@
 
     // Load revenue entries list for editing - OPTIMIZED with batch user name fetching
     async function loadRevenueEntriesList() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
@@ -1177,6 +1177,7 @@
 
             const tableHtml = generateRevenueTableWithSearch(data, viewAll, userId, adminUser);
             container.innerHTML = tableHtml;
+            window._revenueReportMode = false; // list is what's on screen now
 
         } catch(e) {
             console.error('Error loading revenue entries:', e);
@@ -1347,7 +1348,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         if (patientSearchTimeout) clearTimeout(patientSearchTimeout);
@@ -1391,7 +1392,7 @@
 
     // Edit revenue entry
     async function editRevenueEntry(id) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1534,7 +1535,7 @@
         const reason = prompt('⚠️ سيتم حذف هذا الإيراد نهائياً وأرشفته في سجل الحذف.\nيمكنك إضافة سبب الحذف (اختياري):');
         if (reason === null) return; // user pressed Cancel on the prompt itself
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1656,7 +1657,7 @@
             return [];
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1868,7 +1869,7 @@
     let _revenuePlanCatalog = null;
     async function _ensureRevenuePlanCatalog() {
         if (_revenuePlanCatalog) return _revenuePlanCatalog;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             // Paginate with the Range header — the catalog is well past the
@@ -2070,7 +2071,7 @@
         DIAGNOSIS_CODE_NOT_ALLOWED: 'كود التشخيص لا ينتمي إلى هذه الخطة.',
     };
     async function syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             // Editing an entry that already produced a case: never create a
@@ -2320,7 +2321,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -2453,7 +2454,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId  = getCurrentUserId();
 
@@ -2730,9 +2731,9 @@
             }
 
             loadTodayStats();
-            if (document.getElementById('revenueReportStartDate').value && document.getElementById('revenueReportEndDate').value) {
-                generateRevenueReport();
-            }
+            // EGRESS FIX: removed generateRevenueReport() here - it re-downloaded the whole
+            // date range (select=*, joins, all pages) after every single save, and
+            // loadRevenueEntriesList() below replaced it on screen anyway.
             loadRevenueEntriesList();
 
         } catch(e) {
@@ -2746,7 +2747,7 @@
     // Used as proof that RCM has recorded the service — must be attached to
     // the medical order form before the department provides the service.
     function printRevenueReceipt(data) {
-        const logoUrl = 'https://gssqbqefjyxkegsfdnfd.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
 
         // Type label and color
         const typeMap = {
@@ -3115,7 +3116,7 @@
 
     // Load today's statistics
     async function loadTodayStats() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const today = new Date().toISOString().split('T')[0];
         const viewAll = await canViewAllData();
@@ -3295,7 +3296,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
@@ -3585,7 +3586,9 @@
             await loadRevenueData();
             attachEventListeners();
             await loadTodayStats();
-            await generateRevenueReport();
+            // EGRESS FIX: the report used to be generated here on every page load and was
+            // immediately overwritten by the entries list below (same container). The report is
+            // now generated only when the user clicks the report button.
             await loadRevenueEntriesList();
 
             window.searchPatientsForRevenue = searchPatientsForRevenue;

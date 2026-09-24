@@ -43,7 +43,7 @@
         const uniqueIds = [...new Set(userIds.filter(id => id))];
         if (uniqueIds.length === 0) return {};
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -86,7 +86,7 @@
             return userNameCache.get(userId);
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -397,7 +397,7 @@
             return role === 'admin' || role === 'manager';
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         if (!userId) return false;
@@ -438,7 +438,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         // Clear previous timeout
@@ -499,7 +499,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -562,7 +562,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
@@ -644,12 +644,25 @@
     // ============ LOAD SERVICE DATA ============
 
     async function loadServiceData() {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
+        // EGRESS FIX: this catalogue was re-downloaded in full (service_types +
+        // every active service_items_backup row) on every page load for every
+        // user. It changes rarely, so go through the app's shared reference-data
+        // cache (same helper dashboard.js uses) with a 6-hour TTL. Falls back to
+        // the old direct fetch if the helper isn't available.
+        const cached = (key, fetchFn, ttl) =>
+            (typeof window.getCachedReferenceData === 'function')
+                ? window.getCachedReferenceData(key, fetchFn, ttl)
+                : fetchFn();
+        const SIX_HOURS = 6 * 60 * 60 * 1000;
+
         try {
-            const typesRes = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&order=type_name.asc`, { headers });
-            serviceTypes = typesRes.data;
+            serviceTypes = await cached('em_service_types', async () => {
+                const typesRes = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name&order=type_name.asc`, { headers });
+                return typesRes.data || [];
+            }, SIX_HOURS);
 
             const typeSelect = document.getElementById('cartServiceType');
             if (typeSelect) {
@@ -660,20 +673,22 @@
                                                                       t.type_name === 'consumables' ? 'مستهلكات' : t.type_name}</option>`).join('');
             }
 
-            // Paginated fetch to bypass Supabase 1000-row cap
-            const PAGE = 900;
-            let allItems = [], offset = 0;
-            while (true) {
-                const chunk = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/service_items_backup?select=id,item_name,type_id,cost_percentage&is_active=eq.true&order=id.asc&limit=${PAGE}&offset=${offset}`,
-                    { headers }
-                );
-                const rows = chunk.data || [];
-                allItems = allItems.concat(rows);
-                if (rows.length < PAGE) break;
-                offset += PAGE;
-            }
-            serviceItems = allItems;
+            serviceItems = await cached('em_service_items_backup_active', async () => {
+                // Paginated fetch to bypass Supabase 1000-row cap
+                const PAGE = 900;
+                let allItems = [], offset = 0;
+                while (true) {
+                    const chunk = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/service_items_backup?select=id,item_name,type_id,cost_percentage&is_active=eq.true&order=id.asc&limit=${PAGE}&offset=${offset}`,
+                        { headers }
+                    );
+                    const rows = chunk.data || [];
+                    allItems = allItems.concat(rows);
+                    if (rows.length < PAGE) break;
+                    offset += PAGE;
+                }
+                return allItems;
+            }, SIX_HOURS);
 
             console.log(`Loaded ${serviceTypes.length} types and ${serviceItems.length} items`);
         } catch(e) {
@@ -852,7 +867,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1100,7 +1115,7 @@
         const hasPeriodFilter = !!(fromDate || toDate);
         const pageSizeValue = document.getElementById('enhancedDecreePageSize')?.value || '10';
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
@@ -1317,7 +1332,7 @@
 
     async function emPatchOrdersStatus(ids, status) {
         if (!ids || ids.length === 0) return;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const payload = status === 'completed'
             ? { status: 'completed', completed_at: new Date().toISOString() }
@@ -1479,7 +1494,7 @@
     }
 
     async function viewOrderDetails(orderId) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1560,7 +1575,7 @@
     }
 
     async function editOrder(orderId) {
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1616,7 +1631,7 @@
     async function markDecreeCompletedEnhanced(id) {
         if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
 
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1737,7 +1752,7 @@
         }
 
         const orderId = pendingDeleteOrderId;
-        const SUPABASE_URL = 'https://gssqbqefjyxkegsfdnfd.supabase.co';
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
