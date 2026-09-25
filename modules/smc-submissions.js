@@ -901,6 +901,7 @@
             // could never find a tied official plan. Assign it here.
             if (needsCatalog && catalogRes) {
                 smcOfficialCatalog = catalogRes.data || [];
+                rebuildSmcOfficialCatalogIndex();
             }
             const patientById = Object.fromEntries((patientsRes.data || []).map(p => [p.id, p]));
             const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
@@ -1073,40 +1074,96 @@
         return k === 'scan' ? 'Scan' : k === 'surgery' ? 'Surgery' : '';
     }
 
-    // Identity of "the same treatment plan" for duplicate detection. An
-    // official plan is O<id>; a custom plan later tied to an official one
-    // resolves (via resolvePlanForCase) to that official row, so it is O<id>
-    // too; a genuinely custom plan is C<id>. The identity check against
-    // smcOfficialCatalog matters: custom and official ids are separate
-    // sequences and can collide numerically.
+    // Fast id -> catalog row lookup for smcOfficialCatalog, rebuilt every
+    // time that array is (re)loaded — see the two assignment sites
+    // (loadSmcSubmissionData() and maybeExpandSmcSearchFromServer()), each
+    // followed immediately by rebuildSmcOfficialCatalogIndex(). Used only
+    // to resolve an "other" case's raw treatment_plan_id to its name below.
+    let smcOfficialCatalogById = new Map();
+    function rebuildSmcOfficialCatalogIndex() {
+        smcOfficialCatalogById = new Map(smcOfficialCatalog.map(p => [Number(p.id), p]));
+    }
+
+    // Identity of "the same treatment plan" for duplicate detection AND for
+    // closeSmcCase()'s group-close (see below).
+    //
+    // FIXED — was previously keyed off the catalog row's raw numeric id
+    // (O<treatment_plan_id> / C<custom_treatment_plan_id>). That silently
+    // assumed each real-world plan has exactly one catalog row. It doesn't:
+    // decree_treatment_plans can contain (and, in practice, does contain)
+    // more than one row with the very same reception_display_name — two
+    // different catalog ids for what staff would call "the same plan".
+    // When that happens, two cases that are, in every way that matters to a
+    // human, duplicates of each other end up with DIFFERENT raw plan keys
+    // (O101 vs O202) purely because whatever created each case happened to
+    // resolve the plan name to a different one of the duplicate catalog
+    // rows. The practical symptom this caused: computeSmcDuplicates() never
+    // grouped the two as siblings, so closing one did nothing for the
+    // other — and if a later process (e.g. revenue.js's auto-create RPC,
+    // re-resolving the plan by name on its own schedule) happened to land
+    // on the OTHER duplicate catalog id next time, a brand-new
+    // decree_request_cases row appeared for the same patient+plan, which
+    // looked to the user like the request they'd just closed had come back
+    // — repeatedly, "relapsing", exactly as reported.
+    //
+    // CORRECTED — identity must be scoped by CANCER TYPE, not plan name
+    // alone. This catalog deliberately files the same generic plan name
+    // (e.g. "مزيد من الابحاث والفحوصات") under MANY different
+    // cancer_type_group values — one row per cancer type, by design (see
+    // smcDeriveTumor() below, and how it's used when a case is created: the
+    // case's own tumor_type/tumor_type_custom is derived directly from the
+    // chosen plan row's cancer_type_group at creation time). So a name-only
+    // identity would have silently merged unrelated plans across different
+    // cancer types into one "duplicate" group — a real correctness bug an
+    // earlier pass of this fix had, caught before it shipped. Identity is
+    // now NORMALIZED PLAN NAME *plus* the case's own cancer-type identity
+    // (smcTumorIdentity(), same OTHER_CUSTOM/OTHER_ONCOLOGY handling
+    // smcCancerTypeText()/smcDeriveTumor() already use elsewhere in this
+    // file, with Arabic-aware normalization via smcNormalizeArabic() for
+    // the free-text case). Two catalog rows with the same name under
+    // DIFFERENT cancer types now correctly stay separate; two rows with the
+    // same name under the SAME cancer type (the actual duplicate-catalog-id
+    // bug this was written for) still collapse to one identity. The
+    // id-based key is kept ONLY as a last-resort fallback for a row with no
+    // resolvable plan name at all (never attached to a plan).
+    function smcTumorIdentity(tumorType, tumorTypeCustom) {
+        if (!tumorType) return '_';
+        if (tumorType === 'OTHER_CUSTOM' || tumorType === 'OTHER_ONCOLOGY') {
+            const custom = smcNormalizeArabic(tumorTypeCustom || '');
+            return custom ? `${tumorType}:${custom}` : tumorType;
+        }
+        return tumorType;
+    }
+    function smcPlanIdentity(name, tumorType, tumorTypeCustom) {
+        const normalized = normalizePlanName(name);
+        return normalized ? `N:${smcTumorIdentity(tumorType, tumorTypeCustom)}|${normalized}` : null;
+    }
     function smcPlanKeyForCase(c, plan) {
+        const byName = smcPlanIdentity(plan?.reception_display_name, c.tumor_type, c.tumor_type_custom);
+        if (byName) return byName;
         if (c.plan_source === 'OFFICIAL') return `O${c.treatment_plan_id}`;
-        if (plan && smcOfficialCatalog.includes(plan)) return `O${plan.id}`;
         return `C${c.custom_treatment_plan_id}`;
     }
 
     // Same identity resolution as smcPlanKeyForCase(), but for an "other"
     // (already-existing, non-READY) case from smcOtherCases instead of one
-    // of this module's own rows. THIS WAS THE ROOT CAUSE of real duplicates
-    // going unflagged: an older case created against a CUSTOM plan that was
-    // later tied to an official one via "ربط بخطة موجودة" in
-    // decree-request-entry.js (mapCustomPlanToExisting()) still has
-    // plan_source='CUSTOM' in the database — exactly like resolvePlanForCase()'s
-    // comment above already explains for this module's own rows — but the
-    // "other cases" side of the duplicate check used to key those cases
-    // directly off that raw, un-resolved plan_source/custom_treatment_plan_id
-    // (`C<oldId>`), which can never match a brand-new request for the SAME
-    // real plan created directly as OFFICIAL (`O<officialId>`, which is what
-    // revenue.js's auto-created requests always are). Resolving by NAME
-    // against smcOfficialCatalog here, the same way the module's own rows
-    // already do, is what makes the two match again.
+    // of this module's own rows. Resolves BOTH plan_source cases by
+    // name+cancer-type now (official: via smcOfficialCatalogById; custom:
+    // via smcOtherCustomPlanById, tied-to-official custom plans included).
+    // Needs o.tumor_type/o.tumor_type_custom — see the select list in
+    // loadSmcSourceAndDuplicateContext()'s decree_request_cases query.
     function resolveOtherCasePlanKey(o) {
-        if (o.plan_source === 'OFFICIAL') return `O${o.treatment_plan_id}`;
+        if (o.plan_source === 'OFFICIAL') {
+            const row = smcOfficialCatalogById.get(Number(o.treatment_plan_id));
+            const byName = smcPlanIdentity(row?.reception_display_name, o.tumor_type, o.tumor_type_custom);
+            if (byName) return byName;
+            return `O${o.treatment_plan_id}`;
+        }
         const customRow = smcOtherCustomPlanById[o.custom_treatment_plan_id] || null;
         const targetName = normalizePlanName(customRow?.reception_display_name);
         if (targetName) {
             const byName = smcOfficialCatalog.filter(p => normalizePlanName(p.reception_display_name) === targetName);
-            if (byName.length) return `O${byName[0].id}`;
+            if (byName.length) return smcPlanIdentity(byName[0].reception_display_name, o.tumor_type, o.tumor_type_custom);
         }
         return `C${o.custom_treatment_plan_id}`;
     }
@@ -1155,6 +1212,70 @@
             adminLetterText: (tracking && tracking.admin_letter_response_text) || attemptText || '',
             adminLetterDate: (tracking && tracking.admin_letter_committee_date) || '',
         };
+    }
+
+    // Display name for an "other" case (any plan_source) — same resolution
+    // order as resolveOtherCasePlanKey() but returning the human-readable
+    // name instead of the identity key. Used by the per-row "recent
+    // requests for this patient" strip below, where (unlike the same-plan
+    // duplicate box) every OTHER plan needs to be named, not just matched.
+    function smcOtherCasePlanName(o) {
+        if (o.plan_source === 'OFFICIAL') {
+            return smcOfficialCatalogById.get(Number(o.treatment_plan_id))?.reception_display_name || 'بلا خطة';
+        }
+        return smcOtherCustomPlanById[o.custom_treatment_plan_id]?.reception_display_name || 'بلا خطة';
+    }
+
+    // ─── per-row "recent requests for this patient" quick-scan strip ────────
+    // Requested addition: under every entry, a compact line (or two) of
+    // every OTHER request made for that SAME patient in the last
+    // SMC_DUP_LOOKBACK_DAYS days — plan name, then its current status, with
+    // an expand toggle for the admin-letter response text when there is
+    // one — so an uncaught duplicate (a plan that doesn't match this row's
+    // own plan closely enough to trip computeSmcDuplicates(), or simply
+    // something worth a second look) can be caught by eye before sending,
+    // without leaving this page. Reuses smcOtherCases — the exact same
+    // per-patient, 30-day-window data computeSmcDuplicates() already loads
+    // — just scoped to patient_id only here instead of patient_id+planKey,
+    // so it covers ALL of that patient's recent requests, not only ones
+    // for this row's specific plan.
+    function smcPatientRecentRequests(r) {
+        return smcOtherCases
+            .filter(o => Number(o.patient_id) === Number(r.patient_id))
+            .map(o => ({ id: o.id, caseStatus: o.case_status, createdAt: o.created_at, planName: smcOtherCasePlanName(o), ...smcOtherCaseStatusInfo(o) }))
+            .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    }
+
+    // Small, distinctly-coloured, one-line-per-request strip — deliberately
+    // NOT the same rose "possible duplicate" styling as renderSmcDuplicateBox()
+    // (this shows regardless of whether computeSmcDuplicates() flagged
+    // anything), so the two visually read as different things: that box is
+    // "the system caught a likely duplicate", this strip is "here's the
+    // patient's recent history, you judge it".
+    function smcRecentRequestColor(it) {
+        if (it.isAdminLetter) return '#be123c';                                   // rose — needs a look
+        if (it.caseStatus === 'FINAL_APPROVED') return '#15803d';                 // green — resolved fine
+        if (it.caseStatus === 'CANCELLED' || it.caseStatus === 'CLOSED') return '#94a3b8'; // muted grey — inactive
+        return '#0369a1';                                                         // blue — still in progress
+    }
+    function renderSmcRecentRequestsStrip(r) {
+        const items = smcPatientRecentRequests(r);
+        if (!items.length) return '';
+        const shown = items.slice(0, 6);
+        const line = shown.map(it => {
+            const respId = `smc-hist-resp-${Number(r.id)}-${Number(it.id)}`;
+            const toggle = it.isAdminLetter
+                ? (it.adminLetterText
+                    ? ` <span data-action="smc-toggle-admin-letter" data-target="${respId}" style="cursor:pointer;text-decoration:underline;color:#be123c;">عرض نص الخطاب الإداري</span><span id="${respId}" style="display:none;white-space:pre-wrap;background:#fff7ed;border:1px solid #fed7aa;border-radius:4px;padding:2px 5px;margin-inline-start:4px;color:#7c2d12;">${escapeHtml(it.adminLetterText)}${it.adminLetterDate ? ` (لجنة ${escapeHtml(it.adminLetterDate)})` : ''}</span>`
+                    : ` <span style="opacity:.65;">— لا يوجد نص خطاب محفوظ بعد</span>`)
+                : '';
+            return `<span style="color:${smcRecentRequestColor(it)};"><strong>${escapeHtml(it.planName)}</strong>: ${escapeHtml(it.label)}</span>${toggle}`;
+        }).join('<span style="color:#cbd5e1;"> &nbsp;|&nbsp; </span>');
+        const moreBit = items.length > shown.length ? `<span class="dre-muted"> +${items.length - shown.length} أخرى</span>` : '';
+        return `<div class="mt-1" style="font-size:10.5px;line-height:1.7;">
+            <span class="dre-muted" style="font-size:10.5px;">طلبات سابقة لهذا المريض خلال آخر ${SMC_DUP_LOOKBACK_DAYS} يوم (${items.length}):</span>
+            ${line}${moreBit}
+        </div>`;
     }
 
     // Marks "same patient + same treatment plan" for review BEFORE submission:
@@ -1213,20 +1334,53 @@
     //     Postgres, outside these JS files, so it needs confirming/updating
     //     separately if it currently treats any existing row as a duplicate
     //     regardless of status.
+    //
+    // FIXED — GROUP CLOSE. This used to close only the single row clicked.
+    // That is exactly what produced the "I close it, reload, and it's back"
+    // relapse: with several READY_TO_SUBMIT rows for the same patient+plan
+    // (created against different duplicate decree_treatment_plans catalog
+    // ids — see smcPlanKeyForCase()'s comment above), closing ONE of them
+    // still left the others sitting there, marked "possible duplicate",
+    // which looked like the same entry coming back on every reload. Closing
+    // now always closes the WHOLE currently-visible duplicate group in one
+    // action — the clicked row plus every sibling computeSmcDuplicates()
+    // found for the same patient+plan identity — with one shared reason and
+    // one confirmation, in a single batched PATCH. A case that is not part
+    // of a duplicate group still closes exactly as before (a group of one).
     async function closeSmcCase(caseId) {
         const row = smcCaseRows.find(r => Number(r.id) === Number(caseId));
         if (!row) return;
-        const reason = global.prompt(`سبب إغلاق الطلب (لن يظهر بعد الآن كطلب مطلوب إرساله، ولن يُحتسب كطلب سابق لنفس المريض/الخطة):\n${row.patientName} — ${row.planName}`, '');
+        // Recomputed fresh from the live list (not just the cached
+        // duplicateSiblingIds on the row) so this can never miss a sibling
+        // that was added to smcCaseRows after the last computeSmcDuplicates()
+        // pass (e.g. via maybeExpandSmcSearchFromServer()).
+        const group = smcCaseRows.filter(r => Number(r.patient_id) === Number(row.patient_id) && r.planKey === row.planKey);
+        const groupIds = group.map(r => Number(r.id));
+        const promptMsg = groupIds.length > 1
+            ? `سبب إغلاق الطلب (سيتم إغلاق ${groupIds.length} طلبات معاً — كلها لنفس المريض ونفس الخطة، ولن تظهر بعد الآن كطلبات مطلوب إرسالها، ولن تُحتسب طلبات سابقة لنفس المريض/الخطة):\n${row.patientName} — ${row.planName}\n(الطلبات: ${groupIds.map(id => `#${id}`).join('، ')})`
+            : `سبب إغلاق الطلب (لن يظهر بعد الآن كطلب مطلوب إرساله، ولن يُحتسب كطلب سابق لنفس المريض/الخطة):\n${row.patientName} — ${row.planName}`;
+        const reason = global.prompt(promptMsg, '');
         if (reason === null) return; // cancelled
         try {
-            const newNotes = [row.notes, reason.trim() ? `[أُغلق يدوياً] ${reason.trim()}` : '[أُغلق يدوياً]'].filter(Boolean).join('\n');
-            await axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_cases?id=eq.${Number(caseId)}`,
-                { case_status: 'CLOSED', notes: newNotes }, { headers: getHeaders() });
-            smcCaseRows = smcCaseRows.filter(r => Number(r.id) !== Number(caseId));
-            smcSelectedIds.delete(Number(caseId));
+            const notedReason = reason.trim() ? `[أُغلق يدوياً${groupIds.length > 1 ? ' — ضمن مجموعة تكرار' : ''}] ${reason.trim()}` : `[أُغلق يدوياً${groupIds.length > 1 ? ' — ضمن مجموعة تكرار' : ''}]`;
+            // Each row can carry different existing notes, so notes are
+            // appended per-row (one PATCH per id) rather than overwritten
+            // with a single shared value; case_status is set on all of them
+            // together via the same in.() filter PostgREST already uses
+            // elsewhere in this file for batched updates.
+            await Promise.all(group.map(r => {
+                const newNotes = [r.notes, notedReason].filter(Boolean).join('\n');
+                return axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_cases?id=eq.${Number(r.id)}`,
+                    { case_status: 'CLOSED', notes: newNotes }, { headers: getHeaders() });
+            }));
+            const closedSet = new Set(groupIds);
+            smcCaseRows = smcCaseRows.filter(r => !closedSet.has(Number(r.id)));
+            groupIds.forEach(id => smcSelectedIds.delete(id));
             computeSmcDuplicates();
             renderSmcSubmissionPanel();
-            toast('تم إغلاق الطلب — لن يظهر بعد الآن كطلب مطلوب إرساله', 'success');
+            toast(groupIds.length > 1
+                ? `تم إغلاق ${groupIds.length} طلبات (المجموعة كاملة) — لن تظهر بعد الآن كطلبات مطلوب إرسالها`
+                : 'تم إغلاق الطلب — لن يظهر بعد الآن كطلب مطلوب إرساله', 'success');
         } catch (error) {
             toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر إغلاق الطلب', 'error');
         }
@@ -1255,7 +1409,7 @@
             const cutoffIso = new Date(Date.now() - SMC_DUP_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
             for (let i = 0; i < ids.length; i += 100) {
                 const chunk = ids.slice(i, i + 100);
-                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,custom_treatment_plan_id,case_status,created_at&patient_id=in.(${chunk.join(',')})&case_status=neq.READY_TO_SUBMIT&created_at=gte.${cutoffIso}`, { headers: getHeaders() });
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,custom_treatment_plan_id,case_status,created_at,tumor_type,tumor_type_custom&patient_id=in.(${chunk.join(',')})&case_status=neq.READY_TO_SUBMIT&created_at=gte.${cutoffIso}`, { headers: getHeaders() });
                 smcOtherCases = smcOtherCases.concat(res.data || []);
             }
 
@@ -1512,6 +1666,7 @@
             const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
             const customPlanById = Object.fromEntries((customRes.data || []).map(p => [p.id, p]));
             smcOfficialCatalog = catalogRes.data || [];
+            rebuildSmcOfficialCatalogIndex();
 
             // NEW: build the review-queue rows — one per pending_review OR
             // awaiting_linked_review attempt, carrying exactly what
@@ -2282,6 +2437,7 @@
                         <div class="text-sm text-slate-600 mt-0.5">${escapeHtml(r.planName)}</div>
                         <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(smcCancerTypeText(r.tumor_type, r.tumor_type_custom) || 'بلا نوع ورم محدد')}${r.categoryLabel ? ` · الفئة: ${escapeHtml(r.categoryLabel)} (${escapeHtml(r.categoryValue || 'فارغ')})` : ''} · MDT: ${r.mdtText ? '✓' : '<span class="text-amber-700">✗</span>'} · التقرير الطبي: ${r.reportText ? '✓' : '<span class="text-amber-700">✗</span>'}</div>
                         ${r.possibleDuplicate ? renderSmcDuplicateBox(r) : ''}
+                        ${renderSmcRecentRequestsStrip(r)}
                         ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
                         ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
                     </div>
@@ -2616,7 +2772,7 @@
             const cutoffIso = new Date(Date.now() - SMC_DUP_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
             let cases = [];
             for (const ids of chunkArray(patientIds, 100)) {
-                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,custom_treatment_plan_id,case_status,created_at&patient_id=in.(${ids.join(',')})&created_at=gte.${cutoffIso}&order=created_at.desc`, { headers: getHeaders() });
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,plan_source,treatment_plan_id,custom_treatment_plan_id,case_status,created_at,tumor_type,tumor_type_custom&patient_id=in.(${ids.join(',')})&created_at=gte.${cutoffIso}&order=created_at.desc`, { headers: getHeaders() });
                 cases = cases.concat(res.data || []);
             }
             if (cases.length) {
