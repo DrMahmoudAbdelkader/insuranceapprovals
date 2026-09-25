@@ -261,6 +261,21 @@
     let smcReviewGroupsByPatient = new Map();
     let smcFinalizing = false;
 
+    // Batch document review (label many files back-to-back, upload later).
+    // caseId -> { blob, nationalId, patientName, finishedAt }. Holds the
+    // finished (labeled + cleaned) PDFs IN THIS PAGE'S MEMORY only, until the
+    // operator presses "اعتماد ورفع المنتهية" — which uploads them all to R2
+    // and marks them approved in one go. Lost on page reload/close (a
+    // beforeunload warning is registered below for that reason).
+    let smcFinishedDocs = new Map();
+    let smcBatchUploading = false;
+    const DOC_REVIEW_FN = () => `${SUPABASE_URL}/functions/v1/document-review`;
+    const DOC_BATCH_SIZE = 25;          // must stay <= MAX_BATCH in document-review/index.ts
+    const DOC_UPLOAD_CONCURRENCY = 3;   // parallel PUTs to R2
+    window.addEventListener('beforeunload', (e) => {
+        if (smcFinishedDocs.size > 0) { e.preventDefault(); e.returnValue = ''; }
+    });
+
     // Filters only take effect once the user presses the "بحث" (Search)
     // button — matches the requested workflow (pick a date range / rule,
     // then hit Search) instead of filtering live on every keystroke.
@@ -945,6 +960,9 @@
         if (action === 'smc-master-review') {
             reviewAllPendingDocuments();
         }
+        if (action === 'smc-upload-finished') {
+            uploadFinishedDocs();
+        }
         if (action === 'smc-finalize-approved-one') {
             const btn = event.target.closest('[data-case-id]');
             finalizeApprovedCases([Number(btn?.dataset.caseId)]);
@@ -1627,7 +1645,8 @@
         if (!smcReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
         wrap.classList.remove('hidden');
 
-        const primaryCount = smcReviewRows.filter(r => r.kind === 'primary').length;
+        const primaryCount = smcReviewRows.filter(r => r.kind === 'primary' && r.reviewUrl && !smcFinishedDocs.has(Number(r.caseId))).length;
+        const finishedCount = smcFinishedDocs.size;
         const approvedRows = smcReviewRows.filter(r => r.kind === 'approved_pending_finalize');
 
         // Master-key bar: one button walks through every 'primary' row in
@@ -1639,7 +1658,11 @@
             <div class="flex items-center gap-2 flex-wrap mb-2">
                 ${primaryCount > 0 ? `
                     <button data-action="smc-master-review" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-700 text-white hover:bg-indigo-800 font-semibold">
-                        <i class="ri-key-2-line"></i> مراجعة وترخيص الكل (${primaryCount})
+                        <i class="ri-key-2-line"></i> مراجعة الكل بالتتابع (${primaryCount})
+                    </button>` : ''}
+                ${finishedCount > 0 ? `
+                    <button data-action="smc-upload-finished" class="px-3 py-1.5 rounded-lg text-sm bg-amber-600 text-white hover:bg-amber-700 font-semibold" ${smcBatchUploading ? 'disabled' : ''}>
+                        <i class="ri-upload-cloud-2-line"></i> اعتماد ورفع المنتهية (${finishedCount})
                     </button>` : ''}
                 ${approvedRows.length > 0 ? `
                     <button data-action="smc-finalize-approved-all" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">
@@ -1677,7 +1700,10 @@
                                <i class="ri-send-plane-2-line"></i> إرسال للتوقيع
                            </button>`;
             } else {
-                action = `<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                const finishedBadge = smcFinishedDocs.has(Number(r.caseId))
+                    ? `<span class="px-2 py-1 rounded text-xs bg-amber-100 text-amber-800 font-semibold"><i class="ri-hourglass-line"></i> منتهي — بانتظار الرفع</span>`
+                    : '';
+                action = `${finishedBadge}<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
                                <i class="ri-file-search-line"></i> مراجعة المستند
                            </button>`;
             }
@@ -1820,19 +1846,225 @@
         });
     }
 
-    async function reviewAllPendingDocuments() {
-        const rows = smcReviewRows.filter(r => r.kind === 'primary' && r.reviewUrl);
-        if (!rows.length || smcFinalizing) return;
-        if (!global.confirm(`سيتم فتح ${rows.length} ملفاً للمراجعة بالتتابع. بعد اعتماد كل ملف سيُرفع إلى التخزين السحابي، ولن يبدأ التوقيع والتقديم إلا بعد اختيارك زر الإرسال لاحقاً. هل تريد المتابعة؟`)) return;
-        for (const row of rows) {
-            const result = await openReviewModal(row.caseId, { autoFinalize: false });
-            if (!result.approved) break;
-            // Give the approval PATCH/upload a moment to settle before the
-            // next dialog; the next patient still uses its own shared PDF.
-            await new Promise(resolve => setTimeout(resolve, 150));
+    // ─── Batch review ────────────────────────────────────────────────────────
+    // One dialog for the whole session. The operator labels/cleans a file; the
+    // moment its last page is decided, document-review.js hands back the
+    // finished PDF (kept in memory in smcFinishedDocs) and the NEXT file
+    // loads automatically — no button to press, nothing is sent anywhere yet. At any point (mid-way or after the last file) the
+    // "اعتماد ورفع المنتهية" button uploads every finished PDF to R2 and marks
+    // those cases approved, all at once. Skipped files stay pending.
+    //
+    // Relies on DocumentReview.mount() supporting { deferUpload: true,
+    // onFinished({ pdfBytes }) } (already implemented in document-review.js):
+    // it does not upload anything itself, it calls onFinished automatically
+    // when every page of the file has a decision.
+    function normalizePdfBlob(pdf) {
+        if (pdf instanceof Blob) return pdf;
+        return new Blob([pdf], { type: 'application/pdf' });
+    }
+
+    async function runPool(items, limit, worker) {
+        let next = 0;
+        const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (next < items.length) {
+                const i = next++;
+                await worker(items[i], i);
+            }
+        });
+        await Promise.all(runners);
+    }
+
+    function docReviewErrorText(error) {
+        return error?.response?.data?.error || error?.response?.data?.message || error?.message || String(error);
+    }
+
+    // Uploads every finished document (in chunks) and approves them. Files
+    // that fail stay in smcFinishedDocs so the button can simply be pressed
+    // again to retry just those.
+    async function uploadFinishedDocs(onProgress) {
+        if (smcBatchUploading) return null;
+        const entries = [...smcFinishedDocs.entries()];
+        if (!entries.length) { toast('لا توجد ملفات منتهية بانتظار الرفع.', 'info'); return null; }
+        smcBatchUploading = true;
+        renderSmcReviewQueue();
+        const total = entries.length;
+        let processed = 0;
+        let approved = 0;
+        const failures = [];
+        const report = (text) => { if (typeof onProgress === 'function') onProgress(text); };
+        report(`جارِ الرفع… 0/${total}`);
+        try {
+            for (let start = 0; start < entries.length; start += DOC_BATCH_SIZE) {
+                const chunk = entries.slice(start, start + DOC_BATCH_SIZE);
+                const chunkIds = chunk.map(([id]) => id);
+
+                let urlResults;
+                try {
+                    const res = await axios.post(DOC_REVIEW_FN(), { action: 'get_put_urls', case_ids: chunkIds }, { headers: getHeaders() });
+                    urlResults = res.data?.results || [];
+                } catch (e) {
+                    chunkIds.forEach(id => failures.push({ caseId: id, error: docReviewErrorText(e) }));
+                    processed += chunkIds.length;
+                    continue;
+                }
+                const urlByCase = new Map(urlResults.map(r => [Number(r.case_id), r]));
+
+                const uploadedIds = [];
+                await runPool(chunk, DOC_UPLOAD_CONCURRENCY, async ([caseId, doc]) => {
+                    const u = urlByCase.get(caseId);
+                    if (!u || !u.ok || !u.put_url) {
+                        failures.push({ caseId, error: u?.error || 'لم يتم الحصول على رابط الرفع.' });
+                    } else {
+                        try {
+                            const resp = await fetch(u.put_url, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: doc.blob });
+                            if (!resp.ok) throw new Error(`رفض التخزين السحابي الرفع (HTTP ${resp.status})`);
+                            uploadedIds.push(caseId);
+                        } catch (e) {
+                            failures.push({ caseId, error: docReviewErrorText(e) });
+                        }
+                    }
+                    processed += 1;
+                    report(`جارِ الرفع… ${processed}/${total}`);
+                });
+                if (!uploadedIds.length) continue;
+
+                report('جارِ الاعتماد…');
+                try {
+                    const res = await axios.post(DOC_REVIEW_FN(), { action: 'confirm_uploaded_batch', case_ids: uploadedIds }, { headers: getHeaders() });
+                    (res.data?.results || []).forEach(r => {
+                        if (r.ok) { smcFinishedDocs.delete(Number(r.case_id)); approved += 1; }
+                        else failures.push({ caseId: Number(r.case_id), error: r.error || 'فشل الاعتماد.' });
+                    });
+                } catch (e) {
+                    uploadedIds.forEach(id => failures.push({ caseId: id, error: docReviewErrorText(e) }));
+                }
+            }
+        } finally {
+            smcBatchUploading = false;
         }
+
+        if (failures.length) {
+            const lines = failures.map(f => `طلب #${Number(f.caseId)}: ${escapeHtml(f.error)}`).join('<br>');
+            showSmcMessage(`تم اعتماد ${approved} ملف وفشل ${failures.length}. الملفات الفاشلة ما زالت محفوظة — اضغط زر الرفع مجدداً لإعادة المحاولة.<br>${lines}`, approved ? 'partial' : 'error');
+            toast(`اعتماد ${approved} — فشل ${failures.length}`, approved ? 'partial' : 'error');
+        } else {
+            toast(`تم رفع واعتماد ${approved} ملف. يمكنك الآن اختيار الإرسال للتوقيع.`, 'success');
+        }
+        report(failures.length ? `فشل ${failures.length} — أعد المحاولة` : `تم اعتماد ${approved}`);
         await loadSmcSubmissionData();
-        toast('انتهت مراجعة الملفات المتاحة. اختر الإرسال الفردي أو إرسال الموافق عليها كلها.', 'success');
+        return { approved, failed: failures.length, failures };
+    }
+
+    async function reviewAllPendingDocuments() {
+        if (smcFinalizing || smcBatchUploading) return;
+        const queue = smcReviewRows.filter(r => r.kind === 'primary' && r.reviewUrl && !smcFinishedDocs.has(Number(r.caseId)));
+        if (!queue.length) { toast('لا توجد ملفات جديدة للمراجعة.', 'info'); return; }
+
+        try {
+            await ensureDocReviewDeps();
+        } catch (e) {
+            toast(e.message, 'error');
+            return;
+        }
+
+        closeReviewModal();
+        const overlay = document.createElement('div');
+        overlay.id = 'smcReviewModal';
+        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+        overlay.innerHTML = `
+            <div class="dre-card" style="width:96vw;height:92vh;max-width:1600px;background:#fff;position:relative;display:flex;flex-direction:column;padding:14px;">
+                <div class="flex items-center gap-3 flex-wrap mb-2 pb-2 border-b border-slate-200">
+                    <div id="smcBatchProgress" class="font-bold text-slate-700 text-sm"></div>
+                    <div id="smcBatchStatus" class="text-xs text-slate-500"></div>
+                    <div class="flex items-center gap-2 flex-wrap" style="margin-inline-start:auto;">
+                        <button id="smcBatchSkip" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-700 hover:bg-slate-200"><i class="ri-skip-forward-line"></i> تخطي الملف</button>
+                        <button id="smcBatchUpload" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700 font-semibold"></button>
+                        <button id="smcBatchClose" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-600 hover:bg-slate-200"><i class="ri-close-line"></i> إغلاق</button>
+                    </div>
+                </div>
+                <div id="smcReviewMountPoint" style="flex:1;min-height:0;"></div>
+            </div>`;
+        document.body.appendChild(overlay);
+        // NOTE: deliberately no click-outside-to-close here — a stray click
+        // must never throw away a half-labeled document.
+
+        const q = (sel) => overlay.querySelector(sel);
+        let index = 0;
+        let instance = null;
+        let closed = false;
+
+        const refreshBar = () => {
+            if (!overlay.isConnected) return;
+            const finished = smcFinishedDocs.size;
+            q('#smcBatchProgress').textContent = index < queue.length ? `ملف ${index + 1} من ${queue.length}` : 'تمت مراجعة كل الملفات';
+            if (!smcBatchUploading) q('#smcBatchStatus').textContent = `منتهية بانتظار الرفع: ${finished}`;
+            const btn = q('#smcBatchUpload');
+            btn.disabled = finished === 0 || smcBatchUploading;
+            btn.innerHTML = `<i class="ri-upload-cloud-2-line"></i> اعتماد ورفع المنتهية (${finished})`;
+            q('#smcBatchSkip').disabled = index >= queue.length;
+        };
+
+        const destroyInstance = () => {
+            if (instance && typeof instance.destroy === 'function') { try { instance.destroy(); } catch (_) { /* ignore */ } }
+            instance = null;
+        };
+
+        const mountCurrent = () => {
+            if (closed || !overlay.isConnected) return;
+            destroyInstance();
+            while (index < queue.length && smcFinishedDocs.has(Number(queue[index].caseId))) index++;
+            refreshBar();
+            const mountEl = q('#smcReviewMountPoint');
+            if (index >= queue.length) {
+                mountEl.innerHTML = `<div class="text-center text-slate-600 py-16">
+                    <div style="font-size:42px;color:#059669;"><i class="ri-checkbox-circle-line"></i></div>
+                    <div class="font-bold mt-2">انتهت مراجعة كل الملفات</div>
+                    <div class="text-sm text-slate-500 mt-1">اضغط «اعتماد ورفع المنتهية» لرفعها كلها إلى التخزين السحابي واعتمادها دفعة واحدة، ثم أغلق النافذة.</div>
+                </div>`;
+                return;
+            }
+            const row = queue[index];
+            const myIndex = index;
+            mountEl.innerHTML = '';
+            instance = global.DocumentReview.mount(mountEl, {
+                caseId: row.caseId,
+                reviewUrl: row.reviewUrl,
+                nationalId: row.nationalId,
+                deferUpload: true,
+                onFinished: (result) => {
+                    if (closed || myIndex !== index) return;   // stale callback
+                    const pdf = result && (result.pdfBytes || result.blob || result);
+                    if (!pdf) { toast('لم يُرجع المراجع ملف PDF النهائي — لم يتم حفظ هذا الملف.', 'error'); return; }
+                    smcFinishedDocs.set(Number(row.caseId), {
+                        blob: normalizePdfBlob(pdf),
+                        nationalId: row.nationalId,
+                        patientName: row.patientName,
+                        finishedAt: Date.now(),
+                    });
+                    index++;
+                    mountCurrent();
+                },
+            });
+        };
+
+        q('#smcBatchSkip').addEventListener('click', () => { index++; mountCurrent(); });
+
+        q('#smcBatchUpload').addEventListener('click', async () => {
+            q('#smcBatchUpload').disabled = true;
+            await uploadFinishedDocs((text) => { if (overlay.isConnected) q('#smcBatchStatus').textContent = text; });
+            refreshBar();
+        });
+
+        q('#smcBatchClose').addEventListener('click', () => {
+            if (smcBatchUploading) { toast('انتظر انتهاء الرفع الجاري.', 'info'); return; }
+            if (smcFinishedDocs.size > 0 && !global.confirm(`لديك ${smcFinishedDocs.size} ملف منتهٍ لم يُرفع بعد. ستبقى محفوظة في هذه الصفحة ويمكنك رفعها من زر «اعتماد ورفع المنتهية» في قائمة المراجعة، لكنها ستضيع إذا أُغلقت الصفحة أو أُعيد تحميلها. هل تريد الإغلاق؟`)) return;
+            closed = true;
+            destroyInstance();
+            closeReviewModal();
+            renderSmcReviewQueue();
+        });
+
+        mountCurrent();
     }
 
     async function finalizeApprovedCases(caseIds) {
@@ -1890,6 +2122,7 @@
                 { headers: getHeaders() }
             );
             const row = Array.isArray(res.data) ? res.data[0] : res.data;
+            smcFinishedDocs.delete(Number(caseId));   // never approve a dismissed case later
             if (!row || !row.attempt_cleared) {
                 throw new Error('تعذر إيجاد محاولة المراجعة لإزالتها — قد تكون أُزيلت بالفعل من مكان آخر.');
             }

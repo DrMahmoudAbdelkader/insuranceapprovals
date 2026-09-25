@@ -33,6 +33,24 @@
 //       nationalId: row.patient_national_id,   // display only
 //       onApproved: () => { /* refresh the list / call phase=finalize */ }
 //   });
+//
+// BATCH MODE (used by smc-submissions.js "review many, upload once"):
+//
+//   const instance = DocumentReview.mount(containerEl, {
+//       caseId, reviewUrl, nationalId,
+//       deferUpload: true,
+//       onFinished: ({ pdfBytes }) => { /* pdfBytes is the final labeled +
+//                       cleaned PDF as a Blob; nothing was uploaded */ }
+//   });
+//   instance.destroy();   // call before re-mounting into the SAME container
+//
+// With deferUpload the module never talks to R2 or the document-review edge
+// function. The moment the LAST undecided page of the file gets a decision,
+// it automatically builds the final PDF and hands it to onFinished (no
+// button to press), so the caller can load the next file straight away and
+// upload everything finished so far later. The finish button stays hidden and
+// only appears if building the PDF fails, as a manual retry. Without deferUpload nothing changes
+// (finish uploads + approves immediately and calls onApproved).
 // ============================================================================
 
 (function (global) {
@@ -283,7 +301,7 @@
                         <h4>&nbsp;</h4>
                         <button class="doc-review-remove-btn" data-act="remove">🗑️ حذف هذه الصفحة</button>
                         <button class="doc-review-undo-btn" data-act="undo">↩ تراجع عن آخر قرار</button>
-                        <button class="doc-review-finish-btn" data-act="finish" disabled>إنهاء ورفع للموافقة</button>
+                        <button class="doc-review-finish-btn" data-act="finish" disabled${opts.deferUpload ? ' style="display:none"' : ''}>${opts.deferUpload ? 'إعادة محاولة حفظ هذا الملف' : 'إنهاء ورفع للموافقة'}</button>
                     </div>
                 </div>
                 <div class="doc-review-status"></div>
@@ -312,7 +330,10 @@
             return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }
 
+        let destroyed = false;
+
         function refreshUI() {
+            if (destroyed) return;
             progressEl.textContent = `صفحة ${st.pos + 1} / ${st.numPages}  —  تم تحديد ${decidedCount(st)} / ${st.numPages}`;
             finishBtn.disabled = decidedCount(st) !== st.numPages;
             const current = st.decisions[st.pos];
@@ -322,17 +343,42 @@
             renderCurrentPage(canvas, st).catch((e) => setStatus(String(e)));
         }
 
+        // Batch mode: build the final PDF and hand it back (nothing uploaded).
+        let finishing = false;
+        function finishDeferred() {
+            if (finishing || destroyed) return;
+            finishing = true;
+            finishBtn.disabled = true;
+            finishBtn.style.display = 'none';
+            setStatus('جارِ حفظ الملف والانتقال للتالي…');
+            buildFinalPdf(st).then((blob) => {
+                if (destroyed) return;
+                if (typeof opts.onFinished === 'function') opts.onFinished({ pdfBytes: blob });
+            }).catch((e) => {
+                if (destroyed) return;
+                finishing = false;
+                setStatus('خطأ في حفظ الملف: ' + (e.message || e));
+                finishBtn.style.display = '';
+                finishBtn.disabled = false;
+            });
+        }
+
         function applyDecision(code, note) {
+            if (finishing) return; // file already complete and being handed off
             const prev = st.decisions[st.pos];
             st.lastDecisionStack.push({ pageIndex: st.pos, prevDecision: prev });
             st.decisions[st.pos] = decisionForCode(code, note);
             if (st.pos < st.numPages - 1) st.pos += 1;
             refreshUI();
+            // Last undecided page just got its decision -> move on automatically.
+            if (opts.deferUpload && decidedCount(st) === st.numPages) finishDeferred();
         }
 
-        container.addEventListener('click', (ev) => {
+        const onContainerClick = (ev) => {
+            if (destroyed) return;
             const act = ev.target?.closest('[data-act]')?.dataset?.act;
             if (!act) return;
+            if (finishing && act !== 'finish') return;
             if (act === 'prev') { st.pos = Math.max(0, st.pos - 1); refreshUI(); }
             if (act === 'next') { st.pos = Math.min(st.numPages - 1, st.pos + 1); refreshUI(); }
             if (act === 'rotate-left') { st.rotations[st.pos] = ((st.rotations[st.pos] - 90) % 360 + 360) % 360; refreshUI(); }
@@ -351,28 +397,49 @@
             }
             if (act === 'finish') {
                 finishBtn.disabled = true;
-                uploadAndApprove(st, opts.onApproved, setStatus).catch((e) => {
-                    setStatus('خطأ: ' + (e.message || e));
-                    finishBtn.disabled = false;
-                });
+                if (opts.deferUpload) {
+                    finishBtn.disabled = false; // finishDeferred() re-disables it
+                    finishDeferred();
+                } else {
+                    uploadAndApprove(st, opts.onApproved, setStatus).catch((e) => {
+                        setStatus('خطأ: ' + (e.message || e));
+                        finishBtn.disabled = false;
+                    });
+                }
             }
-        });
+        };
+        container.addEventListener('click', onContainerClick);
 
         otherInput.addEventListener('keydown', (ev) => {
             if (ev.key === 'Enter') container.querySelector('[data-act="other"]').click();
         });
 
-        document.addEventListener('keydown', function keyHandler(ev) {
-            if (!container.isConnected) { document.removeEventListener('keydown', keyHandler); return; }
+        function keyHandler(ev) {
+            if (destroyed || !container.isConnected) { document.removeEventListener('keydown', keyHandler); return; }
             if (document.activeElement === otherInput) return; // typing a custom label shouldn't trigger shortcuts
             const cat = CATEGORIES.find((c) => c.key === ev.key);
             if (cat) applyDecision(cat.code);
-        });
+        }
+        document.addEventListener('keydown', keyHandler);
 
         setStatus('جارِ تحميل المستند…');
         loadDocument(container, st)
             .then(refreshUI)
-            .catch((e) => setStatus('تعذر تحميل المستند: ' + (e.message || e)));
+            .catch((e) => { if (!destroyed) setStatus('تعذر تحميل المستند: ' + (e.message || e)); });
+
+        // Detaches every listener this mount added. Needed whenever the SAME
+        // container is re-mounted (batch review reuses one container for
+        // file after file): without it the previous file's click/keyboard
+        // handlers would keep firing and double-apply every action.
+        return {
+            destroy() {
+                if (destroyed) return;
+                destroyed = true;
+                container.removeEventListener('click', onContainerClick);
+                document.removeEventListener('keydown', keyHandler);
+                try { st.pdfjsDoc && st.pdfjsDoc.destroy && st.pdfjsDoc.destroy(); } catch (_) { /* ignore */ }
+            },
+        };
     }
 
     global.DocumentReview = { mount };
