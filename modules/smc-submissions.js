@@ -1368,19 +1368,47 @@
             // with a single shared value; case_status is set on all of them
             // together via the same in.() filter PostgREST already uses
             // elsewhere in this file for batched updates.
-            await Promise.all(group.map(r => {
+            // FIXED — silent no-op close. decree_request_cases has RLS enabled
+            // but (per the table's own policy list) only a SELECT policy —
+            // there is no UPDATE policy for this table at all. Under Postgres
+            // RLS, a command with no matching policy simply touches ZERO
+            // rows; it is not a permission error. Without `Prefer:
+            // return=representation` PostgREST answers 204 No Content either
+            // way, so this PATCH looked like it succeeded even when it
+            // updated nothing — the row vanished from THIS PAGE (removed from
+            // smcCaseRows locally) but case_status in the database never
+            // actually changed to CLOSED, so a reload re-fetched it as
+            // READY_TO_SUBMIT again. That's the exact "I close it, refresh,
+            // it's back" bug. Real fix is a DB-side UPDATE policy on
+            // decree_request_cases (see the SQL delivered alongside this
+            // file) — this change is the defense-in-depth half: ask
+            // PostgREST to return the updated rows and check we actually got
+            // one back per id, so a future silent 0-row "success" surfaces as
+            // a visible error instead of quietly reverting on reload.
+            const patchResults = await Promise.all(group.map(r => {
                 const newNotes = [r.notes, notedReason].filter(Boolean).join('\n');
                 return axios.patch(`${SUPABASE_URL}/rest/v1/decree_request_cases?id=eq.${Number(r.id)}`,
-                    { case_status: 'CLOSED', notes: newNotes }, { headers: getHeaders() });
+                    { case_status: 'CLOSED', notes: newNotes },
+                    { headers: { ...getHeaders(), Prefer: 'return=representation' } });
             }));
-            const closedSet = new Set(groupIds);
+            const noopIds = group
+                .map((r, i) => ({ id: Number(r.id), updated: Array.isArray(patchResults[i].data) && patchResults[i].data.length > 0 }))
+                .filter(x => !x.updated)
+                .map(x => x.id);
+            if (noopIds.length) {
+                toast(`تعذر إغلاق ${noopIds.length === group.length ? 'الطلب' : 'بعض الطلبات'} فعلياً (لم يتغير شيء في قاعدة البيانات — على الأرجح صلاحية UPDATE مفقودة على decree_request_cases): ${noopIds.map(id => `#${id}`).join('، ')}`, 'error');
+            }
+            const closedIds = groupIds.filter(id => !noopIds.includes(id));
+            const closedSet = new Set(closedIds);
             smcCaseRows = smcCaseRows.filter(r => !closedSet.has(Number(r.id)));
-            groupIds.forEach(id => smcSelectedIds.delete(id));
+            closedIds.forEach(id => smcSelectedIds.delete(id));
             computeSmcDuplicates();
             renderSmcSubmissionPanel();
-            toast(groupIds.length > 1
-                ? `تم إغلاق ${groupIds.length} طلبات (المجموعة كاملة) — لن تظهر بعد الآن كطلبات مطلوب إرسالها`
-                : 'تم إغلاق الطلب — لن يظهر بعد الآن كطلب مطلوب إرساله', 'success');
+            if (closedIds.length) {
+                toast(closedIds.length > 1
+                    ? `تم إغلاق ${closedIds.length} طلبات فعلياً — لن تظهر بعد الآن كطلبات مطلوب إرسالها`
+                    : 'تم إغلاق الطلب فعلياً — لن يظهر بعد الآن كطلب مطلوب إرساله', 'success');
+            }
         } catch (error) {
             toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر إغلاق الطلب', 'error');
         }

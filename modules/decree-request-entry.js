@@ -4214,9 +4214,30 @@
                 ? `<i class="ri-loader-4-line ri-spin"></i> جارٍ إنشاء الطلب ${i + 1} من ${batch.length}...`
                 : '<i class="ri-loader-4-line ri-spin"></i> جارٍ الإنشاء...';
             try {
-                const rpcBody = { ...item.rpcBody, p_patient_id: Number(selectedPatient.id) };
-                const response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
-                const result = Array.isArray(response.data) ? response.data[0] : response.data;
+                let rpcBody = { ...item.rpcBody, p_patient_id: Number(selectedPatient.id) };
+                let response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+                let result = Array.isArray(response.data) ? response.data[0] : response.data;
+                if (result?.duplicate) {
+                    // FIX — this used to be an unconditional hard block with no
+                    // way past it, even after the user had already dismissed the
+                    // front-end warning above (checkDuplicateDecreeRisk). This is
+                    // create_decree_request_case_v2's OWN separate check (only
+                    // fires on a prior FINAL_APPROVED case for this exact
+                    // patient+plan+cycle within 30 days) — it used to silently
+                    // overrule the user's "continue anyway" decision. Same policy
+                    // as the front-end warning now applies here: warn with the
+                    // specific case id, then let the user force it through via
+                    // p_force_duplicate if they choose to.
+                    const forceIt = global.confirm(
+                        `يوجد طلب سابق صدر له قرار نهائي بالقبول لنفس المريض ونفس الخطة (رقم الحالة: ${result.case_id}) خلال آخر 30 يوماً.\n\n`
+                        + `هل تريد إنشاء هذا الطلب كطلب جديد رغم ذلك؟`
+                    );
+                    if (forceIt) {
+                        rpcBody = { ...rpcBody, p_force_duplicate: true };
+                        response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+                        result = Array.isArray(response.data) ? response.data[0] : response.data;
+                    }
+                }
                 if (result?.duplicate) {
                     outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
                 } else {
