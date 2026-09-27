@@ -1008,6 +1008,7 @@
                             <button data-action="switch-cases-tab" data-tab="requests" id="dreTabRequestsBtn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white">الطلبات</button>
                             <button data-action="switch-cases-tab" data-tab="unified" id="dreTabUnifiedBtn" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200">كل الطلبات (طلبات القرارات + الإيرادات)</button>
                             <button data-action="switch-cases-tab" data-tab="duplicates" id="dreTabDuplicatesBtn" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200">التكرارات المحتملة</button>
+                            <button data-action="switch-cases-tab" data-tab="deleted" id="dreTabDeletedBtn" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200">سجل المحذوفات</button>
                         </div>
                     </div>
 
@@ -1086,6 +1087,14 @@
                             </label>
                         </div>
                         <div id="dreDuplicatesResults" class="overflow-x-auto"></div>
+                    </div>
+
+                    <div id="dreCasesTabDeleted" class="hidden">
+                        <div class="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-800">
+                            كل طلب محذوف يُحفظ هنا تلقائياً قبل حذفه (مع الحالة، الطلبات المرفقة، ومن قام بالحذف ومتى)، ويمكن استعادته في أي وقت بنفس رقمه الأصلي.
+                        </div>
+                        <div id="dreDeletedResultCount" class="dre-muted mb-2"></div>
+                        <div id="dreDeletedResults" class="overflow-x-auto"></div>
                     </div>
 
                     <div id="dreCaseUpdatePanel" class="hidden mt-5 p-4 rounded-xl bg-amber-50 border border-amber-200">
@@ -4362,19 +4371,104 @@
     // name to a real decree_treatment_plans row before matching runs.
 
     function switchCasesTab(tab) {
-        activeCasesTab = ['duplicates', 'unified'].includes(tab) ? tab : 'requests';
+        activeCasesTab = ['duplicates', 'unified', 'deleted'].includes(tab) ? tab : 'requests';
         const section = getSection();
         if (!section) return;
         section.querySelector('#dreCasesTabRequests').classList.toggle('hidden', activeCasesTab !== 'requests');
         section.querySelector('#dreCasesTabUnified').classList.toggle('hidden', activeCasesTab !== 'unified');
         section.querySelector('#dreCasesTabDuplicates').classList.toggle('hidden', activeCasesTab !== 'duplicates');
+        section.querySelector('#dreCasesTabDeleted').classList.toggle('hidden', activeCasesTab !== 'deleted');
         const activeCls = 'px-4 py-2 rounded-lg bg-indigo-600 text-white';
         const inactiveCls = 'px-4 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200';
         section.querySelector('#dreTabRequestsBtn').className = activeCasesTab === 'requests' ? activeCls : inactiveCls;
         section.querySelector('#dreTabUnifiedBtn').className = activeCasesTab === 'unified' ? activeCls : inactiveCls;
         section.querySelector('#dreTabDuplicatesBtn').className = activeCasesTab === 'duplicates' ? activeCls : inactiveCls;
+        section.querySelector('#dreTabDeletedBtn').className = activeCasesTab === 'deleted' ? activeCls : inactiveCls;
         if (activeCasesTab === 'duplicates') loadDuplicatesData();
         if (activeCasesTab === 'unified') loadUnifiedData();
+        if (activeCasesTab === 'deleted') loadDeletedData();
+    }
+
+    // ─── Deleted-cases log (سجل المحذوفات) ─────────────────────────────
+    // Reads decree_request_cases_deleted, the snapshot table
+    // delete_decree_request_case() writes to before it deletes the real
+    // row (see decree_request_cases_deleted_archive.sql / the RPC itself).
+    // Purely a browse+restore view: this tab never writes to
+    // decree_request_cases directly, restoring goes through the
+    // restore_decree_request_case RPC so the same role check and the
+    // archive's own restored_at bookkeeping stay server-side.
+    const DELETED_TABLE = 'decree_request_cases_deleted';
+    let deletedRows = [];
+
+    async function loadDeletedData() {
+        const root = getSection()?.querySelector('#dreDeletedResults');
+        const countEl = getSection()?.querySelector('#dreDeletedResultCount');
+        if (root) root.innerHTML = '<p class="dre-muted">جارٍ التحميل...</p>';
+        try {
+            const url = `${SUPABASE_URL}/rest/v1/${DELETED_TABLE}?select=*&order=deleted_at.desc&limit=500`;
+            const res = await axios.get(url, { headers: getHeaders() });
+            deletedRows = res.data || [];
+            if (countEl) countEl.textContent = `عدد السجلات: ${deletedRows.length}`;
+            renderDeletedRows();
+        } catch (error) {
+            const message = error.response?.data?.message || error.message || 'خطأ غير معروف';
+            if (root) root.innerHTML = `<div style="padding:16px; border-radius:8px; background:#fef3c7; color:#92400e;">تعذر تحميل سجل المحذوفات. ${escapeHtml(message)}</div>`;
+        }
+    }
+
+    function renderDeletedRows() {
+        const root = getSection()?.querySelector('#dreDeletedResults');
+        if (!root) return;
+        if (!deletedRows.length) {
+            root.innerHTML = '<p class="dre-muted">لا توجد طلبات محذوفة.</p>';
+            return;
+        }
+        const rowsHtml = deletedRows.map(r => {
+            const c = r.case_snapshot || {};
+            const restored = !!r.restored_at;
+            return `<tr class="${restored ? 'opacity-50' : ''}">
+                <td>${Number(r.original_id)}</td>
+                <td>${escapeHtml(c.tumor_type_custom || c.tumor_type || '')}</td>
+                <td>${escapeHtml(c.case_status || '')}</td>
+                <td>${formatDateTime(r.deleted_at)}</td>
+                <td>${escapeHtml(r.deleted_by_name || '')} (${escapeHtml(r.deleted_by_role || '')})</td>
+                <td>${escapeHtml(r.deletion_reason || '-')}</td>
+                <td>${restored
+                    ? `تمت الاستعادة (${formatDateTime(r.restored_at)})`
+                    : `<button data-action="restore-deleted-case" data-archive-id="${Number(r.id)}" class="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-800 hover:bg-emerald-200"><i class="ri-arrow-go-back-line"></i> استعادة</button>`}
+                </td>
+            </tr>`;
+        }).join('');
+        root.innerHTML = `<table class="dre-table w-full text-sm">
+            <thead><tr>
+                <th>رقم الطلب الأصلي</th>
+                <th>نوع السرطان</th>
+                <th>الحالة عند الحذف</th>
+                <th>تاريخ الحذف</th>
+                <th>حذف بواسطة</th>
+                <th>سبب الحذف</th>
+                <th>إجراء</th>
+            </tr></thead>
+            <tbody>${rowsHtml}</tbody>
+        </table>`;
+    }
+
+    async function restoreDeletedCase(archiveId) {
+        if (!archiveId) return;
+        const confirmed = global.confirm('سيتم استعادة هذا الطلب المحذوف إلى قائمة الطلبات النشطة. هل أنت متأكد؟');
+        if (!confirmed) return;
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/restore_decree_request_case`, {
+                p_archive_id: Number(archiveId),
+            }, { headers: getHeaders() });
+            toast('تم استعادة الطلب', 'success');
+            await loadDeletedData();
+            // The restored case now belongs back in the main list/exports.
+            await loadCases();
+            uniDataLoaded = false;
+        } catch (error) {
+            toast(error.response?.data?.message || error.response?.data?.hint || error.message || 'تعذر استعادة الطلب', 'error');
+        }
     }
 
     async function loadDuplicatesData() {
@@ -4865,6 +4959,11 @@
         if (action === 'delete-case') {
             const btn = event.target.closest('[data-case-id]');
             deleteCase(Number(btn?.dataset.caseId), btn?.dataset.caseLabel || '');
+            return;
+        }
+        if (action === 'restore-deleted-case') {
+            const btn = event.target.closest('[data-archive-id]');
+            restoreDeletedCase(Number(btn?.dataset.archiveId));
             return;
         }
         if (action === 'remove-queue-item') {
