@@ -96,12 +96,13 @@
     const SECTION_ID = 'decreeRequestEntrySection';
     const READY_FLAG = 'decreeRequestEntryReady';
     const ALLOWED_ROLES = ['admin', 'manager', 'staff', 'rcm_authorizer'];
-    // Deletion is destructive, so the button itself is only shown to these
-    // roles. This is a UI convenience, not the real security boundary — the
-    // delete_decree_request_case RPC must re-check the role itself (same
-    // pattern as create_decree_request_case) since a hidden button never
-    // stops a direct API call.
-    const DELETE_ALLOWED_ROLES = ['admin', 'manager'];
+    // Deletion is destructive, but the button is now shown to every allowed
+    // role (same set as ALLOWED_ROLES), not just admin/manager. This is a
+    // UI convenience, not the real security boundary — the
+    // delete_decree_request_case RPC must be updated to match (same
+    // pattern as create_decree_request_case) since a visible button does
+    // nothing if the RPC still rejects non-admin/manager callers server-side.
+    const DELETE_ALLOWED_ROLES = ALLOWED_ROLES;
     // Who can promote a custom plan into the official catalog (see the
     // "خطط مخصصة تنتظر الاعتماد" admin panel and promoteCustomPlan() below).
     // Mirrors delete rights — same trust level.
