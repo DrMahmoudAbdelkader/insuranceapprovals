@@ -349,6 +349,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'claims',           title: 'المطالبات المالية',                icon: 'ri-file-copy-line',           allowedRoles: ['admin','manager'] },
         { id: 'claimsreports',    title: 'تقارير المطالبات',                 icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager'] },
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
+        { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
         { id: 'icurevenuecycle',  title: 'دورة إيرادات العناية المركزة',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
         { id: 'revenuecycleledger', title: 'دورة الإيراد الشهرية الكاملة',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
@@ -439,7 +440,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
-            ids: ['revenue','revenuestats','icurevenuecycle','patientBalances','revenuecycleledger'],
+            ids: ['revenue','treasurypayslips','revenuestats','icurevenuecycle','patientBalances','revenuecycleledger'],
         },
         {
             id: 'archive_group',
@@ -472,6 +473,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             enhancedmonitor:  'enhancedMonitorSection',
             economyadmissions: 'economyAdmissionsSection',
             revenuestats:     'revenueStatsSection',
+            treasurypayslips: 'treasuryPayslipsSection',
             claimsreports:    'claimsreportsSection',
             rcmauthorization: 'rcmAuthSection',
             patientbilling:   'patientBillingSection',
@@ -588,6 +590,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
+        if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
     }
 
     /* ─── Router wiring ─────────────────────────────────────────────────────── *
@@ -893,6 +896,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');
             if (window.revenueModuleReady)         ensureSection('revenueSection',           'الإيرادات اليومية');
+            if (window.revenueModuleReady)         ensureSection('treasuryPayslipsSection',  'إيصالات الخزينة');
             if (window.revenueStatsReady)          ensureSection('revenueStatsSection',      'تحليلات الإيرادات');
             if (window.patientBalancesModuleReady) ensureSection('patientBalancesSection',   'أرصدة المرضى المتقاطعة');
             if (window.archiveDecreesReady)        ensureSection('archiveDecreesSection',    'أرشيف القرارات');

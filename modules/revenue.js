@@ -158,6 +158,80 @@
         return !!dept && dept.name_ar === SATELLITE_DAYCARE_DEPT_NAME;
     }
 
+    // ── Treasury Pay-In Slip config (ايصال توريد نقديه بالخزينه) ──────────────
+    // A FULLY STANDALONE module — own patient search, own manually-entered
+    // amount, own optional department field. Deliberately NOT tied to the
+    // revenue-entry save flow: most procedure types here don't map onto "the
+    // revenue entry just saved" (administrative/financial line items with no
+    // providing department, a co-pay % rather than a full service value, an
+    // inpatient deposit with no service value at all yet). Its own values
+    // are never added into revenue_entries totals — kept as a fully separate
+    // figure, structured so a future dashboard can total it on its own.
+    // Stored in treasury_payins with its own independent, sequential
+    // numbering (payin_number) — separate from revenue_entries.id.
+    const TREASURY_PAYINS_TABLE = 'treasury_payins';
+    const TREASURY_PAYINS_DELETED_TABLE = 'treasury_payins_deleted';
+
+    // "كشف - د/" doctor consultations are NOT tied to a department — when
+    // this marker is picked, the form instead asks for the doctor's name
+    // (pick from the list below, or type one in if not listed). The stored
+    // procedure_type becomes "كشف - د/ <name>".
+    const PAYSLIP_DOCTOR_MARKER = 'كشف - د/';
+    const PAYSLIP_DOCTOR_NAMES = [
+        'محمد طارق', 'شيماء لاشين', 'محمد الكيلاني', 'شريف نجيب',
+        'تامر النحاس', 'خالد عبد العزيز', 'البروفسير', 'حنان عزت',
+        'احمد مرسي', 'امينة العيسوي', 'احمد نجيب', 'احمد حامد',
+        'احمد الحسيني', 'نرمين مصطفي',
+    ];
+
+    const PAYSLIP_PROCEDURE_TYPES = [
+        'خدمات غير مغطاه', 'فتح ملف', PAYSLIP_DOCTOR_MARKER, 'تحاليل',
+        'دخول معمل بزل', 'اشعة', 'Day Care', 'مرافق', 'بنك الدم',
+        'تسوية الحساب', 'استرداد', 'غيار', 'نسبه تحمل', 'دفعة تحت الحساب',
+        'الأدوية', 'المستلزمات', 'كشف', 'Daycare', 'الطوارئ', 'الباثولوجي',
+        'كشف - الجمارك', 'حجز بالداخل', 'جراحه', 'كشف نسبه تحمل',
+        'طباعة افلام',
+    ];
+    // Procedure types that ARE an actual clinical department's service — the
+    // main-department dropdown appears only for these. Doctor consultations
+    // (PAYSLIP_DOCTOR_MARKER) are explicitly excluded — "nothing to be
+    // linked to a specific department" — as are all administrative/
+    // financial line items (فتح ملف / مرافق / تسوية الحساب / نسبة تحمل /
+    // دفعة تحت الحساب / استرداد / دخول معمل بزل / المستلزمات / حجز بالداخل
+    // / غيار).
+    const PAYSLIP_DEPT_LINKED_TYPES = new Set([
+        'تحاليل', 'اشعة', 'طباعة افلام', 'بنك الدم', 'الباثولوجي',
+        'Day Care', 'Daycare', 'الطوارئ', 'جراحه', 'الأدوية', 'كشف',
+        'كشف - الجمارك', 'كشف نسبه تحمل',
+    ]);
+    // The advance-payment type, and the two types that later reconcile it —
+    // when the user picks a settlement type, the form looks up this
+    // patient's prior دفعة تحت الحساب slips so one can be linked via
+    // related_payin_id (amount shown for reference — never auto-copied).
+    const PAYSLIP_ADVANCE_TYPE = 'دفعة تحت الحساب';
+    const PAYSLIP_SETTLEMENT_TYPES = ['تسوية الحساب', 'استرداد'];
+
+    let editingPayslipId = null;          // id of the treasury_payins row currently being edited (list view)
+    let _payslipSelectedPatientId = null;
+    let _payslipSelectedAdvance = null;   // { id, number, amount } of the linked دفعة تحت الحساب slip, for settlement/refund types
+
+    // A row starting with "كشف - د/ <name>" is a doctor consultation —
+    // pulls the doctor's name back out for editing.
+    function parseConsultationDoctor(procedureType) {
+        const prefix = PAYSLIP_DOCTOR_MARKER + ' ';
+        if (typeof procedureType === 'string' && procedureType.startsWith(prefix)) {
+            return procedureType.slice(prefix.length).trim();
+        }
+        return null;
+    }
+
+    function payslipDoctorOptionsHtml(selectedName) {
+        const isKnown = PAYSLIP_DOCTOR_NAMES.includes(selectedName);
+        return `<option value="">اختر اسم الطبيب</option>` +
+            PAYSLIP_DOCTOR_NAMES.map(n => `<option value="${n}" ${n === selectedName ? 'selected' : ''}>${n}</option>`).join('') +
+            `<option value="__other__" ${(!isKnown && selectedName) ? 'selected' : ''}>أخرى (اكتب الاسم)</option>`;
+    }
+
     // ── Structured decree request state (Task 3) ─────────────────────────────
     // When a user answers "نعم" to the decree renewal question they make
     // exactly TWO choices — cancer type, then treatment plan — and NOTHING
@@ -1040,6 +1114,12 @@
                     visibleDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
             }
 
+            const payslipDeptSelect = document.getElementById('payslipMainDepartment');
+            if (payslipDeptSelect) {
+                payslipDeptSelect.innerHTML = '<option value="">اختر القسم</option>' +
+                    visibleDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
+            }
+
             // Note: revenueSubDepartment is now a locked/disabled field that is
             // always populated dynamically to mirror the selected main
             // department (see onMainDeptChange) — no need to pre-fill it here.
@@ -1075,6 +1155,12 @@
             const catSelect = document.getElementById('revenueFinancialCategory');
             if (catSelect) {
                 catSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' + 
+                    financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
+            }
+
+            const payslipCatSelect = document.getElementById('payslipFinancialCategory');
+            if (payslipCatSelect) {
+                payslipCatSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' +
                     financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
             }
 
@@ -1575,9 +1661,7 @@
 
             // ── Step 2: identify who is deleting it ──────────────────────────────
             const deleterId = getCurrentUserId();
-            const deleterName = window.currentUserProfile?.full_name
-                || window.currentUser?.user?.email?.split('@')[0]
-                || 'غير معروف';
+            const deleterName = deleterId ? await getUserName(deleterId) : 'غير معروف';
 
             // ── Step 3: write the audit/archive row(s) BEFORE deleting the live
             //    one(s). All rows are archived first; only if every archive
@@ -2070,7 +2154,46 @@
         DIAGNOSIS_CONFIRMATION_REQUIRED: 'هذه الخطة تحتاج تأكيد كود التشخيص.',
         DIAGNOSIS_CODE_NOT_ALLOWED: 'كود التشخيص لا ينتمي إلى هذه الخطة.',
     };
-    async function syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId) {
+
+    // ── Pre-submit decree duplicate-risk warning (mirrors decree-requests) ────
+    // Calls the SAME check_decree_duplicate_risk RPC the decree-requests module
+    // calls before letting a new case be created for a patient, so a
+    // revenue-originated request gets the same heads-up. Advisory only, exactly
+    // like the same-day revenue-entry warning above it — proceeding is always
+    // the person's call, never blocked.
+    const DECREE_DUP_MATCH_LABELS = {
+        pending: 'طلب قيد المراجعة (لم يُحسم بعد)',
+        final: 'طلب محسوم سابقاً (قرار نهائى / خطاب إداري)',
+        unsubmitted: 'طلب جاهز للتقديم لم يُرسل بعد',
+    };
+    async function checkRevenueDecreeDuplicateRisk(patientId) {
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        try {
+            const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/check_decree_duplicate_risk`,
+                { p_patient_id: Number(patientId) }, { headers });
+            return Array.isArray(res.data) ? res.data : [];
+        } catch (err) {
+            // Never let the risk-check itself block a legitimate save.
+            console.error('[revenue] check_decree_duplicate_risk failed', err);
+            return [];
+        }
+    }
+    function formatRevenueDecreeDuplicateWarning(matches) {
+        const lines = matches.map(m => {
+            const kind = DECREE_DUP_MATCH_LABELS[m.match_type] || m.match_type;
+            const status = m.status_raw || m.status_bucket || m.case_status || '-';
+            const req = m.request_number ? ` — رقم الطلب: ${m.request_number}` : '';
+            const plan = m.treatment_plan ? ` — الخطة: ${m.treatment_plan}` : '';
+            return `• ${kind} (منذ ${m.days_ago} يوم) — الحالة: ${status}${req}${plan}`;
+        });
+        return `⚠️ تنبيه: يوجد طلب/طلبات قرار سابقة لهذا المريض قد تكون مكررة:\n\n` +
+            lines.join('\n') +
+            `\n\nتأكد أن هذا الطلب ليس تكراراً لطلب سابق.\n` +
+            `اضغط "OK" للمتابعة وإنشاء الطلب رغم ذلك، أو "Cancel" للتراجع.`;
+    }
+
+    async function syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId, forceDuplicate = false) {
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
@@ -2096,8 +2219,8 @@
                 else return { status: 'needs_diagnosis' };
             }
 
-            const submittedBy = window.currentUserProfile?.full_name
-                || window.currentUser?.user?.email?.split('@')[0] || null;
+            const userId = getCurrentUserId();
+            const submittedBy = userId ? await getUserName(userId) : null;
             // Same body shape as decree-request-entry.js buildPayloadFromCurrentForm()
             const rpcBody = {
                 p_patient_id: Number(patientId),
@@ -2114,14 +2237,27 @@
                 p_custom_cycle_category: null,
                 p_needs_document_update: false,
                 p_submitted_by: submittedBy,
+                p_force_duplicate: !!forceDuplicate,
             };
             const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/create_decree_request_case_v2`, rpcBody,
                 { headers: { ...headers, Prefer: 'return=representation' } });
             const result = Array.isArray(res.data) ? res.data[0] : res.data;
-            // An open request for the same patient + plan already exists: the
-            // RPC refuses to create another. Nothing is linked (the existing
-            // case belongs to whoever created it), the user is told.
-            if (result?.duplicate) return { status: 'duplicate', caseId: result.case_id };
+            // An open request for the same patient + plan already exists.
+            // Normally this was already surfaced by the pre-submit warning
+            // above (forceDuplicate would then be true and we'd never get
+            // here) — this is a fallback for the rare case where the RPC's
+            // own check catches something the pre-submit risk check didn't.
+            // Ask once, and if confirmed, resubmit with the override so the
+            // user is never simply stuck.
+            if (result?.duplicate) {
+                if (!forceDuplicate && confirm(
+                    `يوجد طلب قرار مفتوح بالفعل لنفس المريض ونفس الخطة (رقم الحالة ${result.case_id}).\n` +
+                    `هل تريد إنشاء طلب جديد رغم ذلك؟`
+                )) {
+                    return syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId, true);
+                }
+                return { status: 'duplicate', caseId: result.case_id };
+            }
             const caseId = result?.case_id;
             if (!caseId) return { status: 'error', message: 'لم يتم إرجاع رقم الحالة من الخادم.' };
             try {
@@ -2520,6 +2656,67 @@
         const patientNameStd  = document.getElementById('revenuePatientSearch').value.split('(')[0].trim();
         const patientNatIdStd = document.getElementById('revenuePatientSearch').value.match(/\(([^)]+)\)/)?.[1] || '-';
 
+        // ── Same-day duplicate warning (new entries only) ────────────────────
+        // Mirrors the decree-requests module's "prior entry for this patient"
+        // warning: before inserting, check whether this patient already has
+        // another DIRECT revenue entry (main dept = sub dept — cross-tracking
+        // rows are deliberately excluded) on this exact revenue_date. This is
+        // a heads-up only, never a hard block — the user reviews the prior
+        // entry's department (and service type + providing department, when
+        // that prior entry carried one) and chooses OK to continue or Cancel
+        // to stop and re-check before creating a possible duplicate.
+        if (!editingRevenueId) {
+            try {
+                const dupCheckRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,service_type,service_type_other,providing_department_id` +
+                    `&patient_id=eq.${parseInt(patientId)}&revenue_date=eq.${revenueDate}`,
+                    { headers }
+                );
+                const priorDirectEntries = (dupCheckRes.data || [])
+                    .filter(r => r.department_id === r.sub_department_id);
+
+                if (priorDirectEntries.length > 0) {
+                    const lines = priorDirectEntries.map(r => {
+                        const deptName = departments.find(d => d.id === r.department_id)?.name_ar || '-';
+                        let line = `• من قسم: ${deptName}`;
+                        if (r.service_type && r.providing_department_id) {
+                            const providingName = departments.find(d => d.id === r.providing_department_id)?.name_ar || '-';
+                            const svcName = r.service_type === 'أخرى' && r.service_type_other ? r.service_type_other : r.service_type;
+                            line += ` — بخدمة: ${svcName} — القسم المقدّم للخدمة: ${providingName}`;
+                        }
+                        return line;
+                    });
+                    const proceed = confirm(
+                        `⚠️ تنبيه: يوجد إيراد مباشر مسجل من قبل لنفس المريض في نفس تاريخ الخدمة (${revenueDate}):\n\n` +
+                        lines.join('\n') +
+                        `\n\n — تأكد أن هذا الإيراد ليس تكراراً لإيراد سابق.\n` +
+                        `اضغط "OK" للمتابعة وتسجيل هذا الإيراد، أو "Cancel" للتراجع.`
+                    );
+                    if (!proceed) return;
+                }
+            } catch (dupErr) {
+                // Never let the duplicate-check itself block a legitimate save.
+                console.error('Error checking for prior same-day direct revenue entries:', dupErr);
+            }
+        }
+
+        // ── Decree duplicate-risk warning (same message the decree-requests ──
+        // module shows, via the same check_decree_duplicate_risk RPC) — only
+        // relevant when this save is about to create a NEW decree case. Like
+        // the same-day check above, this is advisory only: the person reviews
+        // the prior request(s) and chooses OK to continue or Cancel to stop.
+        let decreeForceDuplicate = false;
+        if (wantsDecree && decreeSnap && !decreeExistingCaseId) {
+            const riskMatches = await checkRevenueDecreeDuplicateRisk(patientId);
+            if (riskMatches.length) {
+                const proceedDecree = confirm(formatRevenueDecreeDuplicateWarning(riskMatches));
+                if (!proceedDecree) return;
+                // Already warned and confirmed — skip create_decree_request_case_v2's
+                // own duplicate block instead of asking the person a second time.
+                decreeForceDuplicate = true;
+            }
+        }
+
         try {
             if (providingSectionVisible) {
                 // ══════════════════════════════════════════════════════════════
@@ -2595,7 +2792,7 @@
                 // Decree request: created ONCE, for the direct row only (savedEntryId
                 // is the direct row in both the new and the edit branch above).
                 if (decreeFields.needs_decree_renewal && savedEntryId) {
-                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId));
+                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId, decreeForceDuplicate));
                 }
 
                 // Lets prescription-import-revenue.js know this exact
@@ -2627,7 +2824,7 @@
                     totalValue:        numericValue,
                     notes,
                     bundleRows:        [],
-                    submittedBy:       window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
+                    submittedBy:       userId ? await getUserName(userId) : 'غير معروف',
                     printedAt:         new Date().toLocaleString('ar-EG'),
                 };
                 _lastReceiptData = receiptData;
@@ -2690,7 +2887,7 @@
                 // Decree request: create the real case (same RPC as the decree
                 // requests module) so smc-submissions.js can read it.
                 if (decreeFields.needs_decree_renewal && savedEntryId) {
-                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId));
+                    reportDecreeSyncResult(await syncRevenueDecreeRequestCase(savedEntryId, patientId, decreeSnap, decreeExistingCaseId, decreeForceDuplicate));
                 }
 
                 // Lets prescription-import-revenue.js know this exact
@@ -2723,7 +2920,7 @@
                     totalValue:        numericValue,
                     notes,
                     bundleRows:        [],
-                    submittedBy:       window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0] || 'غير معروف',
+                    submittedBy:       userId ? await getUserName(userId) : 'غير معروف',
                     printedAt:         new Date().toLocaleString('ar-EG'),
                 };
                 _lastReceiptData = receiptData;
@@ -2740,6 +2937,907 @@
             console.error('Save error:', e);
             window.showToast('خطأ في التسجيل: ' + (e.response?.data?.message || e.message), 'error');
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // TREASURY PAY-IN SLIP (ايصال توريد نقديه بالخزينه) — standalone module
+    // ══════════════════════════════════════════════════════════════════════
+
+    // ── Patient search (own instance — separate ids from the revenue form's
+    //    so the two modules never interfere with each other). ────────────────
+    let _payslipPatientSearchTimeout = null;
+    async function searchPatientsForPayslip() {
+        const searchTerm = document.getElementById('payslipPatientSearch').value.trim();
+        const dropdown = document.getElementById('payslipPatientDropdown');
+        if (searchTerm.length < 2) { dropdown.classList.add('hidden'); return; }
+
+        clearTimeout(_payslipPatientSearchTimeout);
+        _payslipPatientSearchTimeout = setTimeout(async () => {
+            const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            try {
+                const res = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/patients?or=(name.ilike.*${searchTerm}*,national_id.ilike.*${searchTerm}*)&select=id,name,national_id&limit=15`,
+                    { headers }
+                );
+                const results = res.data || [];
+                dropdown.innerHTML = results.length
+                    ? results.map(p => `
+                        <div class="p-2 hover:bg-gray-100 cursor-pointer text-sm"
+                             onclick='selectPatientForPayslip(${p.id}, ${JSON.stringify(p.name)}, ${JSON.stringify(p.national_id || "")})'>
+                            ${p.name} <span class="text-gray-400 text-xs">(${p.national_id || '-'})</span>
+                        </div>`).join('')
+                    : `<div class="p-2 text-sm text-gray-400">لا توجد نتائج</div>`;
+                dropdown.classList.remove('hidden');
+            } catch (e) {
+                console.error('Error searching patients for payslip:', e);
+            }
+        }, 300);
+    }
+
+    function selectPatientForPayslip(id, name, nationalId) {
+        document.getElementById('payslipPatientSearch').value = `${name} (${nationalId || '-'})`;
+        document.getElementById('payslipPatientId').value = id;
+        document.getElementById('payslipPatientDropdown').classList.add('hidden');
+        _payslipSelectedPatientId = id;
+        // Re-run the advance-payment lookup if a settlement type is already chosen.
+        onPayslipProcedureTypeChange();
+    }
+
+    // ── Procedure-type-driven UI: shows/hides the department field, the
+    //    doctor-name field, and the "link to advance payment" box depending
+    //    on which type is picked. ─────────────────────────────────────────────
+    function onPayslipProcedureTypeChange() {
+        const type = document.getElementById('payslipProcedureType')?.value || '';
+
+        const deptBox = document.getElementById('payslipDeptBox');
+        const isDeptLinked = PAYSLIP_DEPT_LINKED_TYPES.has(type);
+        if (deptBox) deptBox.classList.toggle('hidden', !isDeptLinked);
+        if (!isDeptLinked) {
+            const sel = document.getElementById('payslipMainDepartment');
+            if (sel) sel.value = '';
+        }
+
+        const doctorBox = document.getElementById('payslipDoctorBox');
+        const isDoctor = type === PAYSLIP_DOCTOR_MARKER;
+        if (doctorBox) doctorBox.classList.toggle('hidden', !isDoctor);
+        if (!isDoctor) {
+            const doctorSel = document.getElementById('payslipDoctorSelect');
+            const doctorOther = document.getElementById('payslipDoctorOther');
+            if (doctorSel) doctorSel.value = '';
+            if (doctorOther) { doctorOther.value = ''; doctorOther.classList.add('hidden'); }
+        }
+
+        const settleBox = document.getElementById('payslipAdvanceLinkBox');
+        const isSettlement = PAYSLIP_SETTLEMENT_TYPES.includes(type);
+        if (settleBox) settleBox.classList.toggle('hidden', !isSettlement);
+        _payslipSelectedAdvance = null;
+        if (isSettlement && _payslipSelectedPatientId) {
+            loadAdvancePaymentsForPatient(_payslipSelectedPatientId);
+        } else if (settleBox) {
+            document.getElementById('payslipAdvanceLinkList').innerHTML = '';
+        }
+    }
+
+    function onPayslipDoctorSelectChange() {
+        const val = document.getElementById('payslipDoctorSelect')?.value || '';
+        const other = document.getElementById('payslipDoctorOther');
+        if (other) other.classList.toggle('hidden', val !== '__other__');
+    }
+
+    // Looks up this patient's prior دفعة تحت الحساب slips so one can be
+    // linked (related_payin_id) to the تسوية الحساب / استرداد slip being
+    // created now. Purely informational/optional — never enforced, since a
+    // patient might legitimately not have one on file.
+    async function loadAdvancePaymentsForPatient(patientId) {
+        const listEl = document.getElementById('payslipAdvanceLinkList');
+        if (!listEl) return;
+        listEl.innerHTML = `<div class="text-xs text-gray-400">جاري البحث عن دفعات مقدمة سابقة...</div>`;
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        try {
+            const query = `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}` +
+                `?patient_id=eq.${patientId}&procedure_type=eq.${encodeURIComponent(PAYSLIP_ADVANCE_TYPE)}` +
+                `&status=neq.closed&order=payin_number.desc&limit=10`;
+            const res = await axios.get(query, { headers });
+            const advances = res.data || [];
+            if (!advances.length) {
+                listEl.innerHTML = `<div class="text-xs text-amber-700">⚠️ لا توجد دفعات مقدمة سابقة مسجّلة لهذا المريض — يمكنك المتابعة بدون ربط إذا لزم الأمر.</div>`;
+                return;
+            }
+            listEl.innerHTML = advances.map(a => `
+                <label class="flex items-center gap-2 text-xs p-1.5 border rounded-lg cursor-pointer hover:bg-amber-50 mb-1">
+                    <input type="radio" name="payslipAdvanceRadio" value="${a.id}"
+                           onchange='selectAdvancePayment(${a.id}, ${a.payin_number}, ${a.amount || 0})'>
+                    <span>إيصال #${a.payin_number} — ${a.revenue_date} — <strong>${(a.amount || 0).toLocaleString()} ج.م</strong></span>
+                </label>
+            `).join('');
+        } catch (e) {
+            console.error('Error loading advance payments:', e);
+            listEl.innerHTML = `<div class="text-xs text-red-600">خطأ في تحميل الدفعات المقدمة</div>`;
+        }
+    }
+
+    function selectAdvancePayment(id, number, amount) {
+        _payslipSelectedAdvance = { id, number, amount };
+    }
+
+    function clearPayslipForm() {
+        document.getElementById('payslipPatientSearch').value = '';
+        document.getElementById('payslipPatientId').value = '';
+        document.getElementById('payslipFinancialCategory').value = '';
+        document.getElementById('payslipProcedureType').value = '';
+        document.getElementById('payslipMainDepartment').value = '';
+        document.getElementById('payslipDeptBox')?.classList.add('hidden');
+        document.getElementById('payslipDoctorBox')?.classList.add('hidden');
+        document.getElementById('payslipDoctorSelect').value = '';
+        document.getElementById('payslipDoctorOther').value = '';
+        document.getElementById('payslipDoctorOther').classList.add('hidden');
+        document.getElementById('payslipAdvanceLinkBox')?.classList.add('hidden');
+        document.getElementById('payslipAdvanceLinkList').innerHTML = '';
+        document.getElementById('payslipAmount').value = '';
+        document.getElementById('payslipNotes').value = '';
+        document.getElementById('payslipDate').value = todayISO();
+        _payslipSelectedPatientId = null;
+        _payslipSelectedAdvance = null;
+    }
+
+    // Creates the treasury_payins row (payin_number is auto-assigned by the
+    // DB identity column — sequential and independent of revenue_entries.id)
+    // and immediately prints it.
+    async function savePayslipEntry() {
+        const patientId       = document.getElementById('payslipPatientId').value;
+        const patientNameRaw  = document.getElementById('payslipPatientSearch').value;
+        const patientName     = patientNameRaw.split('(')[0].trim();
+        const patientNatId    = patientNameRaw.match(/\(([^)]+)\)/)?.[1] || '-';
+        const financialCategoryId = document.getElementById('payslipFinancialCategory').value;
+        let   procedureType   = document.getElementById('payslipProcedureType').value;
+        const deptVisible      = !document.getElementById('payslipDeptBox').classList.contains('hidden');
+        const mainDeptId       = deptVisible ? document.getElementById('payslipMainDepartment').value : '';
+        const amount            = parseFloat(document.getElementById('payslipAmount').value);
+        const notes             = document.getElementById('payslipNotes').value.trim();
+        const revenueDate       = document.getElementById('payslipDate').value;
+
+        if (!patientId)       { window.showToast('الرجاء اختيار مريض', 'error'); return; }
+        if (!financialCategoryId) { window.showToast('الرجاء اختيار الفئة المالية', 'error'); return; }
+        if (!procedureType)   { window.showToast('الرجاء اختيار نوع الاجراء', 'error'); return; }
+
+        // Doctor consultation — resolve the actual doctor name and fold it
+        // into the stored procedure_type; never linked to a department.
+        if (procedureType === PAYSLIP_DOCTOR_MARKER) {
+            const doctorSel = document.getElementById('payslipDoctorSelect').value;
+            const doctorName = doctorSel === '__other__'
+                ? document.getElementById('payslipDoctorOther').value.trim()
+                : doctorSel;
+            if (!doctorName) { window.showToast('الرجاء اختيار اسم الطبيب أو كتابته', 'error'); return; }
+            procedureType = `${PAYSLIP_DOCTOR_MARKER} ${doctorName}`;
+        }
+
+        if (deptVisible && !mainDeptId) { window.showToast('الرجاء اختيار القسم', 'error'); return; }
+        if (!amount || amount <= 0) { window.showToast('الرجاء إدخال قيمة صحيحة', 'error'); return; }
+        if (!revenueDate)     { window.showToast('الرجاء اختيار التاريخ', 'error'); return; }
+
+        if (PAYSLIP_SETTLEMENT_TYPES.includes(procedureType) && !_payslipSelectedAdvance) {
+            const proceed = confirm('لم يتم ربط هذا الإيصال بدفعة مقدمة سابقة (دفعة تحت الحساب). هل أنت متأكد من المتابعة بدون ربط؟');
+            if (!proceed) return;
+        }
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId  = getCurrentUserId();
+        const rcmName = await getUserName(userId);
+        const catName = financialCategories.find(c => c.id === parseInt(financialCategoryId))?.category_name || '-';
+        const deptName = deptVisible ? (departments.find(d => d.id === parseInt(mainDeptId))?.name_ar || '-') : null;
+
+        const payload = {
+            revenue_entry_id:        null,
+            related_payin_id:        _payslipSelectedAdvance?.id || null,
+            patient_id:              parseInt(patientId),
+            patient_name:            patientName || null,
+            patient_national_id:     patientNatId || null,
+            financial_category_id:   parseInt(financialCategoryId),
+            financial_category_name: catName,
+            main_department_id:      deptVisible ? parseInt(mainDeptId) : null,
+            main_department_name:    deptName,
+            procedure_type:          procedureType,
+            amount:                  amount,
+            revenue_date:            revenueDate,
+            notes:                   notes || null,
+            created_by:              userId,
+            created_by_name:         rcmName,
+        };
+
+        try {
+            const res = await axios.post(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}`,
+                payload,
+                { headers: { ...headers, Prefer: 'return=representation' } }
+            );
+            const row = res.data?.[0];
+            if (!row) {
+                window.showToast('⚠️ تعذر إنشاء إيصال التوريد بالخزينة', 'error');
+                return;
+            }
+            window.showToast(`✅ تم إنشاء إيصال توريد بالخزينة رقم #${row.payin_number}`, 'success');
+            // Carry the linked advance slip's number along just for
+            // printing — not a DB column, printTreasuryPayslip reads it if present.
+            if (_payslipSelectedAdvance) row.related_payin_number = _payslipSelectedAdvance.number;
+            printTreasuryPayslip(row);
+            clearPayslipForm();
+            loadTreasuryPayslips();
+        } catch (e) {
+            console.error('Error creating treasury pay-in slip:', e);
+            window.showToast('⚠️ تعذر إنشاء إيصال التوريد بالخزينة: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // Prints the pay-in slip as an official document — reference code, a
+    // Treasury stamp box, and two copies ("نسخة الخزينة" + "نسخة المريض") in
+    // both A4 and receipt (80mm) print modes: on A4 each copy gets its own
+    // full page (page-break-after on the first copy) so neither copy can
+    // ever run onto or split across a page boundary; on a receipt printer
+    // both copies print one after another on the roll, separated by a
+    // dashed cut line. A closed slip prints with a clear "مُلغى" watermark
+    // so it can never be mistaken for a live one.
+    function printTreasuryPayslip(data) {
+        const logoUrl = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
+        const printedAt = new Date().toLocaleString('ar-EG');
+        const isEdited = data.status === 'edited';
+        const isClosed = data.status === 'closed';
+        const refCode = `TPS-${data.payin_number ?? '0'}`;
+
+        const buildSlip = () => `
+    <div class="logo-row"><img src="${logoUrl}" alt="Logo"></div>
+    <div class="header-bar">
+        ايصال توريد نقديه بالخزينه
+        <div class="header-sub">Goustave Roussy International Egypt — Treasury Pay-In Slip</div>
+    </div>
+    <div class="serial-row">رقم الإيصال <span class="serial-num">#${data.payin_number ?? '—'}</span></div>
+    <div class="ref-row">المرجع: ${refCode}</div>
+    ${isEdited && !isClosed ? `<div class="edited-badge">⚠️ نسخة معدّلة — Reprint</div>` : ''}
+    ${isClosed ? `<div class="closed-badge">🚫 إيصال مُغلق — لم يتم توريده للخزينة</div>` : ''}
+
+    <div class="row"><span class="label">اسم المريض</span><span class="value">${data.patient_name || '-'}</span></div>
+    <div class="row"><span class="label">الرقم القومي</span><span class="value">${data.patient_national_id || '-'}</span></div>
+    <div class="row"><span class="label">الفئة المالية</span><span class="value">${data.financial_category_name || '-'}</span></div>
+    ${data.main_department_name ? `<div class="row"><span class="label">القسم الرئيسي</span><span class="value">${data.main_department_name}</span></div>` : ''}
+    <div class="row"><span class="label">نوع الاجراء</span><span class="value">${data.procedure_type || '-'}</span></div>
+    ${data.related_payin_number ? `<div class="row"><span class="label">مرتبط بدفعة مقدمة</span><span class="value">إيصال #${data.related_payin_number}</span></div>` : ''}
+    <div class="row"><span class="label">التاريخ</span><span class="value">${data.revenue_date || '-'}</span></div>
+    ${data.notes ? `<div class="row"><span class="label">ملاحظات</span><span class="value">${data.notes}</span></div>` : ''}
+
+    <div class="amount-box">
+        <span class="amount-label">المبلغ المطلوب توريده بالخزينة</span>
+        ${(data.amount || 0).toLocaleString()} ج.م
+    </div>
+
+    <div class="row"><span class="label">أنشأه</span><span class="value">${data.created_by_name || '-'}</span></div>
+    <div class="row"><span class="label">وقت الطباعة</span><span class="value">${printedAt}</span></div>
+
+    <div class="sig-area">
+        يُقدَّم هذا الإيصال إلى أمين الخزينة لسداد المبلغ الموضح أعلاه.
+        <div class="sig-row">
+            <span class="sig-line">توقيع RCM</span>
+            <span class="sig-line">توقيع المريض</span>
+        </div>
+        <div class="stamp-box">مكان ختم واستلام الخزينة</div>
+    </div>
+
+    <div class="footer-note">
+        ⚠️ هذا الإيصال لا يُعتبر سند قبض رسمياً إلا بعد ختم وتوقيع الخزينة
+    </div>`;
+
+        const html = `<!DOCTYPE html>
+<html dir="rtl">
+<head>
+<meta charset="UTF-8">
+<title>ايصال توريد نقديه بالخزينه #${data.payin_number}</title>
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    @page { margin: 3mm; }
+    @media print { .no-print { display: none !important; } }
+    body {
+        font-family: 'Segoe UI', 'Tajawal', Arial, sans-serif;
+        direction: rtl; width: 74mm; max-width: 74mm; margin: 0 auto;
+        background: white; font-size: 9px; color: #222; padding: 4px;
+    }
+    .slip-wrap { position: relative; border: 1.5px solid #7a4f01; border-radius: 4px; padding: 6px; overflow: hidden; }
+    .serial-row { text-align: center; font-size: 9px; color: #7a4f01; font-weight: bold; letter-spacing: .3px; margin: -2px 0 1px; }
+    .serial-num { font-size: 13px; }
+    .ref-row { text-align: center; font-size: 6.5px; color: #999; letter-spacing: .5px; margin-bottom: 4px; }
+    .copy-label { display: block; text-align: center; font-size: 8px; color: #7a4f01; font-weight: bold; margin-bottom: 2px; }
+    /* Both copies always print — one after another on a receipt roll, or
+       one per page on A4 — and a single copy is never split mid-content. */
+    .slip-wrap { page-break-inside: avoid; break-inside: avoid; }
+    .copy-2 { display: block; margin-top: 6mm; border-top: 2px dashed #999; padding-top: 5mm; }
+    @media print and (min-width: 150mm) {
+        @page { margin: 8mm; }
+        body { width: 100%; max-width: 100%; padding: 0; font-size: 12px; }
+        .slip-wrap { width: 70%; margin: 6mm auto; padding: 16px 20px; border-width: 2px; }
+        .logo-row img { height: 55px; }
+        .header-bar { font-size: 15px; padding: 10px; }
+        .header-sub { font-size: 10px; }
+        .serial-row { font-size: 14px; margin: 2px 0 2px; }
+        .serial-num { font-size: 20px; }
+        .ref-row { font-size: 9px; margin-bottom: 8px; }
+        .row { font-size: 11px; padding: 5px 0; }
+        .amount-box { font-size: 18px; padding: 12px; }
+        .sig-area { font-size: 10px; }
+        .sig-line { width: 120px; }
+        .stamp-box { width: 160px; height: 70px; font-size: 9px; }
+        .footer-note { font-size: 9px; }
+        .copy-label { font-size: 11px; margin-bottom: 4px; }
+        /* On A4, give each copy its own full page instead of stacking them
+           with just a dashed line — that stacking is what let the patient
+           copy run past the page boundary and get cut off. */
+        .copy-first { page-break-after: always; break-after: page; }
+        /* A tiny top margin here isn't decorative — some print engines clip
+           a bordered box's top edge when it lands exactly at the page-break
+           boundary, which is why the patient copy's frame line was missing
+           on A4. Nudging it down a bit keeps the border clear of that edge. */
+        .copy-2 { margin-top: 5mm; border-top: none; padding-top: 0; }
+    }
+    .logo-row { text-align: center; margin-bottom: 4px; }
+    .logo-row img { height: 38px; width: auto; object-fit: contain; }
+    .header-bar {
+        background: #7a4f01; color: white; text-align: center; padding: 5px;
+        border-radius: 3px; font-size: 10px; font-weight: bold; margin-bottom: 5px;
+    }
+    .header-sub { font-size: 7px; opacity: 0.9; margin-top: 1px; }
+    .edited-badge {
+        text-align: center; background: #fff3cd; color: #8B4513; font-weight: bold;
+        font-size: 8px; padding: 3px; border-radius: 3px; border: 1px solid #8B451344; margin-bottom: 5px;
+    }
+    .closed-badge {
+        text-align: center; background: #fde2e2; color: #b91c1c; font-weight: bold;
+        font-size: 8px; padding: 3px; border-radius: 3px; border: 1px solid #b91c1c55; margin-bottom: 5px;
+    }
+    .row { display: flex; justify-content: space-between; font-size: 8px; padding: 2px 0; border-bottom: 1px dotted #eee; }
+    .row:last-child { border-bottom: none; }
+    .label { color: #666; }
+    .value { font-weight: bold; color: #111; text-align: left; max-width: 60%; word-break: break-word; }
+    .amount-box {
+        background: #7a4f01; color: white; text-align: center; padding: 6px;
+        border-radius: 3px; margin: 6px 0; font-size: 13px; font-weight: bold;
+    }
+    .amount-box .amount-label { display: block; font-size: 8px; font-weight: normal; opacity: .9; margin-bottom: 2px; }
+    .sig-area { border-top: 1px dashed #aaa; margin-top: 8px; padding-top: 6px; font-size: 7.5px; color: #555; }
+    .sig-row { display: flex; justify-content: space-around; margin-top: 10px; text-align: center; }
+    .sig-line { display: inline-block; width: 80px; border-top: 1px solid #333; padding-top: 2px; font-size: 7px; }
+    .stamp-box {
+        width: 90px; height: 42px; border: 1px dashed #7a4f01; border-radius: 3px;
+        margin: 8px auto 0; display: flex; align-items: center; justify-content: center;
+        text-align: center; font-size: 6.5px; color: #7a4f01; font-weight: bold; padding: 2px;
+    }
+    .footer-note { text-align: center; font-size: 7px; color: #8B4513; margin-top: 6px; border-top: 1px dashed #ddd; padding-top: 4px; font-weight: bold; }
+    .print-btn { display: block; width: 100%; background: #7a4f01; color: white; border: none; padding: 8px; border-radius: 4px; font-size: 12px; cursor: pointer; margin-top: 8px; }
+    .watermark {
+        position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%) rotate(-25deg);
+        font-size: 22px; font-weight: bold; color: rgba(185, 28, 28, 0.28); border: 4px solid rgba(185, 28, 28, 0.28);
+        padding: 4px 14px; border-radius: 6px; pointer-events: none; white-space: nowrap;
+    }
+    @media print and (min-width: 150mm) { .watermark { font-size: 40px; padding: 8px 24px; } }
+</style>
+</head>
+<body>
+<div class="copy-label">نسخة الخزينة — Treasury Copy</div>
+<div class="slip-wrap copy-first">
+    ${isClosed ? `<div class="watermark">مُلغى</div>` : ''}
+    ${buildSlip()}
+</div>
+<div class="copy-label">نسخة المريض — Patient Copy</div>
+<div class="slip-wrap copy-2">
+    ${isClosed ? `<div class="watermark">مُلغى</div>` : ''}
+    ${buildSlip()}
+</div>
+<button class="print-btn no-print" onclick="window.print()">🖨️ طباعة الإيصال</button>
+</body>
+</html>`;
+
+        const win = window.open('', '_blank', 'width=380,height=760');
+        if (!win) {
+            window.showToast('الرجاء السماح بالنوافذ المنبثقة لطباعة إيصال التوريد', 'error');
+            return;
+        }
+        win.document.write(html);
+        win.document.close();
+        setTimeout(() => win.print(), 600);
+    }
+
+    // ── Treasury Revenue browse/list section ──────────────────────────────────
+    // A separate sidebar section listing every pay-in slip created so far,
+    // independent of the main revenue entries list/report above. Values
+    // here are never added into revenue_entries totals — kept out on
+    // purpose so this can later feed its own dashboard visualization.
+    function createTreasuryPayslipsSection() {
+        const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
+        if (!mainContainer) return false;
+        if (document.getElementById('treasuryPayslipsSection')) return true;
+
+        const section = document.createElement('div');
+        section.id = 'treasuryPayslipsSection';
+        section.className = 'section hidden';
+        section.innerHTML = `
+            <div class="bg-white rounded-xl shadow p-6 mb-6">
+                <h2 class="text-xl font-bold mb-4">🧾 إيصال توريد نقدية بالخزينة جديد — ايصال توريد نقديه بالخزينه</h2>
+                <p class="text-xs text-gray-500 mb-4">وحدة مستقلة عن تسجيل الإيراد — القيمة تُدخل يدوياً دائماً، وقيمها لا تُحتسب ضمن إجمالي الإيرادات.</p>
+
+                <div class="grid md:grid-cols-2 gap-4 mb-4">
+                    <div class="relative">
+                        <label class="block text-sm font-medium mb-2">المريض *</label>
+                        <input type="text" id="payslipPatientSearch" placeholder="ابحث بالاسم أو الرقم القومي..."
+                               class="w-full p-2 border rounded-lg" oninput="searchPatientsForPayslip()" autocomplete="off">
+                        <input type="hidden" id="payslipPatientId">
+                        <div id="payslipPatientDropdown" class="hidden absolute z-20 bg-white border rounded-lg shadow-lg w-full max-h-52 overflow-y-auto mt-1"></div>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium mb-2">الفئة المالية *</label>
+                        <select id="payslipFinancialCategory" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر الفئة المالية</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="grid md:grid-cols-2 gap-4 mb-4">
+                    <div>
+                        <label class="block text-sm font-medium mb-2">نوع الاجراء *</label>
+                        <select id="payslipProcedureType" class="w-full p-2 border rounded-lg" onchange="onPayslipProcedureTypeChange()">
+                            <option value="">اختر نوع الاجراء</option>
+                            ${PAYSLIP_PROCEDURE_TYPES.map(t => `<option value="${t}">${t === PAYSLIP_DOCTOR_MARKER ? 'كشف - د/ (اختر اسم الطبيب)' : t}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div id="payslipDeptBox" class="hidden">
+                        <label class="block text-sm font-medium mb-2">القسم *</label>
+                        <select id="payslipMainDepartment" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر القسم</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="payslipDoctorBox" class="hidden mb-4 p-3 bg-blue-50 border border-blue-300 rounded-xl">
+                    <label class="block text-sm font-bold mb-2 text-blue-700">اسم الطبيب *</label>
+                    <select id="payslipDoctorSelect" class="w-full p-2 border rounded-lg" onchange="onPayslipDoctorSelectChange()">
+                        ${payslipDoctorOptionsHtml('')}
+                    </select>
+                    <input type="text" id="payslipDoctorOther" class="hidden w-full p-2 border rounded-lg mt-2" placeholder="اكتب اسم الطبيب">
+                </div>
+
+                <div id="payslipAdvanceLinkBox" class="hidden mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl">
+                    <label class="block text-sm font-bold mb-2 text-amber-700">ربط بدفعة تحت الحساب سابقة (اختياري لكن يُنصح به)</label>
+                    <div id="payslipAdvanceLinkList" class="space-y-1"></div>
+                </div>
+
+                <div class="grid md:grid-cols-2 gap-4 mb-4">
+                    <div>
+                        <label class="block text-sm font-medium mb-2">القيمة (ج.م) *</label>
+                        <input type="number" id="payslipAmount" placeholder="0.00" step="0.01" class="w-full p-2 border rounded-lg">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium mb-2">التاريخ *</label>
+                        <input type="date" id="payslipDate" class="w-full p-2 border rounded-lg">
+                    </div>
+                </div>
+
+                <div class="mb-4">
+                    <label class="block text-sm font-medium mb-2">ملاحظات</label>
+                    <textarea id="payslipNotes" rows="2" class="w-full p-2 border rounded-lg" placeholder="أي ملاحظات إضافية..."></textarea>
+                </div>
+
+                <button onclick="savePayslipEntry()" class="bg-indigo-600 text-white px-6 py-2 rounded-lg hover:bg-indigo-700">
+                    <i class="ri-printer-line"></i> حفظ وطباعة الإيصال
+                </button>
+            </div>
+
+            <div class="bg-white rounded-xl shadow p-6">
+                <div class="flex justify-between items-center mb-4 flex-wrap gap-2">
+                    <h2 class="text-xl font-bold">📋 سجل إيصالات التوريد — Treasury Revenue</h2>
+                    <button onclick="exportTreasuryPayslipsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
+                        <i class="ri-file-excel-line"></i> تصدير Excel (حسب الفترة المحددة)
+                    </button>
+                </div>
+
+                <div id="payslipEditBox" class="hidden mb-4 p-4 bg-amber-50 border border-amber-300 rounded-xl">
+                    <h3 class="font-bold text-amber-700 mb-2">تعديل إيصال التوريد #<span id="payslipEditNumber"></span></h3>
+                    <p class="text-xs text-amber-600 mb-2">يمكن تعديل نوع الاجراء والقيمة والملاحظات فقط. لتغيير المريض أو القسم، أغلق أو احذف هذا الإيصال وأنشئ إيصالاً جديداً.</p>
+                    <div class="grid md:grid-cols-3 gap-3">
+                        <div>
+                            <label class="block text-xs font-medium mb-1">نوع الاجراء</label>
+                            <select id="payslipEditProcedureType" class="w-full p-2 border rounded-lg text-sm" onchange="onPayslipEditProcedureTypeChange()">
+                                ${PAYSLIP_PROCEDURE_TYPES.map(t => `<option value="${t}">${t === PAYSLIP_DOCTOR_MARKER ? 'كشف - د/ (اختر اسم الطبيب)' : t}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium mb-1">القيمة (ج.م)</label>
+                            <input type="number" id="payslipEditAmount" step="0.01" class="w-full p-2 border rounded-lg text-sm">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium mb-1">ملاحظات</label>
+                            <input type="text" id="payslipEditNotes" class="w-full p-2 border rounded-lg text-sm">
+                        </div>
+                    </div>
+                    <div id="payslipEditDoctorBox" class="hidden mt-3">
+                        <label class="block text-xs font-medium mb-1">اسم الطبيب</label>
+                        <select id="payslipEditDoctorSelect" class="w-full p-2 border rounded-lg text-sm" onchange="onPayslipEditDoctorSelectChange()"></select>
+                        <input type="text" id="payslipEditDoctorOther" class="hidden w-full p-2 border rounded-lg text-sm mt-2" placeholder="اكتب اسم الطبيب">
+                    </div>
+                    <div class="flex gap-2 mt-3">
+                        <button onclick="saveTreasuryPayslipEdit()" class="bg-amber-600 text-white px-4 py-2 rounded-lg text-sm"><i class="ri-save-line"></i> حفظ وإعادة الطباعة</button>
+                        <button onclick="cancelEditTreasuryPayslip()" class="bg-gray-300 text-gray-700 px-4 py-2 rounded-lg text-sm">إلغاء</button>
+                    </div>
+                </div>
+
+                <div class="mb-3 flex flex-wrap gap-2 items-center">
+                    <input type="text" id="payslipSearch" placeholder="🔍 بحث بالاسم أو الرقم القومي أو رقم الإيصال..."
+                           class="flex-1 min-w-[200px] p-2 border rounded-lg text-sm" oninput="filterTreasuryPayslips()">
+                    <input type="date" id="payslipFilterStart" class="p-2 border rounded-lg text-sm">
+                    <input type="date" id="payslipFilterEnd" class="p-2 border rounded-lg text-sm">
+                    <button onclick="loadTreasuryPayslips()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm">تصفية</button>
+                    <div id="payslipsSummary" class="text-sm bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2"></div>
+                </div>
+
+                <div class="overflow-x-auto max-h-[500px] overflow-y-auto">
+                    <table class="w-full text-sm border">
+                        <thead class="bg-gray-100 sticky top-0">
+                            <tr>
+                                <th class="p-2 border">#</th>
+                                <th class="p-2 border">التاريخ</th>
+                                <th class="p-2 border">المريض</th>
+                                <th class="p-2 border">الرقم القومي</th>
+                                <th class="p-2 border">نوع الاجراء</th>
+                                <th class="p-2 border">القسم</th>
+                                <th class="p-2 border">الفئة المالية</th>
+                                <th class="p-2 border">القيمة</th>
+                                <th class="p-2 border">الحالة</th>
+                                <th class="p-2 border">بواسطة</th>
+                                <th class="p-2 border">إجراءات</th>
+                            </tr>
+                        </thead>
+                        <tbody id="payslipsTbody">
+                            <tr><td colspan="11" class="p-4 text-center text-gray-400">جاري التحميل...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+        mainContainer.appendChild(section);
+        document.getElementById('payslipDate').value = todayISO();
+        return true;
+    }
+
+    function addTreasuryPayslipsSidebarButton() {
+        let sidebar = document.querySelector('.w-64 .space-y-2');
+        if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
+        if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
+        if (!sidebar) {
+            const buttons = document.querySelectorAll('.sidebar-btn');
+            if (buttons.length > 0 && buttons[0].parentElement) sidebar = buttons[0].parentElement;
+        }
+        if (!sidebar) return false;
+        if (document.querySelector('button[data-module="treasuryPayslipsSection"]')) return true;
+
+        const button = document.createElement('button');
+        button.setAttribute('data-module', 'treasuryPayslipsSection');
+        button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
+        button.innerHTML = `<span>🧾 إيصالات الخزينة</span><i class="ri-receipt-line"></i>`;
+        button.onclick = () => {
+            document.querySelectorAll('.section').forEach(sec => sec.classList.add('hidden'));
+            const sec = document.getElementById('treasuryPayslipsSection');
+            if (sec) sec.classList.remove('hidden');
+            document.querySelectorAll('.sidebar-btn').forEach(btn => btn.classList.remove('bg-gray-100'));
+            button.classList.add('bg-gray-100');
+            cancelEditTreasuryPayslip();
+            loadTreasuryPayslips();
+        };
+        sidebar.appendChild(button);
+        return true;
+    }
+
+    let _treasuryPayslipsData = [];
+
+    async function loadTreasuryPayslips() {
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const start = document.getElementById('payslipFilterStart')?.value || '';
+        const end   = document.getElementById('payslipFilterEnd')?.value || '';
+
+        try {
+            let query = `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=*&order=payin_number.desc&limit=300`;
+            if (start) query += `&revenue_date=gte.${start}`;
+            if (end)   query += `&revenue_date=lte.${end}`;
+            const res = await axios.get(query, { headers });
+            _treasuryPayslipsData = res.data || [];
+            renderTreasuryPayslipRows(_treasuryPayslipsData);
+        } catch (e) {
+            console.error('Error loading treasury payslips:', e);
+            window.showToast('خطأ في تحميل إيصالات التوريد بالخزينة', 'error');
+        }
+    }
+
+    function renderTreasuryPayslipRows(data) {
+        const tbody = document.getElementById('payslipsTbody');
+        if (!tbody) return;
+        if (!data.length) {
+            tbody.innerHTML = `<tr><td colspan="11" class="p-4 text-center text-gray-400">لا توجد إيصالات</td></tr>`;
+            const summaryEl = document.getElementById('payslipsSummary');
+            if (summaryEl) summaryEl.innerHTML = '';
+            return;
+        }
+        // Closed slips never went to Treasury — excluded from the total on
+        // purpose, shown separately for transparency.
+        const activeRows = data.filter(r => r.status !== 'closed');
+        const closedRows = data.filter(r => r.status === 'closed');
+        const total = activeRows.reduce((s, r) => s + (r.amount || 0), 0);
+        const closedTotal = closedRows.reduce((s, r) => s + (r.amount || 0), 0);
+        const summaryEl = document.getElementById('payslipsSummary');
+        if (summaryEl) {
+            summaryEl.innerHTML =
+                `<strong>عدد الإيصالات:</strong> ${activeRows.length} &nbsp;|&nbsp; <strong>الإجمالي:</strong> ${total.toLocaleString()} ج.م` +
+                (closedRows.length ? ` &nbsp;|&nbsp; <span class="text-red-600">مغلقة: ${closedRows.length} (${closedTotal.toLocaleString()} ج.م غير محتسبة)</span>` : '');
+        }
+
+        tbody.innerHTML = data.map(r => {
+            const isClosed = r.status === 'closed';
+            const rowClass = isClosed ? 'border-b bg-red-50/60 text-gray-400' : 'border-b hover:bg-gray-50';
+            const nameClass = isClosed ? 'line-through' : '';
+            const statusHtml = isClosed
+                ? '<span class="text-red-600 font-bold">🚫 مغلق</span>'
+                : (r.status === 'edited' ? '<span class="text-amber-600">معدّل</span>' : '<span class="text-emerald-600">نشط</span>');
+            const actionsHtml = isClosed
+                ? `<button onclick="reprintTreasuryPayslip(${r.id})" class="text-indigo-500 hover:text-indigo-700 text-xs px-1.5 py-0.5 border border-indigo-300 rounded hover:bg-indigo-50"><i class="ri-printer-line"></i> طباعة</button>
+                   <button onclick="reopenTreasuryPayslip(${r.id})" class="text-emerald-600 hover:text-emerald-800 text-xs px-1.5 py-0.5 border border-emerald-300 rounded hover:bg-emerald-50 mr-1"><i class="ri-refresh-line"></i> إعادة فتح</button>
+                   <button onclick="deleteTreasuryPayslip(${r.id})" class="text-red-500 hover:text-red-700 text-xs px-1.5 py-0.5 border border-red-300 rounded hover:bg-red-50 mr-1"><i class="ri-delete-bin-line"></i> حذف</button>`
+                : `<button onclick="reprintTreasuryPayslip(${r.id})" class="text-indigo-500 hover:text-indigo-700 text-xs px-1.5 py-0.5 border border-indigo-300 rounded hover:bg-indigo-50"><i class="ri-printer-line"></i> طباعة</button>
+                   <button onclick="editTreasuryPayslip(${r.id})" class="text-blue-500 hover:text-blue-700 text-xs px-1.5 py-0.5 border border-blue-300 rounded hover:bg-blue-50 mr-1"><i class="ri-edit-line"></i> تعديل</button>
+                   <button onclick="closeTreasuryPayslip(${r.id})" class="text-orange-500 hover:text-orange-700 text-xs px-1.5 py-0.5 border border-orange-300 rounded hover:bg-orange-50 mr-1"><i class="ri-close-circle-line"></i> إغلاق</button>
+                   <button onclick="deleteTreasuryPayslip(${r.id})" class="text-red-500 hover:text-red-700 text-xs px-1.5 py-0.5 border border-red-300 rounded hover:bg-red-50 mr-1"><i class="ri-delete-bin-line"></i> حذف</button>`;
+
+            return `
+            <tr class="${rowClass}" data-search="${[r.patient_name, r.patient_national_id, r.payin_number].filter(Boolean).join(' ').toLowerCase()}">
+                <td class="p-2 border font-mono">#${r.payin_number}</td>
+                <td class="p-2 border">${r.revenue_date || '-'}</td>
+                <td class="p-2 border ${nameClass}">${r.patient_name || '-'}</td>
+                <td class="p-2 border font-mono text-xs">${r.patient_national_id || '-'}</td>
+                <td class="p-2 border text-xs">${r.procedure_type || '-'}</td>
+                <td class="p-2 border text-xs">${r.main_department_name || '-'}</td>
+                <td class="p-2 border text-xs">${r.financial_category_name || '-'}</td>
+                <td class="p-2 border font-semibold ${nameClass}">${(r.amount || 0).toLocaleString()} ج.م</td>
+                <td class="p-2 border text-xs">${statusHtml}</td>
+                <td class="p-2 border text-xs">${r.created_by_name || '-'}</td>
+                <td class="p-2 border whitespace-nowrap">${actionsHtml}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function filterTreasuryPayslips() {
+        const term = (document.getElementById('payslipSearch')?.value || '').trim().toLowerCase();
+        const rows = document.querySelectorAll('#payslipsTbody tr[data-search]');
+        rows.forEach(row => {
+            const match = !term || (row.getAttribute('data-search') || '').includes(term);
+            row.style.display = match ? '' : 'none';
+        });
+    }
+
+    function reprintTreasuryPayslip(id) {
+        const row = _treasuryPayslipsData.find(r => r.id === id);
+        if (!row) { window.showToast('تعذر العثور على الإيصال', 'error'); return; }
+        if (row.related_payin_id && !row.related_payin_number) {
+            const advance = _treasuryPayslipsData.find(r => r.id === row.related_payin_id);
+            if (advance) row.related_payin_number = advance.payin_number;
+        }
+        printTreasuryPayslip(row);
+    }
+
+    function editTreasuryPayslip(id) {
+        const row = _treasuryPayslipsData.find(r => r.id === id);
+        if (!row) { window.showToast('تعذر العثور على الإيصال', 'error'); return; }
+        editingPayslipId = id;
+        document.getElementById('payslipEditBox').classList.remove('hidden');
+        document.getElementById('payslipEditNumber').textContent = row.payin_number;
+        document.getElementById('payslipEditProcedureType').value =
+            parseConsultationDoctor(row.procedure_type) !== null ? PAYSLIP_DOCTOR_MARKER : (row.procedure_type || '');
+        document.getElementById('payslipEditAmount').value = row.amount || 0;
+        document.getElementById('payslipEditNotes').value = row.notes || '';
+        onPayslipEditProcedureTypeChange(parseConsultationDoctor(row.procedure_type));
+        document.getElementById('payslipEditBox').scrollIntoView({ behavior: 'smooth' });
+    }
+
+    function onPayslipEditProcedureTypeChange(presetDoctorName) {
+        const type = document.getElementById('payslipEditProcedureType').value;
+        const box = document.getElementById('payslipEditDoctorBox');
+        const isDoctor = type === PAYSLIP_DOCTOR_MARKER;
+        box.classList.toggle('hidden', !isDoctor);
+        if (!isDoctor) return;
+        const selected = presetDoctorName || '';
+        document.getElementById('payslipEditDoctorSelect').innerHTML = payslipDoctorOptionsHtml(selected);
+        const otherBox = document.getElementById('payslipEditDoctorOther');
+        const isKnown = PAYSLIP_DOCTOR_NAMES.includes(selected);
+        if (selected && !isKnown) {
+            otherBox.value = selected;
+            otherBox.classList.remove('hidden');
+        } else {
+            otherBox.value = '';
+            otherBox.classList.add('hidden');
+        }
+    }
+
+    function onPayslipEditDoctorSelectChange() {
+        const val = document.getElementById('payslipEditDoctorSelect').value;
+        document.getElementById('payslipEditDoctorOther').classList.toggle('hidden', val !== '__other__');
+    }
+
+    function cancelEditTreasuryPayslip() {
+        editingPayslipId = null;
+        document.getElementById('payslipEditBox')?.classList.add('hidden');
+    }
+
+    async function saveTreasuryPayslipEdit() {
+        if (!editingPayslipId) return;
+        let procedureType = document.getElementById('payslipEditProcedureType').value;
+        const amount = parseFloat(document.getElementById('payslipEditAmount').value);
+        const notes = document.getElementById('payslipEditNotes').value.trim();
+
+        if (!procedureType) { window.showToast('الرجاء اختيار نوع الاجراء', 'error'); return; }
+        if (procedureType === PAYSLIP_DOCTOR_MARKER) {
+            const sel = document.getElementById('payslipEditDoctorSelect').value;
+            const doctorName = sel === '__other__'
+                ? document.getElementById('payslipEditDoctorOther').value.trim()
+                : sel;
+            if (!doctorName) { window.showToast('الرجاء اختيار اسم الطبيب أو كتابته', 'error'); return; }
+            procedureType = `${PAYSLIP_DOCTOR_MARKER} ${doctorName}`;
+        }
+        if (!amount || amount <= 0) { window.showToast('الرجاء إدخال قيمة صحيحة', 'error'); return; }
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            const res = await axios.patch(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?id=eq.${editingPayslipId}`,
+                { procedure_type: procedureType, amount, notes: notes || null, status: 'edited', updated_at: new Date().toISOString() },
+                { headers: { ...headers, Prefer: 'return=representation' } }
+            );
+            const row = res.data?.[0];
+            window.showToast('✅ تم تحديث إيصال التوريد', 'success');
+            cancelEditTreasuryPayslip();
+            await loadTreasuryPayslips();
+            if (row) printTreasuryPayslip(row);
+        } catch (e) {
+            console.error('Error updating treasury payslip:', e);
+            window.showToast('خطأ في تحديث إيصال التوريد', 'error');
+        }
+    }
+
+    // Closes a slip WITHOUT deleting it — for when a patient postpones the
+    // service after the slip was already printed, so the amount will never
+    // actually be paid in at Treasury. The row stays in the table (audit
+    // trail, sequence intact) but is visually struck out and excluded from
+    // the active total. Reversible via reopenTreasuryPayslip.
+    async function closeTreasuryPayslip(id) {
+        const reason = prompt('سبب الإغلاق (مثال: المريض أجّل الخدمة):');
+        if (reason === null) return;
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const userId  = getCurrentUserId();
+        const userName = userId ? await getUserName(userId) : 'غير معروف';
+
+        try {
+            await axios.patch(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?id=eq.${id}`,
+                {
+                    status: 'closed',
+                    closed_at: new Date().toISOString(),
+                    closed_by: userId,
+                    closed_by_name: userName,
+                    closed_reason: reason || null,
+                },
+                { headers: { ...headers, Prefer: 'return=minimal' } }
+            );
+            window.showToast('🚫 تم إغلاق إيصال التوريد — لن يُحتسب ضمن الإجمالي', 'success');
+            loadTreasuryPayslips();
+        } catch (e) {
+            console.error('Error closing treasury payslip:', e);
+            window.showToast('خطأ في إغلاق إيصال التوريد', 'error');
+        }
+    }
+
+    async function reopenTreasuryPayslip(id) {
+        if (!confirm('إعادة فتح هذا الإيصال وإعادته إلى قائمة الإيصالات النشطة؟')) return;
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            await axios.patch(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?id=eq.${id}`,
+                { status: 'active', closed_at: null, closed_by: null, closed_by_name: null, closed_reason: null },
+                { headers: { ...headers, Prefer: 'return=minimal' } }
+            );
+            window.showToast('✅ تمت إعادة فتح إيصال التوريد', 'success');
+            loadTreasuryPayslips();
+        } catch (e) {
+            console.error('Error reopening treasury payslip:', e);
+            window.showToast('خطأ في إعادة فتح إيصال التوريد', 'error');
+        }
+    }
+
+    // Admin-only, same as deleteRevenueEntry — archives to
+    // treasury_payins_deleted before removing the live row, so the audit
+    // trail (and the reason, e.g. "wrong patient selected") survives.
+    // NOTE: because payin_number is a DB identity column, deleting a slip
+    // leaves a gap in the sequence (the number is never reused) — this is
+    // intentional and matches how revenue_entries_deleted already works.
+    // For "patient postponed the service" use closeTreasuryPayslip instead
+    // — it keeps the slip on record with its number intact.
+    async function deleteTreasuryPayslip(id) {
+        const admin = await isAdminUser();
+        if (!admin) {
+            window.showToast('❌ حذف إيصالات التوريد مخصص للمدير العام فقط', 'error');
+            return;
+        }
+        const reason = prompt('⚠️ سيتم حذف إيصال التوريد نهائياً وأرشفته. سبب الحذف:');
+        if (reason === null) return;
+
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+
+        try {
+            const row = _treasuryPayslipsData.find(r => r.id === id);
+            if (!row) { window.showToast('تعذر العثور على الإيصال', 'error'); return; }
+
+            const deleterId = getCurrentUserId();
+            const deleterName = deleterId ? await getUserName(deleterId) : 'غير معروف';
+
+            await axios.post(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_DELETED_TABLE}`,
+                {
+                    original_id: row.id,
+                    payin_number: row.payin_number,
+                    payin_snapshot: row,
+                    patient_id: row.patient_id,
+                    patient_name: row.patient_name,
+                    amount: row.amount,
+                    revenue_date: row.revenue_date,
+                    deleted_by: deleterId,
+                    deleted_by_name: deleterName,
+                    deletion_reason: reason || null,
+                },
+                { headers: { ...headers, Prefer: 'return=minimal' } }
+            );
+            await axios.delete(`${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?id=eq.${id}`, { headers });
+
+            window.showToast('✅ تم حذف إيصال التوريد وأرشفته', 'success');
+            loadTreasuryPayslips();
+        } catch (e) {
+            console.error('Error deleting treasury payslip:', e);
+            window.showToast('⚠️ تعذر حذف إيصال التوريد', 'error');
+        }
+    }
+
+    function exportTreasuryPayslipsToExcel() {
+        if (!_treasuryPayslipsData.length) { window.showToast('لا توجد بيانات للتصدير — حدد فترة زمنية وحمّل السجل أولاً', 'error'); return; }
+        const rows = _treasuryPayslipsData.map(r => ({
+            'رقم الإيصال': r.payin_number,
+            'التاريخ': r.revenue_date,
+            'المريض': r.patient_name,
+            'الرقم القومي': r.patient_national_id,
+            'نوع الاجراء': r.procedure_type,
+            'القسم': r.main_department_name || '-',
+            'الفئة المالية': r.financial_category_name,
+            'القيمة': r.amount,
+            'الحالة': r.status === 'closed' ? 'مغلق' : (r.status === 'edited' ? 'معدّل' : 'نشط'),
+            'سبب الإغلاق': r.closed_reason || '-',
+            'تم بواسطة': r.created_by_name,
+            'ملاحظات': r.notes || '-',
+        }));
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'إيصالات الخزينة');
+        const start = document.getElementById('payslipFilterStart')?.value || 'الكل';
+        const end   = document.getElementById('payslipFilterEnd')?.value || 'الكل';
+        XLSX.writeFile(wb, `treasury_payins_${start}_to_${end}.xlsx`);
+        window.showToast('تم التصدير بنجاح', 'success');
     }
 
     // ── Revenue Receipt Printer ───────────────────────────────────────────────
@@ -3583,6 +4681,13 @@
         try {
             createRevenueSection();
             addRevenueSidebarButton();
+            createTreasuryPayslipsSection();
+            // NOTE: no addTreasuryPayslipsSidebarButton() call here — the
+            // treasury-payslips tab is now a first-class entry in loader.js's
+            // SIDEBAR_BUTTONS / NAV_GROUPS / getSectionId(), so the router-driven
+            // sidebar renders and wires its nav item itself. The old manual
+            // DOM-injection approach below is unused but left in place in case
+            // any other code still calls it directly.
             await loadRevenueData();
             attachEventListeners();
             await loadTodayStats();
@@ -3613,6 +4718,27 @@
             window.onRevenueTumorTypeChange = onRevenueTumorTypeChange;
             window.filterRevenuePlanSearch = filterRevenuePlanSearch;
             window.selectRevenuePlan = selectRevenuePlan;
+
+            // Treasury pay-in slip (ايصال توريد نقديه بالخزينه) handlers
+            window.searchPatientsForPayslip = searchPatientsForPayslip;
+            window.selectPatientForPayslip = selectPatientForPayslip;
+            window.onPayslipProcedureTypeChange = onPayslipProcedureTypeChange;
+            window.onPayslipDoctorSelectChange = onPayslipDoctorSelectChange;
+            window.onPayslipEditProcedureTypeChange = onPayslipEditProcedureTypeChange;
+            window.onPayslipEditDoctorSelectChange = onPayslipEditDoctorSelectChange;
+            window.selectAdvancePayment = selectAdvancePayment;
+            window.savePayslipEntry = savePayslipEntry;
+            window.clearPayslipForm = clearPayslipForm;
+            window.loadTreasuryPayslips = loadTreasuryPayslips;
+            window.filterTreasuryPayslips = filterTreasuryPayslips;
+            window.reprintTreasuryPayslip = reprintTreasuryPayslip;
+            window.editTreasuryPayslip = editTreasuryPayslip;
+            window.cancelEditTreasuryPayslip = cancelEditTreasuryPayslip;
+            window.saveTreasuryPayslipEdit = saveTreasuryPayslipEdit;
+            window.closeTreasuryPayslip = closeTreasuryPayslip;
+            window.reopenTreasuryPayslip = reopenTreasuryPayslip;
+            window.deleteTreasuryPayslip = deleteTreasuryPayslip;
+            window.exportTreasuryPayslipsToExcel = exportTreasuryPayslipsToExcel;
 
             console.log('✅ Revenue Management Module ready');
             window.revenueModuleReady = true;

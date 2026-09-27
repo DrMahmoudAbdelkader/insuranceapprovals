@@ -3796,14 +3796,31 @@ ${state.compareMode ? `
                     'departments_all_id_name',
                     () => axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`, { headers }).then(r => r.data || []),
                     30 * 60 * 1000
-                ).then(data => { depts = data; window._dashboardDepts = depts; })
+                ).then(data => {
+                    // NORMALIZE FIX: PostgREST serializes bigint/int8 columns as
+                    // JSON strings (to avoid precision loss), while department
+                    // ids elsewhere in this file get parseInt()'d into real JS
+                    // numbers before being compared in deptName() via `===`.
+                    // If departments.id ever became a bigint (or was one all
+                    // along under a differently-typed FK), that strict-equality
+                    // check silently failed for every single department,
+                    // which is why every card fell back to "Unknown" at once.
+                    // Coercing to Number() here makes the id type consistent
+                    // no matter what Postgres/PostgREST hands back.
+                    depts = (data || []).map(d => ({ ...d, id: Number(d.id) }));
+                    window._dashboardDepts = depts;
+                })
             );
             if (!cats.length) fetches.push(
                 window.getCachedReferenceData(
                     'financial_categories_id_name',
                     () => axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`, { headers }).then(r => r.data || []),
                     30 * 60 * 1000
-                ).then(data => { cats = data; })
+                ).then(data => {
+                    // Same fix as depts above — catName() also does a strict
+                    // `c.id === id` comparison against this array.
+                    cats = (data || []).map(c => ({ ...c, id: Number(c.id) }));
+                })
             );
             if (fetches.length) await Promise.all(fetches);
 

@@ -53,7 +53,7 @@
  * ----------------------------------------
  * A check-out is now always tagged with HOW the patient left:
  *   'regular' → خروج طبيعي (normal discharge)
- *   'died'    → حالة وفاة (died case departure)
+ *   'died'    → Patient وفاة (died case departure)
  * Rows discharged BEFORE this feature existed have departure_type = null
  * and are treated as 'regular' everywhere (see normalizeDeparture()), so
  * no historical data has to be touched. A death can be recorded either at
@@ -70,17 +70,22 @@
  * -----------------------------
  * Every department tab renders a month-scoped stats strip above the
  * check-in form (monthlyDeptStats() + renderStats()), with prev/next
- * month navigation:
- *   - المقيمون حالياً        : live count of open admissions (not month-scoped)
- *   - مقيم في بداية/نهاية الشهر
- *   - دخول هذا الشهر         : check_in_date inside the month
- *   - خروج هذا الشهر         : check_out_date inside the month, split into
- *                              خروج طبيعي + حالات وفاة, with mortality %
- *   - صافي التغير            : admissions − departures
- *   - متوسط مدة الإقامة      : mean bed-nights of stays that ENDED this month
- *   - ليالي الإشغال          : in-month bed-nights (cross-month stays clipped)
- *   - نسبة الإشغال           : ICU only (13 beds), reuses monthlyOccupancy()
- *   - أطول إقامة حالية       : longest still-open stay right now
+ * month navigation. The strip itself (statsHTML/statCard/renderStats)
+ * is entirely ENGLISH — only the check-in/check-out form below it and
+ * the active-patient rows stay Arabic. Primary, always-visible cards:
+ *   - Currently Active Cases    : live count of open admissions (not month-scoped)
+ *   - Residents: Start -> End   : present on the 1st vs. the last day of the month
+ *   - Admissions This Month     : check_in_date inside the month
+ *   - Discharges This Month     : check_out_date inside the month, split into
+ *                                 regular / died / transferred, with mortality %
+ *   - Avg. Length of Stay       : mean bed-nights of stays that ENDED this month
+ *   - Occupied Bed-Nights       : in-month bed-nights (cross-month stays clipped)
+ *   - Total Occupancy %         : ICU only (13 beds), reuses monthlyOccupancy()
+ * Secondary/drill-down cards (bed-pool split, room snapshot, category
+ * breakdown, unclassified-case alert) live inside a collapsible
+ * "Show Detailed Breakdown" section (detailsSection()) below the main
+ * grid, collapsed by default — any new detailed stat should be added
+ * there rather than the primary grid, per the panel's own convention.
  *
  * DEPARTMENT → OUTPUT MAPPING
  * -----------------------------
@@ -145,6 +150,133 @@
  * still see this after pulling this version, check the DELETE/UPDATE
  * RLS policies on patient_admissions for the role your app authenticates
  * as — the toast/console error will now say so explicitly.
+ *
+ * ICU BED-CATEGORY OCCUPANCY (STATE FUND vs PRIVATE & UHIA + NEURO)
+ * --------------------------------------------------------------------
+ * The ICU's 13 beds are split into two funding pools that each need
+ * their own occupancy %, not just one combined 13-bed number:
+ *
+ *   - "State fund" pool  — 8 beds. A stay counts here when the
+ *     admission's financial category is id 4 (نفقة الدولة) OR id 1
+ *     (التأمين الصحي الحكومي).
+ *   - "Private" pool — 4 beds + the 1 neurosurgery post-op bed = 5
+ *     beds total. Every admission that is NOT in the state-fund pool
+ *     falls here, AND any admission flagged "عملية جراحة أعصاب"
+ *     (is_neuro_surgery) ALSO falls here regardless of its financial
+ *     category (per your rule: a neuro-surgery patient's stay counts
+ *     against this pool no matter what financial category they're
+ *     actually billed under).
+ *
+ * Capacity for a month = pool beds × days in month (same bed-day
+ * convention as the existing combined ICU_TOTAL_BEDS math), e.g. for
+ * August 2026 (31 days): state fund = 8×31 = 248 bed-days, private &
+ * UHIA + neuro = 5×31 = 155 bed-days. A stay that spans month
+ * boundaries is clipped exactly like every other stat in this file
+ * (clipStayToMonth) — a patient admitted in July and still present in
+ * August only contributes their August nights to August's total.
+ * See monthlyIcuCategoryOccupancy() below; the OLD combined
+ * monthlyOccupancy() (13-bed, single %) is left untouched so any
+ * existing caller (dashboard.js) keeps working exactly as before.
+ *
+ * REQUIRED SCHEMA ADDITIONS FOR THIS FEATURE (run once):
+ *
+ *   alter table patient_admissions
+ *     add column if not exists financial_category_id bigint references financial_categories(id),
+ *     add column if not exists is_neuro_surgery boolean not null default false;
+ *
+ * The module degrades gracefully if these two columns don't exist yet
+ * (see probeIcuCategorySupport()): the financial-category picker and
+ * neuro-surgery checkbox are hidden from the check-in form, every
+ * admission is treated as unclassified, and the category-occupancy
+ * cards show "—" instead of a wrong 0%/100% split.
+ *
+ * DEPARTURE TYPE — THIRD OPTION: "خروج لقسم داخلي" (internal transfer)
+ * --------------------------------------------------------------------
+ * A third departure_type value, 'internal_transfer', sits alongside
+ * 'regular' and 'died': a patient discharged from the ICU/BMT into
+ * another internal department (not sent home, not deceased). It is
+ * stored in the SAME departure_type column as the other two, so no
+ * further schema change is needed beyond widening the check constraint:
+ *
+ *   alter table patient_admissions drop constraint if exists patient_admissions_departure_type_chk;
+ *   alter table patient_admissions
+ *     add constraint patient_admissions_departure_type_chk
+ *     check (departure_type is null or departure_type in ('regular','died','internal_transfer'));
+ *
+ * BONE MARROW TRANSPLANT (BMT) — ROOM CAPACITY
+ * -----------------------------------------------
+ * The BMT department has 17 physical rooms, but that number can
+ * temporarily drop (e.g. one room closed for maintenance/installments)
+ * — so the module tracks TWO numbers: BMT_TOTAL_ROOMS (fixed at 17,
+ * the eventual full capacity) and an "active rooms" count you can lower
+ * from the UI (a gear icon next to the BMT stats strip) whenever some
+ * rooms are temporarily out of service. The stats strip then shows how
+ * many of the ACTIVE rooms are free right now (active − currently
+ * admitted) as well as a room-occupancy % against both the active and
+ * the full 17-room capacity, so the moment the closed room reopens you
+ * just bump the active count back up to 17 and everything (including
+ * the historical export) recalculates against the new number going
+ * forward. The active-room count is read from an optional
+ * `department_capacity_settings` table when present (so it persists
+ * across browsers/devices for everyone), and falls back to this
+ * browser's localStorage when that table doesn't exist yet:
+ *
+ *   create table if not exists department_capacity_settings (
+ *     department_id bigint primary key references departments(id),
+ *     active_rooms  int not null,
+ *     updated_at    timestamptz default now(),
+ *     updated_by    uuid
+ *   );
+ *
+ * EXCEL EXPORTS (ICU + BMT)
+ * ----------------------------
+ * Two export buttons per department tab, both producing a styled
+ * .xlsx via the ExcelJS library (this module does NOT bundle it — add
+ * once, anywhere before this script tag, on any page that loads
+ * admissions.js:
+ *   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+ * ):
+ *
+ *   1. "تصدير المرضى الحاليين" (exportActivePatientsExcel) — everyone
+ *      currently admitted in the department right now, with their
+ *      admission date and days-so-far (through today).
+ *   2. "تصدير تقرير تاريخي" (exportHistoricalExcel) — prompts for a
+ *      from/to period, then lists every admission ROW (not every
+ *      patient — a patient re-admitted twice inside the same period
+ *      appears as two separate rows, since each stay is tracked as its
+ *      own row in patient_admissions and is a genuinely separate period
+ *      of stay) that overlaps that period: check-in date, and either
+ *      the real check-out date + full length of stay (if discharged),
+ *      or "نشط" + the length of stay counted through the moment the
+ *      report is generated (if still admitted). ICU rows also carry the
+ *      financial category, the neuro-surgery flag, and which bed pool
+ *      (State fund / Private) the stay counted against.
+ *
+ * Both exports open with the hospital logo (fetched from
+ * https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png),
+ * a bold title naming the department in full ("Intensive Care Unit
+ * (I.C.U) Department" or "Bone Marrow Transplantation (B.M.T)
+ * Department"), and are signed at the bottom with the exact date + time
+ * the report was generated. Implementation: buildReportWorkbook()
+ * (shared styling), generateActivePatientsExport() / generateHistoricalExport()
+ * (the two report bodies), wired to the "Currently Active Cases" / "تقرير فترة"
+ * buttons via window._admPanel.exportActivePatients() /
+ * .promptHistoricalExport() -> .runHistoricalExport(). The BMT active-rooms
+ * gear icon opens the same lightweight utility-modal pattern
+ * (window._admPanel.editBmtActiveRooms() -> .saveBmtActiveRooms()).
+ *
+ * REPORT LANGUAGE
+ * ------------------
+ * The on-screen UI (everything the user interacts with) stays in
+ * Arabic for simplicity — panels, buttons, toasts, filters, the stats
+ * strip, etc. ONLY the exported Excel reports are rendered in English:
+ * column headers, department titles, bed-pool labels ("State fund" /
+ * "Private"), departure-status labels, subtitles, and the signature
+ * footer. That split is intentional and lives entirely in the report
+ * builders below (buildReportWorkbook / generateActivePatientsExport /
+ * generateHistoricalExport / deptExtraColumns / deptExtraFields /
+ * ICU_BED_POOL_LABELS / BMT_CATEGORY_LABELS / DEPT_REPORT_TITLES /
+ * DEPARTURE_LABELS_EN).
  */
 (function (global) {
     'use strict';
@@ -165,6 +297,79 @@
     const ICU_GUARANTEED_BEDS  = 9;   // always-occupied (non-economy, ER, transfers, etc.)
     const ICU_ECONOMY_BEDS     = 4;   // fluctuate with economy-category patients
 
+    // ── ICU bed-category split (State fund vs Private & UHIA + Neuro) ──
+    // See header comment "ICU BED-CATEGORY OCCUPANCY" for the full rule.
+    const ICU_STATE_FUND_BEDS      = 8;   // "State fund"
+    const ICU_PRIVATE_UHIA_BEDS    = 4;   // "Private" beds proper
+    const ICU_NEURO_BED            = 1;   // post-op neurosurgery bed
+    const ICU_PRIVATE_POOL_BEDS    = ICU_PRIVATE_UHIA_BEDS + ICU_NEURO_BED; // = 5, neuro counted under this pool
+    // Financial category ids (from the `financial_categories` table) that
+    // fall inside the state-fund pool. Everything else falls in the
+    // private pool UNLESS it's flagged is_neuro_surgery, in which case it
+    // ALWAYS counts against the private pool regardless of id.
+    const ICU_STATE_FUND_FINANCIAL_CATEGORY_IDS = [1, 4]; // 1=Government Health Insurance, 4=State fund
+    // Report-facing labels — English, used ONLY in the Excel exports.
+    const ICU_BED_POOL_LABELS = {
+        state:   'State fund',
+        private: 'Private',
+    };
+
+    // ── BMT room capacity (see header) ──────────────────────────────
+    const BMT_TOTAL_ROOMS         = 17; // full, eventual capacity
+    const BMT_DEFAULT_ACTIVE_ROOMS = 16; // one room currently closed for installments
+    const BMT_ACTIVE_ROOMS_STORAGE_KEY = 'adm_bmt_active_rooms'; // localStorage fallback
+
+    // ── BMT financial-category breakdown (live, not month-scoped) ────
+    // Per your rule: three named financial categories get their own
+    // bucket, everything else (any other financial_categories row, or
+    // no category at all) is grouped as "Private (Cash) + Private
+    // Insurance".
+    const BMT_CATEGORY_HEALTHORG_ID = 1; // Government Health Insurance
+    const BMT_CATEGORY_STATEFUND_ID = 4; // State fund
+    const BMT_CATEGORY_UHIA_ID      = 6; // Comprehensive Health Insurance (UHIA)
+    // Report-facing labels — English, used ONLY in the Excel exports.
+    const BMT_CATEGORY_LABELS = {
+        healthOrg: 'Government Health Insurance',
+        stateFund: 'State fund',
+        uhia:      'Comprehensive Health Insurance (UHIA)',
+        private:   'Private (Cash) + Private Insurance',
+    };
+    // 'healthOrg' | 'stateFund' | 'uhia' | 'private' bucket for one
+    // financial_category_id (null/undefined also falls into 'private',
+    // matching "any other financial categories" — an unclassified BMT
+    // admission is not a bed-pool question the way ICU's is, so there is
+    // no separate "unclassified" bucket here).
+    function bmtCategoryBucketOf(financialCategoryId) {
+        const id = financialCategoryId == null ? null : Number(financialCategoryId);
+        if (id === BMT_CATEGORY_HEALTHORG_ID) return 'healthOrg';
+        if (id === BMT_CATEGORY_STATEFUND_ID) return 'stateFund';
+        if (id === BMT_CATEGORY_UHIA_ID) return 'uhia';
+        return 'private';
+    }
+
+    // ── Excel export report constants (see header "EXCEL EXPORTS") ────
+    const REPORT_LOGO_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
+    // Full department name (English) used as the bold title at the top
+    // of every exported report.
+    const DEPT_REPORT_TITLES = {
+        ICU: 'Intensive Care Unit (I.C.U) Department',
+        BMT: 'Bone Marrow Transplantation (B.M.T) Department',
+    };
+
+    // SQL shown in the in-page warning banner when the schema is missing
+    // pieces this module needs. Kept as one string so the banner always
+    // matches whatever this version of the module actually requires.
+    const DEPARTURE_MIGRATION_SQL =
+`alter table patient_admissions
+  add column if not exists departure_type text,
+  add column if not exists departure_note text,
+  add column if not exists financial_category_id bigint references financial_categories(id),
+  add column if not exists is_neuro_surgery boolean not null default false;
+alter table patient_admissions drop constraint if exists patient_admissions_departure_type_chk;
+alter table patient_admissions
+  add constraint patient_admissions_departure_type_chk
+  check (departure_type is null or departure_type in ('regular','died','internal_transfer'));`;
+
     // Department names this module currently supports (match dashboard.js /
     // dept-normalization.js naming). Confirmed against the departments
     // table (id 8, code ECO): name_ar = 'الاقتصادي'.
@@ -177,6 +382,7 @@
     // Tab order + labels + icons for the standalone Admissions page
     // (window.loadAdmissions). Icons are Remix Icon classes, matching the
     // icon set already used across the rest of the dashboard.
+    // NOTE: labels here are user-facing UI — kept in Arabic on purpose.
     const DEPT_TABS = [
         { key: 'ICU',     label: 'العناية المركزة (ICU)', icon: 'ri-heart-pulse-line' },
         { key: 'BMT',     label: 'زرع النخاع (BMT)',       icon: 'ri-drop-line' },
@@ -188,20 +394,34 @@
     // still admitted, and also NULL on rows discharged before this feature
     // existed — those legacy rows are read as 'regular' (see
     // normalizeDeparture below) so no backfill is required.
-    const DEPARTURE_REGULAR = 'regular';
-    const DEPARTURE_DIED    = 'died';
+    const DEPARTURE_REGULAR  = 'regular';
+    const DEPARTURE_DIED     = 'died';
+    const DEPARTURE_INTERNAL = 'internal_transfer'; // "خروج لقسم داخلي"
+
+    // UI-facing labels — Arabic, used by the on-screen pills/dropdowns.
     const DEPARTURE_LABELS = {
-        regular: 'خروج طبيعي',
-        died:    'حالة وفاة',
-        active:  'مقيم حالياً',
+        regular:  'خروج طبيعي',
+        died:     'خروج وفاة',
+        internal_transfer: 'خروج لقسم داخلي',
+        active:   'مقيم حالياً',
+    };
+    // Report-facing labels — English, used ONLY in the Excel exports.
+    const DEPARTURE_LABELS_EN = {
+        regular:  'Regular discharge',
+        died:     'Died case',
+        internal_transfer: 'Internal transfer',
+        active:   'Currently admitted',
     };
 
-    // 'active' | 'regular' | 'died' for any admission row.
+    // 'active' | 'regular' | 'died' | 'internal_transfer' for any admission row.
     function departureStatusOf(row) {
         if (!row || !row.check_out_date) return 'active';
-        return row.departure_type === DEPARTURE_DIED ? DEPARTURE_DIED : DEPARTURE_REGULAR;
+        if (row.departure_type === DEPARTURE_DIED) return DEPARTURE_DIED;
+        if (row.departure_type === DEPARTURE_INTERNAL) return DEPARTURE_INTERNAL;
+        return DEPARTURE_REGULAR;
     }
     function isDiedRow(row) { return departureStatusOf(row) === DEPARTURE_DIED; }
+    function isInternalTransferRow(row) { return departureStatusOf(row) === DEPARTURE_INTERNAL; }
 
     function departurePill(row) {
         const st = departureStatusOf(row);
@@ -209,6 +429,11 @@
         if (st === DEPARTURE_DIED) {
             return `<span class="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full whitespace-nowrap border border-rose-100">
                         <i class="ri-heart-2-line"></i> ${DEPARTURE_LABELS.died}
+                    </span>`;
+        }
+        if (st === DEPARTURE_INTERNAL) {
+            return `<span class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full whitespace-nowrap border border-amber-100">
+                        <i class="ri-shuffle-line"></i> ${DEPARTURE_LABELS.internal_transfer}
                     </span>`;
         }
         return `<span class="inline-flex items-center gap-1 text-[11px] font-semibold text-gray-600 bg-gray-100 px-2 py-0.5 rounded-full whitespace-nowrap">
@@ -240,6 +465,28 @@
         const first = localISODate(new Date(year, month - 1, 1));
         const last  = localISODate(new Date(year, month, 0));
         return { first, last };
+    }
+
+    // ── Patient age, computed from the Egyptian national ID number ────
+    // Valid national ID: starts with '2' or '3' and is 13-15 digits long.
+    // Digits 2-3 (right after the leading 2/3) are the 2-digit birth
+    // year: a leading '2' means 1900+YY, a leading '3' means 2000+YY.
+    // Age = current calendar year − birth year (year-level only, no
+    // month/day adjustment — matches how you described it). Returns null
+    // (rendered as a blank "—") for anything that doesn't match the
+    // pattern, so a non-national-ID file number never produces a bogus age.
+    function computeAgeFromNationalId(nationalId) {
+        if (!nationalId) return null;
+        const s = String(nationalId).trim();
+        if (!/^[23]\d{12,14}$/.test(s)) return null;
+        const century = s.charAt(0) === '2' ? 1900 : 2000;
+        const birthYear = century + parseInt(s.substr(1, 2), 10);
+        const age = new Date().getFullYear() - birthYear;
+        return age >= 0 ? age : null;
+    }
+    function ageCell(nationalId) {
+        const age = computeAgeFromNationalId(nationalId);
+        return age == null ? '—' : `${age} سنة`;
     }
 
     /* Length of stay uses the standard bed-nights convention: the checkout
@@ -300,6 +547,70 @@
     // Extra select columns, only when the schema really has them.
     function departureCols(supported) { return supported ? ',departure_type,departure_note' : ''; }
 
+    // Same probe pattern as probeDepartureSupport(), for the two ICU
+    // bed-category columns (financial_category_id, is_neuro_surgery).
+    // Kept as a SEPARATE probe (rather than folding into the one above)
+    // because a deployment could add one pair of columns without the
+    // other, and each pair degrades independently.
+    let icuCategorySupport = null;
+    let icuCategoryProbePromise = null;
+    function probeIcuCategorySupport() {
+        if (icuCategorySupport !== null) return Promise.resolve(icuCategorySupport);
+        if (icuCategoryProbePromise) return icuCategoryProbePromise;
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        icuCategoryProbePromise = axios
+            .get(`${SUPABASE_URL}/rest/v1/patient_admissions?select=id,financial_category_id,is_neuro_surgery&limit=1`, { headers })
+            .then(() => { icuCategorySupport = true; return true; })
+            .catch((e) => {
+                icuCategorySupport = false;
+                console.warn(
+                    'admissions.js: patient_admissions.financial_category_id/is_neuro_surgery not found — ' +
+                    'ICU bed-category occupancy is disabled until you run:\n' + DEPARTURE_MIGRATION_SQL, e
+                );
+                return false;
+            })
+            .finally(() => { icuCategoryProbePromise = null; });
+        return icuCategoryProbePromise;
+    }
+    function icuCategoryCols(supported) { return supported ? ',financial_category_id,is_neuro_surgery' : ''; }
+
+    // 'state' | 'private' bed pool for one admission row, per the rule in
+    // the header comment: neuro-surgery flag always wins; otherwise it's
+    // decided by financial_category_id membership. Returns null when the
+    // row carries no classification at all (unclassified — pre-feature
+    // data, or the columns aren't supported yet).
+    function icuBedPoolOf(row) {
+        if (!row) return null;
+        if (row.is_neuro_surgery) return 'private';
+        if (row.financial_category_id == null) return null;
+        return ICU_STATE_FUND_FINANCIAL_CATEGORY_IDS.includes(Number(row.financial_category_id)) ? 'state' : 'private';
+    }
+
+    let financialCategoryCache = null; // [{id, category_name}] | null = not fetched yet
+    async function fetchFinancialCategories() {
+        if (financialCategoryCache) return financialCategoryCache;
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        try {
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&is_active=eq.true&order=display_order.asc`,
+                { headers }
+            );
+            financialCategoryCache = r.data || [];
+        } catch (e) {
+            console.error('fetchFinancialCategories failed:', e);
+            financialCategoryCache = [];
+        }
+        return financialCategoryCache;
+    }
+    // id -> category_name lookup, built lazily from the cache above (call
+    // fetchFinancialCategories() at least once first — every render path
+    // that needs a name already does this before painting the panel).
+    function financialCategoryName(id) {
+        if (id == null || !financialCategoryCache) return null;
+        const c = financialCategoryCache.find(x => Number(x.id) === Number(id));
+        return c ? c.category_name : null;
+    }
+
     async function fetchDepts() {
         if (deptCache.length) return deptCache;
         const headers = global.getHeaders ? global.getHeaders() : {};
@@ -327,9 +638,10 @@
     async function fetchAdmissionsOverlappingRange(deptId, from, to) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const dep = departureCols(await probeDepartureSupport());
+        const icuCat = icuCategoryCols(await probeIcuCategorySupport());
         // Overlap test: check_in_date <= to AND (check_out_date is null OR check_out_date >= from)
         const url = `${SUPABASE_URL}/rest/v1/patient_admissions` +
-            `?select=id,patient_id,check_in_date,check_out_date${dep},patients(name,national_id,patient_file_number)` +
+            `?select=id,patient_id,check_in_date,check_out_date${dep}${icuCat},patients(name,national_id,patient_file_number)` +
             `&department_id=eq.${deptId}&check_in_date=lte.${to}` +
             `&or=(check_out_date.is.null,check_out_date.gte.${from})` +
             `&order=check_in_date.asc`;
@@ -338,12 +650,13 @@
     }
 
     // Still-admitted patients, right now (used by the active list AND by
-    // the "المقيمون حالياً" / "أطول إقامة حالية" stats, which are live
+    // the "Currently Active Cases" / "أطول إقامة حالية" stats, which are live
     // numbers and deliberately NOT scoped to the selected month).
     async function fetchActiveAdmissions(deptId) {
         const headers = global.getHeaders ? global.getHeaders() : {};
+        const icuCat = icuCategoryCols(await probeIcuCategorySupport());
         const url = `${SUPABASE_URL}/rest/v1/patient_admissions` +
-            `?select=id,patient_id,check_in_date,patients(name,national_id,patient_file_number)` +
+            `?select=id,patient_id,check_in_date${icuCat},patients(name,national_id,patient_file_number)` +
             `&department_id=eq.${deptId}&check_out_date=is.null&order=check_in_date.asc`;
         const r = await axios.get(url, { headers });
         return r.data || [];
@@ -370,8 +683,9 @@
         const { nationalId, createdBy, from, to, limit, offset, departureType } = opts || {};
         const headers = global.getHeaders ? global.getHeaders() : {};
         const supported = await probeDepartureSupport();
+        const icuCat = icuCategoryCols(await probeIcuCategorySupport());
         let url = `${SUPABASE_URL}/rest/v1/patient_admissions` +
-            `?select=id,patient_id,check_in_date,check_out_date${departureCols(supported)},created_by,created_at,` +
+            `?select=id,patient_id,check_in_date,check_out_date${departureCols(supported)}${icuCat},created_by,created_at,` +
             `patients${nationalId ? '!inner' : ''}(name,national_id,patient_file_number)` +
             `&department_id=eq.${deptId}` +
             `&order=check_in_date.desc` +
@@ -385,6 +699,8 @@
             url += `&check_out_date=is.null`;
         } else if (departureType === DEPARTURE_DIED && supported) {
             url += `&departure_type=eq.${DEPARTURE_DIED}`;
+        } else if (departureType === DEPARTURE_INTERNAL && supported) {
+            url += `&departure_type=eq.${DEPARTURE_INTERNAL}`;
         } else if (departureType === DEPARTURE_REGULAR) {
             url += `&check_out_date=not.is.null`;
             if (supported) url += `&or=(departure_type.is.null,departure_type.eq.${DEPARTURE_REGULAR})`;
@@ -464,15 +780,25 @@
         return response;
     }
 
-    async function checkIn(deptId, patientId, checkInDate) {
+    // icuCategory (optional): { financialCategoryId, isNeuroSurgery } — only
+    // ever sent to the DB when probeIcuCategorySupport() confirms the
+    // columns exist, so calling this from a non-ICU tab (or against an
+    // un-migrated schema) is always safe and simply omits them.
+    async function checkIn(deptId, patientId, checkInDate, icuCategory) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const uid = global.currentUser?.user?.id || null;
-        const r = await axios.post(`${SUPABASE_URL}/rest/v1/patient_admissions`, {
+        const payload = {
             department_id: deptId,
             patient_id: patientId,
             check_in_date: checkInDate || localISODate(),
             created_by: uid,
-        }, { headers: { ...headers, Prefer: 'return=representation' } });
+        };
+        if (icuCategory && (await probeIcuCategorySupport())) {
+            payload.financial_category_id = icuCategory.financialCategoryId || null;
+            payload.is_neuro_surgery = !!icuCategory.isNeuroSurgery;
+        }
+        const r = await axios.post(`${SUPABASE_URL}/rest/v1/patient_admissions`, payload,
+            { headers: { ...headers, Prefer: 'return=representation' } });
         return assertRowAffected(r, 'تسجيل الدخول');
     }
 
@@ -489,20 +815,31 @@
         return assertRowAffected(r, 'تعديل تاريخ الدخول');
     }
 
+    // Normalizes any incoming departure-type value to one of the three
+    // supported constants, defaulting to 'regular' for anything else
+    // (including undefined/legacy null) — the single source of truth for
+    // this normalization, used by checkOut() and updateAdmissionDates().
+    function normalizeDepartureType(type) {
+        if (type === DEPARTURE_DIED) return DEPARTURE_DIED;
+        if (type === DEPARTURE_INTERNAL) return DEPARTURE_INTERNAL;
+        return DEPARTURE_REGULAR;
+    }
+
     // departureType: 'regular' (normal discharge) | 'died' (DIED CASE
-    // DEPARTURE). note is optional free text and is only ever stored when
-    // the schema actually has the column (see probeDepartureSupport).
-    // A 'died' check-out against a schema without the column is refused
-    // outright rather than silently saved as an ordinary discharge — that
-    // silent downgrade would corrupt the mortality stats.
+    // DEPARTURE) | 'internal_transfer' (خروج لقسم داخلي). note is optional
+    // free text and is only ever stored when the schema actually has the
+    // column (see probeDepartureSupport). A 'died' check-out against a
+    // schema without the column is refused outright rather than silently
+    // saved as an ordinary discharge — that silent downgrade would
+    // corrupt the mortality stats.
     async function checkOut(admissionId, checkOutDate, departureType, note) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const uid = global.currentUser?.user?.id || null;
         const supported = await probeDepartureSupport();
-        const type = departureType === DEPARTURE_DIED ? DEPARTURE_DIED : DEPARTURE_REGULAR;
+        const type = normalizeDepartureType(departureType);
         if (type === DEPARTURE_DIED && !supported) {
             throw new Error(
-                'لا يمكن تسجيل حالة وفاة: العمودان departure_type / departure_note غير موجودين في جدول patient_admissions. ' +
+                'لا يمكن تسجيل Patient وفاة: العمودان departure_type / departure_note غير موجودين في جدول patient_admissions. ' +
                 'نفّذ أمر SQL الموضح أعلى الصفحة ثم أعد المحاولة.'
             );
         }
@@ -537,10 +874,10 @@
         const headers = global.getHeaders ? global.getHeaders() : {};
         const uid = global.currentUser?.user?.id || null;
         const supported = await probeDepartureSupport();
-        const type = departureType === DEPARTURE_DIED ? DEPARTURE_DIED : DEPARTURE_REGULAR;
+        const type = normalizeDepartureType(departureType);
         if (checkOutDate && type === DEPARTURE_DIED && !supported) {
             throw new Error(
-                'لا يمكن تسجيل حالة وفاة: العمودان departure_type / departure_note غير موجودين في جدول patient_admissions. ' +
+                'لا يمكن تسجيل Patient وفاة: العمودان departure_type / departure_note غير موجودين في جدول patient_admissions. ' +
                 'نفّذ أمر SQL الموضح أعلى الصفحة ثم أعد المحاولة.'
             );
         }
@@ -583,6 +920,62 @@
         const headers = global.getHeaders ? global.getHeaders() : {};
         const r = await axios.delete(`${SUPABASE_URL}/rest/v1/patient_admissions?id=eq.${admissionId}`, { headers: { ...headers, Prefer: 'return=representation' } });
         return assertRowAffected(r, 'حذف السجل');
+    }
+
+    // ── BMT active-rooms setting (see header "BMT — ROOM CAPACITY") ────
+    // Tries the shared `department_capacity_settings` table first (so the
+    // number is the same for every user/device); if that table doesn't
+    // exist yet, falls back to this browser's localStorage so the feature
+    // still works stand-alone before the migration is run.
+    let capacitySettingsSupport = null;
+    async function probeCapacitySettingsSupport() {
+        if (capacitySettingsSupport !== null) return capacitySettingsSupport;
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        try {
+            await axios.get(`${SUPABASE_URL}/rest/v1/department_capacity_settings?select=department_id&limit=1`, { headers });
+            capacitySettingsSupport = true;
+        } catch (e) {
+            capacitySettingsSupport = false;
+        }
+        return capacitySettingsSupport;
+    }
+    function readActiveRoomsFromStorage() {
+        const raw = localStorage.getItem(BMT_ACTIVE_ROOMS_STORAGE_KEY);
+        const n = raw != null ? parseInt(raw, 10) : NaN;
+        return Number.isFinite(n) && n > 0 ? n : BMT_DEFAULT_ACTIVE_ROOMS;
+    }
+    async function fetchBmtActiveRooms(deptId) {
+        if (await probeCapacitySettingsSupport()) {
+            const headers = global.getHeaders ? global.getHeaders() : {};
+            try {
+                const r = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/department_capacity_settings?select=active_rooms&department_id=eq.${deptId}&limit=1`,
+                    { headers }
+                );
+                if (r.data && r.data.length) return Math.min(BMT_TOTAL_ROOMS, Math.max(1, r.data[0].active_rooms));
+            } catch (e) {
+                console.warn('fetchBmtActiveRooms: DB read failed, falling back to localStorage', e);
+            }
+        }
+        return readActiveRoomsFromStorage();
+    }
+    async function setBmtActiveRooms(deptId, activeRooms) {
+        const n = Math.min(BMT_TOTAL_ROOMS, Math.max(1, parseInt(activeRooms, 10) || BMT_DEFAULT_ACTIVE_ROOMS));
+        if (await probeCapacitySettingsSupport()) {
+            const headers = global.getHeaders ? global.getHeaders() : {};
+            const uid = global.currentUser?.user?.id || null;
+            try {
+                await axios.post(`${SUPABASE_URL}/rest/v1/department_capacity_settings`,
+                    { department_id: deptId, active_rooms: n, updated_by: uid, updated_at: new Date().toISOString() },
+                    { headers: { ...headers, Prefer: 'resolution=merge-duplicates,return=representation' } });
+            } catch (e) {
+                console.warn('setBmtActiveRooms: DB write failed, falling back to localStorage', e);
+                localStorage.setItem(BMT_ACTIVE_ROOMS_STORAGE_KEY, String(n));
+            }
+        } else {
+            localStorage.setItem(BMT_ACTIVE_ROOMS_STORAGE_KEY, String(n));
+        }
+        return n;
     }
 
     /* ── Monthly stats ────────────────────────────────────────────── */
@@ -651,37 +1044,97 @@
         };
     }
 
+    // ICU: bed-category occupancy — splits the same overlapping rows into
+    // the "State fund" pool (8 beds) and "Private" pool (5 beds), per the
+    // rule in the header comment. Rows with no classification at all
+    // (financial_category_id is null AND not flagged neuro) are counted
+    // separately as "unclassified" rather than silently folded into
+    // either pool, so a missed selection at check-in is visible instead of
+    // quietly skewing one pool's %. Returns null if the month predates
+    // ROLLOUT_DATE with zero rows, or if the schema doesn't have the two
+    // columns yet.
+    async function monthlyIcuCategoryOccupancy(deptId, year, month) {
+        if (!(await probeIcuCategorySupport())) return null;
+        const { first, last } = monthBounds(year, month);
+        const rows = await fetchAdmissionsOverlappingRange(deptId, first, last);
+        if (!rows.length && last < ROLLOUT_DATE) return null;
+
+        const daysInMonth = daysBetweenInclusive(first, last);
+        const pools = {
+            state:   { occupiedBedDays: 0, capacityBedDays: ICU_STATE_FUND_BEDS   * daysInMonth, patientCount: 0, beds: ICU_STATE_FUND_BEDS },
+            private: { occupiedBedDays: 0, capacityBedDays: ICU_PRIVATE_POOL_BEDS * daysInMonth, patientCount: 0, beds: ICU_PRIVATE_POOL_BEDS },
+        };
+        let unclassifiedBedDays = 0, unclassifiedCount = 0;
+
+        rows.forEach(r => {
+            const nights = clipStayToMonth(r.check_in_date, r.check_out_date, first, last);
+            if (nights <= 0) return;
+            const pool = icuBedPoolOf(r);
+            if (pool) {
+                pools[pool].occupiedBedDays += nights;
+                pools[pool].patientCount++;
+            } else {
+                unclassifiedBedDays += nights;
+                unclassifiedCount++;
+            }
+        });
+
+        ['state', 'private'].forEach(k => {
+            pools[k].pct = pools[k].capacityBedDays ? (pools[k].occupiedBedDays / pools[k].capacityBedDays) * 100 : 0;
+        });
+
+        return { daysInMonth, state: pools.state, private: pools.private, unclassifiedBedDays, unclassifiedCount };
+    }
+
+    // BMT: room-capacity snapshot — LIVE (not month-scoped), since "how
+    // many rooms are free right now" is a real-time question regardless
+    // of which month the stats strip happens to be showing.
+    // Returns { totalRooms, activeRooms, currentlyAdmitted, freeRooms,
+    //           occupancyPctActive, occupancyPctTotal }.
+    async function bmtRoomSnapshot(deptId) {
+        const [activeRooms, active] = await Promise.all([
+            fetchBmtActiveRooms(deptId),
+            fetchActiveAdmissions(deptId),
+        ]);
+        const currentlyAdmitted = active.length;
+        const freeRooms = Math.max(0, activeRooms - currentlyAdmitted);
+        return {
+            totalRooms: BMT_TOTAL_ROOMS,
+            activeRooms,
+            currentlyAdmitted,
+            freeRooms,
+            occupancyPctActive: activeRooms ? (currentlyAdmitted / activeRooms) * 100 : 0,
+            occupancyPctTotal: BMT_TOTAL_ROOMS ? (currentlyAdmitted / BMT_TOTAL_ROOMS) * 100 : 0,
+        };
+    }
+
+    // BMT: financial-category breakdown of the patients admitted RIGHT
+    // NOW (live, not month-scoped, same reasoning as bmtRoomSnapshot).
+    // Returns null if the schema doesn't have financial_category_id yet.
+    async function bmtFinancialCategoryBreakdown(deptId) {
+        if (!(await probeIcuCategorySupport())) return null;
+        const active = await fetchActiveAdmissions(deptId);
+        const counts = { healthOrg: 0, stateFund: 0, uhia: 0, private: 0 };
+        active.forEach(a => { counts[bmtCategoryBucketOf(a.financial_category_id)]++; });
+        return { total: active.length, ...counts };
+    }
+
     // ── Full department statistics for one calendar month ─────────────
     // Everything the submitted data can actually answer, in ONE pass over
     // the rows that overlap the month (plus a live read of the currently
     // open admissions, which by definition is not a month-scoped figure).
-    //
-    // Returns:
-    //   currentlyAdmitted   live count of open admissions right now
-    //   longestActive       { name, nights } of the longest open stay, or null
-    //   admittedThisMonth   rows whose check_in_date falls inside the month
-    //   departuresThisMonth rows whose check_out_date falls inside the month
-    //   regularDepartures / diedDepartures   split of the above
-    //   mortalityPct        diedDepartures / departuresThisMonth * 100
-    //   netChange           admittedThisMonth − departuresThisMonth
-    //   presentAtStart / presentAtEnd        census on the 1st / last day
-    //   bedNights           in-month bed-nights (cross-month stays clipped)
-    //   avgStayCompleted    mean total nights of stays that ENDED this month
-    //   avgStayInMonth      mean in-month nights across every overlapping stay
-    //   patientsTouched     distinct admissions that occupied a bed this month
-    //   occupancy           ICU-style { pct, ... } or null for non-ICU depts
-    //   isFutureMonth / preTracking          rendering hints
     async function monthlyDeptStats(deptId, year, month, opts) {
         const { first, last } = monthBounds(year, month);
         const today = localISODate();
         const isIcu = !!(opts && opts.isIcu);
+        const isBmt = !!(opts && opts.isBmt);
 
         const [rows, active] = await Promise.all([
             fetchAdmissionsOverlappingRange(deptId, first, last),
             fetchActiveAdmissions(deptId),
         ]);
 
-        let admittedThisMonth = 0, departuresThisMonth = 0, diedDepartures = 0;
+        let admittedThisMonth = 0, departuresThisMonth = 0, diedDepartures = 0, internalTransferDepartures = 0;
         let bedNights = 0, patientsTouched = 0;
         let completedNights = 0, completedCount = 0;
         let inMonthStayTotal = 0, inMonthStayCount = 0;
@@ -693,6 +1146,7 @@
             if (cout && cout >= first && cout <= last) {
                 departuresThisMonth++;
                 if (isDiedRow(r)) diedDepartures++;
+                if (isInternalTransferRow(r)) internalTransferDepartures++;
                 completedNights += totalStayNights(cin, cout);
                 completedCount++;
             }
@@ -721,7 +1175,12 @@
             }
         });
 
-        const occupancy = isIcu ? await monthlyOccupancy(deptId, year, month) : null;
+        const [occupancy, categoryOccupancy, roomSnapshot, categoryBreakdown] = await Promise.all([
+            isIcu ? monthlyOccupancy(deptId, year, month) : null,
+            isIcu ? monthlyIcuCategoryOccupancy(deptId, year, month) : null,
+            isBmt ? bmtRoomSnapshot(deptId) : null,
+            isBmt ? bmtFinancialCategoryBreakdown(deptId) : null,
+        ]);
 
         return {
             year, month, first, last,
@@ -729,8 +1188,9 @@
             longestActive,
             admittedThisMonth,
             departuresThisMonth,
-            regularDepartures: departuresThisMonth - diedDepartures,
+            regularDepartures: departuresThisMonth - diedDepartures - internalTransferDepartures,
             diedDepartures,
+            internalTransferDepartures,
             mortalityPct: departuresThisMonth ? (diedDepartures / departuresThisMonth) * 100 : 0,
             netChange: admittedThisMonth - departuresThisMonth,
             presentAtStart, presentAtEnd,
@@ -740,10 +1200,316 @@
             completedCount,
             avgStayInMonth: inMonthStayCount ? inMonthStayTotal / inMonthStayCount : 0,
             occupancy,
+            categoryOccupancy,
+            roomSnapshot,
+            categoryBreakdown,
             isFutureMonth: first > today,
             preTracking: !rows.length && last < ROLLOUT_DATE,
         };
     }
+
+    /* ── EXCEL EXPORTS (ICU + BMT) ─────────────────────────────────────
+     * See header comment "EXCEL EXPORTS (ICU + BMT)" for the full spec.
+     * Requires ExcelJS to be loaded on the host page BEFORE this script:
+     *   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+     * Both reports share one styled-workbook builder (buildReportWorkbook)
+     * so the logo, title, header styling and extraction-time signature
+     * always look identical between the two report types and the two
+     * departments.
+     *
+     * LANGUAGE: everything below is intentionally in ENGLISH — the Excel
+     * reports are the only English-facing output of this module. The
+     * on-screen UI (above) stays Arabic.
+     */
+    function ensureExcelJsLoaded() {
+        if (!global.ExcelJS) {
+            admToast('The Excel export library (ExcelJS) is not loaded on this page — add its <script> tag before admissions.js.', 'error');
+            return false;
+        }
+        return true;
+    }
+
+    // Fetched once per page load and cached — every export reuses the same
+    // base64 logo instead of re-downloading it. A failed fetch (network
+    // issue, bucket renamed, etc.) degrades to "no logo" rather than
+    // blocking the export entirely.
+    let reportLogoBase64Cache = null;
+    async function fetchReportLogoBase64() {
+        if (reportLogoBase64Cache !== null) return reportLogoBase64Cache;
+        try {
+            const resp = await axios.get(REPORT_LOGO_URL, { responseType: 'arraybuffer' });
+            const bytes = new Uint8Array(resp.data);
+            let binary = '';
+            for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+            reportLogoBase64Cache = btoa(binary);
+        } catch (e) {
+            console.warn('admissions.js: could not load report logo, exporting without it', e);
+            reportLogoBase64Cache = '';
+        }
+        return reportLogoBase64Cache;
+    }
+
+    // "date + time exactly" signature for the report footer, e.g.
+    // "2026-09-27 - 04:12:35 PM".
+    function reportSignatureLabel() {
+        const d = new Date();
+        const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
+        return `${localISODate(d)} - ${time}`;
+    }
+
+    function triggerXlsxDownload(buffer, filename) {
+        const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    const REPORT_HEADER_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4F46E5' } };   // indigo-600
+    const REPORT_STRIPE_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };   // indigo-50
+    const REPORT_THIN_BORDER = { style: 'thin', color: { argb: 'FFE5E7EB' } };
+    const REPORT_CELL_BORDER = { top: REPORT_THIN_BORDER, bottom: REPORT_THIN_BORDER, left: REPORT_THIN_BORDER, right: REPORT_THIN_BORDER };
+
+    // Shared builder: logo + bold department title + subtitle + styled
+    // header row + striped data rows + extraction-time signature footer.
+    // columns: [{ header, key, width }]; rows: [{ key: value, ... }].
+    async function buildReportWorkbook({ deptKey, subtitle, columns, rows, sheetName }) {
+        const workbook = new global.ExcelJS.Workbook();
+        workbook.creator = 'Admissions Module';
+        workbook.created = new Date();
+
+        const worksheet = workbook.addWorksheet(sheetName || 'Report', {
+            views: [{ rightToLeft: false, showGridLines: false }],
+        });
+        const colCount = columns.length;
+        worksheet.columns = columns.map(c => ({ width: c.width || 16 }));
+
+        // Row 1 — department title (bold, large, centered across every column).
+        worksheet.mergeCells(1, 1, 1, colCount);
+        const titleCell = worksheet.getCell(1, 1);
+        titleCell.value = DEPT_REPORT_TITLES[deptKey] || deptKey;
+        titleCell.font = { bold: true, size: 15, color: { argb: 'FF1E1B4B' } };
+        titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+        worksheet.getRow(1).height = 34;
+
+        // Row 2 — subtitle (report type / period / record count).
+        worksheet.mergeCells(2, 1, 2, colCount);
+        const subCell = worksheet.getCell(2, 1);
+        subCell.value = subtitle;
+        subCell.font = { size: 11, italic: true, color: { argb: 'FF6B7280' } };
+        subCell.alignment = { horizontal: 'center', vertical: 'middle' };
+        worksheet.getRow(2).height = 20;
+
+        worksheet.getRow(3).height = 8; // spacer row
+
+        // Logo, floated over the top-left corner of rows 1-3.
+        const logoBase64 = await fetchReportLogoBase64();
+        if (logoBase64) {
+            const imageId = workbook.addImage({ base64: logoBase64, extension: 'png' });
+            worksheet.addImage(imageId, { tl: { col: 0.1, row: 0.1 }, ext: { width: 66, height: 66 } });
+        }
+
+        // Header row.
+        const headerRowIdx = 4;
+        const headerRow = worksheet.getRow(headerRowIdx);
+        columns.forEach((c, i) => {
+            const cell = headerRow.getCell(i + 1);
+            cell.value = c.header;
+            cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+            cell.fill = REPORT_HEADER_FILL;
+            cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+            cell.border = REPORT_CELL_BORDER;
+        });
+        headerRow.height = 26;
+        worksheet.views = [{ rightToLeft: false, showGridLines: false, state: 'frozen', ySplit: headerRowIdx }];
+
+        // Data rows, lightly striped for readability.
+        rows.forEach((r, idx) => {
+            const row = worksheet.getRow(headerRowIdx + 1 + idx);
+            columns.forEach((c, i) => {
+                const cell = row.getCell(i + 1);
+                cell.value = (r[c.key] === undefined || r[c.key] === null) ? '' : r[c.key];
+                cell.alignment = { horizontal: 'center', vertical: 'middle' };
+                cell.border = REPORT_CELL_BORDER;
+                if (idx % 2 === 1) cell.fill = REPORT_STRIPE_FILL;
+            });
+        });
+
+        // Footer signature row — exact extraction date + time.
+        const sigRowIdx = headerRowIdx + rows.length + 2;
+        worksheet.mergeCells(sigRowIdx, 1, sigRowIdx, colCount);
+        const sigCell = worksheet.getCell(sigRowIdx, 1);
+        sigCell.value = `Report generated on: ${reportSignatureLabel()}`;
+        sigCell.font = { italic: true, size: 10, color: { argb: 'FF9CA3AF' } };
+        sigCell.alignment = { horizontal: 'center' };
+
+        return workbook;
+    }
+
+    // Extra per-department columns + per-row field builders, shared between
+    // BOTH export types so the two reports never drift apart on what an ICU
+    // or BMT row shows. English only.
+    function deptExtraColumns(deptKey) {
+        if (deptKey === 'ICU') {
+            return [
+                { header: 'Financial Category', key: 'finCat', width: 22 },
+                { header: 'Neuro Surgery', key: 'neuro', width: 14 },
+                { header: 'Bed Pool', key: 'bedPool', width: 16 },
+            ];
+        }
+        if (deptKey === 'BMT') {
+            return [
+                { header: 'Financial Category', key: 'finCat', width: 22 },
+                { header: 'Category Bucket', key: 'catBucket', width: 26 },
+            ];
+        }
+        return [];
+    }
+    function deptExtraFields(deptKey, row, icuCatSupported) {
+        if (deptKey === 'ICU') {
+            const pool = icuCatSupported ? icuBedPoolOf(row) : null;
+            return {
+                finCat: icuCatSupported ? (financialCategoryName(row.financial_category_id) || 'Unspecified') : '-',
+                neuro: icuCatSupported ? (row.is_neuro_surgery ? 'Yes' : 'No') : '-',
+                bedPool: pool ? ICU_BED_POOL_LABELS[pool] : (icuCatSupported ? 'Unclassified' : '-'),
+            };
+        }
+        if (deptKey === 'BMT') {
+            return {
+                finCat: financialCategoryName(row.financial_category_id) || 'Unspecified',
+                catBucket: BMT_CATEGORY_LABELS[bmtCategoryBucketOf(row.financial_category_id)],
+            };
+        }
+        return {};
+    }
+
+    // Report 1 — everyone currently admitted right now, with their
+    // admission (starting) date and their days-so-far counted through
+    // today (the moment the report is generated). English report.
+    async function generateActivePatientsExport(deptId, deptKey) {
+        const [rows, icuCatSupported] = await Promise.all([
+            fetchActiveAdmissions(deptId),
+            probeIcuCategorySupport(),
+        ]);
+        if ((deptKey === 'ICU' || deptKey === 'BMT') && !financialCategoryCache) await fetchFinancialCategories();
+
+        const columns = [
+            { header: '#', key: 'idx', width: 6 },
+            { header: 'Patient Name', key: 'name', width: 26 },
+            { header: 'National ID', key: 'nationalId', width: 18 },
+            { header: 'File Number', key: 'fileNumber', width: 14 },
+            { header: 'Age', key: 'age', width: 8 },
+            { header: 'Check-in Date', key: 'checkIn', width: 14 },
+            { header: 'Days So Far', key: 'daysSoFar', width: 14 },
+            ...deptExtraColumns(deptKey),
+        ];
+        const dataRows = rows.map((a, i) => ({
+            idx: i + 1,
+            name: a.patients?.name || 'Unknown',
+            nationalId: a.patients?.national_id || '-',
+            fileNumber: a.patients?.patient_file_number || '-',
+            age: computeAgeFromNationalId(a.patients?.national_id) ?? '-',
+            checkIn: a.check_in_date,
+            daysSoFar: totalStayNights(a.check_in_date, null),
+            ...deptExtraFields(deptKey, a, icuCatSupported),
+        }));
+
+        const workbook = await buildReportWorkbook({
+            deptKey,
+            subtitle: `Currently admitted patients — Count: ${dataRows.length} — as of ${localISODate()}`,
+            columns,
+            rows: dataRows,
+            sheetName: 'Active Patients',
+        });
+        const buffer = await workbook.xlsx.writeBuffer();
+        triggerXlsxDownload(buffer, `${deptKey}_active_patients_${localISODate()}.xlsx`);
+    }
+
+    // Report 2 — every admission ROW overlapping [from, to] (a patient
+    // re-admitted twice inside the period appears as two separate rows,
+    // since each stay is its own row in patient_admissions and a genuinely
+    // separate period of stay). Discharged rows show the real check-out
+    // date + FULL length of stay; still-open rows show "Active" + the
+    // length of stay counted through the moment the report is generated.
+    // English report.
+    async function generateHistoricalExport(deptId, deptKey, from, to) {
+        const [rows, icuCatSupported] = await Promise.all([
+            fetchAdmissionsOverlappingRange(deptId, from, to),
+            probeIcuCategorySupport(),
+        ]);
+        if ((deptKey === 'ICU' || deptKey === 'BMT') && !financialCategoryCache) await fetchFinancialCategories();
+
+        const columns = [
+            { header: '#', key: 'idx', width: 6 },
+            { header: 'Patient Name', key: 'name', width: 26 },
+            { header: 'National ID', key: 'nationalId', width: 18 },
+            { header: 'File Number', key: 'fileNumber', width: 14 },
+            { header: 'Age', key: 'age', width: 8 },
+            { header: 'Check-in Date', key: 'checkIn', width: 14 },
+            { header: 'Check-out Date', key: 'checkOut', width: 16 },
+            { header: 'Departure Status', key: 'status', width: 18 },
+            { header: 'Length of Stay (days)', key: 'stayDays', width: 18 },
+            ...deptExtraColumns(deptKey),
+        ];
+        const dataRows = rows.map((r, i) => {
+            const active = !r.check_out_date;
+            return {
+                idx: i + 1,
+                name: r.patients?.name || 'Unknown',
+                nationalId: r.patients?.national_id || '-',
+                fileNumber: r.patients?.patient_file_number || '-',
+                age: computeAgeFromNationalId(r.patients?.national_id) ?? '-',
+                checkIn: r.check_in_date,
+                checkOut: active ? 'Active (not yet discharged)' : r.check_out_date,
+                status: DEPARTURE_LABELS_EN[departureStatusOf(r)],
+                stayDays: totalStayNights(r.check_in_date, r.check_out_date),
+                ...deptExtraFields(deptKey, r, icuCatSupported),
+            };
+        });
+
+        const workbook = await buildReportWorkbook({
+            deptKey,
+            subtitle: `Period report from ${from} to ${to} — Records: ${dataRows.length}`,
+            columns,
+            rows: dataRows,
+            sheetName: 'Period Report',
+        });
+        const buffer = await workbook.xlsx.writeBuffer();
+        triggerXlsxDownload(buffer, `${deptKey}_historical_report_${from}_to_${to}.xlsx`);
+    }
+
+    /* ── UI: small, generic utility modal (settings / export-period pickers)
+     * Separate from ensureModalShell()'s #admModal (which hosts the whole
+     * check-in/check-out panel) so opening a settings/export dialog while
+     * the standalone Admissions PAGE (not the modal) is on screen doesn't
+     * need that modal shell at all. Only one utility modal is ever open at
+     * a time — opening a new one silently replaces any previous one. */
+    function closeUtilModal() {
+        const el = document.getElementById('admUtilModal');
+        if (el) el.remove();
+    }
+    function openUtilModal(title, bodyHtml) {
+        closeUtilModal();
+        const div = document.createElement('div');
+        div.id = 'admUtilModal';
+        div.className = 'fixed inset-0 bg-black/40 backdrop-blur-sm z-[1000] flex items-center justify-center p-4';
+        div.innerHTML = `
+            <div dir="ltr" class="bg-white rounded-3xl shadow-2xl w-full max-w-sm text-left">
+                <div class="p-5 border-b border-gray-100 flex items-center justify-between">
+                    <h3 class="text-base font-bold text-gray-800">${title}</h3>
+                    <button onclick="window._admUtil.close()" class="text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg p-1.5 transition-colors">
+                        <i class="ri-close-line text-xl"></i>
+                    </button>
+                </div>
+                <div class="p-5">${bodyHtml}</div>
+            </div>`;
+        document.body.appendChild(div);
+        return div;
+    }
+    global._admUtil = { close: closeUtilModal };
 
     /* ── UI: small shared presentational helpers ─────────────────────── */
     function initials(name) {
@@ -812,8 +1578,10 @@
      * #adm_<ctx>_statsRoot, scoped to ONE calendar month (defaults to the
      * current month, with ‹ › navigation). Reloaded by renderPanel()
      * after every write, so the numbers can never drift from the list and
-     * history table below them. */
-    const AR_MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+     * history table below them.
+     *
+     * NOTE: everything here is on-screen UI → kept Arabic. */
+    const AR_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
     const statsState = {}; // ctx -> { year, month }
 
     function currentMonthState() {
@@ -826,25 +1594,54 @@
     }
 
     function statCard(opts) {
-        const { label, value, sub, icon, tone } = opts;
+        const { label, value, sub, icon, tone, trend } = opts;
         const tones = {
             indigo:  'from-indigo-50 to-white border-indigo-100 text-indigo-600',
             emerald: 'from-emerald-50 to-white border-emerald-100 text-emerald-600',
             rose:    'from-rose-50 to-white border-rose-100 text-rose-600',
             amber:   'from-amber-50 to-white border-amber-100 text-amber-600',
             sky:     'from-sky-50 to-white border-sky-100 text-sky-600',
-            gray:    'from-gray-50 to-white border-gray-200 text-gray-500',
+            gray:    'from-gray-50 to-white border-gray-200 text-gray-600',
         };
         const t = tones[tone || 'indigo'];
+        const trendHTML = trend ? `
+            <span class="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${trend.dir === 'up' ? 'text-emerald-700 bg-emerald-50' : trend.dir === 'down' ? 'text-rose-700 bg-rose-50' : 'text-gray-500 bg-gray-100'}">
+                <i class="${trend.dir === 'up' ? 'ri-arrow-up-line' : trend.dir === 'down' ? 'ri-arrow-down-line' : 'ri-subtract-line'}"></i>${trend.label}
+            </span>` : '';
         return `
-            <div class="bg-gradient-to-br ${t.split(' ').slice(0, 3).join(' ')} border rounded-2xl p-3.5 flex items-start gap-3">
-                <div class="w-9 h-9 rounded-xl bg-white/80 flex items-center justify-center text-lg shrink-0 ${t.split(' ').slice(3).join(' ')}">
+            <div class="group bg-gradient-to-br ${t.split(' ').slice(0, 3).join(' ')} border rounded-2xl p-3.5 flex items-start gap-3 transition-all duration-200 hover:shadow-md hover:-translate-y-0.5">
+                <div class="w-9 h-9 rounded-xl bg-white flex items-center justify-center text-lg shrink-0 shadow-sm ${t.split(' ').slice(3).join(' ')}">
                     <i class="${icon}"></i>
                 </div>
-                <div class="min-w-0">
-                    <p class="text-[11px] font-semibold text-gray-500 leading-tight">${label}</p>
-                    <p class="text-xl font-extrabold text-gray-800 leading-tight mt-0.5">${value}</p>
-                    ${sub ? `<p class="text-[11px] text-gray-400 mt-0.5 leading-snug">${sub}</p>` : ''}
+                <div class="min-w-0 flex-1">
+                    <div class="flex items-center justify-between gap-1.5">
+                        <p class="text-[11px] font-bold text-gray-600 leading-tight uppercase tracking-wide">${label}</p>
+                        ${trendHTML}
+                    </div>
+                    <p class="text-xl font-extrabold text-gray-900 leading-tight mt-0.5">${value}</p>
+                    ${sub ? `<p class="text-[11px] text-gray-600 mt-0.5 leading-snug">${sub}</p>` : ''}
+                </div>
+            </div>`;
+    }
+
+    /* Collapsible "detailed breakdown" section, used to hold secondary /
+     * drill-down statistics (bed-pool splits, room snapshots, category
+     * breakdowns) so the primary strip stays scannable. Collapsed by
+     * default; expands in place with no re-fetch. Any future detailed
+     * view should be added as another card inside detailsHTML() rather
+     * than the primary grid. */
+    function detailsSection(ctx, detailsHTML) {
+        if (!detailsHTML) return '';
+        return `
+            <div class="mt-4 pt-1">
+                <button type="button" onclick="window._admPanel.toggleStatsDetails('${ctx}')"
+                        id="adm_${ctx}_detailsToggle"
+                        class="w-full flex items-center justify-center gap-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl py-2 transition-colors">
+                    <span>Show Detailed Breakdown</span>
+                    <i class="ri-arrow-down-s-line text-base transition-transform duration-200"></i>
+                </button>
+                <div id="adm_${ctx}_detailsBody" class="hidden mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    ${detailsHTML}
                 </div>
             </div>`;
     }
@@ -863,79 +1660,142 @@
 
     function statsHTML(ctx, s, deptKey) {
         const monthLabel = `${AR_MONTHS[s.month - 1]} ${s.year}`;
-        const cards = [];
+        const cards = [];   // primary, always-visible strip
+        const details = []; // secondary, inside the collapsible section
 
         cards.push(statCard({
-            label: 'المقيمون حالياً', value: s.currentlyAdmitted, icon: 'ri-hotel-bed-line', tone: 'indigo',
-            sub: s.longestActive ? `أطول إقامة: ${s.longestActive.name} (${s.longestActive.nights} يوم)` : 'لا يوجد مرضى مقيمون',
+            label: 'Currently Active Cases', value: s.currentlyAdmitted, icon: 'ri-hotel-bed-line', tone: 'indigo',
+            sub: s.longestActive ? `Longest current stay: ${s.longestActive.name} (${s.longestActive.nights}d)` : 'No patients currently admitted',
         }));
         cards.push(statCard({
-            label: 'دخول هذا الشهر', value: s.admittedThisMonth, icon: 'ri-login-box-line', tone: 'emerald',
-            sub: `صافي التغير: ${s.netChange > 0 ? '+' : ''}${s.netChange}`,
+            label: 'Admissions This Month', value: s.admittedThisMonth, icon: 'ri-login-box-line', tone: 'emerald',
+            sub: `Net change: ${s.netChange > 0 ? '+' : ''}${s.netChange}`,
+            trend: s.netChange !== 0 ? { dir: s.netChange > 0 ? 'up' : 'down', label: `${s.netChange > 0 ? '+' : ''}${s.netChange}` } : { dir: 'flat', label: '0' },
         }));
         cards.push(statCard({
-            label: 'خروج هذا الشهر', value: s.departuresThisMonth, icon: 'ri-logout-box-line', tone: 'sky',
-            sub: `طبيعي: ${s.regularDepartures} • وفاة: ${s.diedDepartures}`,
+            label: 'Discharges This Month', value: s.departuresThisMonth, icon: 'ri-logout-box-line', tone: 'sky',
+            sub: `Regular: ${s.regularDepartures} • Died: ${s.diedDepartures} • Transferred: ${s.internalTransferDepartures}`,
         }));
         cards.push(statCard({
-            label: 'حالات الوفاة هذا الشهر', value: s.diedDepartures, icon: 'ri-heart-2-line', tone: 'rose',
-            sub: s.departuresThisMonth ? `نسبة الوفيات من حالات الخروج: ${fmtNum(s.mortalityPct, 1)}%` : 'لا توجد حالات خروج هذا الشهر',
+            label: 'Deaths This Month', value: s.diedDepartures, icon: 'ri-heart-2-line', tone: 'rose',
+            sub: s.departuresThisMonth ? `Mortality rate: ${fmtNum(s.mortalityPct, 1)}%` : 'No discharges this month',
         }));
         cards.push(statCard({
-            label: 'متوسط مدة الإقامة', value: `${fmtNum(s.avgStayCompleted, 1)} يوم`, icon: 'ri-time-line', tone: 'amber',
-            sub: `للحالات المنتهية هذا الشهر (${s.completedCount})`,
+            label: 'Avg. Length of Stay', value: `${fmtNum(s.avgStayCompleted, 1)}d`, icon: 'ri-time-line', tone: 'amber',
+            sub: `Cases completed this month (${s.completedCount})`,
         }));
         cards.push(statCard({
-            label: 'ليالي الإشغال', value: s.bedNights, icon: 'ri-calendar-check-line', tone: 'gray',
-            sub: `${s.patientsTouched} حالة شغلت سريراً • متوسط ${fmtNum(s.avgStayInMonth, 1)} يوم داخل الشهر`,
+            label: 'Occupied Bed-Nights', value: s.bedNights, icon: 'ri-calendar-check-line', tone: 'gray',
+            sub: `${s.patientsTouched} patient(s) touched this month • avg ${fmtNum(s.avgStayInMonth, 1)}d in-month`,
         }));
         cards.push(statCard({
-            label: 'المقيمون في بداية/نهاية الشهر', value: `${s.presentAtStart} ← ${s.presentAtEnd}`, icon: 'ri-arrow-left-right-line', tone: 'indigo',
-            sub: 'عدد المرضى داخل القسم أول وآخر يوم',
+            label: 'Residents: Start → End', value: `${s.presentAtStart} → ${s.presentAtEnd}`, icon: 'ri-arrow-left-right-line', tone: 'indigo',
+            sub: 'Patients in a bed on the 1st vs. the last day of the month',
         }));
         if (deptKey === 'ICU') {
             const occ = s.occupancy;
             cards.push(statCard({
-                label: 'نسبة الإشغال (ICU)', value: occ ? `${fmtNum(occ.pct, 1)}%` : '—', icon: 'ri-pie-chart-2-line',
+                label: `Total Occupancy (${ICU_TOTAL_BEDS} Beds)`, value: occ ? `${fmtNum(occ.pct, 1)}%` : '—', icon: 'ri-pie-chart-2-line',
                 tone: occ && occ.alert ? 'rose' : 'emerald',
-                sub: occ ? `${occ.occupiedBedDays} من ${occ.capacityBedDays} ليلة سرير (${ICU_TOTAL_BEDS} سرير)` : 'لا توجد بيانات قبل بدء التسجيل',
+                sub: occ ? `${occ.occupiedBedDays} of ${occ.capacityBedDays} bed-days` : 'No data before tracking started',
+            }));
+            const co = s.categoryOccupancy;
+            details.push(statCard({
+                label: `State Fund Beds (${ICU_STATE_FUND_BEDS})`,
+                value: co ? `${fmtNum(co.state.pct, 1)}%` : '—', icon: 'ri-government-line', tone: 'indigo',
+                sub: co ? `${co.state.occupiedBedDays} of ${co.state.capacityBedDays} bed-days • ${co.state.patientCount} patient(s)` : 'Requires financial_category_id / is_neuro_surgery columns',
+            }));
+            details.push(statCard({
+                label: `Private Beds (${ICU_PRIVATE_POOL_BEDS})`,
+                value: co ? `${fmtNum(co.private.pct, 1)}%` : '—', icon: 'ri-vip-crown-2-line', tone: 'amber',
+                sub: co ? `${co.private.occupiedBedDays} of ${co.private.capacityBedDays} bed-days • ${co.private.patientCount} patient(s)` : 'Requires financial_category_id / is_neuro_surgery columns',
+            }));
+            if (co && co.unclassifiedCount) {
+                details.push(statCard({
+                    label: 'Unclassified Cases', value: co.unclassifiedCount, icon: 'ri-question-line', tone: 'rose',
+                    sub: `${co.unclassifiedBedDays} bed-day(s) not counted in either pool — check the financial category on these cases`,
+                }));
+            }
+        }
+        if (deptKey === 'BMT') {
+            const rm = s.roomSnapshot;
+            details.push(statCard({
+                label: 'Free Active Rooms', value: rm ? `${rm.freeRooms} / ${rm.activeRooms}` : '—', icon: 'ri-door-open-line',
+                tone: rm && rm.freeRooms === 0 ? 'rose' : 'emerald',
+                sub: rm ? `Out of ${rm.totalRooms} total rooms — ${rm.currentlyAdmitted} currently admitted` : 'Could not load room data',
+            }));
+            details.push(statCard({
+                label: 'Room Occupancy', value: rm ? `${fmtNum(rm.occupancyPctActive, 1)}%` : '—', icon: 'ri-pie-chart-2-line', tone: 'sky',
+                sub: rm ? `Of active rooms (${rm.activeRooms}) • ${fmtNum(rm.occupancyPctTotal, 1)}% of full capacity (${rm.totalRooms})` : '',
+            }));
+            const cb = s.categoryBreakdown;
+            details.push(statCard({
+                label: BMT_CATEGORY_LABELS.healthOrg, value: cb ? cb.healthOrg : '—', icon: 'ri-government-line', tone: 'indigo',
+                sub: cb ? `Out of ${cb.total} currently admitted` : 'Requires financial_category_id column',
+            }));
+            details.push(statCard({
+                label: BMT_CATEGORY_LABELS.stateFund, value: cb ? cb.stateFund : '—', icon: 'ri-hand-coin-line', tone: 'amber',
+                sub: cb ? `Out of ${cb.total} currently admitted` : '',
+            }));
+            details.push(statCard({
+                label: BMT_CATEGORY_LABELS.uhia, value: cb ? cb.uhia : '—', icon: 'ri-shield-check-line', tone: 'sky',
+                sub: cb ? `Out of ${cb.total} currently admitted` : '',
+            }));
+            details.push(statCard({
+                label: BMT_CATEGORY_LABELS.private, value: cb ? cb.private : '—', icon: 'ri-vip-crown-2-line', tone: 'gray',
+                sub: cb ? `Any other financial category, out of ${cb.total}` : '',
             }));
         }
 
         const alertBox = (deptKey === 'ICU' && s.occupancy && s.occupancy.alert) ? `
             <div class="mt-3 text-xs bg-rose-50 border border-rose-100 text-rose-700 rounded-xl p-2.5 flex items-start gap-1.5">
                 <i class="ri-error-warning-line mt-0.5"></i>
-                <span>الإشغال أقل من الحد المضمون (${ICU_GUARANTEED_BEDS} أسرّة × ${s.occupancy.daysInMonth} يوم) — على الأغلب هناك حالات دخول/خروج لم تُسجَّل.</span>
+                <span>Occupancy fell below the guaranteed floor (${ICU_GUARANTEED_BEDS} beds × ${s.occupancy.daysInMonth} days) — likely a missed check-in/check-out booking.</span>
             </div>` : '';
 
         const emptyNote = s.preTracking ? `
-            <div class="mt-3 text-xs bg-gray-50 border border-gray-200 text-gray-500 rounded-xl p-2.5">
-                لا توجد بيانات مسجّلة لهذا الشهر (سابق لبدء تسجيل الدخول والخروج في ${ROLLOUT_DATE}).
+            <div class="mt-3 text-xs bg-gray-50 border border-gray-200 text-gray-600 rounded-xl p-2.5">
+                No data recorded for this month (before check-in/check-out tracking started on ${ROLLOUT_DATE}).
             </div>` : '';
 
         return `
-            <div class="bg-white border border-gray-200 rounded-2xl p-4 sm:p-5">
+            <div dir="ltr" class="bg-white border border-gray-200 rounded-2xl p-4 sm:p-5 shadow-sm text-left">
                 <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
-                    <p class="text-sm font-bold text-gray-700 flex items-center gap-2">
-                        <i class="ri-bar-chart-box-line text-indigo-500"></i> إحصائيات القسم
+                    <p class="text-sm font-bold text-gray-800 flex items-center gap-2">
+                        <i class="ri-bar-chart-box-line text-indigo-500"></i> Department Statistics
                     </p>
                     <div class="flex items-center gap-1">
                         <button onclick="window._admPanel.shiftStatsMonth('${ctx}', -1)"
-                                class="w-8 h-8 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 transition-colors" title="الشهر السابق">
-                            <i class="ri-arrow-right-s-line"></i>
-                        </button>
-                        <span class="text-sm font-semibold text-gray-700 px-2 min-w-[7.5rem] text-center">${monthLabel}</span>
-                        <button onclick="window._admPanel.shiftStatsMonth('${ctx}', 1)"
-                                class="w-8 h-8 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 transition-colors" title="الشهر التالي">
+                                class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors" title="Previous month">
                             <i class="ri-arrow-left-s-line"></i>
                         </button>
+                        <span class="text-sm font-bold text-gray-800 px-2 min-w-[7.5rem] text-center">${monthLabel}</span>
+                        <button onclick="window._admPanel.shiftStatsMonth('${ctx}', 1)"
+                                class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors" title="Next month">
+                            <i class="ri-arrow-right-s-line"></i>
+                        </button>
                         <button onclick="window._admPanel.resetStatsMonth('${ctx}')"
-                                class="text-xs font-medium text-indigo-600 hover:text-indigo-800 px-2 py-1 rounded-lg hover:bg-indigo-50 transition-colors">هذا الشهر</button>
+                                class="text-xs font-bold text-indigo-600 hover:text-indigo-800 px-2 py-1 rounded-lg hover:bg-indigo-50 transition-colors">This Month</button>
+                        ${deptKey === 'BMT' ? `
+                        <button onclick="window._admPanel.editBmtActiveRooms('${ctx}')"
+                                class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors mr-1" title="Edit active rooms">
+                            <i class="ri-settings-3-line"></i>
+                        </button>` : ''}
+                        <div class="w-px h-6 bg-gray-200 mx-1"></div>
+                        <button onclick="window._admPanel.exportActivePatients('${ctx}')"
+                                class="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 rounded-lg transition-colors" title="Export currently active patients">
+                            <i class="ri-file-excel-2-line"></i> Active Patients
+                        </button>
+                        <button onclick="window._admPanel.promptHistoricalExport('${ctx}')"
+                                class="inline-flex items-center gap-1 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1.5 rounded-lg transition-colors" title="Export a historical period report">
+                            <i class="ri-file-excel-2-line"></i> Period Report
+                        </button>
                     </div>
                 </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     ${cards.join('')}
                 </div>
+                ${detailsSection(ctx, details.join(''))}
                 ${alertBox}${emptyNote}
             </div>`;
     }
@@ -946,13 +1806,13 @@
         const st = panelState[ctx];
         if (!statsState[ctx]) statsState[ctx] = currentMonthState();
         const { year, month } = statsState[ctx];
-        root.innerHTML = '<div class="bg-white border border-gray-200 rounded-2xl p-6 text-center text-gray-400"><i class="ri-loader-4-line animate-spin text-xl"></i></div>';
+        root.innerHTML = '<div dir="ltr" class="bg-white border border-gray-200 rounded-2xl p-6 text-center text-gray-500"><i class="ri-loader-4-line animate-spin text-xl"></i></div>';
         try {
-            const s = await monthlyDeptStats(st.deptId, year, month, { isIcu: st.deptKey === 'ICU' });
+            const s = await monthlyDeptStats(st.deptId, year, month, { isIcu: st.deptKey === 'ICU', isBmt: st.deptKey === 'BMT' });
             root.innerHTML = statsHTML(ctx, s, st.deptKey);
         } catch (e) {
             console.error('Admissions stats failed:', e);
-            root.innerHTML = '<div class="bg-rose-50 border border-rose-100 text-rose-600 text-sm rounded-2xl p-4">تعذّر تحميل إحصائيات القسم.</div>';
+            root.innerHTML = '<div dir="ltr" class="bg-rose-50 border border-rose-100 text-rose-700 text-sm rounded-2xl p-4 text-left">Failed to load department statistics.</div>';
         }
     }
 
@@ -969,7 +1829,32 @@
         page:  { deptId: null, deptKey: null, containerId: 'admissionsPageBody', searchTimeout: null },
     };
 
-    function panelHTML(ctx, active, departureSupported) {
+    // Financial-category select, used by BOTH the ICU and BMT check-in
+    // forms — showNeuro adds the "is neuro surgery" checkbox (ICU only;
+    // that flag has no meaning for BMT). Hidden entirely (and never sent
+    // to checkIn()) when the schema doesn't have the columns yet
+    // (icuCategorySupported === false).
+    function financialCheckInFieldsHTML(ctx, financialCategories, showNeuro) {
+        return `
+            <div class="w-full flex flex-col sm:flex-row sm:items-end gap-3 mt-3 pt-3 border-t border-indigo-100/70">
+                <div class="flex-1 min-w-[10rem]">
+                    <label class="block text-xs font-semibold text-gray-500 mb-1.5">فئة التحصيل المالية</label>
+                    <select id="adm_${ctx}_finCat"
+                            class="w-full p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm">
+                        <option value="">— اختر الفئة —</option>
+                        ${financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('')}
+                    </select>
+                </div>
+                ${showNeuro ? `
+                <label class="inline-flex items-center gap-2 bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm cursor-pointer select-none">
+                    <input type="checkbox" id="adm_${ctx}_neuro" class="w-4 h-4 accent-indigo-600">
+                    <span class="text-sm font-medium text-gray-700">عملية جراحة أعصاب (يُحسب ضمن Bed الأعصاب/الخاص بغض النظر عن الفئة)</span>
+                </label>` : ''}
+            </div>`;
+    }
+
+    function panelHTML(ctx, active, departureSupported, deptKey, financialCategories, icuCategorySupported) {
+        const showFinCat = (deptKey === 'ICU' || deptKey === 'BMT') && icuCategorySupported !== false;
         return `
             <div class="space-y-7">
                 ${departureSupported === false ? departureMigrationBanner() : ''}
@@ -984,28 +1869,31 @@
                         <i class="ri-user-add-line text-indigo-500"></i>
                         <p class="text-sm font-bold text-gray-700">تسجيل دخول جديد</p>
                     </div>
-                    <div class="flex flex-col sm:flex-row sm:items-end gap-3">
-                        <div class="flex-1 relative">
-                            <label class="block text-xs font-semibold text-gray-500 mb-1.5">بحث عن مريض</label>
-                            <div class="relative">
-                                <i class="ri-search-line absolute top-1/2 -translate-y-1/2 right-3 text-gray-400 pointer-events-none"></i>
-                                <input type="text" id="adm_${ctx}_search" placeholder="ابحث بالاسم / الرقم القومي / رقم الملف"
-                                       class="w-full pr-9 pl-3 py-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm"
-                                       autocomplete="off" oninput="window._admPanel.search('${ctx}')">
+                    <div class="flex flex-wrap">
+                        <div class="w-full flex flex-col sm:flex-row sm:items-end gap-3">
+                            <div class="flex-1 relative">
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">بحث عن مريض</label>
+                                <div class="relative">
+                                    <i class="ri-search-line absolute top-1/2 -translate-y-1/2 right-3 text-gray-400 pointer-events-none"></i>
+                                    <input type="text" id="adm_${ctx}_search" placeholder="ابحث بالاسم / الرقم القومي / رقم الملف"
+                                           class="w-full pr-9 pl-3 py-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm"
+                                           autocomplete="off" oninput="window._admPanel.search('${ctx}')">
+                                </div>
+                                <input type="hidden" id="adm_${ctx}_patientId">
+                                <div id="adm_${ctx}_dropdown" class="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto hidden"></div>
                             </div>
-                            <input type="hidden" id="adm_${ctx}_patientId">
-                            <div id="adm_${ctx}_dropdown" class="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto hidden"></div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">تاريخ الدخول</label>
+                                <!-- Intentionally no min/max: past-dated (backfilled) check-ins must be allowed. -->
+                                <input type="date" id="adm_${ctx}_checkInDate" value="${localISODate()}"
+                                       class="p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm">
+                            </div>
+                            <button onclick="window._admPanel.doCheckIn('${ctx}')"
+                                    class="inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm shadow-indigo-200/70 transition-colors whitespace-nowrap">
+                                <i class="ri-login-box-line"></i> تسجيل دخول
+                            </button>
                         </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-gray-500 mb-1.5">تاريخ الدخول</label>
-                            <!-- Intentionally no min/max: past-dated (backfilled) check-ins must be allowed. -->
-                            <input type="date" id="adm_${ctx}_checkInDate" value="${localISODate()}"
-                                   class="p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm">
-                        </div>
-                        <button onclick="window._admPanel.doCheckIn('${ctx}')"
-                                class="inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm shadow-indigo-200/70 transition-colors whitespace-nowrap">
-                            <i class="ri-login-box-line"></i> تسجيل دخول
-                        </button>
+                        ${showFinCat ? financialCheckInFieldsHTML(ctx, financialCategories || [], deptKey === 'ICU') : ''}
                     </div>
                 </div>
 
@@ -1013,7 +1901,7 @@
                 <div>
                     <div class="flex items-center gap-2 mb-3">
                         <i class="ri-pulse-line text-emerald-500"></i>
-                        <p class="text-sm font-bold text-gray-700">المرضى المقيمون حالياً</p>
+                        <p class="text-sm font-bold text-gray-700">المرضى Currently Active Cases</p>
                         <span class="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full">${active.length}</span>
                     </div>
                     <div class="space-y-2">
@@ -1030,6 +1918,15 @@
                                         </div>
                                         <div class="text-xs text-gray-500 flex flex-wrap items-center gap-1.5 mt-0.5">
                                             <span>${a.patients?.national_id || '-'}</span>
+                                            <span class="text-gray-300">|</span>
+                                            <span>العمر: ${ageCell(a.patients?.national_id)}</span>
+                                            ${(deptKey === 'ICU' || deptKey === 'BMT') && a.financial_category_id != null ? `
+                                            <span class="text-gray-300">|</span>
+                                            <span class="text-indigo-600 font-medium">${financialCategoryName(a.financial_category_id) || 'فئة غير معروفة'}</span>` : ''}
+                                            ${deptKey === 'ICU' && a.is_neuro_surgery ? `
+                                            <span class="inline-flex items-center gap-0.5 text-[10px] font-semibold text-violet-700 bg-violet-50 px-1.5 py-0.5 rounded-full border border-violet-100">
+                                                <i class="ri-brain-line"></i> جراحة أعصاب
+                                            </span>` : ''}
                                             <span class="text-gray-300">|</span>
                                             <span>دخول:</span>
                                             <span id="adm_${ctx}_cid_view_${a.id}" class="font-medium text-gray-700">${a.check_in_date}</span>
@@ -1054,6 +1951,7 @@
                                             class="p-1.5 border border-gray-200 rounded-lg text-sm bg-white shadow-sm" title="نوع الخروج">
                                         <option value="${DEPARTURE_REGULAR}">${DEPARTURE_LABELS.regular}</option>
                                         <option value="${DEPARTURE_DIED}">${DEPARTURE_LABELS.died}</option>
+                                        <option value="${DEPARTURE_INTERNAL}">${DEPARTURE_LABELS.internal_transfer}</option>
                                     </select>
                                     <input type="text" id="adm_${ctx}_outnote_${a.id}" placeholder="ملاحظة الوفاة (اختياري)"
                                            class="hidden p-1.5 border border-rose-200 rounded-lg text-sm bg-rose-50/50 w-48 shadow-sm">
@@ -1093,11 +1991,13 @@
         const container = document.getElementById(st.containerId);
         if (!container) return;
         container.innerHTML = '<div class="text-center text-gray-400 py-10"><i class="ri-loader-4-line animate-spin text-3xl"></i></div>';
-        const [active, departureSupported] = await Promise.all([
+        const [active, departureSupported, icuCategorySupported, financialCategories] = await Promise.all([
             fetchActiveAdmissions(st.deptId),
             probeDepartureSupport(),
+            probeIcuCategorySupport(),
+            st.deptKey === 'ICU' || st.deptKey === 'BMT' ? fetchFinancialCategories() : Promise.resolve([]),
         ]);
-        container.innerHTML = panelHTML(ctx, active, departureSupported);
+        container.innerHTML = panelHTML(ctx, active, departureSupported, st.deptKey, financialCategories, icuCategorySupported);
         // Fire-and-forget — fill #adm_<ctx>_statsRoot and
         // #adm_<ctx>_historyRoot once resolved, neither blocks the
         // (already-rendered) active-patients list above. Because both run
@@ -1137,6 +2037,7 @@
                         <option value="active" ${hs.departureType === 'active' ? 'selected' : ''}>مقيم حالياً</option>
                         <option value="${DEPARTURE_REGULAR}" ${hs.departureType === DEPARTURE_REGULAR ? 'selected' : ''}>${DEPARTURE_LABELS.regular}</option>
                         <option value="${DEPARTURE_DIED}" ${hs.departureType === DEPARTURE_DIED ? 'selected' : ''}>${DEPARTURE_LABELS.died}</option>
+                        <option value="${DEPARTURE_INTERNAL}" ${hs.departureType === DEPARTURE_INTERNAL ? 'selected' : ''}>${DEPARTURE_LABELS.internal_transfer}</option>
                     </select>
                 </div>
                 <div>
@@ -1210,8 +2111,9 @@
                                         </span>
                                         <span id="adm_${ctx}_hdtype_editwrap_${r.id}" class="hidden flex flex-col gap-1">
                                             <select id="adm_${ctx}_hdtype_edit_${r.id}" class="p-1 border border-gray-200 rounded-lg text-xs w-32">
-                                                <option value="${DEPARTURE_REGULAR}" ${!isDiedRow(r) ? 'selected' : ''}>${DEPARTURE_LABELS.regular}</option>
+                                                <option value="${DEPARTURE_REGULAR}" ${departureStatusOf(r) === DEPARTURE_REGULAR ? 'selected' : ''}>${DEPARTURE_LABELS.regular}</option>
                                                 <option value="${DEPARTURE_DIED}" ${isDiedRow(r) ? 'selected' : ''}>${DEPARTURE_LABELS.died}</option>
+                                                <option value="${DEPARTURE_INTERNAL}" ${isInternalTransferRow(r) ? 'selected' : ''}>${DEPARTURE_LABELS.internal_transfer}</option>
                                             </select>
                                             <input type="text" id="adm_${ctx}_hdnote_edit_${r.id}" value="${String(r.departure_note || '').replace(/"/g, '&quot;')}"
                                                    placeholder="ملاحظة (اختياري)" class="p-1 border border-gray-200 rounded-lg text-xs w-32">
@@ -1332,8 +2234,14 @@
             const checkInDate = document.getElementById(`adm_${ctx}_checkInDate`).value;
             if (!patientId) { admToast('ابحث واختر مريضاً أولاً.', 'error'); return; }
             if (!checkInDate) { admToast('اختر تاريخ الدخول.', 'error'); return; }
+            const finCatEl = document.getElementById(`adm_${ctx}_finCat`);
+            const neuroEl = document.getElementById(`adm_${ctx}_neuro`);
+            const icuCategory = finCatEl ? {
+                financialCategoryId: finCatEl.value || null,
+                isNeuroSurgery: neuroEl ? neuroEl.checked : false,
+            } : null;
             try {
-                await checkIn(st.deptId, patientId, checkInDate);
+                await checkIn(st.deptId, patientId, checkInDate, icuCategory);
                 await renderPanel(ctx);
                 admToast('تم تسجيل الدخول بنجاح.', 'success');
             } catch (e) {
@@ -1341,12 +2249,6 @@
                 admToast('فشل تسجيل الدخول: ' + (e.message || e), 'error');
             }
         },
-        // ── Check-in date edit-lock (active-patients list) ────────────
-        // The date is read-only text by default (see panelHTML) — this
-        // just toggles it into an editable <input> for the one row the
-        // user explicitly clicked the pencil icon on. Nothing is saved
-        // until saveCheckInEdit() runs, and cancelCheckInEdit() reverts
-        // to the read-only view without touching the database.
         editCheckIn(ctx, admissionId) {
             document.getElementById(`adm_${ctx}_cid_view_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`)?.classList.remove('hidden');
@@ -1375,9 +2277,6 @@
                 admToast('فشل تعديل تاريخ الدخول: ' + (e.message || e), 'error');
             }
         },
-        // Permanently deletes an admission straight from the active-patients
-        // list (e.g. it was registered by mistake and should never have
-        // existed at all, as opposed to just needing a checkout).
         async deleteAdmissionRow(ctx, admissionId) {
             if (!confirm('هل أنت متأكد من حذف سجل هذا الدخول نهائياً؟ لا يمكن التراجع عن هذا الإجراء.')) return;
             try {
@@ -1389,7 +2288,6 @@
                 admToast('فشل حذف السجل: ' + (e.message || e), 'error');
             }
         },
-        // ── Full edit (check-in AND check-out) from the history table ──
         editHistoryDates(ctx, admissionId) {
             document.getElementById(`adm_${ctx}_hdtype_view_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_hdtype_editwrap_${admissionId}`)?.classList.remove('hidden');
@@ -1420,14 +2318,11 @@
             const newCheckIn = cinInput ? cinInput.value : '';
             const newCheckOut = coutInput ? coutInput.value : '';
             if (!newCheckIn) { admToast('اختر تاريخ دخول صحيحاً.', 'error'); return; }
-            // The only date rule enforced anywhere in this module: checkout
-            // can't be earlier than its own check-in. Past dates relative to
-            // today are always fine — see the BACKFILLING note up top.
             if (newCheckOut && newCheckOut < newCheckIn) { admToast('تاريخ الخروج لا يمكن أن يسبق تاريخ الدخول.', 'error'); return; }
             const dtype = document.getElementById(`adm_${ctx}_hdtype_edit_${admissionId}`)?.value || DEPARTURE_REGULAR;
             const dnote = document.getElementById(`adm_${ctx}_hdnote_edit_${admissionId}`)?.value || '';
             const confirmMsg = newCheckOut && dtype === DEPARTURE_DIED
-                ? `تأكيد حفظ التعديلات؟\nسيتم تسجيل هذا السجل كـ "حالة وفاة" بتاريخ ${newCheckOut}.`
+                ? `تأكيد حفظ التعديلات؟\nسيتم تسجيل هذا السجل كـ "Patient وفاة" بتاريخ ${newCheckOut}.`
                 : 'تأكيد حفظ التعديلات على هذا السجل؟';
             if (!confirm(confirmMsg)) return;
             try {
@@ -1473,23 +2368,25 @@
             hs.offset += HISTORY_PAGE_SIZE;
             await loadHistoryPage(ctx, false);
         },
-        // Reveals the optional note field and turns the button dark
-        // when the user switches the dropdown to "حالة وفاة", so a death
-        // departure never gets recorded by accident on a mis-click.
         onDepartureTypeChange(ctx, admissionId) {
             const type = document.getElementById(`adm_${ctx}_outtype_${admissionId}`)?.value;
             const note = document.getElementById(`adm_${ctx}_outnote_${admissionId}`);
             const btn  = document.getElementById(`adm_${ctx}_outbtn_${admissionId}`);
             const died = type === DEPARTURE_DIED;
+            const internal = type === DEPARTURE_INTERNAL;
             if (note) note.classList.toggle('hidden', !died);
             if (btn) {
-                btn.classList.toggle('bg-rose-600', !died);
-                btn.classList.toggle('hover:bg-rose-700', !died);
+                btn.classList.toggle('bg-rose-600', !died && !internal);
+                btn.classList.toggle('hover:bg-rose-700', !died && !internal);
                 btn.classList.toggle('bg-gray-800', died);
                 btn.classList.toggle('hover:bg-black', died);
+                btn.classList.toggle('bg-amber-600', internal);
+                btn.classList.toggle('hover:bg-amber-700', internal);
                 btn.innerHTML = died
                     ? '<i class="ri-heart-2-line"></i> تسجيل وفاة'
-                    : '<i class="ri-logout-box-line"></i> خروج';
+                    : internal
+                        ? '<i class="ri-shuffle-line"></i> تحويل داخلي'
+                        : '<i class="ri-logout-box-line"></i> خروج';
             }
         },
         async doCheckOut(ctx, admissionId) {
@@ -1498,22 +2395,19 @@
             const type = document.getElementById(`adm_${ctx}_outtype_${admissionId}`)?.value || DEPARTURE_REGULAR;
             const note = document.getElementById(`adm_${ctx}_outnote_${admissionId}`)?.value || '';
             const died = type === DEPARTURE_DIED;
-            // A death is irreversible data — its confirmation says so
-            // explicitly instead of reusing the generic check-out prompt.
             const msg = died
-                ? `تأكيد تسجيل حالة وفاة بتاريخ ${checkOutDate}؟\nسيُسجَّل خروج هذا المريض كـ "حالة وفاة" وسيظهر ضمن إحصائيات الوفيات.`
+                ? `تأكيد تسجيل Patient وفاة بتاريخ ${checkOutDate}؟\nسيُسجَّل خروج هذا المريض كـ "Patient وفاة" وسيظهر ضمن إحصائيات الوفيات.`
                 : `تأكيد تسجيل الخروج بتاريخ ${checkOutDate}؟`;
             if (!confirm(msg)) return;
             try {
                 await checkOut(admissionId, checkOutDate, type, note);
                 await renderPanel(ctx);
-                admToast(died ? 'تم تسجيل حالة الوفاة بنجاح.' : 'تم تسجيل الخروج بنجاح.', 'success');
+                admToast(died ? 'تم تسجيل Patient الوفاة بنجاح.' : 'تم تسجيل الخروج بنجاح.', 'success');
             } catch (e) {
                 console.error('Check-out failed:', e);
                 admToast('فشل تسجيل الخروج: ' + (e.message || e), 'error');
             }
         },
-        // ── Stats month navigation ───────────────────────────────────
         async shiftStatsMonth(ctx, delta) {
             if (!statsState[ctx]) statsState[ctx] = currentMonthState();
             const st = statsState[ctx];
@@ -1524,6 +2418,113 @@
         async resetStatsMonth(ctx) {
             statsState[ctx] = currentMonthState();
             await renderStats(ctx);
+        },
+        // Expands/collapses the "detailed breakdown" cards under the main
+        // stats strip. Pure DOM toggle — no re-fetch, no re-render, so any
+        // future detailed stat cards added to detailsSection() just work.
+        toggleStatsDetails(ctx) {
+            const body = document.getElementById(`adm_${ctx}_detailsBody`);
+            const btn = document.getElementById(`adm_${ctx}_detailsToggle`);
+            if (!body || !btn) return;
+            const nowHidden = body.classList.toggle('hidden');
+            const icon = btn.querySelector('i');
+            const label = btn.querySelector('span');
+            if (icon) icon.classList.toggle('rotate-180', !nowHidden);
+            if (label) label.textContent = nowHidden ? 'Show Detailed Breakdown' : 'Hide Detailed Breakdown';
+        },
+        async editBmtActiveRooms(ctx) {
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const current = await fetchBmtActiveRooms(st.deptId);
+            openUtilModal('Active Rooms - BMT', `
+                <p class="text-xs text-gray-600 mb-3">
+                    BMT's full capacity is ${BMT_TOTAL_ROOMS} rooms. Lower the active count now if a room is temporarily closed (e.g. maintenance), then restore it to ${BMT_TOTAL_ROOMS} once it's ready.
+                </p>
+                <label class="block text-xs font-bold mb-1 text-gray-600">Active rooms right now</label>
+                <input type="number" id="admUtil_bmtRooms" min="1" max="${BMT_TOTAL_ROOMS}" value="${current}"
+                       class="w-full p-2 border border-gray-200 rounded-lg text-sm mb-4 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                <div class="flex justify-end gap-2">
+                    <button onclick="window._admUtil.close()" class="px-3.5 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">Cancel</button>
+                    <button onclick="window._admPanel.saveBmtActiveRooms('${ctx}', ${st.deptId})"
+                            class="px-3.5 py-2 rounded-lg text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-colors">Save</button>
+                </div>
+            `);
+        },
+        async saveBmtActiveRooms(ctx, deptId) {
+            const input = document.getElementById('admUtil_bmtRooms');
+            const n = parseInt(input ? input.value : '', 10);
+            if (!Number.isFinite(n) || n < 1 || n > BMT_TOTAL_ROOMS) {
+                admToast(`Enter a whole number between 1 and ${BMT_TOTAL_ROOMS}.`, 'error');
+                return;
+            }
+            try {
+                await setBmtActiveRooms(deptId, n);
+                closeUtilModal();
+                await renderStats(ctx);
+                admToast('Active room count updated successfully.', 'success');
+            } catch (e) {
+                console.error('saveBmtActiveRooms failed:', e);
+                admToast('Failed to update room count: ' + (e.message || e), 'error');
+            }
+        },
+        async exportActivePatients(ctx) {
+            if (!ensureExcelJsLoaded()) return;
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            admToast('Preparing Excel file...', 'success');
+            try {
+                await generateActivePatientsExport(st.deptId, st.deptKey);
+            } catch (e) {
+                console.error('exportActivePatients failed:', e);
+                admToast('Failed to export report: ' + (e.message || e), 'error');
+            }
+        },
+        promptHistoricalExport(ctx) {
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const today = localISODate();
+            const monthStart = today.slice(0, 8) + '01';
+            openUtilModal('Export Historical Period Report', `
+                <p class="text-xs text-gray-600 mb-3">
+                    The report includes every stay that overlaps the selected period (including patients still admitted); if the same patient was admitted more than once during the period, each stay appears as a separate row.
+                </p>
+                <div class="grid grid-cols-2 gap-3 mb-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-1 text-gray-600">From date</label>
+                        <input type="date" id="admUtil_expFrom" value="${monthStart}"
+                               class="w-full p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-1 text-gray-600">To date</label>
+                        <input type="date" id="admUtil_expTo" value="${today}"
+                               class="w-full p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                    </div>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <button onclick="window._admUtil.close()" class="px-3.5 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">Cancel</button>
+                    <button onclick="window._admPanel.runHistoricalExport('${ctx}')"
+                            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-colors">
+                        <i class="ri-file-excel-2-line"></i> Export
+                    </button>
+                </div>
+            `);
+        },
+        async runHistoricalExport(ctx) {
+            if (!ensureExcelJsLoaded()) return;
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const from = document.getElementById('admUtil_expFrom')?.value;
+            const to = document.getElementById('admUtil_expTo')?.value;
+            if (!from || !to) { admToast('Choose a start and end date.', 'error'); return; }
+            if (from > to) { admToast('The start date must be before the end date.', 'error'); return; }
+            closeUtilModal();
+            admToast('Preparing report...', 'success');
+            try {
+                await generateHistoricalExport(st.deptId, st.deptKey, from, to);
+            } catch (e) {
+                console.error('runHistoricalExport failed:', e);
+                admToast('Failed to export report: ' + (e.message || e), 'error');
+            }
         },
     };
 
@@ -1601,9 +2602,6 @@
             }
             panelState.page.deptId = deptId;
             panelState.page.deptKey = deptKey;
-            // A fresh tab always opens on the CURRENT month, so switching
-            // departments never inherits a month the user scrolled to in
-            // the previous tab.
             statsState.page = currentMonthState();
             await renderPanel('page');
         },
@@ -1630,13 +2628,8 @@
             const m = document.getElementById('admModal');
             if (m) { m.classList.add('hidden'); m.classList.remove('flex'); }
         },
-        // Exposed for dashboard.js / icu bills module to pull stats from
         monthlyOccupancy,
         monthlyAvgStay,
-        // Full month stats (census, admissions, departures, deaths,
-        // mortality %, bed-nights, avg stay, ICU occupancy) — same object
-        // the in-page stats strip renders, so dashboard.js can show any of
-        // these numbers without recomputing them.
         monthlyDeptStats,
         getDeptId,
         DEPARTURE_TYPES: { REGULAR: DEPARTURE_REGULAR, DIED: DEPARTURE_DIED },

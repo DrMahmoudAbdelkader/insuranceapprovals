@@ -162,6 +162,51 @@
  *       ALTER TABLE public.economy_daily_admissions
  *         ADD CONSTRAINT economy_daily_admissions_admission_date_national_id_procedure_key
  *         UNIQUE (admission_date, national_id, procedure_name);
+ *
+ *     If you want MULTIPLE FULLY INDEPENDENT lines for the same patient on
+ *     the same day even when the procedure is identical too (e.g. two
+ *     separate consultation-fee lines, or the same procedure done twice),
+ *     the (admission_date, national_id[, procedure_name]) constraint can't
+ *     express that — drop it entirely instead, since `id` (the primary
+ *     key) already guarantees every row is unique on its own:
+ *       ALTER TABLE public.economy_daily_admissions
+ *         DROP CONSTRAINT economy_daily_admissions_admission_date_national_id_key;
+ *     (or drop whatever the equivalent constraint is named on your table —
+ *     check with the same pg_constraint query above). Either way, nothing
+ *     in this file relies on that constraint to prevent duplicates; it was
+ *     only ever enforced by the database.
+ *
+ * ============================================================
+ * v5 ADDITIONS
+ * ============================================================
+ * 15) DELETE AN ENTRY — every row in the results table now shows a 🗑️
+ *     delete button next to its ✎ edit button, gated by the SAME
+ *     permission rule as editing (canEditRow(), see note #6): admins/
+ *     managers can delete any row, a regular user can only delete a row
+ *     they created. Deleting asks for confirmation first and cannot be
+ *     undone. If a DB-level RLS policy restricts DELETE on
+ *     economy_daily_admissions, make sure it allows the same admin-or-
+ *     owner rule (mirroring whatever UPDATE policy already exists for
+ *     canEditRow to work), or deletes will silently fail with a
+ *     permission error even though this file lets the user click the
+ *     button.
+ *
+ * 16) ADD ANOTHER LINE FOR THE SAME PATIENT, SAME DAY — a new checkbox
+ *     ("➕ الاحتفاظ ببيانات المريض لإضافة سطر آخر لنفس المريض اليوم") sits
+ *     next to the save button. It only applies when saving a brand-new
+ *     entry (not while editing an existing row). When checked, saving
+ *     keeps every patient-identifying field (MR, name, national ID,
+ *     phone, birth date, nationality, admission date, physician,
+ *     referral, financial status, visit type, room) filled in the form
+ *     afterward and clears only the per-line fields (procedure selection,
+ *     consultation fee, notes) so the user can immediately add a second,
+ *     independent line for that same patient/day without re-searching.
+ *     Leave it unchecked and saving behaves exactly as before (full form
+ *     reset). This is separate from, and works alongside, the existing
+ *     multi-procedure feature (note #12) — that still produces one row
+ *     per selected procedure in a single save; this checkbox is for
+ *     coming back and adding further lines afterward, including lines
+ *     with the same procedure or completely different details.
  * ============================================================
  */
 (function () {
@@ -272,6 +317,35 @@
     if (isAdmin()) return true;
     const uid = getCurrentUserId();
     return !!(uid && row && row.created_by && String(row.created_by) === String(uid));
+  }
+
+  // Delete permission (see README note #15): same rule as canEditRow —
+  // admins/managers can always delete an entry; a regular user can only
+  // delete their own. Kept as a separate function so the rule can be
+  // changed independently of editing later if needed.
+  function canDeleteRow(row) {
+    return canEditRow(row);
+  }
+
+  // v5: delete a single admission entry. Confirms first (irreversible),
+  // then removes the row via its primary key. If the row being deleted is
+  // the one currently loaded into the edit form, the edit is cancelled and
+  // the form is reset so the user isn't left editing something that no
+  // longer exists.
+  async function deleteAdmission(row) {
+    if (!row) return;
+    if (!canDeleteRow(row)) { notify('لا تملك صلاحية حذف هذه التسجيلة', 'error'); return; }
+    const label = row.arabic_name || row.national_id || '';
+    if (!confirm(`هل تريد حذف تسجيلة${label ? ' "' + label + '"' : ''} نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.`)) return;
+    try {
+      await axios.delete(`${SUPABASE_URL}/rest/v1/${T_ADMISSIONS}?id=eq.${row.id}`, { headers: headers() });
+      notify('تم حذف التسجيلة بنجاح ✓', 'success');
+      if (editingAdmissionId && String(editingAdmissionId) === String(row.id)) { cancelEdit(); resetForm(); }
+      await loadAdmissions(currentFilters);
+    } catch (e) {
+      console.error(e?.response?.data || e);
+      notify(e?.response?.data?.message || 'فشل حذف التسجيلة', 'error');
+    }
   }
 
   // The HMIS edge function returns date fields (birth_date, and potentially
@@ -642,7 +716,15 @@
         notify(procedureList.length > 1 ? `تم حفظ المريض بـ ${procedureList.length} إجراءات (${procedureList.length} صفوف) بنجاح ✓` : 'تم حفظ المريض ضمن دخول اليوم بنجاح ✓', 'success');
       }
       cancelEdit();
-      resetForm();
+      // v5 (README note #16): only offer to keep the patient's data for a
+      // follow-up line when this was a brand-new save, not an edit — while
+      // editing, the checkbox is ignored and the form behaves as before.
+      const keepPatientEl = document.getElementById('econKeepPatientForAnotherLine');
+      if (!isEdit && keepPatientEl && keepPatientEl.checked) {
+        resetEntryFieldsKeepPatient();
+      } else {
+        resetForm();
+      }
       await loadAdmissions(currentFilters);
     } catch (e) {
       console.error(e?.response?.data || e);
@@ -1037,8 +1119,10 @@
       #economyAdmissionsSection .ea-sort-arrow { font-size:10px; opacity:.6; }
       /* v3 additions */
       #economyAdmissionsSection .ea-edit-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; background:#eff6ff; border:1.5px dashed var(--ea-primary); color:#1d4ed8; border-radius:10px; padding:10px 14px; font-size:12.8px; font-weight:600; margin-top:14px; }
-      #economyAdmissionsSection .ea-edit-btn { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; border-radius:8px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer; }
+      #economyAdmissionsSection .ea-edit-btn { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; border-radius:8px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer; margin-inline-end:6px; }
       #economyAdmissionsSection .ea-edit-btn:hover { background:#4338ca; color:#fff; }
+      #economyAdmissionsSection .ea-delete-btn { background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; border-radius:8px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer; }
+      #economyAdmissionsSection .ea-delete-btn:hover { background:#b91c1c; color:#fff; }
       #economyAdmissionsSection th.ea-nosort { cursor:default; }
       #economyAdmissionsSection tfoot.ea-table-foot, #economyAdmissionsSection .ea-table-foot td { background:var(--ea-bg-soft); font-weight:700; padding:9px 10px; border-top:2px solid var(--ea-border); position:sticky; bottom:0; }
       #economyAdmissionsSection .ea-adv-box { background:var(--ea-bg-soft); border:1px solid var(--ea-border); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
@@ -1139,6 +1223,10 @@
             <button type="button" id="econCancelEditBtn" class="ea-reset-btn">إلغاء التعديل</button>
           </div>
           <hr class="ea-divider">
+          <label class="ea-checkbox-row" style="display:flex; align-items:center; gap:8px; margin-bottom:10px; font-size:13px;">
+            <input type="checkbox" id="econKeepPatientForAnotherLine">
+            <span>➕ الاحتفاظ ببيانات المريض بعد الحفظ لإضافة سطر آخر لنفس المريض اليوم (يُتجاهل أثناء تعديل تسجيلة موجودة)</span>
+          </label>
           <div style="display:flex; gap:10px;">
             <button type="submit" id="econSaveBtn" class="ea-save-btn">💾 حفظ دخول اليوم</button>
             <button type="button" id="econResetBtn" class="ea-reset-btn">↺ إعادة تعيين النموذج</button>
@@ -1351,6 +1439,21 @@
     ['nationality','physician','referral','procedure','financial','visitType'].forEach(k => combos[k] && combos[k].clear());
   }
 
+  // v5 (README note #16): partial reset used after saving a brand-new
+  // (non-edit) entry when "keep patient for another line" is checked.
+  // Clears only the per-line fields — the ones that plausibly differ
+  // between two lines for the same patient/day — and leaves every
+  // patient-identifying and shared field exactly as the user left it, so
+  // they can immediately save a second, independent row for that same
+  // patient without re-searching or retyping anything.
+  function resetEntryFieldsKeepPatient() {
+    const el = id => document.getElementById(id);
+    if (el('econConsultationFee')) el('econConsultationFee').value = '';
+    if (el('econNotes')) el('econNotes').value = '';
+    if (combos.procedure) combos.procedure.clear();
+    setLookupStatus('تم الاحتفاظ ببيانات المريض — أضف الإجراء/التفاصيل الخاصة بالسطر التالي واحفظ مرة أخرى.', 'success');
+  }
+
   /* ============================================================
    * v3: EDIT-EXISTING-ENTRY FLOW
    * ============================================================ */
@@ -1425,7 +1528,10 @@
     { key: 'consultation_fee', label: 'سعر الكشف', display: r => r.consultation_fee != null ? `${Number(r.consultation_fee).toLocaleString()} ج.م` : '-' },
     { key: 'notes', label: 'ملاحظات', display: r => r.notes ? `<span title="${esc(r.notes)}">${esc(r.notes.length > 28 ? r.notes.slice(0, 28) + '…' : r.notes)}</span>` : '-' },
     { key: 'created_by_name', label: 'أُدخلت بواسطة' },
-    { key: '__actions', label: 'إجراءات', sortable: false, display: r => canEditRow(r) ? `<button type="button" class="ea-edit-btn" data-edit-id="${esc(r.id)}">✎ تعديل</button>` : '' }
+    { key: '__actions', label: 'إجراءات', sortable: false, display: r => `
+      ${canEditRow(r) ? `<button type="button" class="ea-edit-btn" data-edit-id="${esc(r.id)}">✎ تعديل</button>` : ''}
+      ${canDeleteRow(r) ? `<button type="button" class="ea-delete-btn" data-delete-id="${esc(r.id)}">🗑️ حذف</button>` : ''}
+    ` }
   ];
 
   function applyTextSearchAndRender() {
@@ -1573,6 +1679,12 @@
       btn.addEventListener('click', () => {
         const row = lastRows.find(r => String(r.id) === String(btn.dataset.editId));
         if (row) startEditAdmission(row);
+      });
+    });
+    box.querySelectorAll('.ea-delete-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const row = lastRows.find(r => String(r.id) === String(btn.dataset.deleteId));
+        if (row) deleteAdmission(row);
       });
     });
   }

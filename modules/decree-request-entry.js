@@ -3269,6 +3269,7 @@
                 if (merged.length) caseRows = [...caseRows, ...merged];
             }
             renderCases();
+            if (found.length) { await loadDreRawPlanText(); renderCases(); }
         } catch (error) {
             if (token !== searchExpandToken) return;
             console.warn('[DRE] server-side search expansion failed', error);
@@ -3373,6 +3374,127 @@
         }
     }
 
+    // ─── per-row "recent requests for this patient" strip ──────────────────
+    // Requested addition: under every request in this table, the same
+    // compact "طلبات سابقة لهذا المريض خلال آخر 30 يوم" line that already
+    // ships in smc-submissions.js's list — plan name, then current status,
+    // with an expand toggle for the admin-letter response text — so a
+    // person can see this patient's recent decree history without leaving
+    // this table. Built entirely from caseRows (already loaded for the
+    // whole table), so it costs no extra request-per-row.
+    const DRE_RECENT_LOOKBACK_DAYS = 30;
+
+    // case_id -> decree_smc_status_tracking.treatment_plan_text. Loaded ONLY
+    // for rows whose reception_display_name is empty (i.e. the request
+    // wasn't made against one of our saved plans). Used purely to DISPLAY
+    // that wording in the strip below — never written back anywhere, so an
+    // unmatched plan is shown as-is and is never turned into a new row in
+    // decree_treatment_plans or decree_custom_treatment_plans.
+    //
+    // NOTE on what this column actually is (confirmed via pg_get_viewdef):
+    // it is `decree_request_attempts.website_submission_treatment_plan` —
+    // the plan text THIS APP submitted to SMC, snapshotted at submission
+    // time — NOT text scraped off SMC's site by any sync script. The view
+    // only includes cases with an actual submitted attempt, so this is
+    // populated for every such case; a case missing here was never
+    // submitted to SMC at all, which is why "بلا خطة" is still correct for it.
+    let dreRawPlanTextByCaseId = new Map();
+
+    async function loadDreRawPlanText() {
+        dreRawPlanTextByCaseId = new Map();
+        const unresolvedIds = [...new Set(
+            caseRows.filter(r => !((r.reception_display_name || '').trim())).map(r => Number(r.case_id)).filter(Boolean)
+        )];
+        if (!unresolvedIds.length) return;
+        for (let i = 0; i < unresolvedIds.length; i += 100) {
+            const chunk = unresolvedIds.slice(i, i + 100);
+            try {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_smc_status_tracking?select=case_id,treatment_plan_text&case_id=in.(${chunk.join(',')})`, { headers: getHeaders() });
+                (res.data || []).forEach(t => {
+                    const text = (t.treatment_plan_text || '').trim();
+                    if (text) dreRawPlanTextByCaseId.set(Number(t.case_id), text);
+                });
+            } catch (error) {
+                // Best-effort: if decree_smc_status_tracking isn't set up here,
+                // these rows just fall through to "بلا خطة" below, same as before.
+                console.warn('[decree-request-entry] could not load raw SMC plan text for unresolved plans', error.response?.data?.message || error.message);
+                break;
+            }
+        }
+    }
+
+    // Display name for ANY case row (this table's own rows, reused for the
+    // "other requests" strip too): the resolved plan name if there is one,
+    // else the raw SMC-website wording caught for that specific case, else
+    // "بلا خطة" as the genuine last resort (a case with nothing recorded
+    // anywhere yet).
+    function dreCasePlanDisplayName(r) {
+        const resolved = (r.reception_display_name || '').trim();
+        if (resolved) return resolved;
+        const raw = dreRawPlanTextByCaseId.get(Number(r.case_id));
+        return raw || 'بلا خطة';
+    }
+
+    // Same admin-letter detection detailedStatusHtml()/renderAdminLetterHint()
+    // already use for a row's own status column, reused here so a sibling
+    // request's status in the strip always matches what its own row would
+    // show if it were the one on screen.
+    function dreCaseIsAdminLetter(r) {
+        return r.attempt_status === 'ADMIN_LETTER'
+            || r.case_status === 'ADMIN_LETTER'
+            || r.case_status === 'FINAL_DECLINED'
+            || r.smc_status_normalized === 'Admin_Letter';
+    }
+    function dreCaseStatusLabel(r) {
+        const raw = String(r.smc_status_raw || '').trim();
+        return raw || String(r.attempt_status || r.case_status || '-');
+    }
+    function dreRecentRequestColor(r) {
+        if (dreCaseIsAdminLetter(r)) return '#be123c';                                   // rose — needs a look
+        if (r.case_status === 'FINAL_APPROVED') return '#15803d';                        // green — resolved fine
+        if (r.case_status === 'CANCELLED' || r.case_status === 'CLOSED') return '#94a3b8'; // muted grey — inactive
+        return '#0369a1';                                                                // blue — still in progress
+    }
+
+    // Every OTHER request for the same patient within the last
+    // DRE_RECENT_LOOKBACK_DAYS days, newest first — excludes the row itself.
+    function dreOtherRecentRequests(r) {
+        if (r.patient_id == null) return [];
+        const cutoff = Date.now() - DRE_RECENT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+        return caseRows.filter(o =>
+            o.patient_id != null && Number(o.patient_id) === Number(r.patient_id)
+            && Number(o.case_id) !== Number(r.case_id)
+            && o.created_at && new Date(o.created_at).getTime() >= cutoff
+        ).sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    }
+
+    // Renders as an extra table row right under the request's own row (see
+    // renderCases()), spanning every column so the strip reads as one line
+    // under the request rather than a column of its own.
+    function renderDreRecentRequestsRow(r) {
+        const items = dreOtherRecentRequests(r);
+        if (!items.length) return '';
+        const shown = items.slice(0, 6);
+        const line = shown.map(it => {
+            const respId = `dre-hist-resp-${Number(r.case_id)}-${Number(it.case_id)}`;
+            const isLetter = dreCaseIsAdminLetter(it);
+            const text = (it.response_text || '').trim();
+            const toggle = isLetter
+                ? (text
+                    ? ` <span data-action="toggle-admin-letter-text" data-target="${respId}" style="cursor:pointer;text-decoration:underline;color:#be123c;">عرض نص الخطاب</span><span id="${respId}" style="display:none;white-space:pre-wrap;background:#fff7ed;border:1px solid #fed7aa;border-radius:4px;padding:2px 5px;margin-inline-start:4px;color:#7c2d12;">${escapeHtml(text)}</span>`
+                    : ` <span style="opacity:.65;">— لا يوجد نص خطاب محفوظ بعد</span>`)
+                : '';
+            return `<span style="color:${dreRecentRequestColor(it)};"><strong>${escapeHtml(dreCasePlanDisplayName(it))}</strong>: ${escapeHtml(dreCaseStatusLabel(it))}</span>${toggle}`;
+        }).join('<span style="color:#cbd5e1;"> &nbsp;|&nbsp; </span>');
+        const moreBit = items.length > shown.length ? `<span class="dre-muted"> +${items.length - shown.length} أخرى</span>` : '';
+        return `<tr><td></td><td colspan="7" style="padding-top:0;padding-bottom:8px;">
+            <div style="font-size:10.5px;line-height:1.7;">
+                <span class="dre-muted" style="font-size:10.5px;">طلبات سابقة لهذا المريض خلال آخر ${DRE_RECENT_LOOKBACK_DAYS} يوم (${items.length}):</span>
+                ${line}${moreBit}
+            </div>
+        </td></tr>`;
+    }
+
     function renderCases() {
         const root = getSection()?.querySelector('#dreCasesResults');
         if (!root) return;
@@ -3422,7 +3544,7 @@
                     ${canDeleteCases ? `<button data-action="delete-case" data-case-id="${caseId}" data-case-label="${escapeHtml(r.patient_name || '')} — ${escapeHtml(r.reception_display_name || '')}" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-800 hover:bg-rose-200" title="حذف الطلب نهائياً"><i class="ri-delete-bin-line"></i> حذف</button>` : ''}
                 </div>
             </td>
-        </tr>`;
+        </tr>${renderDreRecentRequestsRow(r)}`;
         }).join('')}</tbody></table>`;
     }
 
@@ -3435,6 +3557,13 @@
             tagRevenueSourcedCases();
             populateSubmittedByFilter();
             renderCancerTypeOptions(); // re-rank cancer types by real case volume
+            // Best-effort, not awaited-before-render: renders once with
+            // whatever plan names are already resolved, then re-renders once
+            // the raw SMC-caught text for unresolved plans (if any) is in —
+            // so the recent-requests strip added below never blocks the
+            // main table from appearing.
+            renderCases();
+            await loadDreRawPlanText();
             renderCases();
         } catch (error) {
             const root = getSection()?.querySelector('#dreCasesResults');
@@ -3814,7 +3943,7 @@
         const btn = section.querySelector('#dreSaveCaseEditBtn');
         btn.disabled = true;
         try {
-            const response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/update_decree_request_case_details`, {
+            let rpcBody = {
                 p_case_id: caseId,
                 p_treatment_plan_id: Number(editingCasePlan.id),
                 p_tumor_type: tumorType,
@@ -3822,11 +3951,32 @@
                 p_diagnosis_code: diagnosisCode,
                 p_notes: notes,
                 p_needs_document_update: needsDocUpdate,
-            }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
-            const result = Array.isArray(response.data) ? response.data[0] : response.data;
+            };
+            let response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/update_decree_request_case_details`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+            let result = Array.isArray(response.data) ? response.data[0] : response.data;
             if (result?.duplicate) {
-                toast(`يوجد طلب مفتوح آخر بنفس المريض والخطة الجديدة. رقم الحالة: ${result.case_id}`, 'error');
-                return;
+                // FIX — same policy as submitCase()'s create-flow duplicate
+                // handling below: this used to be an unconditional hard block
+                // (toast + return, no way past it) even though the user is
+                // deliberately re-pointing an EXISTING case at a new plan and
+                // may well know it's not a real duplicate. Now it warns with
+                // the specific conflicting case id and lets the user force it
+                // through via p_force_duplicate, same as create does.
+                const forceIt = global.confirm(
+                    `يوجد طلب مفتوح آخر بنفس المريض ونفس الخطة الجديدة (رقم الحالة: ${result.case_id}).\n\n`
+                    + `هل تريد حفظ هذا التعديل رغم ذلك؟`
+                );
+                if (!forceIt) return;
+                rpcBody = { ...rpcBody, p_force_duplicate: true };
+                response = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/update_decree_request_case_details`, rpcBody, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+                result = Array.isArray(response.data) ? response.data[0] : response.data;
+                if (result?.duplicate) {
+                    // The RPC still refused it even after p_force_duplicate —
+                    // means the DB function doesn't accept/honor that param
+                    // yet (see the SQL migration needed alongside this fix).
+                    toast(`تعذر تجاوز التكرار — يبدو أن دالة update_decree_request_case_details لا تدعم p_force_duplicate بعد. رقم الحالة المتعارض: ${result.case_id}`, 'error');
+                    return;
+                }
             }
             closeCaseEdit();
             await loadCases();
