@@ -390,7 +390,7 @@
             ]),
             fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/investigations` +
-                `?select=mr_code,status,order_type,test_name,order_date,requesting_physician,schedule_date,order_number,case_number,run_date` +
+                `?select=mr_code,clinic,status,order_type,test_name,order_date,requesting_physician,schedule_date,order_number,case_number,run_date` +
                 `&order=mr_code.asc,order_number.asc`,
                 headers
             ),
@@ -482,6 +482,14 @@
         // a medical_reports row for that patient dated the SAME DAY as order_date should exist.
         let docTotal = 0, docDocumented = 0;
         const docByType = { SCAN: { total: 0, documented: 0 }, IR: { total: 0, documented: 0 } };
+        /* ── Raw per-service breakdown for the export ─────────────────────
+         * One entry per investigations row — this table is already at
+         * "one service per row" granularity (a patient prescribed 5 lab
+         * tests at one appointment has 5 separate investigations rows), so
+         * no fan-out is needed here; this just carries the same rows the
+         * stats above are computed from, with the service-type label and
+         * queue clinic attached, for the "Raw Data" export sheet. */
+        const rawList = [];
 
         for (const r of filtered) {
             const dt = parseOrderDate(r.order_date);
@@ -490,6 +498,14 @@
             const type = serviceType(r.order_type, r.test_name);
             const status = r.status || 'Unknown';
             const test = (r.test_name || 'Unknown').trim() || 'Unknown';
+            const clinic = (r.clinic || 'Unknown').trim() || 'Unknown';
+
+            rawList.push({
+                date: dayKey, mr: r.mr_code, clinic,
+                serviceType: svcLabel(type), serviceTypeCode: type,
+                testName: test, status: statusLabel(status),
+                physician, orderNumber: r.order_number,
+            });
 
             if (r.order_number != null) orderSet.add(r.order_number);
             if (r.mr_code != null) patientSet.add(r.mr_code);
@@ -657,6 +673,7 @@
             unmatchedMrCount: unmatchedMrCount.total,
             deptConversionList, serviceTypeConversion, prescribedByType,
             docTotal, docDocumented, docRate: pct(docDocumented, docTotal), docByTypeList,
+            rawList,
         };
     }
 
@@ -1783,6 +1800,22 @@ ${state.compareMode ? `
             styleHeaderRow(ws3.addRow(['Date', 'Total', 'Lab', 'Path', 'Scan', 'IR']));
             m.dayList.forEach(d => ws3.addRow([d.date, d.total, d.byType.LAB || 0, d.byType.PA || 0, d.byType.SCAN || 0, d.byType.IR || 0]));
             autoWidth(ws3, [14, 10, 8, 8, 8, 8]);
+
+            /* Raw per-service breakdown: exactly what feeds every stat above,
+             * one row per prescribed service (test/scan/IR procedure/pathology
+             * request) — a patient with 5 lab tests at one appointment gets 5
+             * rows here, each with that appointment's date and the clinic the
+             * patient was queued under (from the HMIS queue data, carried
+             * through the pipeline into investigations.clinic). Includes
+             * cancelled rows and unclassified ("Other") service types too, so
+             * this sheet is a full, unfiltered audit trail behind the KPIs —
+             * filter/pivot on Status or Service Type in Excel as needed. */
+            const wsRaw = wb.addWorksheet('Raw Data (Per Service)');
+            styleHeaderRow(wsRaw.addRow(['Date', 'MR Code', 'Clinic', 'Service Type', 'Test / Service Name', 'Status', 'Requesting Physician', 'Order Number']));
+            m.rawList.slice()
+                .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : String(a.mr).localeCompare(String(b.mr))))
+                .forEach(r => wsRaw.addRow([r.date, r.mr, r.clinic, r.serviceType, r.testName, r.status, r.physician, r.orderNumber]));
+            autoWidth(wsRaw, [14, 12, 22, 20, 34, 14, 26, 14]);
 
             const ws4 = wb.addWorksheet('Top Tests');
             styleHeaderRow(ws4.addRow(['Test', 'Count', 'Distinct Physicians', 'Share (%)']));
