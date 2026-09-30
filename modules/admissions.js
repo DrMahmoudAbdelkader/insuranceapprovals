@@ -156,12 +156,14 @@
  * The ICU's 13 beds are split into two funding pools that each need
  * their own occupancy %, not just one combined 13-bed number:
  *
- *   - "State fund" pool  — 8 beds. A stay counts here when the
- *     admission's financial category is id 4 (نفقة الدولة) OR id 1
- *     (التأمين الصحي الحكومي).
- *   - "Private" pool — 4 beds + the 1 neurosurgery post-op bed = 5
- *     beds total. Every admission that is NOT in the state-fund pool
- *     falls here, AND any admission flagged "عملية جراحة أعصاب"
+ *   - "State fund" pool  — 9 beds. A stay counts here when the
+ *     admission's financial category is id 4 (نفقة الدولة), id 1
+ *     (التأمين الصحي الحكومي) OR id 6 (UHIA — التأمين الصحي الشامل).
+ *     UHIA patients are calculated from the state-fund share, NOT the
+ *     private one.
+ *   - "Private" pool — 4 beds TOTAL, neurosurgery cases included (there
+ *     is no separate neuro bed any more; 9 + 4 = 13). Every admission that is NOT in the state-fund pool
+ *     (i.e. not category 1 / 4 / 6) falls here, AND any admission flagged "عملية جراحة أعصاب"
  *     (is_neuro_surgery) ALSO falls here regardless of its financial
  *     category (per your rule: a neuro-surgery patient's stay counts
  *     against this pool no matter what financial category they're
@@ -169,8 +171,8 @@
  *
  * Capacity for a month = pool beds × days in month (same bed-day
  * convention as the existing combined ICU_TOTAL_BEDS math), e.g. for
- * August 2026 (31 days): state fund = 8×31 = 248 bed-days, private &
- * UHIA + neuro = 5×31 = 155 bed-days. A stay that spans month
+ * August 2026 (31 days): state fund = 9×31 = 279 bed-days, private
+ * (incl. neuro) = 4×31 = 124 bed-days; a 30-day month = 9×30 = 270. A stay that spans month
  * boundaries is clipped exactly like every other stat in this file
  * (clipStayToMonth) — a patient admitted in July and still present in
  * August only contributes their August nights to August's total.
@@ -299,15 +301,13 @@
 
     // ── ICU bed-category split (State fund vs Private & UHIA + Neuro) ──
     // See header comment "ICU BED-CATEGORY OCCUPANCY" for the full rule.
-    const ICU_STATE_FUND_BEDS      = 8;   // "State fund"
-    const ICU_PRIVATE_UHIA_BEDS    = 4;   // "Private" beds proper
-    const ICU_NEURO_BED            = 1;   // post-op neurosurgery bed
-    const ICU_PRIVATE_POOL_BEDS    = ICU_PRIVATE_UHIA_BEDS + ICU_NEURO_BED; // = 5, neuro counted under this pool
+    const ICU_STATE_FUND_BEDS      = 9;   // "State fund" (incl. Gov. Health Insurance + UHIA)
+    const ICU_PRIVATE_POOL_BEDS    = 4;   // "Private" — 4 beds TOTAL, neurosurgery cases included (no separate neuro bed)
     // Financial category ids (from the `financial_categories` table) that
     // fall inside the state-fund pool. Everything else falls in the
     // private pool UNLESS it's flagged is_neuro_surgery, in which case it
     // ALWAYS counts against the private pool regardless of id.
-    const ICU_STATE_FUND_FINANCIAL_CATEGORY_IDS = [1, 4]; // 1=Government Health Insurance, 4=State fund
+    const ICU_STATE_FUND_FINANCIAL_CATEGORY_IDS = [1, 4, 6]; // 1=Government Health Insurance, 4=State fund, 6=UHIA (Comprehensive Health Insurance — counted against the STATE FUND share, not the private one)
     // Report-facing labels — English, used ONLY in the Excel exports.
     const ICU_BED_POOL_LABELS = {
         state:   'State fund',
@@ -515,6 +515,20 @@ alter table patient_admissions
         return daysBetweenInclusive(start, end);
     }
 
+    /* Month-to-date capacity. For the CURRENT month only the days that
+     * have actually elapsed can have been occupied, so bed-day capacity
+     * (and the guaranteed floor) must be beds × elapsed days, NOT
+     * beds × the full month — on the 10th, a 13-bed ICU has 130 bed-days
+     * of capacity so far, not 403. Past months = full month; future
+     * months = 0 elapsed days. */
+    function elapsedMonthEnd(monthFirst, monthLast) {
+        const today = localISODate();
+        return today < monthLast ? today : monthLast;
+    }
+    function elapsedMonthDays(monthFirst, monthLast) {
+        const end = elapsedMonthEnd(monthFirst, monthLast);
+        return end < monthFirst ? 0 : daysBetweenInclusive(monthFirst, end);
+    }
 
     /* ── Data access ──────────────────────────────────────────────── */
 
@@ -999,11 +1013,13 @@ alter table patient_admissions
         }
 
         const daysInMonth = daysBetweenInclusive(first, last);
-        const capacityBedDays = ICU_TOTAL_BEDS * daysInMonth;
-        const guaranteedBedDays = ICU_GUARANTEED_BEDS * daysInMonth;
+        const elapsedDays = elapsedMonthDays(first, last);   // == daysInMonth for past months
+        const effLast = elapsedMonthEnd(first, last);
+        const capacityBedDays = ICU_TOTAL_BEDS * elapsedDays;
+        const guaranteedBedDays = ICU_GUARANTEED_BEDS * elapsedDays;
 
         let occupiedBedDays = 0;
-        rows.forEach(r => { occupiedBedDays += clipStayToMonth(r.check_in_date, r.check_out_date, first, last); });
+        rows.forEach(r => { occupiedBedDays += clipStayToMonth(r.check_in_date, r.check_out_date, first, effLast); });
 
         const pct = capacityBedDays ? (occupiedBedDays / capacityBedDays) * 100 : 0;
         // Per your rule: the 9 non-economy beds are guaranteed fully
@@ -1011,17 +1027,39 @@ alter table patient_admissions
         // that guaranteed floor, something's off — most likely a missed
         // check-in/check-out booking rather than a genuine capacity gap.
         const alert = occupiedBedDays < guaranteedBedDays
-            ? `Occupied bed-days (${occupiedBedDays}) fell below the guaranteed floor (${guaranteedBedDays} = ${ICU_GUARANTEED_BEDS} beds x ${daysInMonth} days) - likely a missed check-in/check-out booking, not an actual capacity drop.`
+            ? `Occupied bed-days (${occupiedBedDays}) fell below the guaranteed floor (${guaranteedBedDays} = ${ICU_GUARANTEED_BEDS} beds x ${elapsedDays} days) - likely a missed check-in/check-out booking, not an actual capacity drop.`
             : null;
 
-        return { pct, occupiedBedDays, capacityBedDays, guaranteedBedDays, daysInMonth, alert };
+        return { pct, occupiedBedDays, capacityBedDays, guaranteedBedDays, daysInMonth, elapsedDays, alert };
     }
 
-    // BMT: average length of stay (days) for admissions overlapping the
-    // given month, using the SAME per-month clipping as ICU (a stay
-    // spanning two months contributes only its in-month days to each).
-    // Returns { avgStayDays, patientCount, totalStayDays } or null if
-    // the month predates ROLLOUT_DATE.
+    // Average length of stay — THE single definition used everywhere
+    // (the admissions stats card AND dashboard.js / the PowerPoint export).
+    // It is the mean FULL stay (bed-nights, check-out day not counted) of
+    // the patients who were DISCHARGED inside the month. It used to be
+    // computed a second, different way here (mean of in-month-clipped days
+    // across every overlapping patient, including still-admitted ones),
+    // which is why BMT showed e.g. 6 days on the dashboard but a different
+    // number in the admissions module.
+    function completedStayStats(rows, first, last) {
+        let totalStayDays = 0, patientCount = 0;
+        rows.forEach(r => {
+            const cout = r.check_out_date;
+            if (cout && cout >= first && cout <= last) {
+                totalStayDays += totalStayNights(r.check_in_date, cout);
+                patientCount++;
+            }
+        });
+        return {
+            avgStayDays: patientCount ? totalStayDays / patientCount : 0,
+            patientCount, totalStayDays,
+        };
+    }
+
+    // BMT: average length of stay (days) for the given month — same
+    // numbers as the "Avg. Length of Stay" card in the admissions module
+    // (see completedStayStats). Returns { avgStayDays, patientCount,
+    // totalStayDays } or null if the month predates ROLLOUT_DATE.
     async function monthlyAvgStay(deptId, year, month) {
         const { first, last } = monthBounds(year, month);
 
@@ -1032,20 +1070,11 @@ alter table patient_admissions
         if (!rows.length) {
             if (last < ROLLOUT_DATE) return null;
         }
-
-        let totalStayDays = 0, patientCount = 0;
-        rows.forEach(r => {
-            const d = clipStayToMonth(r.check_in_date, r.check_out_date, first, last);
-            if (d > 0) { totalStayDays += d; patientCount++; }
-        });
-        return {
-            avgStayDays: patientCount ? totalStayDays / patientCount : 0,
-            patientCount, totalStayDays,
-        };
+        return completedStayStats(rows, first, last);
     }
 
     // ICU: bed-category occupancy — splits the same overlapping rows into
-    // the "State fund" pool (8 beds) and "Private" pool (5 beds), per the
+    // the "State fund" pool (9 beds) and "Private" pool (4 beds, neuro incl.), per the
     // rule in the header comment. Rows with no classification at all
     // (financial_category_id is null AND not flagged neuro) are counted
     // separately as "unclassified" rather than silently folded into
@@ -1060,14 +1089,16 @@ alter table patient_admissions
         if (!rows.length && last < ROLLOUT_DATE) return null;
 
         const daysInMonth = daysBetweenInclusive(first, last);
+        const elapsedDays = elapsedMonthDays(first, last);   // month-to-date for the current month
+        const effLast = elapsedMonthEnd(first, last);
         const pools = {
-            state:   { occupiedBedDays: 0, capacityBedDays: ICU_STATE_FUND_BEDS   * daysInMonth, patientCount: 0, beds: ICU_STATE_FUND_BEDS },
-            private: { occupiedBedDays: 0, capacityBedDays: ICU_PRIVATE_POOL_BEDS * daysInMonth, patientCount: 0, beds: ICU_PRIVATE_POOL_BEDS },
+            state:   { occupiedBedDays: 0, capacityBedDays: ICU_STATE_FUND_BEDS   * elapsedDays, patientCount: 0, beds: ICU_STATE_FUND_BEDS },
+            private: { occupiedBedDays: 0, capacityBedDays: ICU_PRIVATE_POOL_BEDS * elapsedDays, patientCount: 0, beds: ICU_PRIVATE_POOL_BEDS },
         };
         let unclassifiedBedDays = 0, unclassifiedCount = 0;
 
         rows.forEach(r => {
-            const nights = clipStayToMonth(r.check_in_date, r.check_out_date, first, last);
+            const nights = clipStayToMonth(r.check_in_date, r.check_out_date, first, effLast);
             if (nights <= 0) return;
             const pool = icuBedPoolOf(r);
             if (pool) {
@@ -1081,9 +1112,11 @@ alter table patient_admissions
 
         ['state', 'private'].forEach(k => {
             pools[k].pct = pools[k].capacityBedDays ? (pools[k].occupiedBedDays / pools[k].capacityBedDays) * 100 : 0;
+            // Average stay per patient IN THIS POOL, in bed-days this month
+            pools[k].avgBedDaysPerPatient = pools[k].patientCount ? pools[k].occupiedBedDays / pools[k].patientCount : 0;
         });
 
-        return { daysInMonth, state: pools.state, private: pools.private, unclassifiedBedDays, unclassifiedCount };
+        return { daysInMonth, elapsedDays, state: pools.state, private: pools.private, unclassifiedBedDays, unclassifiedCount };
     }
 
     // BMT: room-capacity snapshot — LIVE (not month-scoped), since "how
@@ -1147,8 +1180,6 @@ alter table patient_admissions
                 departuresThisMonth++;
                 if (isDiedRow(r)) diedDepartures++;
                 if (isInternalTransferRow(r)) internalTransferDepartures++;
-                completedNights += totalStayNights(cin, cout);
-                completedCount++;
             }
             const nights = clipStayToMonth(cin, cout, first, last);
             if (nights > 0) {
@@ -1165,6 +1196,10 @@ alter table patient_admissions
                 if (cin <= last  && stayEnd >= last)  presentAtEnd++;
             }
         });
+
+        const completed = completedStayStats(rows, first, last);
+        completedNights = completed.totalStayDays;
+        completedCount = completed.patientCount;
 
         // Longest still-open stay (live, not month-scoped).
         let longestActive = null;
@@ -1697,7 +1732,7 @@ alter table patient_admissions
             cards.push(statCard({
                 label: `Total Occupancy (${ICU_TOTAL_BEDS} Beds)`, value: occ ? `${fmtNum(occ.pct, 1)}%` : '—', icon: 'ri-pie-chart-2-line',
                 tone: occ && occ.alert ? 'rose' : 'emerald',
-                sub: occ ? `${occ.occupiedBedDays} of ${occ.capacityBedDays} bed-days` : 'No data before tracking started',
+                sub: occ ? `${occ.occupiedBedDays} of ${occ.capacityBedDays} bed-days${occ.elapsedDays < occ.daysInMonth ? ` (month-to-date: ${occ.elapsedDays} of ${occ.daysInMonth} days)` : ''}` : 'No data before tracking started',
             }));
             const co = s.categoryOccupancy;
             details.push(statCard({
@@ -1750,7 +1785,7 @@ alter table patient_admissions
         const alertBox = (deptKey === 'ICU' && s.occupancy && s.occupancy.alert) ? `
             <div class="mt-3 text-xs bg-rose-50 border border-rose-100 text-rose-700 rounded-xl p-2.5 flex items-start gap-1.5">
                 <i class="ri-error-warning-line mt-0.5"></i>
-                <span>Occupancy fell below the guaranteed floor (${ICU_GUARANTEED_BEDS} beds × ${s.occupancy.daysInMonth} days) — likely a missed check-in/check-out booking.</span>
+                <span>Occupancy fell below the guaranteed floor (${ICU_GUARANTEED_BEDS} beds × ${s.occupancy.elapsedDays} days) — likely a missed check-in/check-out booking.</span>
             </div>` : '';
 
         const emptyNote = s.preTracking ? `
@@ -2629,6 +2664,7 @@ alter table patient_admissions
             if (m) { m.classList.add('hidden'); m.classList.remove('flex'); }
         },
         monthlyOccupancy,
+        monthlyIcuCategoryOccupancy,
         monthlyAvgStay,
         monthlyDeptStats,
         getDeptId,

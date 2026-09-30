@@ -27,6 +27,7 @@
         icuRevenueCycle: false,
         orBill: false,
         prescribingDashboard: false,
+        prescribingPptxExport: false,
         mrCodeImporter: false,
         decreeRenewal: false,
         decreeRequestEntry: false,
@@ -804,6 +805,19 @@ html, body { overflow: hidden !important; height: 100% !important; }
             await loadScript('modules/pptx-export.js', 'pptxExport');
         } catch (_) {
             console.warn('Module pptxExport failed');
+        }
+
+        // Powers the "Export PowerPoint" button in the PRESCRIBING dashboard's
+        // Two-Period Comparison panel (prescribing-dashboard.js
+        // exportComparePptx()). Exposes window.PrescribingPptxExport. Loaded
+        // here — before the rest of `mods` — so it is guaranteed to exist by
+        // the time anyone can run a comparison and click the button.
+        // (generate_prescribing_demo.js is a Node-only test script and must
+        // NOT be loaded here.)
+        try {
+            await loadScript('modules/prescribing-pptx-export.js', 'prescribingPptxExport');
+        } catch (_) {
+            console.warn('Module prescribingPptxExport failed');
         }
 
         const mods = [

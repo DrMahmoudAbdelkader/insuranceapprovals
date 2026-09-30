@@ -2816,15 +2816,30 @@ ${state.compareMode ? `
         renderAdmissionsCompareStats(fromA, fromB, labelA, labelB);
     }
 
-    // ICU (bed occupancy %) + BMT (avg length of stay) — pulled from
-    // admissions.js (check-in/check-out data), NOT from revenue entries,
-    // so it can't be derived from mA/mB like everything else in this
-    // panel. Anchored on each period's calendar month (see monthOf) since
-    // admissions.js's stats are whole-month figures. Fills the
-    // #admStatsPanel placeholder already in renderComparePanel's HTML
-    // once the async fetch resolves — called fire-and-forget right after
-    // panel.innerHTML is set, so it never blocks the rest of the (sync)
-    // comparison render.
+    // Pulls every ICU / BMT figure the comparison needs from admissions.js
+    // (the single source of truth — same functions the admissions module's
+    // own cards use, so the numbers can never drift apart). Anchored on the
+    // calendar month each period STARTS in (see monthOf). Used by BOTH the
+    // on-screen table below and the PowerPoint export.
+    //   icu*    : total 13-bed occupancy   { pct, occupiedBedDays, capacityBedDays, elapsedDays, ... }
+    //   icuCat* : { state:{pct,...}, private:{pct,...} }  (UHIA counted in state)
+    //   bmt*    : { avgStayDays, patientCount }  (mean full stay of patients discharged in the month)
+    async function fetchAdmissionsForCompare(fromA, fromB) {
+        if (!window._adm) return null;
+        const [icuId, bmtId] = await Promise.all([window._adm.getDeptId('ICU'), window._adm.getDeptId('BMT')]);
+        const { year: yA, month: monA } = monthOf(fromA);
+        const { year: yB, month: monB } = monthOf(fromB);
+        const [icuA, icuB, icuCatA, icuCatB, bmtA, bmtB] = await Promise.all([
+            icuId ? window._adm.monthlyOccupancy(icuId, yA, monA) : null,
+            icuId ? window._adm.monthlyOccupancy(icuId, yB, monB) : null,
+            icuId ? window._adm.monthlyIcuCategoryOccupancy(icuId, yA, monA) : null,
+            icuId ? window._adm.monthlyIcuCategoryOccupancy(icuId, yB, monB) : null,
+            bmtId ? window._adm.monthlyAvgStay(bmtId, yA, monA) : null,
+            bmtId ? window._adm.monthlyAvgStay(bmtId, yB, monB) : null,
+        ]);
+        return { yA, monA, yB, monB, icuA, icuB, icuCatA, icuCatB, bmtA, bmtB };
+    }
+
     async function renderAdmissionsCompareStats(fromA, fromB, labelA, labelB) {
         const host = document.getElementById('admStatsPanel');
         if (!host) return;
@@ -2833,47 +2848,45 @@ ${state.compareMode ? `
             return;
         }
         try {
-            const [icuId, bmtId] = await Promise.all([window._adm.getDeptId('ICU'), window._adm.getDeptId('BMT')]);
-            const { year: yA, month: monA } = monthOf(fromA);
-            const { year: yB, month: monB } = monthOf(fromB);
+            const adm = await fetchAdmissionsForCompare(fromA, fromB);
+            // Cache for the PowerPoint export (same numbers as on screen).
+            if (lastCompare && lastCompare.fromA === fromA && lastCompare.fromB === fromB) lastCompare.adm = adm;
+            const { yA, monA, yB, monB, icuA, icuB, icuCatA, icuCatB, bmtA, bmtB } = adm;
             const monthLabel = (y, m) => new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
-            const [icuA, icuB, bmtA, bmtB] = await Promise.all([
-                icuId ? window._adm.monthlyOccupancy(icuId, yA, monA) : null,
-                icuId ? window._adm.monthlyOccupancy(icuId, yB, monB) : null,
-                bmtId ? window._adm.monthlyAvgStay(bmtId, yA, monA) : null,
-                bmtId ? window._adm.monthlyAvgStay(bmtId, yB, monB) : null,
-            ]);
-
+            const pctVal = (v) => `${v.toFixed(1)}%`;
             const pctCell = (o) => o
-                ? `${o.pct.toFixed(1)}%${o.alert ? ` <i class="ri-alert-line text-amber-500" title="${o.alert.replace(/"/g, '&quot;')}"></i>` : ''}`
+                ? `${pctVal(o.pct)}${o.alert ? ` <i class="ri-alert-line text-amber-500" title="${o.alert.replace(/"/g, '&quot;')}"></i>` : ''}`
+                : '<span class="text-gray-300">—</span>';
+            const poolCell = (cat, key) => cat
+                ? `${pctVal(cat[key].pct)} <span class="text-gray-400">(${cat[key].occupiedBedDays}/${cat[key].capacityBedDays} bed-days)</span>`
                 : '<span class="text-gray-300">—</span>';
             const stayCell = (o) => o
-                ? `${o.avgStayDays.toFixed(1)} days <span class="text-gray-400">(${o.patientCount} pts)</span>`
+                ? `${o.avgStayDays.toFixed(1)} days <span class="text-gray-400">(${o.patientCount} discharged)</span>`
                 : '<span class="text-gray-300">—</span>';
+            const row = (label, a, b) => `
+                    <tr>
+                        <td class="py-2 px-2 font-medium text-gray-800">${label}</td>
+                        <td class="py-2 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${a}</td>
+                        <td class="py-2 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${b}</td>
+                    </tr>`;
 
             host.innerHTML = `
-            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-1">ICU Occupancy &amp; BMT Avg. Stay — admissions data (separate from revenue normalization above)</p>
-            <p class="text-xs text-gray-400 mb-3">Whole calendar month each period starts in — Period A: ${monthLabel(yA, monA)} · Period B: ${monthLabel(yB, monB)}. "—" = before admissions tracking began, or department not found.</p>
-            <table class="w-full text-sm max-w-xl">
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-1">ICU Bed-Day Occupancy &amp; BMT Avg. Length of Stay — admissions data (separate from revenue normalization above)</p>
+            <p class="text-xs text-gray-400 mb-3">Calendar month each period starts in — Period A: ${monthLabel(yA, monA)} · Period B: ${monthLabel(yB, monB)}. The current month is counted only over the days elapsed so far. State fund includes UHIA. "—" = before admissions tracking began, or department not found.</p>
+            <table class="w-full text-sm max-w-2xl">
                 <thead>
                     <tr class="border-b border-gray-200">
-                        <th class="text-left py-2 px-2 font-semibold text-gray-600">Department</th>
+                        <th class="text-left py-2 px-2 font-semibold text-gray-600">Metric</th>
                         <th class="text-right py-2 px-3 font-semibold bg-indigo-50 text-indigo-700">${labelA}</th>
                         <th class="text-right py-2 px-3 font-semibold bg-rose-50 text-rose-700">${labelB}</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-50">
-                    <tr>
-                        <td class="py-2 px-2 font-medium text-gray-800">ICU bed occupancy (13 beds)</td>
-                        <td class="py-2 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${pctCell(icuA)}</td>
-                        <td class="py-2 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${pctCell(icuB)}</td>
-                    </tr>
-                    <tr>
-                        <td class="py-2 px-2 font-medium text-gray-800">BMT avg. length of stay</td>
-                        <td class="py-2 px-3 text-right font-bold bg-indigo-50/50 text-indigo-800">${stayCell(bmtA)}</td>
-                        <td class="py-2 px-3 text-right font-bold bg-rose-50/50 text-rose-700">${stayCell(bmtB)}</td>
-                    </tr>
+                    ${row('ICU bed-days occupancy (13 beds)', pctCell(icuA), pctCell(icuB))}
+                    ${row('ICU — State fund beds (9, incl. UHIA)', poolCell(icuCatA, 'state'), poolCell(icuCatB, 'state'))}
+                    ${row('ICU — Private beds (4, incl. neuro)', poolCell(icuCatA, 'private'), poolCell(icuCatB, 'private'))}
+                    ${row('BMT avg. length of stay per patient', stayCell(bmtA), stayCell(bmtB))}
                 </tbody>
             </table>`;
         } catch (e) {
@@ -3455,6 +3468,13 @@ ${state.compareMode ? `
             const btn = document.getElementById('dbExportPptxBtn');
             if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Exporting…'; }
             try {
+                // ICU bed-day % and BMT avg length of stay come from the
+                // admissions module — make sure they're loaded (normally
+                // already cached by the on-screen table) before building.
+                if (!lastCompare.adm) {
+                    try { lastCompare.adm = await fetchAdmissionsForCompare(lastCompare.fromA, lastCompare.fromB); }
+                    catch (e) { console.warn('Admissions data unavailable for PowerPoint export', e); }
+                }
                 const payload = window.PptxExport.buildPayloadFromCompare(lastCompare, {
                     deptName,
                     computeWorkingDays: (name, from, to) =>

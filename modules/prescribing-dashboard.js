@@ -112,6 +112,41 @@
     function svcLabelBi(t) { return SERVICE_TYPE_LABELS[t] ? `${SERVICE_TYPE_LABELS[t]} · ${SERVICE_TYPE_LABELS_AR[t]}` : (t || 'Other'); }
     function svcColor(t, idx) { return SERVICE_TYPE_COLORS[t] || PALETTE[idx % PALETTE.length]; }
 
+    /* ── Conversion rules ────────────────────────────────────────────────
+     * 1) SOURCE SPLIT — prescriptions written by the "Day care" and
+     *    "Daycare Pharmacy" clinics are pooled into ONE daycare group; every
+     *    other clinic is outpatient. Conversion is calculated separately for
+     *    each group (a patient prescribed in both groups counts once in each).
+     * 2) REVENUE TARGETING — a prescription only "converts" if the patient
+     *    has a DIRECT revenue entry (main dept = sub dept, or no sub dept)
+     *    in one of the 4 investigation-providing departments below. Revenue
+     *    booked in any other department (or cross-department entries) is
+     *    ignored, since it can be for a completely different service.
+     * 3) STRICT_PER_TYPE_MATCH — for the per-department table, a Lab
+     *    prescription only converts on Lab revenue, Scan on Scan, etc.
+     *    Set to false to let any of the 4 departments count for any type. */
+    const STRICT_PER_TYPE_MATCH = true;
+    const DAYCARE_CLINICS = new Set(['daycare', 'daycarepharmacy']);
+    function prescribingSource(clinic) {
+        const k = String(clinic || '').toLowerCase().replace(/[\s_\-.]+/g, '');
+        return DAYCARE_CLINICS.has(k) ? 'daycare' : 'outpatient';
+    }
+    const SOURCE_LABELS = { daycare: 'Daycare', outpatient: 'Outpatient' };
+    function normAr(str) {
+        return String(str || '').toLowerCase()
+            .replace(/[\u064B-\u065F\u0640]/g, '')
+            .replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+            .replace(/\s+/g, ' ').trim();
+    }
+    // departments.name_ar (normalised: hamza/ta-marbuta/alef-maqsura folded) -> service type
+    const CONVERSION_DEPT_NAMES = {
+        'المعمل': 'LAB', 'معمل': 'LAB',
+        'الاشعه': 'SCAN',
+        'الاشعه التداخليه': 'IR',
+        'باثولوجي': 'PA', 'الباثولوجي': 'PA',
+    };
+    let convDeptType = new Map(); // department_id -> 'LAB' | 'PA' | 'SCAN' | 'IR'
+
     function isCancelled(status) { return /cancel/i.test(status || ''); }
     function isRegistered(status) { return /regist/i.test(status || ''); }
     function isOrdered(status) { return /order/i.test(status || ''); }
@@ -426,15 +461,23 @@
         patientMrToId = new Map();
         for (const p of patientsResult) { if (p.mr_code != null) patientMrToId.set(p.mr_code, p.id); }
 
+        deptById = new Map();
+        convDeptType = new Map();
+        for (const d of deptResult) {
+            deptById.set(d.id, d.name_ar);
+            const t = CONVERSION_DEPT_NAMES[normAr(d.name_ar)];
+            if (t) convDeptType.set(d.id, t);
+        }
+
         revenueByPatient = new Map();
         for (const e of revenueResult) {
             const deptId = e.sub_department_id || e.department_id; // same "which dept actually did it" rule as the revenue dashboard
             if (!revenueByPatient.has(e.patient_id)) revenueByPatient.set(e.patient_id, []);
-            revenueByPatient.get(e.patient_id).push({ department_id: deptId, total_value: e.total_value || 0 });
+            // convType is set only for DIRECT entries booked in one of the 4 investigation departments
+            const isDirect = e.department_id != null && (e.sub_department_id == null || e.sub_department_id === e.department_id);
+            const convType = isDirect ? (convDeptType.get(e.department_id) || null) : null;
+            revenueByPatient.get(e.patient_id).push({ department_id: deptId, total_value: e.total_value || 0, convType });
         }
-
-        deptById = new Map();
-        for (const d of deptResult) deptById.set(d.id, d.name_ar);
 
         reportDatesByMr = new Map();
         for (const rep of reportsResult) {
@@ -449,6 +492,50 @@
 
         loaded = true;
         loading = false;
+    }
+
+    /* Direct revenue entries of a patient in the 4 target departments.
+     * With a type given (and STRICT_PER_TYPE_MATCH on) only that type's own department counts. */
+    function targetRevenue(patientId, type) {
+        const revs = revenueByPatient.get(patientId);
+        if (!revs) return [];
+        return revs.filter(e => e.convType && (!type || !STRICT_PER_TYPE_MATCH || e.convType === type));
+    }
+
+    /* Conversion for ONE group of prescribed patients (all / daycare / outpatient).
+     * Patient-level match: prescribed patient -> patients.id -> DIRECT revenue in the target departments. */
+    function computeConversion(prescribed, byType) {
+        let converted = 0, unmatched = 0;
+        const deptConv = new Map(); // department_id -> { patients:Set(mr_code), revenue }
+        for (const mrCode of prescribed) {
+            const patientId = patientMrToId.get(mrCode);
+            if (patientId == null) { unmatched++; continue; }
+            const revs = targetRevenue(patientId); // any of the 4 departments for the overall rate
+            if (!revs.length) continue;
+            converted++;
+            const seenDept = new Set();
+            for (const e of revs) {
+                const deptId = e.department_id;
+                if (deptId == null) continue;
+                if (!deptConv.has(deptId)) deptConv.set(deptId, { patients: new Set(), revenue: 0 });
+                const d = deptConv.get(deptId);
+                d.revenue += e.total_value || 0;
+                if (!seenDept.has(deptId)) { d.patients.add(mrCode); seenDept.add(deptId); }
+            }
+        }
+        const deptConversionList = Array.from(deptConv.entries())
+            .map(([deptId, d]) => ({ deptId, name: deptName(deptId), patients: d.patients.size, revenue: d.revenue, rate: pct(d.patients.size, prescribed.size) }))
+            .sort((a, b) => b.patients - a.patients);
+        const serviceTypeConversion = ['LAB', 'PA', 'SCAN', 'IR'].map(t => {
+            const set = byType[t];
+            let conv = 0;
+            for (const mrCode of set) {
+                const patientId = patientMrToId.get(mrCode);
+                if (patientId != null && targetRevenue(patientId, t).length) conv++;
+            }
+            return { type: t, name: svcLabelBi(t), prescribed: set.size, converted: conv, rate: pct(conv, set.size) };
+        });
+        return { prescribed: prescribed.size, converted, rate: pct(converted, prescribed.size), unmatched, deptConversionList, serviceTypeConversion };
     }
 
     /* ── Core aggregation ── */
@@ -478,6 +565,11 @@
         let minDate = null, maxDate = null;
         const prescribedPatients = new Set(); // mr_codes with ≥1 non-cancelled line in period, in a real service type — the conversion denominator
         const prescribedByType = { LAB: new Set(), PA: new Set(), SCAN: new Set(), IR: new Set() };
+        const mkTypeSets = () => ({ LAB: new Set(), PA: new Set(), SCAN: new Set(), IR: new Set() });
+        const prescribedBySource = {
+            daycare:    { all: new Set(), byType: mkTypeSets() },
+            outpatient: { all: new Set(), byType: mkTypeSets() },
+        };
         // Documentation compliance: for every non-cancelled Scan/IR order (NOT lab/pathology),
         // a medical_reports row for that patient dated the SAME DAY as order_date should exist.
         let docTotal = 0, docDocumented = 0;
@@ -502,7 +594,7 @@
 
             rawList.push({
                 date: dayKey, mr: r.mr_code, clinic,
-                serviceType: svcLabel(type), serviceTypeCode: type,
+                serviceType: svcLabel(type), serviceTypeCode: type, source: SOURCE_LABELS[prescribingSource(r.clinic)],
                 testName: test, status: statusLabel(status),
                 physician, orderNumber: r.order_number,
             });
@@ -518,6 +610,9 @@
             if (!isCancelled(status) && r.mr_code != null && type !== 'OTHER') {
                 prescribedPatients.add(r.mr_code);
                 prescribedByType[type].add(r.mr_code);
+                const srcSets = prescribedBySource[prescribingSource(r.clinic)];
+                srcSets.all.add(r.mr_code);
+                srcSets.byType[type].add(r.mr_code);
             }
 
             // Documentation compliance — Scan/IR orders only, per the requirement that a
@@ -608,47 +703,25 @@
          * revenue somewhere" rather than a guaranteed 1:1 order→bill link.
          * Department breakdown attributes each converted patient's revenue
          * to whichever department(s) it actually landed in. */
-        let convertedPatientCount = 0;
-        const unmatchedMrCount = { total: 0 }; // mr_code never bridged to a patients.id (importer not run / no match)
-        const deptConv = new Map(); // department_id -> { patients:Set(mr_code), revenue:number }
-        for (const mrCode of prescribedPatients) {
-            const patientId = patientMrToId.get(mrCode);
-            if (patientId == null) { unmatchedMrCount.total++; continue; }
-            const revs = revenueByPatient.get(patientId);
-            if (!revs || !revs.length) continue;
-            convertedPatientCount++;
-            const seenDept = new Set();
-            for (const e of revs) {
-                const deptId = e.department_id;
-                if (deptId == null) continue;
-                if (!deptConv.has(deptId)) deptConv.set(deptId, { patients: new Set(), revenue: 0 });
-                const d = deptConv.get(deptId);
-                d.revenue += e.total_value || 0;
-                if (!seenDept.has(deptId)) { d.patients.add(mrCode); seenDept.add(deptId); }
+        const conversion = {
+            all:        computeConversion(prescribedPatients, prescribedByType),
+            daycare:    computeConversion(prescribedBySource.daycare.all, prescribedBySource.daycare.byType),
+            outpatient: computeConversion(prescribedBySource.outpatient.all, prescribedBySource.outpatient.byType),
+        };
+        // Billing-department rows merged across the two sources (only the 4 target departments can appear)
+        const billMap = new Map();
+        for (const src of ['daycare', 'outpatient']) {
+            for (const d of conversion[src].deptConversionList) {
+                if (!billMap.has(d.deptId)) billMap.set(d.deptId, { deptId: d.deptId, name: d.name, daycare: null, outpatient: null });
+                billMap.get(d.deptId)[src] = d;
             }
         }
-        const conversionRate = pct(convertedPatientCount, prescribedPatients.size);
-        const deptConversionList = Array.from(deptConv.entries())
-            .map(([deptId, d]) => ({
-                deptId, name: deptName(deptId),
-                patients: d.patients.size, revenue: d.revenue,
-                rate: pct(d.patients.size, prescribedPatients.size),
-            }))
-            .sort((a, b) => b.patients - a.patients);
-
-        // Conversion scoped to each of the 4 real investigation-providing
-        // departments (Lab / Pathology / Scan / Intervention Radiology)
-        // rather than lumped into one overall figure.
-        const serviceTypeConversion = ['LAB', 'PA', 'SCAN', 'IR'].map(t => {
-            const set = prescribedByType[t];
-            let converted = 0;
-            for (const mrCode of set) {
-                const patientId = patientMrToId.get(mrCode);
-                const revs = patientId != null ? revenueByPatient.get(patientId) : null;
-                if (revs && revs.length) converted++;
-            }
-            return { type: t, name: svcLabelBi(t), prescribed: set.size, converted, rate: pct(converted, set.size) };
-        });
+        const deptConversionList = Array.from(billMap.values()).sort((a, b) =>
+            ((b.daycare?.patients || 0) + (b.outpatient?.patients || 0)) - ((a.daycare?.patients || 0) + (a.outpatient?.patients || 0)));
+        const convertedPatientCount = conversion.all.converted;
+        const conversionRate = conversion.all.rate;
+        const unmatchedMrCount = { total: conversion.all.unmatched };
+        const serviceTypeConversion = conversion.all.serviceTypeConversion; // legacy combined view
 
         const docByTypeList = ['SCAN', 'IR'].map(t => ({
             type: t, name: svcLabelBi(t), total: docByType[t].total, documented: docByType[t].documented,
@@ -672,6 +745,7 @@
             convertedPatientCount, conversionRate,
             unmatchedMrCount: unmatchedMrCount.total,
             deptConversionList, serviceTypeConversion, prescribedByType,
+            conversion, prescribedBySource,
             docTotal, docDocumented, docRate: pct(docDocumented, docTotal), docByTypeList,
             rawList,
         };
@@ -862,7 +936,7 @@ ${state.compareMode ? `
     </p>
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div class="bg-white rounded-lg p-3 border border-indigo-200">
-            <p class="text-xs text-indigo-600 font-semibold mb-2 uppercase tracking-wide">Period A (baseline)</p>
+            <p class="text-xs text-indigo-600 font-semibold mb-2 uppercase tracking-wide">Period A (${A_IS_CURRENT ? 'current' : 'baseline'})</p>
             <div class="flex gap-2 items-center flex-wrap">
                 <input type="date" id="pdCmpFromA" value="${state.cmpA.from || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
                 <span class="text-gray-400 text-xs">—</span>
@@ -870,7 +944,7 @@ ${state.compareMode ? `
             </div>
         </div>
         <div class="bg-white rounded-lg p-3 border border-rose-200">
-            <p class="text-xs text-rose-600 font-semibold mb-2 uppercase tracking-wide">Period B (comparison)</p>
+            <p class="text-xs text-rose-600 font-semibold mb-2 uppercase tracking-wide">Period B (${A_IS_CURRENT ? 'baseline' : 'current'})</p>
             <div class="flex gap-2 items-center flex-wrap">
                 <input type="date" id="pdCmpFromB" value="${state.cmpB.from || ''}" class="text-xs border border-gray-300 rounded px-2 py-1.5 shadow-sm"/>
                 <span class="text-gray-400 text-xs">—</span>
@@ -905,7 +979,7 @@ ${state.compareMode ? `
         <span class="font-bold">Key Performance Indicators</span>
         <span class="text-xs opacity-70 ml-2">Overall summary for the selected period</span>
     </div>
-    <div id="pdKPIs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-8 gap-3 p-4">
+    <div id="pdKPIs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-9 gap-3 p-4">
         <div class="col-span-full text-center text-gray-400 py-6 animate-pulse">Loading data…</div>
     </div>
 </div>
@@ -959,18 +1033,28 @@ ${state.compareMode ? `
     <div class="pd-section-hdr-emerald flex items-center gap-2">
         <i class="ri-exchange-dollar-line text-white/80"></i>
         <span class="font-bold">Conversion by Department</span>
-        <span class="text-xs opacity-70">Prescribed → billed, scoped to the 4 investigation-providing departments · click a row to see where its revenue landed</span>
+        <span class="text-xs opacity-70">Prescribed → billed, split Daycare (Day care + Daycare Pharmacy) vs Outpatient · only direct revenue entries in Lab / Radiology / Interventional Radiology / Pathology count · click a row to see where its revenue landed</span>
     </div>
     <div id="pdConvNote" class="px-4 pt-3 text-xs text-amber-600 hidden"></div>
     <div class="overflow-x-auto p-4">
         <table class="w-full text-sm">
-            <thead><tr class="text-xs text-gray-400 font-semibold border-b">
-                <th class="pb-1.5 text-left">Department</th>
-                <th class="pb-1.5 text-right">Prescribed Patients</th>
-                <th class="pb-1.5 text-right">Converted</th>
-                <th class="pb-1.5 text-right">Conversion Rate</th>
-            </tr></thead>
-            <tbody id="pdSvcConvTable"><tr><td colspan="4" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+            <thead>
+                <tr class="text-xs text-gray-500 font-semibold">
+                    <th class="pb-1"></th>
+                    <th colspan="3" class="pb-1 text-center text-fuchsia-600 border-b border-fuchsia-200">Daycare</th>
+                    <th colspan="3" class="pb-1 text-center text-pink-600 border-b border-pink-200">Outpatient</th>
+                </tr>
+                <tr class="text-xs text-gray-400 font-semibold border-b">
+                    <th class="pb-1.5 text-left">Department</th>
+                    <th class="pb-1.5 text-right">Prescribed</th>
+                    <th class="pb-1.5 text-right">Converted</th>
+                    <th class="pb-1.5 text-right">Rate</th>
+                    <th class="pb-1.5 text-right">Prescribed</th>
+                    <th class="pb-1.5 text-right">Converted</th>
+                    <th class="pb-1.5 text-right">Rate</th>
+                </tr>
+            </thead>
+            <tbody id="pdSvcConvTable"><tr><td colspan="7" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
         </table>
     </div>
     <div id="pdSvcConvDrill" class="hidden border-t border-gray-100 bg-gray-50 p-4"></div>
@@ -978,7 +1062,7 @@ ${state.compareMode ? `
     <!-- ══ Billing-department detail (secondary view, collapsible) ══ -->
     <div class="border-t border-gray-100">
         <button onclick="window._pd.toggleCard('pdBillDept')" class="w-full flex items-center justify-between px-4 py-2.5 text-xs font-semibold text-gray-500 hover:bg-gray-50">
-            <span><i class="ri-building-2-line"></i>&nbsp; Where did that revenue actually land? (by billing department)</span>
+            <span><i class="ri-building-2-line"></i>&nbsp; Where did that revenue land? (direct entries in the 4 departments)</span>
             <i id="pdBillDeptChev" class="ri-arrow-down-s-line transition-transform"></i>
         </button>
         <div id="pdBillDeptBody" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4 p-4 pt-0">
@@ -987,11 +1071,13 @@ ${state.compareMode ? `
                 <table class="w-full text-sm">
                     <thead><tr class="text-xs text-gray-400 font-semibold border-b">
                         <th class="pb-1.5 text-left">Billing Department</th>
-                        <th class="pb-1.5 text-right">Converted Patients</th>
-                        <th class="pb-1.5 text-right">Conversion Rate</th>
+                        <th class="pb-1.5 text-right">Daycare Patients</th>
+                        <th class="pb-1.5 text-right">Daycare Rate</th>
+                        <th class="pb-1.5 text-right">Outpatient Patients</th>
+                        <th class="pb-1.5 text-right">Outpatient Rate</th>
                         <th class="pb-1.5 text-right">Revenue (EGP)</th>
                     </tr></thead>
-                    <tbody id="pdConvTable"><tr><td colspan="4" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
+                    <tbody id="pdConvTable"><tr><td colspan="6" class="text-center text-gray-400 py-4">Loading…</td></tr></tbody>
                 </table>
             </div>
         </div>
@@ -1135,7 +1221,8 @@ ${state.compareMode ? `
             { icon: 'ri-test-tube-fill', bg: 'from-cyan-500 to-cyan-700', val: fmt(m.distinctTests), unit: 'distinct tests', label: 'Test Variety' },
             { icon: 'ri-check-double-line', bg: 'from-amber-500 to-amber-700', val: fmt(m.registeredCount), unit: `${pct(m.registeredCount, m.total).toFixed(1)}% of total`, label: 'Registered' },
             { icon: 'ri-close-circle-line', bg: m.cancelledCount > 0 ? 'from-rose-500 to-rose-700' : 'from-gray-400 to-gray-600', val: fmt(m.cancelledCount), unit: `${m.cancelRate.toFixed(1)}% cancel rate`, label: 'Cancelled' },
-            { icon: 'ri-exchange-dollar-line', bg: 'from-fuchsia-500 to-fuchsia-700', val: `${m.conversionRate.toFixed(1)}%`, unit: `${fmt(m.convertedPatientCount)} of ${fmt(m.prescribedPatientCount)} patients billed`, label: 'Prescription → Revenue Conversion' },
+            { icon: 'ri-capsule-fill', bg: 'from-fuchsia-500 to-fuchsia-700', val: `${m.conversion.daycare.rate.toFixed(1)}%`, unit: `${fmt(m.conversion.daycare.converted)} of ${fmt(m.conversion.daycare.prescribed)} daycare patients billed`, label: 'Daycare Conversion' },
+            { icon: 'ri-exchange-dollar-line', bg: 'from-pink-500 to-pink-700', val: `${m.conversion.outpatient.rate.toFixed(1)}%`, unit: `${fmt(m.conversion.outpatient.converted)} of ${fmt(m.conversion.outpatient.prescribed)} outpatient patients billed`, label: 'Outpatient Conversion' },
             { icon: 'ri-file-shield-2-line', bg: m.docRate >= 90 ? 'from-emerald-500 to-emerald-700' : m.docRate >= 60 ? 'from-amber-500 to-amber-700' : 'from-rose-500 to-rose-700', val: `${m.docRate.toFixed(1)}%`, unit: `${fmt(m.docDocumented)} of ${fmt(m.docTotal)} Scan/IR orders documented`, label: 'Same-Day Report Documentation' },
         ];
         el.innerHTML = tiles.map(t => `
@@ -1257,7 +1344,7 @@ ${state.compareMode ? `
         const list = m.deptConversionList.slice(0, 12);
 
         if (!list.length) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-400 py-4">No matched revenue found for prescribing patients in this period yet</td></tr>`;
+            if (tbody) tbody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-400 py-4">No direct revenue in the 4 investigation departments found for prescribing patients in this period yet</td></tr>`;
             return;
         }
 
@@ -1266,12 +1353,15 @@ ${state.compareMode ? `
                 type: 'bar',
                 data: {
                     labels: list.map(d => d.name),
-                    datasets: [{ label: 'Conversion Rate (%)', data: list.map(d => d.rate), backgroundColor: '#10b981', borderRadius: 3 }],
+                    datasets: [
+                        { label: 'Daycare (%)', data: list.map(d => d.daycare ? d.daycare.rate : 0), backgroundColor: '#d946ef', borderRadius: 3 },
+                        { label: 'Outpatient (%)', data: list.map(d => d.outpatient ? d.outpatient.rate : 0), backgroundColor: '#ec4899', borderRadius: 3 },
+                    ],
                 },
                 options: {
                     indexAxis: 'y',
                     responsive: true,
-                    plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => `${ctx.parsed.x.toFixed(1)}% conversion` } } },
+                    plugins: { legend: { display: true }, tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${ctx.parsed.x.toFixed(1)}%` } } },
                     scales: { x: { beginAtZero: true, ticks: { callback: v => v + '%' } } },
                 },
             });
@@ -1280,9 +1370,11 @@ ${state.compareMode ? `
             tbody.innerHTML = list.map(d => `
                 <tr class="border-b border-gray-50">
                     <td class="py-2 text-gray-700">${esc(d.name)}</td>
-                    <td class="py-2 text-right">${fmt(d.patients)}</td>
-                    <td class="py-2 text-right text-emerald-600 font-medium">${d.rate.toFixed(1)}%</td>
-                    <td class="py-2 text-right text-gray-500">${fmt(d.revenue)}</td>
+                    <td class="py-2 text-right">${fmt(d.daycare ? d.daycare.patients : 0)}</td>
+                    <td class="py-2 text-right text-fuchsia-600 font-medium">${(d.daycare ? d.daycare.rate : 0).toFixed(1)}%</td>
+                    <td class="py-2 text-right">${fmt(d.outpatient ? d.outpatient.patients : 0)}</td>
+                    <td class="py-2 text-right text-pink-600 font-medium">${(d.outpatient ? d.outpatient.rate : 0).toFixed(1)}%</td>
+                    <td class="py-2 text-right text-gray-500">${fmt((d.daycare ? d.daycare.revenue : 0) + (d.outpatient ? d.outpatient.revenue : 0))}</td>
                 </tr>`).join('');
         }
     }
@@ -1293,13 +1385,20 @@ ${state.compareMode ? `
     function renderServiceTypeConversion(m) {
         const tbody = document.getElementById('pdSvcConvTable');
         if (!tbody) return;
-        tbody.innerHTML = m.serviceTypeConversion.map(s => `
+        const dc = m.conversion.daycare, op = m.conversion.outpatient;
+        const cells = (x) => `
+                <td class="py-2 text-right">${fmt(x.prescribed)}</td>
+                <td class="py-2 text-right">${fmt(x.converted)}</td>
+                <td class="py-2 text-right text-emerald-600 font-medium">${x.rate.toFixed(1)}%</td>`;
+        tbody.innerHTML = m.serviceTypeConversion.map((s, i) => `
             <tr class="pd-svc-row border-b border-gray-50" onclick="window._pd.openSvcConvDrill('${s.type}')">
                 <td class="py-2 text-gray-700 font-medium">${esc(s.name)}</td>
-                <td class="py-2 text-right">${fmt(s.prescribed)}</td>
-                <td class="py-2 text-right">${fmt(s.converted)}</td>
-                <td class="py-2 text-right text-emerald-600 font-medium">${s.rate.toFixed(1)}%</td>
-            </tr>`).join('');
+                ${cells(dc.serviceTypeConversion[i])}${cells(op.serviceTypeConversion[i])}
+            </tr>`).join('') + `
+            <tr class="border-t-2 border-gray-200 font-semibold bg-gray-50">
+                <td class="py-2 text-gray-800">Overall (any of the 4 departments)</td>
+                ${cells(dc)}${cells(op)}
+            </tr>`;
     }
 
     /* Click-through drill-down: for the clicked service type, compute (on the
@@ -1314,7 +1413,7 @@ ${state.compareMode ? `
         const deptMap = new Map(); // deptId -> Set(mr_code)
         for (const mrCode of set) {
             const patientId = patientMrToId.get(mrCode);
-            const revs = patientId != null ? revenueByPatient.get(patientId) : null;
+            const revs = patientId != null ? targetRevenue(patientId) : null;
             if (!revs || !revs.length) continue;
             for (const e of revs) {
                 if (e.department_id == null) continue;
@@ -1329,7 +1428,7 @@ ${state.compareMode ? `
 
         panel.classList.remove('hidden');
         panel.innerHTML = rows.length ? `
-            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">${esc(svcLabelBi(type))} — converted patients by billing department</p>
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">${esc(svcLabelBi(type))} — prescribed patients by department where they had direct revenue</p>
             <div class="flex flex-wrap gap-2">
                 ${rows.map(r => `<span class="text-xs bg-white border border-gray-200 rounded-full px-3 py-1.5 shadow-sm">${esc(r.name)} <strong class="text-emerald-600">${fmt(r.patients)}</strong></span>`).join('')}
             </div>` :
@@ -1570,6 +1669,27 @@ ${state.compareMode ? `
         return { text: `${value >= 0 ? '+' : ''}${value.toFixed(1)}%`, cls: value >= 0 ? 'text-emerald-600' : 'text-rose-600' };
     }
 
+    /* ── PERIOD CONVENTION (matches the revenue dashboard) ─────────────────
+     * Period A is the CURRENT period; Period B is the BASELINE it is compared
+     * against.   Change %  = (A − B) ÷ B        (counts and per-working-day)
+     *            Change pp = A − B              (rates such as conversion %)
+     * Set A_IS_CURRENT = false to make B the current period instead — this
+     * flips the on-screen panel, both Excel exports and the PowerPoint deck. */
+    const A_IS_CURRENT = true;
+    function periodChange(aVal, bVal) {
+        return A_IS_CURRENT ? comparisonPercent(bVal, aVal) : comparisonPercent(aVal, bVal);
+    }
+    function periodChangeValue(aVal, bVal) { // Excel: number, 'New activity' or ''
+        const base = A_IS_CURRENT ? bVal : aVal, cur = A_IS_CURRENT ? aVal : bVal;
+        if (!base) return cur ? 'New activity' : '';
+        return Number((((cur - base) / base) * 100).toFixed(1));
+    }
+    function periodChangePP(aRate, bRate) {
+        const d = A_IS_CURRENT ? (aRate - bRate) : (bRate - aRate);
+        if (Math.abs(d) < 0.05) return { text: '—', cls: 'text-gray-400', value: 0 };
+        return { text: `${d >= 0 ? '+' : ''}${d.toFixed(1)} pp`, cls: d >= 0 ? 'text-emerald-600' : 'text-rose-600', value: d };
+    }
+
     function mdtCategoryTotal(mm, code) {
         const category = (mm.categoryList || []).find(x => x.code === code);
         return category ? category.total : 0;
@@ -1611,7 +1731,7 @@ ${state.compareMode ? `
 
     function comparisonRowHtml(row, wdA, wdB) {
         const avgA = row.a / wdA, avgB = row.b / wdB;
-        const change = comparisonPercent(avgA, avgB);
+        const change = periodChange(avgA, avgB);
         return `<tr class="border-b border-gray-50 hover:bg-gray-50">
             <td class="py-2.5 pr-3 text-gray-700 font-medium">${esc(row.label)}${row.note ? `<div class="text-[10px] text-gray-400 font-normal">${esc(row.note)}</div>` : ''}</td>
             <td class="py-2.5 text-right text-indigo-700">${fmt(row.a)}</td>
@@ -1620,6 +1740,53 @@ ${state.compareMode ? `
             <td class="py-2.5 text-right text-rose-700 font-semibold">${fmtF(avgB)}</td>
             <td class="py-2.5 text-right font-semibold ${change.cls}">${change.text}</td>
         </tr>`;
+    }
+
+    /* ── Conversion comparison: Daycare vs Outpatient, one row per department ──
+     * Each department's rate counts ONLY prescribed patients of that service
+     * type who have direct revenue in that SAME department (Lab→Laboratory,
+     * Pathology→Pathology, Scan→Radiology, IR→Intervention Radiology) — this
+     * is the STRICT_PER_TYPE_MATCH rule already applied inside computeConversion. */
+    const CONV_REVENUE_DEPT = { LAB: 'Laboratory', PA: 'Pathology', SCAN: 'Radiology', IR: 'Intervention Radiology' };
+    function convOf(m, src, code) {
+        const g = m.conversion && m.conversion[src];
+        if (!g) return { prescribed: 0, converted: 0, rate: 0 };
+        if (!code) return g;
+        return (g.serviceTypeConversion || []).find(x => x.type === code) || { prescribed: 0, converted: 0, rate: 0 };
+    }
+    function conversionRowHtml(label, sub, a, b, isTotal) {
+        const pp = periodChangePP(a.rate, b.rate);
+        const rel = periodChange(a.rate, b.rate);
+        return `<tr class="border-b border-gray-50 ${isTotal ? 'bg-gray-50 font-semibold' : ''}">
+            <td class="py-2 px-3 text-gray-700 font-medium">${esc(label)}<div class="text-[10px] text-gray-400 font-normal">${esc(sub)}</div></td>
+            <td class="py-2 text-right text-indigo-700">${fmt(a.converted)} / ${fmt(a.prescribed)}</td>
+            <td class="py-2 text-right text-indigo-700 font-semibold">${a.rate.toFixed(1)}%</td>
+            <td class="py-2 text-right text-rose-700">${fmt(b.converted)} / ${fmt(b.prescribed)}</td>
+            <td class="py-2 text-right text-rose-700 font-semibold">${b.rate.toFixed(1)}%</td>
+            <td class="py-2 px-3 text-right font-semibold ${pp.cls}">${pp.text}<div class="text-[10px] text-gray-400 font-normal">${esc(rel.text)} relative</div></td>
+        </tr>`;
+    }
+    function conversionCompareHtml(mA, mB) {
+        const block = (src, title, headCls) => `
+        <div class="border border-gray-100 rounded-xl overflow-hidden">
+            <div class="px-3 py-2 ${headCls} border-b font-semibold text-sm">${title}</div>
+            <div class="overflow-x-auto"><table class="w-full text-xs">
+                <thead><tr class="border-b text-gray-400 uppercase tracking-wide"><th class="py-2 px-3 text-left">Department</th><th class="py-2 text-right">A conv / presc</th><th class="py-2 text-right">A rate</th><th class="py-2 text-right">B conv / presc</th><th class="py-2 text-right">B rate</th><th class="py-2 px-3 text-right">Change</th></tr></thead>
+                <tbody>
+                    ${['LAB', 'PA', 'SCAN', 'IR'].map(code => conversionRowHtml(svcLabel(code), `revenue counted: ${CONV_REVENUE_DEPT[code]} only`, convOf(mA, src, code), convOf(mB, src, code), false)).join('')}
+                    ${conversionRowHtml('Overall', 'any of the 4 departments', convOf(mA, src), convOf(mB, src), true)}
+                </tbody>
+            </table></div>
+        </div>`;
+        return `
+    <div class="px-4 pb-4"><div class="border border-emerald-200 rounded-xl overflow-hidden">
+        <div class="px-3 py-2 bg-emerald-600 text-white font-semibold text-sm flex items-center gap-2"><i class="ri-exchange-dollar-line"></i> Prescription → Revenue Conversion — by Department, Daycare vs Outpatient</div>
+        <div class="px-3 py-2 text-[11px] text-gray-500 bg-gray-50 border-b">Each row compares prescribed patients of that service with direct revenue booked in <strong>its own department only</strong> (Lab → Laboratory, Pathology → Pathology, Scan → Radiology, IR → Intervention Radiology). Change is the percentage-point difference (${A_IS_CURRENT ? 'A − B' : 'B − A'}); the relative % is shown underneath.</div>
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 p-3">
+            ${block('daycare', 'Daycare (Day care + Daycare Pharmacy clinics)', 'bg-fuchsia-50 text-fuchsia-800')}
+            ${block('outpatient', 'Outpatient (all other clinics)', 'bg-pink-50 text-pink-800')}
+        </div>
+    </div></div>`;
     }
 
     function renderComparePanel() {
@@ -1646,17 +1813,18 @@ ${state.compareMode ? `
         </div>
         <div class="flex items-center gap-2">
             <button onclick="window._pd.exportCompareExcel()" class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1"><i class="ri-file-excel-2-line"></i> Export Excel</button>
+            <button id="pdComparePptxBtn" onclick="window._pd.exportComparePptx()" class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1"><i class="ri-slideshow-line"></i> Export PowerPoint</button>
             <button onclick="window._pd.closeCompare()" class="text-white bg-white/15 hover:bg-white/25 text-sm px-3 py-1 border border-white/30 rounded-full flex items-center gap-1"><i class="ri-close-line"></i> Close</button>
         </div>
     </div>
     <div class="p-4 bg-rose-50/40 border-b border-rose-100 text-xs text-gray-600 flex flex-wrap gap-x-5 gap-y-1">
         <span><strong class="text-indigo-700">Period A:</strong> ${fmtF(wdA)} ${sourceLabel.toLowerCase()} working days</span>
         <span><strong class="text-rose-700">Period B:</strong> ${fmtF(wdB)} ${sourceLabel.toLowerCase()} working days</span>
-        <span>Totals include every requested item; working days affect comparison rates only.</span>
+        <span>${A_IS_CURRENT ? 'Change % = (A − B) ÷ B — Period A is the current period, B the baseline.' : 'Change % = (B − A) ÷ A — Period B is the current period, A the baseline.'} Totals include every requested item; working days affect rates only.</span>
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 p-4">
         ${summaryCards.map(c => {
-            const chg = comparisonPercent(c.a, c.b);
+            const chg = periodChange(c.a, c.b);
             return `<div class="rounded-xl border border-gray-100 bg-gray-50 p-3">
                 <div class="text-[11px] uppercase tracking-wide text-gray-500">${esc(c.label)}</div>
                 <div class="mt-1 flex items-baseline justify-between gap-2"><span class="text-lg font-bold text-indigo-700">${fmtF(c.a)}</span><span class="text-xs text-gray-400">A</span></div>
@@ -1683,6 +1851,7 @@ ${state.compareMode ? `
             <div class="px-3 py-2 text-[11px] text-gray-500 border-t bg-gray-50">Same-day MDT intervention documentation rate: <strong>${mdtDocRateA.toFixed(1)}%</strong> in A vs <strong>${mdtDocRateB.toFixed(1)}%</strong> in B.</div>
         </div>
     </div>
+    ${conversionCompareHtml(mA, mB)}
     <div class="px-4 pb-4"><div class="border border-gray-100 rounded-xl p-3"><p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Normalized Requested-Service Comparison</p><canvas id="pdCompareChart" height="100"></canvas></div></div>
 </div>`;
 
@@ -1762,8 +1931,12 @@ ${state.compareMode ? `
                 ['Avg. Turnaround (days)', m.taAvg != null ? m.taAvg.toFixed(1) : '-'],
                 ['Median Turnaround (days)', m.taMedian != null ? m.taMedian.toFixed(1) : '-'],
                 ['Prescribed Patients', m.prescribedPatientCount],
-                ['Converted Patients (billed)', m.convertedPatientCount],
-                ['Conversion Rate (%)', m.conversionRate.toFixed(1)],
+                ['Daycare Prescribed Patients', m.conversion.daycare.prescribed],
+                ['Daycare Converted Patients', m.conversion.daycare.converted],
+                ['Daycare Conversion Rate (%)', m.conversion.daycare.rate.toFixed(1)],
+                ['Outpatient Prescribed Patients', m.conversion.outpatient.prescribed],
+                ['Outpatient Converted Patients', m.conversion.outpatient.converted],
+                ['Outpatient Conversion Rate (%)', m.conversion.outpatient.rate.toFixed(1)],
                 ['Unmatched MR Codes', m.unmatchedMrCount],
                 ['Scan/IR Orders Needing a Report', m.docTotal],
                 ['Scan/IR Orders Documented Same-Day', m.docDocumented],
@@ -1772,14 +1945,22 @@ ${state.compareMode ? `
             autoWidth(ws1, [32, 20]);
 
             const wsSvc = wb.addWorksheet('Conversion by Dept');
-            styleHeaderRow(wsSvc.addRow(['Investigation-Providing Dept', 'Prescribed Patients', 'Converted', 'Conversion Rate (%)']));
-            m.serviceTypeConversion.forEach(s => wsSvc.addRow([s.name, s.prescribed, s.converted, s.rate.toFixed(1)]));
-            autoWidth(wsSvc, [32, 20, 14, 18]);
+            styleHeaderRow(wsSvc.addRow(['Investigation-Providing Dept', 'Daycare Prescribed', 'Daycare Converted', 'Daycare Rate (%)', 'Outpatient Prescribed', 'Outpatient Converted', 'Outpatient Rate (%)']));
+            m.serviceTypeConversion.forEach((s, i) => {
+                const a = m.conversion.daycare.serviceTypeConversion[i], b = m.conversion.outpatient.serviceTypeConversion[i];
+                wsSvc.addRow([s.name, a.prescribed, a.converted, a.rate.toFixed(1), b.prescribed, b.converted, b.rate.toFixed(1)]);
+            });
+            wsSvc.addRow(['Overall (any of the 4 departments)', m.conversion.daycare.prescribed, m.conversion.daycare.converted, m.conversion.daycare.rate.toFixed(1), m.conversion.outpatient.prescribed, m.conversion.outpatient.converted, m.conversion.outpatient.rate.toFixed(1)]);
+            autoWidth(wsSvc, [34, 18, 18, 16, 20, 20, 18]);
 
             const ws5 = wb.addWorksheet('Conversion by Billing Dept');
-            styleHeaderRow(ws5.addRow(['Billing Department', 'Converted Patients', 'Conversion Rate (%)', 'Revenue (EGP)']));
-            m.deptConversionList.forEach(d => ws5.addRow([d.name, d.patients, d.rate.toFixed(1), Math.round(d.revenue)]));
-            autoWidth(ws5, [30, 18, 18, 16]);
+            styleHeaderRow(ws5.addRow(['Billing Department', 'Daycare Patients', 'Daycare Rate (%)', 'Daycare Revenue (EGP)', 'Outpatient Patients', 'Outpatient Rate (%)', 'Outpatient Revenue (EGP)']));
+            m.deptConversionList.forEach(d => ws5.addRow([
+                d.name,
+                d.daycare ? d.daycare.patients : 0, (d.daycare ? d.daycare.rate : 0).toFixed(1), Math.round(d.daycare ? d.daycare.revenue : 0),
+                d.outpatient ? d.outpatient.patients : 0, (d.outpatient ? d.outpatient.rate : 0).toFixed(1), Math.round(d.outpatient ? d.outpatient.revenue : 0),
+            ]));
+            autoWidth(ws5, [30, 16, 16, 20, 18, 18, 22]);
 
             const wsDoc = wb.addWorksheet('Documentation Compliance');
             styleHeaderRow(wsDoc.addRow(['Physician', 'Scan/IR Orders', 'Documented Same-Day', 'Doc Rate (%)']));
@@ -1811,11 +1992,11 @@ ${state.compareMode ? `
              * this sheet is a full, unfiltered audit trail behind the KPIs —
              * filter/pivot on Status or Service Type in Excel as needed. */
             const wsRaw = wb.addWorksheet('Raw Data (Per Service)');
-            styleHeaderRow(wsRaw.addRow(['Date', 'MR Code', 'Clinic', 'Service Type', 'Test / Service Name', 'Status', 'Requesting Physician', 'Order Number']));
+            styleHeaderRow(wsRaw.addRow(['Date', 'MR Code', 'Clinic', 'Source', 'Service Type', 'Test / Service Name', 'Status', 'Requesting Physician', 'Order Number']));
             m.rawList.slice()
                 .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : String(a.mr).localeCompare(String(b.mr))))
-                .forEach(r => wsRaw.addRow([r.date, r.mr, r.clinic, r.serviceType, r.testName, r.status, r.physician, r.orderNumber]));
-            autoWidth(wsRaw, [14, 12, 22, 20, 34, 14, 26, 14]);
+                .forEach(r => wsRaw.addRow([r.date, r.mr, r.clinic, r.source, r.serviceType, r.testName, r.status, r.physician, r.orderNumber]));
+            autoWidth(wsRaw, [14, 12, 22, 12, 20, 34, 14, 26, 14]);
 
             const ws4 = wb.addWorksheet('Top Tests');
             styleHeaderRow(ws4.addRow(['Test', 'Count', 'Distinct Physicians', 'Share (%)']));
@@ -1873,8 +2054,9 @@ ${state.compareMode ? `
         ws.mergeCells('A1:G1');
         ws.getCell('A1').value = 'Prescribing Dashboard — Two-Period Comparison';
         ws.getCell('A1').font = { bold: true, size: 14 };
-        ws.addRow(['Period A', labelA]);
-        ws.addRow(['Period B', labelB]);
+        ws.addRow([`Period A (${A_IS_CURRENT ? 'current' : 'baseline'})`, labelA]);
+        ws.addRow([`Period B (${A_IS_CURRENT ? 'baseline' : 'current'})`, labelB]);
+        ws.addRow(['Change % formula', A_IS_CURRENT ? '(A − B) ÷ B  (rates: A − B in percentage points)' : '(B − A) ÷ A  (rates: B − A in percentage points)']);
         ws.addRow(['Normalization source', state.compareNormalization === 'daycare' ? 'Daycare — Fridays excluded only' : 'Outpatient — Fridays and national holidays excluded']);
         ws.addRow(['Working days — Period A', wdA]);
         ws.addRow(['Working days — Period B', wdB]);
@@ -1882,7 +2064,7 @@ ${state.compareMode ? `
         styleHeaderRow(ws.addRow(['Category', 'Metric', 'Period A Total', 'Period A / WD', 'Period B Total', 'Period B / WD', 'Change %']));
         const addRows = (category, rows) => rows.forEach(r => {
             const aAvg = r.a / wdA, bAvg = r.b / wdB;
-            const change = r.a === 0 ? (r.b === 0 ? '' : 'New activity') : (((bAvg - aAvg) / aAvg) * 100).toFixed(1);
+            const change = periodChangeValue(aAvg, bAvg);
             ws.addRow([category, r.label, r.a, Number(aAvg.toFixed(2)), r.b, Number(bAvg.toFixed(2)), change]);
         });
         addRows('Requested Investigations', requestedRows);
@@ -1893,7 +2075,7 @@ ${state.compareMode ? `
         styleHeaderRow(wsTypes.addRow(['Service Type', 'Period A Total', 'Period A / WD', 'Period B Total', 'Period B / WD', 'Change %']));
         ['LAB', 'PA', 'SCAN', 'IR', 'OTHER'].forEach(type => {
             const a = mA.byType[type] || 0, b = mB.byType[type] || 0, aAvg = a / wdA, bAvg = b / wdB;
-            wsTypes.addRow([svcLabelBi(type), a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), a === 0 ? (b === 0 ? '' : 'New activity') : Number((((bAvg - aAvg) / aAvg) * 100).toFixed(1))]);
+            wsTypes.addRow([svcLabelBi(type), a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), periodChangeValue(aAvg, bAvg)]);
         });
         autoWidth(wsTypes, [34, 16, 16, 16, 16, 14]);
 
@@ -1901,9 +2083,21 @@ ${state.compareMode ? `
         styleHeaderRow(wsMdt.addRow(['Intervention Type', 'Period A Requests', 'Period A / WD', 'Period B Requests', 'Period B / WD', 'Change %']));
         Object.keys(INTERVENTION_TYPES).forEach(code => {
             const a = mdtCategoryTotal(mmA, code), b = mdtCategoryTotal(mmB, code), aAvg = a / wdA, bAvg = b / wdB;
-            wsMdt.addRow([INTERVENTION_TYPES[code], a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), a === 0 ? (b === 0 ? '' : 'New activity') : Number((((bAvg - aAvg) / aAvg) * 100).toFixed(1))]);
+            wsMdt.addRow([INTERVENTION_TYPES[code], a, Number(aAvg.toFixed(2)), b, Number(bAvg.toFixed(2)), periodChangeValue(aAvg, bAvg)]);
         });
         autoWidth(wsMdt, [36, 18, 16, 18, 16, 14]);
+
+        const wsConv = wb.addWorksheet('Conversion (Dept x Source)');
+        styleHeaderRow(wsConv.addRow(['Source', 'Department', 'Revenue counted from', 'Period A Prescribed', 'Period A Converted', 'Period A Rate (%)', 'Period B Prescribed', 'Period B Converted', 'Period B Rate (%)', 'Change (pp)', 'Change % (relative)']));
+        ['daycare', 'outpatient'].forEach(src => {
+            ['LAB', 'PA', 'SCAN', 'IR', null].forEach(code => {
+                const a = convOf(mA, src, code), b = convOf(mB, src, code), pp = periodChangePP(a.rate, b.rate);
+                wsConv.addRow([SOURCE_LABELS[src], code ? svcLabel(code) : 'Overall', code ? CONV_REVENUE_DEPT[code] + ' only' : 'Any of the 4 departments',
+                    a.prescribed, a.converted, Number(a.rate.toFixed(1)), b.prescribed, b.converted, Number(b.rate.toFixed(1)),
+                    Number(pp.value.toFixed(1)), periodChangeValue(a.rate, b.rate)]);
+            });
+        });
+        autoWidth(wsConv, [14, 26, 30, 18, 18, 16, 18, 18, 16, 12, 18]);
 
         const buffer = await wb.xlsx.writeBuffer();
         downloadWorkbookBuffer(buffer, `prescribing_two_period_comparison_${localISODate(new Date())}.xlsx`);
@@ -1915,6 +2109,55 @@ ${state.compareMode ? `
         } catch (e) {
             console.error('Comparison export failed:', e);
             window.showToast ? window.showToast('Comparison export failed', 'error') : alert('Comparison export failed: ' + (e.message || e));
+        }
+    }
+
+    /* ═══════════════════════════ POWERPOINT EXPORT (comparison panel) ═══════════════════════════
+     * Two things happen here:
+     *   1) ensurePptxGenJS() lazily loads the PptxGenJS library from the CDN
+     *      the first time the button is clicked, caching it on window — so
+     *      we don't pay the ~500KB cost on dashboard load.
+     *   2) exportComparePptx() builds the payload from the SAME lastCompare
+     *      object the Excel export uses, hands it to the prescribing-pptx-
+     *      export.js module (loaded by loader.js as window.PrescribingPptxExport),
+     *      and triggers a browser download of the generated .pptx.
+     *
+     * The heavy lifting (slide layout, styling, charts) lives entirely in
+     * modules/prescribing-pptx-export.js — this function is just the UI
+     * glue: guard → load library → build payload → build deck → save. */
+    async function ensurePptxGenJS() {
+        if (window.PptxGenJS) return window.PptxGenJS;
+        return new Promise(resolve => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js';
+            s.onload = () => resolve(window.PptxGenJS);
+            s.onerror = () => { console.warn('pptxgenjs unavailable'); resolve(null); };
+            document.head.appendChild(s);
+        });
+    }
+
+    async function exportComparePptx() {
+        const toast = (msg) => window.showToast ? window.showToast(msg, 'error') : alert(msg);
+        if (!lastCompare) return toast('Run a comparison first');
+        if (!window.PrescribingPptxExport) return toast('PowerPoint module (prescribing-pptx-export.js) is not loaded');
+        const btn = document.getElementById('pdComparePptxBtn');
+        const original = btn ? btn.innerHTML : '';
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ri-loader-4-line animate-spin"></i> Building…'; }
+        try {
+            const PptxGen = await ensurePptxGenJS();
+            if (!PptxGen) return toast('PowerPoint library (pptxgenjs) failed to load');
+            const payload = window.PrescribingPptxExport.buildPayloadFromCompare(lastCompare, {
+                normalization: state.compareNormalization,
+                interventionTypes: INTERVENTION_TYPES,
+                currentPeriod: A_IS_CURRENT ? 'A' : 'B',
+            });
+            const pptx = window.PrescribingPptxExport.buildComparePptx(PptxGen, payload);
+            await pptx.writeFile({ fileName: `prescribing_two_period_comparison_${localISODate(new Date())}.pptx` });
+        } catch (e) {
+            console.error('Comparison PowerPoint export failed:', e);
+            toast('PowerPoint export failed: ' + (e.message || e));
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerHTML = original; }
         }
     }
 
@@ -2062,6 +2305,7 @@ ${state.compareMode ? `
         },
         exportExcel,
         exportCompareExcel,
+        exportComparePptx,
     };
 
     /* ═══════════════════════════ ENTRY POINT ═══════════════════════════ */

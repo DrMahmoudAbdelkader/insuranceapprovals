@@ -77,6 +77,12 @@ const wdB = window.DeptNormalization.computeWorkingDays('__default__', fromB, to
 const lastCompare = {
     mA, mB, wdA, wdB, fromA, toA, fromB, toB,
     labelA: 'July 2026', labelB: 'June 2026',
+    // Same shape dashboard.js's fetchAdmissionsForCompare() returns.
+    adm: {
+        icuA: { pct: 84.6, elapsedDays: 31, daysInMonth: 31 }, icuB: { pct: 79.2, elapsedDays: 30, daysInMonth: 30 },
+        icuCatA: { state: { pct: 91.3 }, private: { pct: 72.4 } }, icuCatB: { state: { pct: 86.0 }, private: { pct: 68.1 } },
+        bmtA: { avgStayDays: 21.4, patientCount: 9 }, bmtB: { avgStayDays: 18.7, patientCount: 11 },
+    },
 };
 
 const payload = PptxExport.buildPayloadFromCompare(lastCompare, {

@@ -124,8 +124,8 @@
         { key: 'Radiology',                        matchNames: ['الأشعه', 'الأشعة'] },
         { key: 'Interventional Radiology',         matchNames: ['الأشعه التداخليه', 'الأشعة التداخلية'] },
         { key: 'Lab',                              matchNames: ['المعمل'] },
-        { key: 'BMT (Bone Marrow Transplant)',     matchNames: ['زرع النخاع'] },
-        { key: 'ICU',                              matchNames: ['العناية المركزة'] },
+        { key: 'BMT (Bone Marrow Transplant)',     matchNames: ['زرع النخاع'], kind: 'bmt' },
+        { key: 'ICU',                              matchNames: ['العناية المركزة'], kind: 'icu' },
         { key: 'Private (Economic)',               matchNames: ['الاقتصادي'] },
         { key: 'Outpatient Pharmacy',              matchNames: ['صيدلية الخارجي'] },
         { key: 'Emergency Department',             matchNames: ['الطوارئ'] },
@@ -192,6 +192,9 @@
      */
     function buildPayloadFromCompare(lastCompare, helpers) {
         const { mA, mB, wdA, wdB, fromA, toA, fromB, toB } = lastCompare;
+        // Admissions-module figures (ICU bed-day %, BMT avg length of stay),
+        // fetched by dashboard.js's fetchAdmissionsForCompare(). May be null.
+        const adm = lastCompare.adm || null;
         const deptName = helpers.deptName;
         const computeWorkingDays = helpers.computeWorkingDays;
 
@@ -231,8 +234,30 @@
                 if (wB === null) wB = deptWdB(nm);
             });
             wA = wA || wdA; wB = wB || wdB;
+            // ICU / BMT: visits are not the meaningful number — attach the
+            // admissions-module metrics instead (rendered by addDeptSlide).
+            let admissions = null;
+            if (cfg.kind === 'bmt') {
+                admissions = {
+                    avgStay: {
+                        current: adm && adm.bmtA ? adm.bmtA.avgStayDays : null,
+                        previous: adm && adm.bmtB ? adm.bmtB.avgStayDays : null,
+                    },
+                };
+            } else if (cfg.kind === 'icu') {
+                const pick = (o, k) => (o ? (k ? (o[k] ? o[k].pct : null) : o.pct) : null);
+                admissions = {
+                    total:   { current: pick(adm && adm.icuA), previous: pick(adm && adm.icuB) },
+                    state:   { current: pick(adm && adm.icuCatA, 'state'), previous: pick(adm && adm.icuCatB, 'state') },
+                    private: { current: pick(adm && adm.icuCatA, 'private'), previous: pick(adm && adm.icuCatB, 'private') },
+                    elapsedDays: adm && adm.icuA ? adm.icuA.elapsedDays : null,
+                    daysInMonth: adm && adm.icuA ? adm.icuA.daysInMonth : null,
+                };
+            }
             return {
                 name: cfg.key,
+                kind: cfg.kind || null,
+                admissions,
                 visitsPerWd: { current: aVisitsRaw / wA, previous: bVisitsRaw / wB },
                 revenuePerWd: { current: aRev / wA, previous: bRev / wB },
                 totalPeriodRevenue: { current: aRev, previous: bRev },
@@ -379,21 +404,29 @@
                 fontFace: 'Arial', fontSize: 13, color: COLORS.teal, isTextBox: true,
             });
 
-            const current = c.fmt === '1dp' ? fmt1(c.current) : fmtInt(c.current);
+            const missing = c.current == null;
+            const fmtVal = v => v == null ? '—' : (c.fmt === 'pct' ? `${fmt1(v)}%` : (c.fmt === '1dp' || c.fmt === 'days') ? fmt1(v) : fmtInt(v));
+            const current = fmtVal(c.current);
             slide.addText(current, {
                 x: x + 0.28, y: y + 1.22, w: cardW - 0.56, h: 0.55,
                 fontFace: 'Arial', fontSize: 27, bold: true, color: COLORS.teal, isTextBox: true,
             });
 
-            const prevStr = c.fmt === '1dp' ? fmt1(c.previous) : fmtInt(c.previous);
-            slide.addText(`${prevStr} in ${c.previousMonth}`, {
+            const prevStr = fmtVal(c.previous);
+            slide.addText(c.fmt === 'days' && c.previous != null ? `${prevStr} days in ${c.previousMonth}` : `${prevStr} in ${c.previousMonth}`, {
                 x: x + 0.28, y: y + 1.8, w: cardW - 0.56, h: 0.28,
                 fontFace: 'Arial', fontSize: 11.5, color: COLORS.gray, isTextBox: true,
             });
 
-            const { pct, label } = pctChange(c.current, c.previous);
+            // Occupancy cards show the change in percentage POINTS (78% → 82%
+            // is +4.0 pp), every other card the relative % change.
+            let { pct, label } = (c.current == null || c.previous == null) ? { pct: null, label: '—' } : pctChange(c.current, c.previous);
+            let ppDelta = null;
+            if (c.fmt === 'pct' && c.current != null && c.previous != null) { ppDelta = c.current - c.previous; pct = ppDelta; }
             const isUp = pct === null ? label === 'New' : pct >= 0;
-            const pillText = pct === null ? label : `${pct >= 0 ? '\u25B2' : '\u25BC'} ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+            const pillText = pct === null ? label : ppDelta !== null
+                ? `${pct >= 0 ? '\u25B2' : '\u25BC'} ${pct >= 0 ? '+' : ''}${pct.toFixed(1)} pp`
+                : `${pct >= 0 ? '\u25B2' : '\u25BC'} ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
             const pillFill = pct === null ? COLORS.neutralBg : (isUp ? COLORS.upBg : COLORS.downBg);
             const pillTextColor = pct === null ? COLORS.neutralText : (isUp ? COLORS.upText : COLORS.downText);
             const pillW = 1.5, pillH = 0.38;
@@ -425,11 +458,41 @@
         const totalW = cardW * 3 + gap * 2;
         const startX = (SLIDE_W - totalW) / 2;
 
-        addCardRow(slide, [
-            { icon: ICONS.visits, label: 'Visits per Working Day', current: dept.visitsPerWd.current, previous: dept.visitsPerWd.previous, previousMonth: payload.monthLabelPrevious, fmt: '1dp' },
-            { icon: ICONS.revenue, label: 'Revenue per Working Day', current: dept.revenuePerWd.current, previous: dept.revenuePerWd.previous, previousMonth: payload.monthLabelPrevious, fmt: 'int' },
-            { icon: ICONS.total, label: 'Total Period Revenue', current: dept.totalPeriodRevenue.current, previous: dept.totalPeriodRevenue.previous, previousMonth: payload.monthLabelPrevious, fmt: 'int' },
-        ], { startX, startY: 1.7, cardW, cardH: 2.85, gap });
+        const pm = payload.monthLabelPrevious;
+        const revCards = [
+            { icon: ICONS.revenue, label: 'Revenue per Working Day', current: dept.revenuePerWd.current, previous: dept.revenuePerWd.previous, previousMonth: pm, fmt: 'int' },
+            { icon: ICONS.total, label: 'Total Period Revenue', current: dept.totalPeriodRevenue.current, previous: dept.totalPeriodRevenue.previous, previousMonth: pm, fmt: 'int' },
+        ];
+        if (dept.kind === 'icu' && dept.admissions) {
+            // ICU: bed-days occupancy (total + State fund incl. UHIA + Private)
+            // replaces the visits card. Two rows, same geometry as the KPI slide.
+            const a = dept.admissions;
+            if (a.elapsedDays && a.daysInMonth && a.elapsedDays < a.daysInMonth) {
+                slide.addText(`${payload.monthLabelCurrent} counted month-to-date: ${a.elapsedDays} of ${a.daysInMonth} days`, {
+                    x: 0.55, y: 1.2, w: SLIDE_W - 1.1, h: 0.3,
+                    fontFace: 'Arial', fontSize: 11, italic: true, color: COLORS.tealSubtle, isTextBox: true,
+                });
+            }
+            const w3 = 2.95, g3 = 0.28, sx3 = (SLIDE_W - (w3 * 3 + g3 * 2)) / 2;
+            addCardRow(slide, [
+                { icon: ICONS.total, label: 'ICU Bed-Days Occupancy', current: a.total.current, previous: a.total.previous, previousMonth: pm, fmt: 'pct' },
+                { icon: ICONS.visits, label: 'State Fund + UHIA Beds', current: a.state.current, previous: a.state.previous, previousMonth: pm, fmt: 'pct' },
+                { icon: ICONS.visits, label: 'Private Beds', current: a.private.current, previous: a.private.previous, previousMonth: pm, fmt: 'pct' },
+            ], { startX: sx3, startY: 1.5, cardW: w3, cardH: 2.6, gap: g3 });
+            const sx2 = (SLIDE_W - (w3 * 2 + g3)) / 2;
+            addCardRow(slide, revCards, { startX: sx2, startY: 4.45, cardW: w3, cardH: 2.6, gap: g3 });
+        } else if (dept.kind === 'bmt' && dept.admissions) {
+            // BMT: average length of stay per patient (days) replaces visits.
+            addCardRow(slide, [
+                { icon: ICONS.visits, label: 'Avg. Stay per Patient (days)', current: dept.admissions.avgStay.current, previous: dept.admissions.avgStay.previous, previousMonth: pm, fmt: 'days' },
+                ...revCards,
+            ], { startX, startY: 1.7, cardW, cardH: 2.85, gap });
+        } else {
+            addCardRow(slide, [
+                { icon: ICONS.visits, label: 'Visits per Working Day', current: dept.visitsPerWd.current, previous: dept.visitsPerWd.previous, previousMonth: pm, fmt: '1dp' },
+                ...revCards,
+            ], { startX, startY: 1.7, cardW, cardH: 2.85, gap });
+        }
 
         slide.addText('GUSTAVE ROUSSY', {
             x: SLIDE_W - 2.3, y: 6.95, w: 2, h: 0.35,
