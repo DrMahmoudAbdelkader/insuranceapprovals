@@ -45,6 +45,7 @@
         decreeDailyScan: false,
         decreeStatusTracking: false,
         caseManagement: false,
+        caseManagementAnalytics: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -385,6 +386,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'casemanagement', title: 'Case Mnagement', icon: 'ri-clipboard-line', allowedRoles: ['admin','manager','supervisor','staff'] },
+        // Statistics + daily tracking + performance scoring for the case-management project managers.
+        // Role list is deliberately wide: the sidebar item is then hidden for everyone who is not an admin
+        // or flagged profiles.is_case_management_pm (see _canSeeCmAnalytics), and the database enforces it too.
+        { id: 'casemanagementanalytics', title: 'Case Management Analytics', icon: 'ri-bar-chart-box-line', allowedRoles: ['admin','manager','supervisor','staff'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -464,7 +469,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'case_management_group',
             label: 'Case Mnagement',
             icon: 'ri-clipboard-line',
-            ids: ['casemanagement'],
+            ids: ['casemanagement','casemanagementanalytics'],
         },
     ];
 
@@ -548,6 +553,23 @@ html, body { overflow: hidden !important; height: 100% !important; }
         } catch (_) { cachedUserRole = 'staff'; cachedUserRoleTime = Date.now(); return 'staff'; }
     }
 
+    /* ─── Case-management analytics: visible to admins and flagged project managers only ─── */
+    let _cmPmCache = null;
+    async function _canSeeCmAnalytics() {
+        if (currentUserRole === 'admin') return true;
+        if (_cmPmCache !== null) return _cmPmCache;
+        try {
+            let uid = null;
+            try { const p = JSON.parse(atob((localStorage.getItem('access_token') || '').split('.')[1])); uid = p.sub || p.user_id; } catch (_) {}
+            if (!uid && window.currentUser?.user?.id) uid = window.currentUser.user.id;
+            if (!uid) return false;
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            const r = await axios.get(`https://qayhkvtgkflxvlhstiuz.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${uid}`, { headers });
+            _cmPmCache = !!r.data?.[0]?.is_case_management_pm;
+        } catch (_) { _cmPmCache = false; }
+        return _cmPmCache;
+    }
+
     /* ─── Active state ──────────────────────────────────────────────────────── */
     let _activeId = null;
     function setActive(id) {
@@ -591,6 +613,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
+        if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
     }
 
@@ -684,6 +707,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             SIDEBAR_BUTTONS.filter(b => b.allowedRoles.includes(currentUserRole)).map(b => b.id)
         );
         if (!visibleIds.size) { setTimeout(renderSidebar, 500); return; }
+        if (visibleIds.has('casemanagementanalytics') && !(await _canSeeCmAnalytics())) visibleIds.delete('casemanagementanalytics');
 
         const btnMap = {};
         SIDEBAR_BUTTONS.forEach(b => { btnMap[b.id] = b; });
@@ -750,6 +774,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
     /* ─── Public API ────────────────────────────────────────────────────────── */
     window.refreshSidebar = async function () {
         cachedUserRole = null; cachedUserRoleTime = null; currentUserRole = null;
+        _cmPmCache = null;
         await renderSidebar();
     };
     window.clearRoleCache = function () {
@@ -871,6 +896,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
             ['caseManagement',         'modules/case-management.js'],
+            ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
         ];
 
         await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));

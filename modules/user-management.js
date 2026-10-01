@@ -100,6 +100,12 @@
         const container = document.getElementById('usersTableContainer');
         container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin"></i> جاري تحميل المستخدمين...</div>';
         
+        // Only admin can reach this page — check BEFORE fetching anything
+        if (window.currentUserRole && window.currentUserRole !== 'admin') {
+            container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة للمسؤول (Admin) فقط</div>';
+            return;
+        }
+        
         try {
             const [usersRes, deptsRes] = await Promise.all([
                 axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&order=created_at.desc`, { headers }),
@@ -135,7 +141,7 @@
         container.innerHTML = `
             <div class="mb-4 p-3 bg-blue-50 rounded-lg flex items-center justify-between">
                 <span><strong>إجمالي المستخدمين:</strong> ${allUsers.length}</span>
-                <span class="text-xs text-gray-500">💡 لمنح مستخدم صلاحية عرض قسم محدد: اختر دور <strong>dept_viewer</strong> ثم عيّن الأقسام المسموح بها</span>
+                <span class="text-xs text-gray-500">🗂 علّم "مدير حالة" أو "مشرف مديري الحالات" ليظهر المستخدم في قوائم وحدة إدارة الحالات &nbsp;|&nbsp; 💡 لمنح مستخدم صلاحية عرض قسم محدد: اختر دور <strong>dept_viewer</strong> ثم عيّن الأقسام المسموح بها</span>
             </div>
             <div class="overflow-x-auto">
             <table class="w-full text-sm border">
@@ -145,6 +151,8 @@
                         <th class="p-3 border text-right">الاسم</th>
                         <th class="p-3 border text-right">البريد الإلكتروني</th>
                         <th class="p-3 border text-right">الدور</th>
+                        <th class="p-3 border text-center">مدير حالة<div class="text-xs font-normal text-gray-500">Case Manager</div></th>
+                        <th class="p-3 border text-center">مشرف مديري الحالات<div class="text-xs font-normal text-gray-500">CM Supervisor</div></th>
                         <th class="p-3 border text-right">الأقسام المسموح بها</th>
                         <th class="p-3 border text-right">الحالة</th>
                         <th class="p-3 border text-right">تاريخ التسجيل</th>
@@ -180,6 +188,16 @@
                                     <option value="viewer"         ${user.role==='viewer'         ? 'selected':''}>👁 مشاهد — إذا عُيِّنت له أقسام يرى إيرادات أقسام محددة فقط</option>
                                     <option value="rcm_authorizer" ${user.role==='rcm_authorizer' ? 'selected':''}>💳 مُفوِّض RCM</option>
                                 </select>
+                            </td>
+                            <td class="p-3 border text-center">
+                                <input type="checkbox" class="w-5 h-5 accent-indigo-600 cursor-pointer"
+                                       ${user.is_case_manager ? 'checked' : ''}
+                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_manager', this.checked)">
+                            </td>
+                            <td class="p-3 border text-center">
+                                <input type="checkbox" class="w-5 h-5 accent-emerald-600 cursor-pointer"
+                                       ${user.is_case_manager_supervisor ? 'checked' : ''}
+                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_manager_supervisor', this.checked)">
                             </td>
                             <td class="p-3 border">
                                 ${hasDeptAssign ? `
@@ -296,6 +314,27 @@
         }
     }
     
+    async function toggleCaseManagerFlag(userId, field, checked) {
+        if (!['is_case_manager', 'is_case_manager_supervisor'].includes(field)) return;
+        if (window.currentUserRole && window.currentUserRole !== 'admin') return;
+        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const label = field === 'is_case_manager' ? 'مدير حالة' : 'مشرف مديري الحالات';
+        try {
+            await axios.patch(
+                `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
+                { [field]: !!checked },
+                { headers: headers }
+            );
+            const u = allUsers.find(x => x.id === userId);
+            if (u) u[field] = !!checked;
+            if (window.showToast) window.showToast(`✅ ${checked ? 'تم تعيين' : 'تمت إزالة'} صلاحية: ${label}`, 'success');
+        } catch(e) {
+            if (window.showToast) window.showToast('❌ خطأ في حفظ الصلاحية: ' + (e.response?.data?.message || e.message), 'error');
+            loadUsersList(); // revert the checkbox to what is really stored
+        }
+    }
+    
     async function toggleUserStatusField(userId, newStatus) {
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
@@ -332,6 +371,7 @@
     window.refreshUsersList = loadUsersList;
     window.updateUserRoleField = updateUserRoleField;
     window.toggleUserStatusField = toggleUserStatusField;
+    window.toggleCaseManagerFlag = toggleCaseManagerFlag;
     window.deleteUserField = deleteUserField;
     window.openDeptAssignModal = openDeptAssignModal;
     window.closeDeptAssignModal = closeDeptAssignModal;

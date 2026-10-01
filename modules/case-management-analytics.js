@@ -1,0 +1,657 @@
+/* Case Management Analytics  (separate module, reads the Case Management data, writes nothing except settings)
+ * Requires case_management_v3_analytics.sql. Loaded by loader.js as modules/case-management-analytics.js.
+ * Access: users flagged profiles.is_case_management_pm = true, and users with the admin role.
+ * Tabs: Overview (presentation statistics) · Daily Tracker · Needs Attention · Case Managers · Supervisors ·
+ *       Settings (scoring weights / targets / service levels) · Method & Standards.
+ * All "days" are Cairo calendar days. Self-contained styling (cma- prefix), no Tailwind / Chart.js dependency.
+ */
+(function () {
+  "use strict";
+  const BASE = "https://qayhkvtgkflxvlhstiuz.supabase.co";
+  const SECTION_ID = "casemanagementanalyticsSection";
+  const TZ = "Africa/Cairo";
+
+  /* ---------------- labels ---------------- */
+  const JOURNEY = { state_fund: "State fund", health_uhia: "Health care organization / UHIA", private: "Private (cash & contracted programs)" };
+  const PAYER = { governmental: "Governmental (state fund, health care org., UHIA)", private: "Private (cash & contracted programs)", unknown: "Unknown" };
+  const HARM_L = { no_injury: "No injury (near miss)", minor: "Minor injury", moderate: "Moderate injury", severe: "Severe injury", sentinel: "Sentinel event" };
+  const PRIORITY_L = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
+  const BAND = {
+    excellent: ["Excellent", "cma-p-ex"], good: ["Good", "cma-p-gd"], fair: ["Needs improvement", "cma-p-fr"],
+    poor: ["Unsatisfactory", "cma-p-pr"], na: ["Not rated", "cma-p-na"],
+  };
+  const EVENTS = {
+    case_registered: ["Case registered", "#4f46e5"], journey_initial: ["Journey stage defined", "#0d9488"], journey_advance: ["Journey advanced", "#0d9488"],
+    journey_update: ["Journey update", "#0d9488"], issue_logged: ["Issue logged", "#d97706"], issue_action: ["Action", "#2563eb"],
+    issue_resolved: ["Issue resolved", "#059669"], issue_escalated: ["Escalated", "#dc2626"], ovr_filed: ["OVR filed", "#be123c"],
+    ovr_action: ["OVR action", "#be123c"], case_closed: ["Case closed", "#475569"], case_reopened: ["Case reopened", "#7c3aed"],
+    case_review: ["Supervisor review", "#9333ea"],
+  };
+  const PERIODS = [
+    ["this_month", "This month"], ["last_month", "Last month"], ["last_30", "Last 30 days"], ["last_90", "Last 90 days"],
+    ["quarter", "This quarter"], ["ytd", "Year to date"], ["last_12m", "Last 12 months"], ["all", "All time"], ["custom", "Custom range"],
+  ];
+  const TABS = [
+    ["overview", "Overview"], ["daily", "Daily Tracker"], ["attention", "Needs Attention"], ["managers", "Case Managers"],
+    ["supervisors", "Supervisors"], ["settings", "Settings"], ["method", "Method & Standards"],
+  ];
+
+  /* ---------------- styling ---------------- */
+  const CSS = `
+.cma-wrap{font-family:inherit;color:#1f2937;font-size:14px}
+.cma-h{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.cma-h h2{font-size:24px;font-weight:700;margin:0}
+.cma-tabs{display:flex;gap:6px;flex-wrap:wrap}
+.cma-tab{padding:8px 14px;border-radius:8px;border:1px solid #e5e7eb;background:#fff;cursor:pointer;font-size:13px;font-weight:600;color:#475569}
+.cma-tab:hover{background:#f1f5f9}.cma-tab.active{background:#4f46e5;color:#fff;border-color:#4f46e5}
+.cma-bar-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.cma-bar-tools label{font-size:12px;color:#64748b;display:flex;flex-direction:column;gap:2px}
+.cma-in{padding:6px 8px;border:1px solid #d1d5db;border-radius:8px;font-size:13px;background:#fff}
+.cma-btn{padding:7px 12px;border-radius:8px;border:1px solid #4f46e5;background:#4f46e5;color:#fff;cursor:pointer;font-size:13px;font-weight:600}
+.cma-btn.alt{background:#fff;color:#4f46e5}.cma-btn:disabled{opacity:.5;cursor:default}
+.cma-sp{flex:1}
+.cma-card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px;margin-bottom:14px}
+.cma-card h3{font-size:15px;font-weight:700;margin:0 0 4px}.cma-card .cma-sub{font-size:12px;color:#64748b;margin-bottom:10px}
+.cma-sec{font-size:17px;font-weight:700;margin:22px 0 8px;padding-bottom:4px;border-bottom:2px solid #e0e7ff;color:#312e81}
+.cma-g2,.cma-g3,.cma-g4,.cma-g6{display:grid;gap:12px;margin-bottom:12px}
+.cma-g2{grid-template-columns:repeat(2,minmax(0,1fr))}.cma-g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.cma-g4{grid-template-columns:repeat(4,minmax(0,1fr))}.cma-g6{grid-template-columns:repeat(6,minmax(0,1fr))}
+@media(max-width:1100px){.cma-g4,.cma-g6{grid-template-columns:repeat(2,minmax(0,1fr))}.cma-g3,.cma-g2{grid-template-columns:1fr}}
+.cma-kpi{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px 14px;border-top:4px solid #6366f1}
+.cma-kpi .v{font-size:26px;font-weight:700;line-height:1.1}.cma-kpi .l{font-size:12px;color:#475569;margin-top:2px;font-weight:600}.cma-kpi .s{font-size:11px;color:#94a3b8;margin-top:2px}
+.cma-kpi.ok{border-top-color:#059669}.cma-kpi.warn{border-top-color:#d97706}.cma-kpi.bad{border-top-color:#dc2626}
+.cma-bars{display:flex;flex-direction:column;gap:5px}
+.cma-bar{display:grid;grid-template-columns:minmax(120px,38%) 1fr 74px;gap:8px;align-items:center;font-size:12px}
+.cma-bl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cma-bt{background:#eef2ff;border-radius:6px;height:14px;overflow:hidden}
+.cma-bf{height:100%;border-radius:6px;background:#6366f1}.cma-bv{text-align:right;font-weight:700}.cma-bv span{font-weight:400;color:#94a3b8;margin-left:4px}
+.cma-t{width:100%;border-collapse:collapse;font-size:12.5px}
+.cma-t th{background:#f8fafc;text-align:left;padding:7px 8px;border-bottom:2px solid #e2e8f0;color:#475569;font-weight:700;white-space:nowrap}
+.cma-t td{padding:7px 8px;border-bottom:1px solid #f1f5f9;vertical-align:top}.cma-t tr:hover td{background:#fafbff}
+.cma-t .n{text-align:right;font-variant-numeric:tabular-nums}.cma-scroll{overflow-x:auto}
+.cma-pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+.cma-p-ex{background:#d1fae5;color:#065f46}.cma-p-gd{background:#dbeafe;color:#1e40af}.cma-p-fr{background:#fef3c7;color:#92400e}
+.cma-p-pr{background:#fee2e2;color:#991b1b}.cma-p-na{background:#e5e7eb;color:#475569}
+.cma-c-ok{color:#047857;font-weight:700}.cma-c-mid{color:#b45309;font-weight:700}.cma-c-bad{color:#b91c1c;font-weight:700}.cma-c-na{color:#9ca3af}
+.cma-note{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:8px;padding:8px 10px;font-size:12.5px;margin-bottom:10px}
+.cma-info{background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;border-radius:8px;padding:8px 10px;font-size:12.5px;margin-bottom:10px}
+.cma-err{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:12px;font-size:13px}
+.cma-det{margin-bottom:10px}.cma-det>summary{cursor:pointer;font-weight:700;padding:8px 10px;background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px}
+.cma-det[open]>summary{border-radius:8px 8px 0 0}.cma-det>div{border:1px solid #e5e7eb;border-top:0;border-radius:0 0 8px 8px;padding:8px;background:#fff}
+.cma-link{color:#4338ca;text-decoration:underline;cursor:pointer}
+.cma-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+.cma-muted{color:#94a3b8}.cma-center{text-align:center;padding:30px;color:#94a3b8}
+.cma-trow-d td{background:#f8fafc}
+.cma-set{display:grid;grid-template-columns:1fr 110px;gap:6px 12px;align-items:center;font-size:13px;max-width:640px}
+.cma-set input{width:100%}
+.cma-leg{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:6px}
+.cma-meth h4{margin:14px 0 4px;font-size:14px}.cma-meth p,.cma-meth li{font-size:13px;line-height:1.55;color:#374151}.cma-meth ul{margin:4px 0 4px 18px;list-style:disc}
+`;
+  const PRINT_CSS = `
+body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}.cma-det>div{display:block}
+.cma-pr-h{border-bottom:3px solid #4f46e5;margin-bottom:12px;padding-bottom:6px}.cma-pr-h h1{margin:0;font-size:22px}.cma-pr-h div{font-size:12px;color:#64748b}
+.cma-noprint{display:none!important}@media print{.cma-sec{break-after:avoid}}
+`;
+
+  /* ---------------- state ---------------- */
+  let tab = "overview", loaded = false, loadErr = null, access = false, renderTok = 0;
+  let profiles = [], lk = [], cfg = {}, cfgRows = [], slaRows = [];
+  let period = { key: "this_month", from: null, to: null };
+  let dailyDate = null, dailyUser = null;
+  const store = { exports: {} };
+
+  /* ---------------- helpers ---------------- */
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const headers = () => (window.getHeaders ? window.getHeaders() : {});
+  const uid = () => window.currentUser?.user?.id || window.currentUser?.id || null;
+  const $ = (id) => document.getElementById(id);
+  const toast = (m, t = "success") => (window.showToast ? window.showToast(m, t) : alert(m));
+  const get = (p, params = {}) => axios.get(`${BASE}/rest/v1/${p}`, { headers: headers(), params });
+  const rpc = (fn, body) => axios.post(`${BASE}/rest/v1/rpc/${fn}`, body, { headers: headers() });
+  const errMsg = (e, d) => e?.response?.data?.message || e?.message || d;
+  const num = (n) => (n == null || isNaN(n) ? "—" : Number(n).toLocaleString("en-US"));
+  const pc = (a, n) => (n > 0 ? (100 * a) / n : null);
+  const pcTxt = (v, d = 0) => (v == null ? "—" : `${Number(v).toFixed(d)}%`);
+  const hrs = (h) => (h == null || isNaN(h) ? "—" : h < 48 ? `${Number(h).toFixed(1)} h` : `${(h / 24).toFixed(1)} d`);
+  const pname = (id) => profiles.find((p) => p.id === id)?.full_name || (id ? "Unknown user" : "—");
+  const lkl = (list, code) => (code === "unspecified" || code == null ? "Not recorded" : lk.find((r) => r.list_key === list && r.code === code)?.label || String(code).replace(/_/g, " "));
+  const pretty = (c) => (c === "unspecified" ? "Not recorded" : String(c).replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase()));
+  const tzOpt = { timeZone: TZ };
+  const fmtTime = (d) => (d ? new Date(d).toLocaleTimeString("en-GB", { ...tzOpt, hour: "2-digit", minute: "2-digit" }) : "—");
+  const fmtDT = (d) => (d ? new Date(d).toLocaleString("en-GB", { ...tzOpt, dateStyle: "medium", timeStyle: "short" }) : "—");
+  const todayStr = () => new Date().toLocaleDateString("en-CA", tzOpt);
+  const parseD = (s) => new Date(s + "T00:00:00Z");
+  const addDays = (s, n) => { const d = parseD(s); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const monthStart = (s) => s.slice(0, 8) + "01";
+  const addMonths = (s, n) => { const d = parseD(monthStart(s)); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 10); };
+  const monthEnd = (s) => addDays(addMonths(s, 1), -1);
+  const cf = (k, d) => (cfg[k] != null ? Number(cfg[k]) : d);
+
+  function presetRange(k) {
+    const t = todayStr();
+    if (k === "this_month") return [monthStart(t), t];
+    if (k === "last_month") { const s = addMonths(t, -1); return [s, monthEnd(s)]; }
+    if (k === "last_30") return [addDays(t, -29), t];
+    if (k === "last_90") return [addDays(t, -89), t];
+    if (k === "quarter") { const m = Number(t.slice(5, 7)), qm = Math.floor((m - 1) / 3) * 3 + 1; return [`${t.slice(0, 4)}-${String(qm).padStart(2, "0")}-01`, t]; }
+    if (k === "ytd") return [t.slice(0, 4) + "-01-01", t];
+    if (k === "last_12m") return [addDays(t, -364), t];
+    return ["2020-01-01", t];
+  }
+  function setPreset(k) { period.key = k; if (k !== "custom") [period.from, period.to] = presetRange(k); }
+
+  const band = (b) => { const [t, c] = BAND[b] || BAND.na; return `<span class="cma-pill ${c}">${t}</span>`; };
+  const cTone = (v) => (v == null ? "cma-c-na" : v >= 90 ? "cma-c-ok" : v >= 70 ? "cma-c-mid" : "cma-c-bad");
+  const cell = (v, met, due) => `<span class="${cTone(v)}" title="${due != null ? `${met} of ${due}` : ""}">${v == null ? "n/a" : pcTxt(v)}</span>`;
+  const kpi = (l, v, s = "", tone = "") => `<div class="cma-kpi ${tone}"><div class="v">${v}</div><div class="l">${esc(l)}</div>${s ? `<div class="s">${s}</div>` : ""}</div>`;
+  const slaTone = (v) => (v == null ? "" : v >= 90 ? "ok" : v >= 75 ? "warn" : "bad");
+  const card = (t, body, sub = "") => `<div class="cma-card"><h3>${esc(t)}</h3>${sub ? `<div class="cma-sub">${sub}</div>` : ""}${body}</div>`;
+  const sec = (t) => `<div class="cma-sec">${esc(t)}</div>`;
+
+  function bars(rows, color = "#6366f1") {
+    if (!rows.length) return '<div class="cma-muted">No data in this period</div>';
+    const max = Math.max(1, ...rows.map((r) => r.n)), tot = rows.reduce((a, r) => a + r.n, 0);
+    return `<div class="cma-bars">${rows.map((r) => `<div class="cma-bar"><div class="cma-bl" title="${esc(r.label)}">${esc(r.label)}</div><div class="cma-bt"><div class="cma-bf" style="width:${((r.n / max) * 100).toFixed(1)}%;background:${r.color || color}"></div></div><div class="cma-bv">${num(r.n)}<span>${tot ? Math.round((r.n / tot) * 100) : 0}%</span></div></div>`).join("")}</div>`;
+  }
+  function table(cols, rows, empty = "No data") {
+    if (!rows.length) return `<div class="cma-muted" style="padding:8px">${empty}</div>`;
+    return `<div class="cma-scroll"><table class="cma-t"><thead><tr>${cols.map((c) => `<th class="${c.cls || ""}">${esc(c.h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ""}">${c.f(r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  }
+  const caseLink = (id, text) => `<a class="cma-link" data-case="${esc(id)}">${esc(text)}</a>`;
+  const exportBtn = (key, label = "Export CSV") => `<button class="cma-btn alt cma-noprint" data-export="${esc(key)}">${esc(label)}</button>`;
+
+  function downloadCsv(name, blocks) {
+    const q = (v) => { const s = v == null ? "" : String(v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const lines = [];
+    blocks.forEach((b, i) => {
+      if (i) lines.push("");
+      if (b.title) lines.push(q(b.title));
+      lines.push(b.headers.map(q).join(","));
+      b.rows.forEach((r) => lines.push(r.map(q).join(",")));
+    });
+    const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = `${name}_${todayStr()}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  function printArea(title) {
+    const src = $("cmaPrint");
+    if (!src) return;
+    const w = window.open("", "_blank");
+    if (!w) return toast("Allow pop-ups to print / save as PDF", "error");
+    const periodTxt = ["overview", "managers", "supervisors"].includes(tab) ? `Period: ${period.from} to ${period.to}` : "";
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${CSS}${PRINT_CSS}</style></head><body><div class="cma-wrap"><div class="cma-pr-h"><h1>${esc(title)}</h1><div>${periodTxt} · Generated ${esc(fmtDT(new Date()))} (Cairo time)</div></div>${src.innerHTML}</div></body></html>`);
+    w.document.close(); w.focus();
+    setTimeout(() => { try { w.print(); } catch (_) {} }, 500);
+  }
+
+  /* ---------------- scaffolding ---------------- */
+  function ensure() {
+    if (!$("cmaStyle")) { const s = document.createElement("style"); s.id = "cmaStyle"; s.textContent = CSS; document.head.appendChild(s); }
+    let d = $(SECTION_ID);
+    if (d && $("cmaBody")) return;
+    if (!d) {
+      const host = document.querySelector(".flex-1.p-6.bg-gray-50.min-h-screen") || document.querySelector("main") || document.body;
+      d = document.createElement("div");
+      d.id = SECTION_ID; d.className = "section hidden";
+      host.appendChild(d);
+    }
+    d.innerHTML = '<div class="cma-wrap"><div class="cma-h"><h2>Case Management Analytics</h2><div id="cmaTabs" class="cma-tabs"></div></div><div id="cmaBody"></div></div>';
+    if (!d.dataset.cmaBound) { d.dataset.cmaBound = "1"; d.addEventListener("click", onClick); d.addEventListener("change", onChange); }
+  }
+
+  function renderTabs() {
+    const el = $("cmaTabs"); if (!el) return;
+    el.innerHTML = access ? TABS.map(([k, l]) => `<button class="cma-tab ${tab === k ? "active" : ""}" data-tab="${k}">${l}</button>`).join("") : "";
+  }
+
+  async function boot() {
+    if (loaded) return;
+    loadErr = null;
+    try {
+      profiles = (await get("profiles", { select: "id,full_name,role,is_active,is_case_manager,is_case_manager_supervisor,is_case_management_pm", order: "full_name.asc" })).data || [];
+    } catch (e) { loadErr = "Failed to load users. Make sure case_management_v3_analytics.sql has been applied. " + errMsg(e, ""); return; }
+    const me = profiles.find((p) => p.id === uid());
+    access = !!(me && (me.is_case_management_pm || me.role === "admin"));
+    if (!access) { loaded = true; return; }
+    try { lk = (await get("cm_lookups", { select: "*", order: "sort_order.asc" })).data || []; } catch (_) {}
+    await loadConfig();
+    loaded = true;
+  }
+
+  async function loadConfig() {
+    try {
+      cfgRows = (await get("cm_perf_config", { select: "*", order: "sort_order.asc" })).data || [];
+      cfg = {}; cfgRows.forEach((r) => (cfg[r.key] = Number(r.value)));
+    } catch (_) {}
+    try { slaRows = (await get("cm_priority_sla", { select: "*" })).data || []; } catch (_) {}
+  }
+
+  async function render() {
+    ensure();
+    const sec_ = $(SECTION_ID);
+    sec_.classList.remove("hidden"); // we are only called when this section is the active one
+    if (!period.from) setPreset(period.key);
+    if (!dailyDate) dailyDate = todayStr();
+    const tok = ++renderTok;
+    renderTabs();
+    const b = $("cmaBody");
+    b.innerHTML = '<div class="cma-center">Loading…</div>';
+    await boot();
+    if (tok !== renderTok) return;
+    renderTabs();
+    if (loadErr) { b.innerHTML = `<div class="cma-err">${esc(loadErr)}</div>`; return; }
+    if (!access) { b.innerHTML = '<div class="cma-err">This module is for case management project managers. Ask an administrator to set <b>is_case_management_pm</b> on your profile.</div>'; return; }
+    try {
+      const html = await ({ overview, daily, attention, managers, supervisors, settings, method }[tab] || overview)();
+      if (tok !== renderTok) return;
+      b.innerHTML = html;
+      afterRender();
+    } catch (e) {
+      if (tok !== renderTok) return;
+      const m = errMsg(e, "Failed to load");
+      b.innerHTML = `<div class="cma-err">${esc(m)}<br><span class="cma-muted">If this mentions a missing function or view, run case_management_v3_analytics.sql in the Supabase SQL editor.</span></div>`;
+    }
+  }
+
+  function periodBar(extra = "") {
+    return `<div class="cma-bar-tools cma-noprint"><label>Period<select id="cmaPer" class="cma-in">${PERIODS.map(([k, l]) => `<option value="${k}" ${period.key === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label>From<input id="cmaFrom" type="date" class="cma-in" value="${period.from}"></label><label>To<input id="cmaTo" type="date" class="cma-in" value="${period.to}" max="${todayStr()}"></label>
+      <button class="cma-btn" id="cmaApply">Apply</button><span class="cma-sp"></span>${extra}</div>`;
+  }
+
+  /* ---------------- event delegation ---------------- */
+  function onClick(e) {
+    const t = e.target.closest("[data-tab],[data-case],[data-export],[data-toggle],[data-user],[data-gouser],[data-act]");
+    if (!t) return;
+    if (t.dataset.tab) { tab = t.dataset.tab; render(); }
+    else if (t.dataset.case) openCase(t.dataset.case);
+    else if (t.dataset.export) { const x = store.exports[t.dataset.export]; if (x) downloadCsv(t.dataset.export, x); }
+    else if (t.dataset.toggle) { const r = $(t.dataset.toggle); if (r) r.style.display = r.style.display === "none" ? "" : "none"; }
+    else if (t.dataset.gouser) { tab = "daily"; dailyUser = t.dataset.gouser; dailyDate = todayStr(); render(); }
+    else if (t.dataset.user !== undefined) { dailyUser = t.dataset.user || null; render(); }
+    else if (t.dataset.act === "print") printArea(t.dataset.title || "Case Management Report");
+    else if (t.dataset.act === "refresh") { render(); }
+    else if (t.dataset.act === "prev") { dailyDate = addDays(dailyDate, -1); render(); }
+    else if (t.dataset.act === "next") { if (dailyDate < todayStr()) { dailyDate = addDays(dailyDate, 1); render(); } }
+    else if (t.dataset.act === "today") { dailyDate = todayStr(); render(); }
+    else if (t.dataset.act === "saveSettings") saveSettings();
+    else if (t.dataset.act === "reloadCfg") { loaded = false; render(); }
+  }
+  function onChange(e) {
+    if (e.target.id === "cmaPer") { setPreset(e.target.value); render(); }
+    else if (e.target.id === "cmaFrom") { period.key = "custom"; period.from = e.target.value; }
+    else if (e.target.id === "cmaTo") { period.key = "custom"; period.to = e.target.value; }
+    else if (e.target.id === "cmaDay") { dailyDate = e.target.value || todayStr(); render(); }
+    else if (e.target.id === "cmaAttMgr") { attMgr = e.target.value; render(); }
+  }
+  function afterRender() {
+    const ap = $("cmaApply");
+    if (ap) ap.onclick = () => {
+      const f = $("cmaFrom").value, t = $("cmaTo").value;
+      if (!f || !t || f > t) return toast("Choose a valid period", "error");
+      period.from = f; period.to = t;
+      if (!PERIODS.some(([k]) => k !== "custom" && k === period.key && presetRange(k)[0] === f && presetRange(k)[1] === t)) period.key = "custom";
+      render();
+    };
+  }
+  function openCase(id) {
+    if (window.cmOpenCase) window.cmOpenCase(id);
+    if (window._rcmNavigate) window._rcmNavigate("casemanagement");
+    else if (window.loadCaseManagement) window.loadCaseManagement();
+  }
+
+  /* =========================================================================================
+   * OVERVIEW — presentation statistics
+   * ========================================================================================= */
+  const dimRows = (arr, labelFn) => (arr || []).map((r) => ({ label: labelFn(r.key), n: r.total ?? r.issues ?? r.n, raw: r }));
+
+  function trendSvg(rows) {
+    if (!rows.length) return '<div class="cma-muted">No data</div>';
+    const W = 820, H = 240, L = 40, R = 12, T = 14, B = 34;
+    const series = [["cases_new", "New cases", "#4f46e5"], ["issues", "Issues logged", "#d97706"], ["resolved", "Issues resolved", "#059669"], ["ovr", "OVR filed", "#be123c"]];
+    const max = Math.max(1, ...rows.flatMap((r) => series.map(([k]) => Number(r[k]) || 0)));
+    const x = (i) => L + (rows.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (rows.length - 1));
+    const y = (v) => T + (H - T - B) * (1 - v / max);
+    let g = "";
+    for (let i = 0; i <= 4; i++) { const v = (max * i) / 4, yy = y(v); g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="#e5e7eb"/><text x="${L - 6}" y="${yy + 4}" font-size="10" text-anchor="end" fill="#94a3b8">${Math.round(v)}</text>`; }
+    rows.forEach((r, i) => { g += `<text x="${x(i)}" y="${H - 14}" font-size="10" text-anchor="middle" fill="#64748b">${esc(r.month.slice(2))}</text>`; });
+    series.forEach(([k, , c]) => {
+      const pts = rows.map((r, i) => `${x(i)},${y(Number(r[k]) || 0)}`).join(" ");
+      g += `<polyline points="${pts}" fill="none" stroke="${c}" stroke-width="2.2"/>` + rows.map((r, i) => `<circle cx="${x(i)}" cy="${y(Number(r[k]) || 0)}" r="3" fill="${c}"><title>${esc(r.month)}: ${r[k]}</title></circle>`).join("");
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:280px">${g}</svg><div class="cma-leg">${series.map(([, l, c]) => `<span><span class="cma-dot" style="background:${c}"></span>${l}</span>`).join("")}</div>`;
+  }
+
+  function issueDimTable(arr, labelFn, first) {
+    return table([
+      { h: first, f: (r) => esc(labelFn(r.key)) }, { h: "Issues", cls: "n", f: (r) => num(r.issues) }, { h: "Open", cls: "n", f: (r) => num(r.open) },
+      { h: "First response on target", cls: "n", f: (r) => cell(pc(r.resp_met, r.resp_due), r.resp_met, r.resp_due) },
+      { h: "Resolved on target", cls: "n", f: (r) => cell(pc(r.res_met, r.res_due), r.res_met, r.res_due) },
+      { h: "Median response", cls: "n", f: (r) => hrs(r.median_resp_h) }, { h: "Median resolution", cls: "n", f: (r) => hrs(r.median_res_h) },
+    ], arr || []);
+  }
+
+  async function overview() {
+    const r = await rpc("cm_overview_stats", { p_from: period.from, p_to: period.to });
+    const s = r.data, k = s.kpi, cl = s.clinical || {}, dq = s.data_quality || {};
+    const respPct = pc(k.resp_met, k.resp_due), resPct = pc(k.res_met, k.res_due);
+    const tx = cf("t_dx_to_tx_days", 30), txMax = cf("t_dx_to_tx_max_days", 60);
+    const caseCard = (title, arr, fn, sub = "") => card(title, bars(dimRows(arr, fn)), sub);
+
+    // exports
+    const blocks = [];
+    const addCases = (t, arr, fn) => blocks.push({ title: t, headers: ["Item", "Total cases", "Active", "Closed", "New in period"], rows: (arr || []).map((x) => [fn(x.key), x.total, x.active, x.closed, x.new_in_period]) });
+    const addIssues = (t, arr, fn) => blocks.push({ title: t, headers: ["Item", "Issues", "Resolved", "Open", "Response on target %", "Resolution on target %", "Median response h", "Median resolution h"], rows: (arr || []).map((x) => [fn(x.key), x.issues, x.resolved, x.open, pcTxt(pc(x.resp_met, x.resp_due), 1), pcTxt(pc(x.res_met, x.res_due), 1), x.median_resp_h, x.median_res_h]) });
+    blocks.push({ title: `Key figures ${period.from} to ${period.to}`, headers: ["Measure", "Value"], rows: Object.entries(k) });
+    addCases("Cases by payer class", s.cases_by_payer_class, (x) => PAYER[x] || pretty(x));
+    addCases("Cases by financial category", s.cases_by_financial_cat, pretty);
+    addCases("Cases by cancer group", s.cases_by_cancer, (x) => (x === "unclassified" ? "Unclassified" : lkl("cancer_group", x)));
+    addCases("Cases by stage", s.cases_by_stage_group, (x) => lkl("cancer_stage", x));
+    addCases("Cases by age band", s.cases_by_age_band, pretty); addCases("Cases by gender", s.cases_by_gender, pretty);
+    addIssues("Issues by domain", s.issues_by_domain, (x) => lkl("issue_domain", x));
+    addIssues("Issues by type (top 15)", s.issues_by_type, (x) => lkl("issue_type", x));
+    addIssues("Issues by barrier source", s.issues_by_barrier, (x) => lkl("barrier_owner", x));
+    addIssues("Issues by patient impact", s.issues_by_impact, (x) => lkl("patient_impact", x));
+    addIssues("Issues by priority", s.issues_by_priority, (x) => PRIORITY_L[x] || pretty(x));
+    addIssues("Issues by payer class", s.issues_by_payer, (x) => PAYER[x] || pretty(x));
+    blocks.push({ title: "Journey stages", headers: ["Pathway", "Stage", "Label", "Cases now", "Stalled", "Avg days", "Median days"], rows: (s.journey || []).map((j) => [JOURNEY[j.journey_schema], j.stage_no, j.label, j.current_cases, j.stalled, j.avg_days, j.median_days]) });
+    store.exports["case_management_overview"] = blocks;
+
+    const dxPct = pc(cl.within_target, cl.started_n);
+    const journeyHtml = Object.keys(JOURNEY).map((sk, i) => {
+      const rows = (s.journey || []).filter((j) => j.journey_schema === sk);
+      const maxN = Math.max(1, ...rows.map((j) => j.current_cases));
+      return `<details class="cma-det" open><summary>${esc(JOURNEY[sk])} — ${num(rows.reduce((a, j) => a + j.current_cases, 0))} active cases on this pathway</summary><div>${table([
+        { h: "#", f: (j) => j.stage_no }, { h: "Stage", f: (j) => esc(j.label) },
+        { h: "Active cases now", f: (j) => `<div class="cma-bt" style="min-width:90px;display:inline-block;width:90px;vertical-align:middle"><div class="cma-bf" style="width:${(j.current_cases / maxN) * 100}%"></div></div> <b>${j.current_cases}</b>` },
+        { h: `Stalled (≥${cf("t_stalled_stage_days", 30)} d)`, cls: "n", f: (j) => (j.stalled ? `<span class="cma-c-bad">${j.stalled}</span>` : "0") },
+        { h: "Cases passed through", cls: "n", f: (j) => num(j.completed) }, { h: "Avg days in stage", cls: "n", f: (j) => (j.avg_days == null ? "—" : j.avg_days) }, { h: "Median days", cls: "n", f: (j) => (j.median_days == null ? "—" : j.median_days) },
+      ], rows)}</div></details>`;
+    }).join("");
+
+    const ovrQ = s.ovr_quality || {}, ovrR = s.ovr_response || {};
+    const dqRow = (l, n, tot) => `<tr><td>${esc(l)}</td><td class="n">${num(n)}</td><td class="n"><span class="${tot ? cTone(100 - (100 * n) / tot) : "cma-c-na"}">${tot ? pcTxt(100 - (100 * n) / tot) : "—"} complete</span></td></tr>`;
+
+    return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Case Management — Outcomes Overview">Print / Save PDF</button>${exportBtn("case_management_overview", "Export all tables (CSV)")}`)}
+    <div id="cmaPrint">
+    ${sec("1. Headline figures")}
+    <div class="cma-g6">${kpi("Active cases now", num(k.cases_active), `${num(k.cases_total)} registered to date`)}${kpi("New cases", num(k.cases_new), "registered in period")}${kpi("Cases closed", num(k.cases_closed), "in period")}
+      ${kpi("Issues logged", num(k.issues_logged), `${num(k.issues_resolved)} resolved in period`)}${kpi("Open issues now", num(k.issues_open_now), `${num(k.issues_escalated_now)} escalated`, k.issues_escalated_now ? "warn" : "")}
+      ${kpi("Actions documented", num(k.actions), `${(k.minutes_logged / 60).toFixed(1)} h of logged effort`)}</div>
+    <div class="cma-g4">${kpi("First response on target", pcTxt(respPct), `${k.resp_met} of ${k.resp_due} due · median ${hrs(k.median_resp_h)}`, slaTone(respPct))}${kpi("Resolution on target", pcTxt(resPct), `${k.res_met} of ${k.res_due} due · median ${hrs(k.median_res_h)}`, slaTone(resPct))}
+      ${kpi("OVR reports filed", num(k.ovr_filed), `${num(k.ovr_pending)} awaiting action · ${num(k.ovr_sentinel)} sentinel`, k.ovr_sentinel ? "bad" : "")}${kpi("Supervisor case reviews", num(k.reviews), "audits of case files in period")}</div>
+
+    ${sec("2. Caseload profile (cases registered up to the end of the period)")}
+    <div class="cma-g2">${caseCard("By payer class", s.cases_by_payer_class, (x) => PAYER[x] || pretty(x), "Governmental = state fund, health care organization, UHIA")}${caseCard("By financial category", s.cases_by_financial_cat, pretty)}</div>
+    <div class="cma-g2">${caseCard("By cancer group", s.cases_by_cancer, (x) => (x === "unclassified" ? "Unclassified (not yet selected)" : lkl("cancer_group", x)))}${caseCard("By stage at registration", s.cases_by_stage_group, (x) => lkl("cancer_stage", x))}</div>
+    <div class="cma-g3">${caseCard("By age band", s.cases_by_age_band, pretty)}${caseCard("By gender", s.cases_by_gender, pretty)}${caseCard("By case category", s.cases_by_category, pretty)}</div>
+
+    ${sec("3. Oncology care timeliness: diagnosis to first treatment")}
+    <div class="cma-info">Measured on cases where both dates were recorded. Target ≤ ${tx} days, outer limit ${txMax} days (editable in Settings; these are starting references, not hospital policy).</div>
+    <div class="cma-g4">${kpi("Started treatment in period", num(cl.started_n), "cases with both dates")}${kpi("Median diagnosis → treatment", cl.median_dx_to_tx == null ? "—" : `${cl.median_dx_to_tx} d`, `target ≤ ${tx} d`, cl.median_dx_to_tx == null ? "" : cl.median_dx_to_tx <= tx ? "ok" : cl.median_dx_to_tx <= txMax ? "warn" : "bad")}
+      ${kpi(`Within ${tx} days`, pcTxt(dxPct), `${cl.within_target ?? 0} of ${cl.started_n ?? 0} · within ${txMax} d: ${cl.within_outer ?? 0}`, slaTone(dxPct))}${kpi("Breast cancer: median", cl.breast_median_dx_to_tx == null ? "—" : `${cl.breast_median_dx_to_tx} d`, `${cl.breast_within_target ?? 0} of ${cl.breast_started_n ?? 0} within ${tx} d`)}</div>
+    <div class="cma-g3">${kpi("Still awaiting first treatment", num(cl.awaiting_treatment), "active, diagnosed, not started")}${kpi(`Waiting longer than ${tx} d`, num(cl.awaiting_beyond_target), "since diagnosis", cl.awaiting_beyond_target ? "warn" : "ok")}${kpi(`Waiting longer than ${txMax} d`, num(cl.awaiting_beyond_outer), "since diagnosis", cl.awaiting_beyond_outer ? "bad" : "ok")}</div>
+    ${card("By payer class", table([{ h: "Payer class", f: (x) => esc(PAYER[x.key] || pretty(x.key)) }, { h: "Cases started", cls: "n", f: (x) => num(x.n) }, { h: "Median days", cls: "n", f: (x) => (x.median_days == null ? "—" : x.median_days) }, { h: `Within ${tx} d`, cls: "n", f: (x) => cell(pc(x.within_target, x.n), x.within_target, x.n) }], s.clinical_by_payer || []), "Shows whether funding route changes time to treatment")}
+
+    ${sec("4. Case issues: what is holding patients up")}
+    ${card("By domain", issueDimTable(s.issues_by_domain, (x) => lkl("issue_domain", x), "Domain"))}
+    <div class="cma-g2">${card("Most frequent issue types (top 15)", bars(dimRows(s.issues_by_type, (x) => lkl("issue_type", x)), "#d97706"))}${card("Barrier source: who is holding the case", bars(dimRows(s.issues_by_barrier, (x) => lkl("barrier_owner", x)), "#dc2626"))}</div>
+    <div class="cma-g3">${card("Patient impact", bars(dimRows(s.issues_by_impact, (x) => lkl("patient_impact", x)), "#be123c"))}${card("Who identified the issue", bars(dimRows(s.issues_by_source, (x) => lkl("issue_source", x)), "#0d9488"))}${card("Priority", bars(dimRows(s.issues_by_priority, (x) => PRIORITY_L[x] || pretty(x)), "#7c3aed"))}</div>
+    <div class="cma-g2">${card("Issues by payer class", issueDimTable(s.issues_by_payer, (x) => PAYER[x] || pretty(x), "Payer"))}${card("Issues by cancer group", issueDimTable(s.issues_by_cancer, (x) => (x === "unclassified" ? "Unclassified" : lkl("cancer_group", x)), "Cancer group"))}</div>
+    ${card("Issues by financial category", issueDimTable(s.issues_by_financial_cat, pretty, "Financial category"))}
+
+    ${sec("5. Trend: last 12 months")}
+    ${card("Monthly volumes", trendSvg(s.trend || []))}
+
+    ${sec("6. Patient journey pathways")}
+    <div class="cma-info">Where active patients currently sit in each funding pathway, and how long cases stay in each step. “Stalled” = same stage for ${cf("t_stalled_stage_days", 30)} days or more.</div>
+    ${journeyHtml}
+
+    ${sec("7. Incidents and quality (OVR)")}
+    <div class="cma-g4">${kpi("OVR filed", num(k.ovr_filed), "in period")}${kpi("Preventable (reporter's view)", pcTxt(pc(ovrQ.preventable, ovrQ.total)), `${ovrQ.preventable ?? 0} of ${ovrQ.total ?? 0}`)}${kpi("Disclosed to patient / family", pcTxt(pc(ovrQ.disclosed_yes, ovrQ.total)), `${ovrQ.disclosed_yes ?? 0} yes · ${ovrQ.disclosed_no ?? 0} no`)}${kpi("Median time to action", hrs(ovrR.median_response_h), `${ovrR.actioned ?? 0} actioned`)}</div>
+    <div class="cma-g2">${card("By harm degree", bars(dimRows(s.ovr_by_harm, (x) => HARM_L[x] || pretty(x)), "#be123c"))}${card("By incident category", bars(dimRows(s.ovr_by_category, pretty), "#be123c"))}</div>
+    <div class="cma-g2">${card("By location", bars(dimRows(s.ovr_by_location, (x) => lkl("ovr_location", x)), "#9f1239"))}${card("Contributing factors", bars(dimRows(s.ovr_by_factor, (x) => lkl("ovr_factor", x)), "#9f1239"))}</div>
+
+    ${sec("8. Data completeness (how far the figures above can be trusted)")}
+    ${card("Active cases", `<table class="cma-t"><tbody>${dqRow("Cancer group not selected", dq.unclassified_cancer, dq.active_cases)}${dqRow("Cancer stage not recorded", dq.no_cancer_stage, dq.active_cases)}${dqRow("Diagnosis date not recorded", dq.no_diagnosis_date, dq.active_cases)}${dqRow("Journey stage not defined", dq.no_stage, dq.active_cases)}</tbody></table>`, `Out of ${num(dq.active_cases)} active cases. Case managers complete these on the case page; the diagnosis-to-treatment figures depend on them.`)}
+    </div>`;
+  }
+
+  /* =========================================================================================
+   * DAILY TRACKER
+   * ========================================================================================= */
+  async function daily() {
+    const d = dailyDate;
+    const [br, fr] = await Promise.all([
+      rpc("cm_daily_board", { p_date: d }),
+      get("cm_activity_feed", { select: "*", activity_date: `eq.${d}`, ...(dailyUser ? { actor_id: `eq.${dailyUser}` } : {}), order: "occurred_at.asc", limit: 1000 }),
+    ]);
+    const rows = br.data || [], feed = fr.data || [];
+    const dow = parseD(d).getUTCDay(), weekend = dow === 5 || dow === 6;
+    const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+    const idle = rows.filter((r) => !r.first_activity_at);
+    store.exports["case_management_daily_board_" + d] = [{ title: `Daily board ${d}`, headers: ["Name", "Role", "First activity", "Last activity", "Cases registered", "Journey entries", "Issues logged", "Actions", "Resolved", "Escalations", "OVR", "Reviews", "Minutes", "Active cases", "Open issues", "No action yet", "Follow-ups today", "Follow-ups overdue", "Response breaches", "Resolution breaches", "Escalated waiting"],
+      rows: rows.map((r) => [r.full_name, r.is_case_manager ? "Case manager" : "Supervisor", fmtTime(r.first_activity_at), fmtTime(r.last_activity_at), r.cases_registered, r.journey_entries, r.issues_logged, r.actions_taken, r.issues_resolved, r.escalations, r.ovr_filed, r.reviews_done, r.minutes_logged, r.active_cases, r.open_issues, r.no_action_yet, r.followups_due_today, r.followups_overdue, r.response_breaches, r.resolution_breaches, r.escalated_waiting]) }];
+    store.exports["case_management_activity_" + d] = [{ title: `Activity ${d}${dailyUser ? " — " + pname(dailyUser) : ""}`, headers: ["Time", "Person", "Event", "Case", "Patient", "Reference", "Detail", "Outcome", "Priority", "Minutes"],
+      rows: feed.map((f) => [fmtTime(f.occurred_at), pname(f.actor_id), f.headline, f.case_number, f.patient_name, f.ref_no, f.detail, f.outcome, f.priority, f.minutes]) }];
+    const z = (v, bad) => (v ? `<span class="${bad ? "cma-c-bad" : ""}">${v}</span>` : '<span class="cma-muted">0</span>');
+    return `<div class="cma-bar-tools cma-noprint"><button class="cma-btn alt" data-act="prev">◀ Previous day</button><label>Day<input id="cmaDay" type="date" class="cma-in" value="${d}" max="${todayStr()}"></label>
+      <button class="cma-btn alt" data-act="next">Next day ▶</button><button class="cma-btn alt" data-act="today">Today</button><span class="cma-sp"></span>
+      <button class="cma-btn" data-act="refresh">Refresh</button>${exportBtn("case_management_daily_board_" + d, "Export board")}<button class="cma-btn alt" data-act="print" data-title="Case Management — Daily Tracker ${d}">Print</button></div>
+    <div id="cmaPrint">
+    <div class="cma-g6">${kpi("Cases registered", sum("cases_registered"))}${kpi("Issues logged", sum("issues_logged"))}${kpi("Actions documented", sum("actions_taken"))}${kpi("Issues resolved", sum("issues_resolved"))}${kpi("Escalations", sum("escalations"), "", sum("escalations") ? "warn" : "")}${kpi("Logged effort", `${(sum("minutes_logged") / 60).toFixed(1)} h`, `${sum("minutes_logged")} min`)}</div>
+    ${weekend ? '<div class="cma-info">This day is a weekend (Friday / Saturday): no activity is expected.</div>' : idle.length ? `<div class="cma-note"><b>No recorded work on ${esc(d)}:</b> ${idle.map((r) => esc(r.full_name)).join(", ")}</div>` : '<div class="cma-info">Everyone on the team has recorded work on this day.</div>'}
+    ${card("Team board", table([
+      { h: "Name", f: (r) => `<a class="cma-link" data-user="${esc(r.user_id)}">${esc(r.full_name)}</a> <span class="cma-pill ${r.is_case_manager ? "cma-p-gd" : "cma-p-fr"}">${r.is_case_manager ? "CM" : "SUP"}</span>` },
+      { h: "First", f: (r) => fmtTime(r.first_activity_at) }, { h: "Last", f: (r) => fmtTime(r.last_activity_at) },
+      { h: "New cases", cls: "n", f: (r) => z(r.cases_registered) }, { h: "Journey", cls: "n", f: (r) => z(r.journey_entries) }, { h: "Issues logged", cls: "n", f: (r) => z(r.issues_logged) },
+      { h: "Actions", cls: "n", f: (r) => z(r.actions_taken) }, { h: "Resolved", cls: "n", f: (r) => z(r.issues_resolved) }, { h: "Escal.", cls: "n", f: (r) => z(r.escalations) },
+      { h: "OVR", cls: "n", f: (r) => z(r.ovr_filed) }, { h: "Reviews", cls: "n", f: (r) => z(r.reviews_done) }, { h: "Min", cls: "n", f: (r) => z(r.minutes_logged) },
+    ], rows), "Work recorded on the selected day. Click a name to see exactly what that person did.")}
+    ${card("Standing position (right now)", table([
+      { h: "Name", f: (r) => esc(r.full_name) }, { h: "Active cases", cls: "n", f: (r) => num(r.active_cases) }, { h: "Open issues", cls: "n", f: (r) => num(r.open_issues) },
+      { h: "No action yet", cls: "n", f: (r) => z(r.no_action_yet, true) }, { h: "Follow-up today", cls: "n", f: (r) => z(r.followups_due_today) }, { h: "Follow-up overdue", cls: "n", f: (r) => z(r.followups_overdue, true) },
+      { h: "Past response target", cls: "n", f: (r) => z(r.response_breaches, true) }, { h: "Past resolution target", cls: "n", f: (r) => z(r.resolution_breaches, true) }, { h: "Escalations waiting", cls: "n", f: (r) => z(r.escalated_waiting, true) },
+    ], rows), "Open workload as of now (not specific to the selected day).")}
+    ${card(`Activity log — ${esc(d)}${dailyUser ? " · " + esc(pname(dailyUser)) : " · whole team"}`, (dailyUser ? '<div class="cma-noprint" style="margin-bottom:6px"><a class="cma-link" data-user="">Show whole team</a></div>' : "") + table([
+      { h: "Time", f: (f) => fmtTime(f.occurred_at) }, { h: "Person", f: (f) => esc(pname(f.actor_id)) },
+      { h: "Event", f: (f) => { const e = EVENTS[f.event_type] || [f.event_type, "#64748b"]; return `<span class="cma-dot" style="background:${e[1]}"></span>${esc(f.headline || e[0])}`; } },
+      { h: "Case", f: (f) => caseLink(f.case_id, `${f.case_number} · ${f.patient_name}`) }, { h: "Ref", f: (f) => esc(f.ref_no) },
+      { h: "Detail", f: (f) => esc(f.detail) + (f.outcome ? ` <span class="cma-pill cma-p-na">${esc(pretty(f.outcome))}</span>` : "") + (f.priority ? ` <span class="cma-pill cma-p-fr">${esc(PRIORITY_L[f.priority] || f.priority)}</span>` : "") },
+      { h: "Min", cls: "n", f: (f) => (f.minutes ?? "") },
+    ], feed, "No recorded activity"), `${feed.length} event(s). Every entry is time-stamped by the system when it was saved.`)}
+    </div>`;
+  }
+
+  /* =========================================================================================
+   * NEEDS ATTENTION
+   * ========================================================================================= */
+  let attMgr = "";
+  async function attention() {
+    const [ir, cr] = await Promise.all([
+      get("cm_issue_facts", { select: "id,issue_number,case_id,case_number,patient_name,case_manager_id,issue_domain,issue_type,priority,status,logged_at,first_action_at,last_action_at,sla_response_hours,sla_resolution_hours,next_follow_up_due,barrier_owner", status: "neq.resolved", order: "logged_at.asc", limit: 2000 }),
+      get("cm_cases_analytics", { select: "id,case_number,patient_name,case_manager_id,payer_class,cancer_group,current_stage_no,current_stage_label,days_in_stage,last_activity_at,diagnosis_date,first_treatment_date,created_at", case_status: "eq.active", limit: 5000 }),
+    ]);
+    const now = Date.now(), today = todayStr();
+    const mine = (x) => !attMgr || x.case_manager_id === attMgr;
+    const issues = (ir.data || []).filter(mine), cases = (cr.data || []).filter(mine);
+    const ago = (t) => (now - new Date(t).getTime()) / 36e5;
+    const tStall = cf("t_stalled_stage_days", 30), tMon = cf("t_monitor_days", 14), tIntake = cf("t_intake_hours", 48), tx = cf("t_dx_to_tx_days", 30);
+    const gp = {
+      esc: issues.filter((i) => i.status === "escalated"),
+      noresp: issues.filter((i) => !i.first_action_at && ago(i.logged_at) > i.sla_response_hours),
+      overdue: issues.filter((i) => ago(i.logged_at) > i.sla_resolution_hours),
+      fu: issues.filter((i) => i.next_follow_up_due && i.next_follow_up_due < today && i.status !== "escalated"),
+      stalled: cases.filter((c) => c.current_stage_no != null && Number(c.days_in_stage) >= tStall),
+      idle: cases.filter((c) => c.last_activity_at && ago(c.last_activity_at) > tMon * 24),
+      nostage: cases.filter((c) => c.current_stage_no == null && ago(c.created_at) > tIntake),
+      tx: cases.filter((c) => c.diagnosis_date && !c.first_treatment_date && (parseD(today) - parseD(c.diagnosis_date)) / 864e5 > tx),
+    };
+    const ih = [
+      { h: "Issue", f: (x) => esc(x.issue_number) }, { h: "Case", f: (x) => caseLink(x.case_id, `${x.case_number} · ${x.patient_name}`) }, { h: "Case manager", f: (x) => esc(pname(x.case_manager_id)) },
+      { h: "Type", f: (x) => esc(lkl("issue_domain", x.issue_domain) + " › " + lkl("issue_type", x.issue_type)) }, { h: "Priority", f: (x) => esc(PRIORITY_L[x.priority] || x.priority) },
+      { h: "Open for", cls: "n", f: (x) => hrs(ago(x.logged_at)) }, { h: "Last action", f: (x) => (x.last_action_at ? fmtDT(x.last_action_at) : '<span class="cma-c-bad">none</span>') },
+      { h: "Next follow-up", f: (x) => esc(x.next_follow_up_due || "—") },
+    ];
+    const ch = [
+      { h: "Case", f: (x) => caseLink(x.id, `${x.case_number} · ${x.patient_name}`) }, { h: "Case manager", f: (x) => esc(pname(x.case_manager_id)) },
+      { h: "Pathway", f: (x) => esc(x.payer_class === "governmental" ? "Governmental" : pretty(x.payer_class)) }, { h: "Cancer", f: (x) => esc(x.cancer_group === "unclassified" ? "—" : lkl("cancer_group", x.cancer_group)) },
+      { h: "Current stage", f: (x) => esc(x.current_stage_no ? `${x.current_stage_no}. ${x.current_stage_label || ""}` : "Not defined") }, { h: "Days in stage", cls: "n", f: (x) => x.days_in_stage ?? "—" },
+      { h: "Last activity", f: (x) => fmtDT(x.last_activity_at) }, { h: "Diagnosis", f: (x) => esc(x.diagnosis_date || "—") },
+    ];
+    const defs = [
+      ["esc", "Escalated issues waiting for the supervisor", "bad", ih],
+      ["noresp", "No first action, past response target", "bad", ih],
+      ["overdue", "Open past resolution target", "bad", ih],
+      ["fu", "Follow-up date passed with no new action", "warn", ih],
+      ["stalled", `Cases stuck in the same journey stage ≥ ${tStall} days`, "warn", ch],
+      ["idle", `Active cases with no recorded activity for > ${tMon} days`, "warn", ch],
+      ["nostage", `Journey stage still not defined after ${tIntake} hours`, "warn", ch],
+      ["tx", `Diagnosed, no first treatment recorded, > ${tx} days`, "bad", ch],
+    ];
+    const mgrs = profiles.filter((p) => p.is_case_manager && p.is_active);
+    store.exports["case_management_attention"] = defs.map(([k, t]) => ({ title: t, headers: ["Case", "Patient", "Case manager", "Reference / stage"], rows: gp[k].map((x) => [x.case_number, x.patient_name, pname(x.case_manager_id), x.issue_number || x.current_stage_label || ""]) }));
+    return `<div class="cma-bar-tools cma-noprint"><label>Case manager<select id="cmaAttMgr" class="cma-in"><option value="">All case managers</option>${mgrs.map((m) => `<option value="${esc(m.id)}" ${attMgr === m.id ? "selected" : ""}>${esc(m.full_name)}</option>`).join("")}</select></label><span class="cma-sp"></span><button class="cma-btn" data-act="refresh">Refresh</button>${exportBtn("case_management_attention", "Export lists")}</div>
+    <div class="cma-g4">${defs.map(([k, t, tone]) => kpi(t, gp[k].length, "", gp[k].length ? tone : "ok")).join("")}</div>
+    ${defs.map(([k, t, , cols]) => `<details class="cma-det" ${gp[k].length ? "open" : ""}><summary>${esc(t)} (${gp[k].length})</summary><div>${table(cols, gp[k].slice(0, 100), "Nothing to show")}${gp[k].length > 100 ? `<div class="cma-muted" style="padding:6px">Showing first 100 of ${gp[k].length}. Export for the full list.</div>` : ""}</div></details>`).join("")}`;
+  }
+
+  /* =========================================================================================
+   * SCORECARDS
+   * ========================================================================================= */
+  async function managers() {
+    const r = await rpc("cm_manager_scorecard", { p_from: period.from, p_to: period.to });
+    const rows = r.data || [], cap = cf("t_caseload_capacity", 80), minI = cf("t_min_issues", 5);
+    const w = (k, d) => cf(k, d);
+    const comps = [
+      ["c_resp", "First response", "resp_met", "resp_due", "w_cm_response"], ["c_res", "Resolution", "res_met", "res_due", "w_cm_resolution"],
+      ["c_fu", "Follow-up kept", "fu_met", "fu_due", "w_cm_followup"], ["c_mon", "Monitoring", "mon_ok", "mon_active", "w_cm_monitoring"],
+      ["c_intake", "Intake", "intake_met", "intake_due", "w_cm_intake"], ["c_backlog", "Backlog", null, null, "w_cm_backlog"], ["c_review", "Review", "review_yes", null, "w_cm_review"],
+    ];
+    store.exports["case_management_manager_scorecard"] = [{ title: `Case manager scorecard ${period.from} to ${period.to}`,
+      headers: ["Rank", "Case manager", "Score", "Rating", "Data coverage %", "Active cases", "New cases", "Issues logged", "Actions", "Hours logged", "Open issues", "Open past target", "Avg response h", "Avg resolution h", ...comps.map((c) => c[1] + " %"), "Last activity"],
+      rows: rows.map((x, i) => [i + 1, x.full_name, x.score, (BAND[x.band] || BAND.na)[0], x.coverage_pct, x.active_cases, x.new_cases, x.issues_logged, x.actions_count, (x.time_spent_min / 60).toFixed(1), x.open_issues, x.overdue_open, x.avg_response_h, x.avg_resolution_h, ...comps.map((c) => x[c[0]]), fmtDT(x.last_activity_at)]) }];
+    const maxScore = 100;
+    const chart = rows.filter((x) => x.score != null).map((x) => `<div class="cma-bar"><div class="cma-bl">${esc(x.full_name)}</div><div class="cma-bt"><div class="cma-bf" style="width:${(x.score / maxScore) * 100}%;background:${x.band === "excellent" ? "#059669" : x.band === "good" ? "#2563eb" : x.band === "fair" ? "#d97706" : "#dc2626"}"></div></div><div class="cma-bv">${x.score}</div></div>`).join("");
+    const body = rows.map((x, i) => {
+      const flags = [];
+      if (x.low_volume) flags.push(`Low volume (< ${minI} issues in period): read the score with care`);
+      if (x.coverage_pct != null && x.coverage_pct < 60) flags.push(`Only ${x.coverage_pct}% of the scoring weight had data`);
+      if (x.active_cases > cap) flags.push(`Caseload ${x.active_cases} is above the reference capacity of ${cap}`);
+      const id = "cmaD" + i;
+      const detail = `<tr id="${id}" class="cma-trow-d" style="display:none"><td colspan="15"><div class="cma-g3">
+        <div><b>How the score was built</b><table class="cma-t"><tbody>${comps.map(([k, l, m, d, wk]) => `<tr><td>${l}</td><td class="n">${num(w(wk, 0))} wt</td><td class="n">${cell(x[k], d ? x[m] : null, d ? x[d] : null)}</td><td class="cma-muted">${k === "c_backlog" ? `${x.open_issues - x.overdue_open} of ${x.open_issues} open issues within target` : k === "c_review" ? `${x.review_yes} met · ${x.review_no} not met` : `${x[m]} of ${x[d]}`}</td></tr>`).join("")}</tbody></table></div>
+        <div><b>Activity in period</b><table class="cma-t"><tbody><tr><td>New cases</td><td class="n">${x.new_cases}</td></tr><tr><td>Journey updates</td><td class="n">${x.journey_updates}</td></tr><tr><td>Issues logged</td><td class="n">${x.issues_logged}</td></tr><tr><td>Actions documented</td><td class="n">${x.actions_count}</td></tr><tr><td>Effort logged</td><td class="n">${(x.time_spent_min / 60).toFixed(1)} h</td></tr><tr><td>Avg first response</td><td class="n">${hrs(x.avg_response_h)}</td></tr><tr><td>Avg resolution</td><td class="n">${hrs(x.avg_resolution_h)}</td></tr><tr><td>Issues blocked by external parties</td><td class="n">${x.ext_barrier_issues}</td></tr><tr><td>OVR filed</td><td class="n">${x.ovr_filed}</td></tr></tbody></table></div>
+        <div><b>Notes</b>${flags.length ? flags.map((f) => `<div class="cma-note" style="margin-top:6px">${esc(f)}</div>`).join("") : '<div class="cma-muted" style="margin-top:6px">No data-quality warnings.</div>'}<div class="cma-muted" style="margin-top:6px">Supervisors: ${esc((x.supervisor_ids || []).map(pname).join("، ") || "—")}<br>Last recorded work: ${esc(fmtDT(x.last_activity_at))}</div><div style="margin-top:8px"><a class="cma-link cma-noprint" data-gouser="${esc(x.manager_id)}">See today's activity</a></div></div></div></td></tr>`;
+      return `<tr><td class="n">${i + 1}</td><td><a class="cma-link" data-toggle="${id}">${esc(x.full_name)}</a>${flags.length ? ' <span title="' + esc(flags.join(" | ")) + '">⚠</span>' : ""}</td>
+        <td class="n"><b style="font-size:15px">${x.score == null ? "—" : x.score}</b></td><td>${band(x.band)}</td><td class="n">${x.coverage_pct == null ? "—" : x.coverage_pct + "%"}</td>
+        <td class="n"><span class="${x.active_cases > cap ? "cma-c-bad" : ""}">${x.active_cases}</span></td><td class="n">${x.issues_logged}</td><td class="n">${x.actions_count}</td>
+        ${comps.map(([k, , m, d]) => `<td class="n">${cell(x[k], d ? x[m] : null, d ? x[d] : null)}</td>`).join("")}</tr>${detail}`;
+    }).join("");
+    return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Case Manager Performance Scorecard">Print / Save PDF</button>${exportBtn("case_management_manager_scorecard")}`)}
+    <div id="cmaPrint">
+    <div class="cma-info">Score = weighted average of the components below (weights in Settings). A component with nothing to measure in the period shows <b>n/a</b> and the remaining weights are re-scaled, so nobody is penalised for missing data. Click a name for the breakdown. Use alongside the supervisor's case reviews and professional judgement.</div>
+    ${card("Overall score", chart ? `<div class="cma-bars">${chart}</div>` : '<div class="cma-muted">No scored case managers in this period</div>', `Rating: Excellent ≥ ${cf("t_band_excellent", 90)} · Good ≥ ${cf("t_band_good", 80)} · Needs improvement ≥ ${cf("t_band_fair", 70)} · below = Unsatisfactory`)}
+    ${card("Scorecard", rows.length ? `<div class="cma-scroll"><table class="cma-t"><thead><tr><th>#</th><th>Case manager</th><th>Score</th><th>Rating</th><th>Data</th><th>Active cases</th><th>Issues</th><th>Actions</th>${comps.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>` : '<div class="cma-muted">No data</div>', "Component values are the share of items that met the target (hover for counts).")}
+    </div>`;
+  }
+
+  async function supervisors() {
+    const r = await rpc("cm_supervisor_scorecard", { p_from: period.from, p_to: period.to });
+    const rows = r.data || [];
+    store.exports["case_management_supervisor_scorecard"] = [{ title: `Supervisor scorecard ${period.from} to ${period.to}`,
+      headers: ["Supervisor", "Score", "Rating", "Data coverage %", "Team size", "Team cases", "Team score", "Escalations answered in target %", "Avg escalation response h", "Reviews done", "Reviews required", "Review coverage %", "Team at/above line %"],
+      rows: rows.map((x) => [x.full_name, x.score, (BAND[x.band] || BAND.na)[0], x.coverage_pct, x.team_size, x.team_cases, x.c_team, x.c_escalation, x.avg_esc_response_h, x.reviews_done, x.reviews_required, x.c_review, x.c_consistency]) }];
+    return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Supervisor Performance Scorecard">Print / Save PDF</button>${exportBtn("case_management_supervisor_scorecard")}`)}
+    <div id="cmaPrint"><div class="cma-info">Supervisor score combines: team performance weighted by caseload, escalations answered within ${cf("t_escalation_hours", 24)} h, supervisor case-review coverage (target ${cf("t_reviews_per_cm_month", 4)} reviews per case manager per 30 days), and the share of the team at or above the “Needs improvement” line.</div>
+    ${card("Supervisor scorecard", table([
+      { h: "Supervisor", f: (x) => esc(x.full_name) }, { h: "Score", cls: "n", f: (x) => `<b style="font-size:15px">${x.score == null ? "—" : x.score}</b>` }, { h: "Rating", f: (x) => band(x.band) },
+      { h: "Data", cls: "n", f: (x) => (x.coverage_pct == null ? "—" : x.coverage_pct + "%") }, { h: "Team", cls: "n", f: (x) => `${x.team_size} CM · ${x.team_cases} cases` },
+      { h: "Team score", cls: "n", f: (x) => cell(x.c_team) },
+      { h: "Escalations in target", cls: "n", f: (x) => cell(x.c_escalation, x.esc_met, x.esc_due) }, { h: "Avg escalation response", cls: "n", f: (x) => hrs(x.avg_esc_response_h) },
+      { h: "Reviews done / required", cls: "n", f: (x) => `${x.reviews_done} / ${x.reviews_required}` }, { h: "Review coverage", cls: "n", f: (x) => cell(x.c_review) },
+      { h: "Team consistency", cls: "n", f: (x) => cell(x.c_consistency, x.team_at_or_above, x.team_scored) },
+    ], rows, "No supervisors with data in this period"))}</div>`;
+  }
+
+  /* =========================================================================================
+   * SETTINGS
+   * ========================================================================================= */
+  async function settings() {
+    await loadConfig();
+    const groups = [...new Set(cfgRows.map((r) => r.grp))];
+    const sumW = (g) => cfgRows.filter((r) => r.grp === g).reduce((a, r) => a + Number(r.value), 0);
+    return `<div class="cma-note">Changes apply immediately to <b>all</b> figures, including past periods, because scores are calculated live from the recorded data. The starting values are reference points, not hospital policy: agree them with management before using the scores formally.</div>
+    <div class="cma-g2"><div>${groups.map((g) => card(g, `<div class="cma-set">${cfgRows.filter((r) => r.grp === g).map((r) => `<label for="cfg_${esc(r.key)}">${esc(r.label)}</label><input class="cma-in" id="cfg_${esc(r.key)}" data-cfg="${esc(r.key)}" type="number" min="0" step="any" value="${esc(r.value)}">`).join("")}</div>${/weights/.test(g) ? `<div class="cma-muted" style="margin-top:6px">Weights total ${sumW(g)} (they are re-scaled automatically, so they do not need to add up to 100).</div>` : ""}`)).join("")}</div>
+    <div>${card("Service levels per priority (hours)", `<div class="cma-sub">First action and resolution targets used by every response / resolution measure.</div><table class="cma-t"><thead><tr><th>Priority</th><th>First action within</th><th>Resolved within</th></tr></thead><tbody>${["critical", "high", "medium", "low"].map((p) => { const s = slaRows.find((x) => x.priority === p) || {}; return `<tr><td>${PRIORITY_L[p]}</td><td><input class="cma-in" style="width:90px" type="number" min="1" data-sla="${p}" data-f="response_hours" value="${esc(s.response_hours)}"></td><td><input class="cma-in" style="width:90px" type="number" min="1" data-sla="${p}" data-f="resolution_hours" value="${esc(s.resolution_hours)}"></td></tr>`; }).join("")}</tbody></table>`)}
+    <button class="cma-btn" data-act="saveSettings">Save all changes</button> <button class="cma-btn alt" data-act="reloadCfg">Discard / reload</button></div></div>`;
+  }
+
+  async function saveSettings() {
+    const hdr = { ...headers(), Prefer: "return=representation" };
+    let changed = 0, failed = 0;
+    for (const el of document.querySelectorAll("[data-cfg]")) {
+      const k = el.dataset.cfg, v = Number(el.value);
+      if (isNaN(v) || v < 0) { failed++; continue; }
+      if (cfg[k] === v) continue;
+      try { const r = await axios.patch(`${BASE}/rest/v1/cm_perf_config`, { value: v }, { headers: hdr, params: { key: `eq.${k}` } }); if ((r.data || []).length) changed++; else failed++; } catch (_) { failed++; }
+    }
+    const slaMap = {};
+    document.querySelectorAll("[data-sla]").forEach((el) => { (slaMap[el.dataset.sla] ||= {})[el.dataset.f] = Number(el.value); });
+    for (const [p, body] of Object.entries(slaMap)) {
+      const old = slaRows.find((x) => x.priority === p) || {};
+      if (!(body.response_hours > 0 && body.resolution_hours > 0)) { failed++; continue; }
+      if (old.response_hours === body.response_hours && old.resolution_hours === body.resolution_hours) continue;
+      try { const r = await axios.patch(`${BASE}/rest/v1/cm_priority_sla`, body, { headers: hdr, params: { priority: `eq.${p}` } }); if ((r.data || []).length) changed++; else failed++; } catch (_) { failed++; }
+    }
+    if (failed) toast(`${changed} saved, ${failed} could not be saved (check the values and your project-manager permission)`, "error");
+    else toast(changed ? `${changed} setting(s) saved` : "No changes to save");
+    await loadConfig(); render();
+  }
+
+  /* =========================================================================================
+   * METHOD & STANDARDS
+   * ========================================================================================= */
+  async function method() {
+    const wl = (k, d) => num(cf(k, d));
+    return `<div class="cma-card cma-meth"><h3>How this module measures case management</h3>
+    <p>The design follows the principles used by case management and quality programmes in oncology hospitals worldwide. It is <b>aligned with</b> these frameworks; it is not a certification against any of them, and every threshold is editable in Settings.</p>
+    <h4>Frameworks used</h4><ul>
+      <li><b>CMSA Standards of Practice for Case Management</b>: the case life-cycle (intake and assessment, planning, coordination, monitoring, transition / closure). Mapped to: case registration and journey stage at intake, issue classification, documented actions with outcome and follow-up date, monitoring of active cases, case closure with a reason and reopening with a note.</li>
+      <li><b>Donabedian structure–process–outcome model</b>: process measures (timeliness, follow-through, documentation) are scored per person; outcome measures (diagnosis-to-treatment interval, issues resolved, harm events) are reported for the service.</li>
+      <li><b>Balanced scorecard</b>: several weighted perspectives instead of one number, so volume alone cannot hide poor timeliness or poor documentation.</li>
+      <li><b>Service-level targets by priority</b> (response and resolution hours), the same approach used in service-management practice, so urgent issues are held to tighter targets.</li>
+      <li><b>Oncology timeliness indicators</b>: interval from diagnosis to first treatment (a widely used quality indicator; breast cancer is reported separately). Targets default to ${wl("t_dx_to_tx_days", 30)} / ${wl("t_dx_to_tx_max_days", 60)} days and must be confirmed with the clinical leadership.</li>
+      <li><b>Patient-safety incident reporting</b> (JCI / Joint Commission-style, WHO classification principles): harm degree, near miss, sentinel event, contributing factors, disclosure, preventability. Medication errors keep the NCC MERP categories already on the OVR form.</li>
+      <li><b>Case-file audit</b> (NCQA / URAC-style): the supervisor's six-item case review (assessment, plan, classification, documentation, follow-up, communication) feeds the quality component.</li>
+    </ul>
+    <h4>Case manager score</h4><ul>
+      <li><b>First response on target</b> (weight ${wl("w_cm_response", 20)}): issues whose first documented action came within the priority's response target, among those due.</li>
+      <li><b>Resolution on target</b> (${wl("w_cm_resolution", 20)}): issues resolved within the priority's resolution target, among those due.</li>
+      <li><b>Follow-up kept</b> (${wl("w_cm_followup", 15)}): follow-up dates the case manager set that were honoured with a new action within ${wl("t_followup_grace_days", 1)} day grace.</li>
+      <li><b>Monitoring</b> (${wl("w_cm_monitoring", 15)}): active cases with any recorded work in the last ${wl("t_monitor_days", 14)} days.</li>
+      <li><b>Intake</b> (${wl("w_cm_intake", 10)}): new cases whose journey stage was defined within ${wl("t_intake_hours", 48)} hours of registration.</li>
+      <li><b>Backlog</b> (${wl("w_cm_backlog", 10)}): open issues that are not yet past their resolution target.</li>
+      <li><b>Case-review result</b> (${wl("w_cm_review", 10)}): share of supervisor checklist items answered Yes (Not applicable is ignored).</li>
+    </ul>
+    <h4>Supervisor score</h4><ul>
+      <li><b>Team performance</b> (${wl("w_sup_team", 40)}): case-weighted average of the team's scores.</li>
+      <li><b>Escalations answered</b> (${wl("w_sup_escalation", 20)}): escalated issues where the supervisor acted within ${wl("t_escalation_hours", 24)} hours.</li>
+      <li><b>Case-review coverage</b> (${wl("w_sup_review", 25)}): reviews done against ${wl("t_reviews_per_cm_month", 4)} per case manager per 30 days.</li>
+      <li><b>Team consistency</b> (${wl("w_sup_consistency", 15)}): share of the team at or above the “Needs improvement” line.</li>
+    </ul>
+    <h4>Reading the numbers responsibly</h4><ul>
+      <li>A case manager with very few issues in the period is flagged <b>Low volume</b>; the score is shown but is less reliable.</li>
+      <li>The <b>Data</b> column shows how much of the scoring weight actually had data behind it.</li>
+      <li>Case managers are credited for what is recorded. Complete, honest documentation is therefore part of the measurement, and the Needs Attention tab shows where records look stale.</li>
+      <li>Issues blocked by funders or other departments are labelled by <b>barrier source</b>, so delays outside the case manager's control can be seen and escalated rather than counted as personal failure.</li>
+      <li>All days are Cairo calendar days; the weekend (Friday / Saturday) is not counted as missing activity on the Daily Tracker.</li>
+    </ul></div>`;
+  }
+
+  /* ---------------- public API ---------------- */
+  window.loadCaseManagementAnalytics = () => { ensure(); render(); };
+  try { if (document.body) ensure(); else document.addEventListener("DOMContentLoaded", ensure); } catch (_) {}
+})();
