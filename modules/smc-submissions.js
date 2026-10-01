@@ -250,6 +250,17 @@
     //         pending_review()). Shown informationally only, no button,
     //         so it doesn't just silently disappear from the screen —
     //         it auto-finalizes the moment the primary case is approved.
+    // Every row also carries reviewMode (from pipeline_state.review_mode,
+    // written by decree_submission_prepare.py):
+    //   'full'  - the whole freshly-extracted file needs labeling (default,
+    //             also what attempts created before this field existed are).
+    //   'delta' - the patient's file is ALREADY labeled in R2; the document
+    //             being opened holds ONLY the NEW DMS archive pages. The
+    //             operator labels just those; the document-review edge
+    //             function stores them at delta/<id>.pdf and finalize
+    //             appends them to the labeled file. Nothing in the upload
+    //             code below differs between the two modes: it always PUTs
+    //             to whatever put_url the edge function hands back.
     let smcReviewRows = [];
     // Groups of smcReviewRows keyed by patient identifier (nationalId or
     // patientName) — built once in loadSmcSubmissionData() and used by
@@ -1768,6 +1779,8 @@
                         tumorType: c?.tumor_type || '',
                         tumorTypeCustom: c?.tumor_type_custom || '',
                         reviewUrl: pipelineState.review_url || null,
+                        reviewMode: pipelineState.review_mode === 'delta' ? 'delta' : 'full',
+                        deltaCount: Array.isArray(pipelineState.delta_ids) ? pipelineState.delta_ids.length : 0,
                         preRequestId: pipelineState.pre_request_id || '',
                         linkedPrimaryCaseId: pipelineState.linked_primary_case_id ?? null,
                         // Any OPEN decree_request_requirements row for this case —
@@ -1919,8 +1932,11 @@
                 const finishedBadge = smcFinishedDocs.has(Number(r.caseId))
                     ? `<span class="px-2 py-1 rounded text-xs bg-amber-100 text-amber-800 font-semibold"><i class="ri-hourglass-line"></i> منتهي — بانتظار الرفع</span>`
                     : '';
-                action = `${finishedBadge}<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
-                               <i class="ri-file-search-line"></i> مراجعة المستند
+                const deltaBadge = r.reviewMode === 'delta'
+                    ? `<span class="px-2 py-1 rounded text-xs bg-amber-50 text-amber-800 border border-amber-300 font-semibold" title="ملف المريض مصنّف سابقاً — ستظهر لك الأوراق الجديدة من أرشيف DMS فقط وتُضاف تلقائياً إلى الملف المصنّف"><i class="ri-file-add-line"></i> أوراق جديدة فقط</span>`
+                    : '';
+                action = `${deltaBadge}${finishedBadge}<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                               <i class="ri-file-search-line"></i> ${r.reviewMode === 'delta' ? 'مراجعة الأوراق الجديدة' : 'مراجعة المستند'}
                            </button>`;
             }
             // Show sibling count badge if this patient has multiple entries
@@ -1990,6 +2006,7 @@
             'رقم الطلب (الحالة)': r.caseId ?? '',
             'رقم طلب MDT': r.preRequestId || '',
             'الحالة': kindLabels[r.kind] || r.kind || '',
+            'نوع المراجعة': r.reviewMode === 'delta' ? 'أوراق جديدة فقط' : 'الملف كاملاً',
             'مرتبط بطلب رقم': r.linkedPrimaryCaseId ?? '',
             'نوع الورم': smcCancerTypeText(r.tumorType, r.tumorTypeCustom),
             'محاولات سابقة فشلت': (r.openRequirements || []).join(' | '),
@@ -2052,6 +2069,7 @@
                 caseId: row.caseId,
                 reviewUrl: row.reviewUrl,
                 nationalId: row.nationalId,
+                reviewMode: row.reviewMode,
                 onApproved: () => {
                     closeReviewModal();
                     finish({ approved: true, caseId: row.caseId });
@@ -2212,7 +2230,9 @@
         const refreshBar = () => {
             if (!overlay.isConnected) return;
             const finished = smcFinishedDocs.size;
-            q('#smcBatchProgress').textContent = index < queue.length ? `ملف ${index + 1} من ${queue.length}` : 'تمت مراجعة كل الملفات';
+            q('#smcBatchProgress').textContent = index < queue.length
+                ? `ملف ${index + 1} من ${queue.length}${queue[index].reviewMode === 'delta' ? ' — أوراق جديدة فقط' : ''}`
+                : 'تمت مراجعة كل الملفات';
             if (!smcBatchUploading) q('#smcBatchStatus').textContent = `منتهية بانتظار الرفع: ${finished}`;
             const btn = q('#smcBatchUpload');
             btn.disabled = finished === 0 || smcBatchUploading;
@@ -2246,6 +2266,7 @@
                 caseId: row.caseId,
                 reviewUrl: row.reviewUrl,
                 nationalId: row.nationalId,
+                reviewMode: row.reviewMode,
                 deferUpload: true,
                 onFinished: (result) => {
                     if (closed || myIndex !== index) return;   // stale callback

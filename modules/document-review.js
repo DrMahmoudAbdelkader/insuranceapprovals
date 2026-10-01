@@ -31,8 +31,16 @@
 //       caseId: row.case_id,
 //       reviewUrl: row.pipeline_state.review_url,
 //       nationalId: row.patient_national_id,   // display only
+//       reviewMode: row.pipeline_state.review_mode,   // optional, display only
 //       onApproved: () => { /* refresh the list / call phase=finalize */ }
 //   });
+//
+// reviewMode === 'delta' means the file being opened holds ONLY the patient's
+// NEW archive pages (the patient's existing labeled file is not shown again).
+// It only adds a banner saying so. Nothing else differs on the client: the
+// document-review edge function decides where the labeled result is stored
+// (delta/<id>.pdf instead of the permanent key) and finalize appends it to the
+// labeled file, so uploads, batch mode and onApproved/onFinished behave the same.
 //
 // BATCH MODE (used by smc-submissions.js "review many, upload once"):
 //
@@ -125,6 +133,7 @@
             .doc-review-finish-btn { width: 100%; padding: 12px; border-radius: 9px; border: none; background: #059669; color: #fff; font-weight: 700; cursor: pointer; font-size: 14px; margin-top: 14px; }
             .doc-review-finish-btn:disabled { background: #94a3b8; cursor: not-allowed; }
             .doc-review-status { flex-shrink: 0; margin-top: 10px; font-size: 13px; color: #475569; min-height: 18px; }
+            .doc-review-delta-banner { flex-shrink: 0; margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; font-size: 13px; font-weight: 600; }
         `;
         document.head.appendChild(style);
         stylesInjected = true;
@@ -275,6 +284,7 @@
 
         container.innerHTML = `
             <div class="doc-review">
+                ${opts.reviewMode === 'delta' ? '<div class="doc-review-delta-banner">أوراق جديدة فقط من أرشيف DMS — صنّف هذه الصفحات فقط؛ سيتم إضافتها تلقائيًا إلى ملف المريض المصنّف سابقًا.</div>' : ''}
                 <div class="doc-review-header">
                     <span class="doc-review-progress"></span>
                     <span class="doc-review-national-id">${opts.nationalId || ''}</span>
