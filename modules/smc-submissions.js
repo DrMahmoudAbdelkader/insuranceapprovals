@@ -2322,7 +2322,8 @@
                     console.warn('[smc-submissions] finalize failed', caseId, error);
                 }
             }
-            showSmcMessage(`تم بدء التوقيع والتقديم لـ ${succeeded} طلب${failed ? `، وفشل بدء ${failed} طلب — يمكنك إعادة المحاولة منفرداً` : ''}.`, failed ? 'partial' : 'success');
+            showSmcMessage(`تم بدء التوقيع والتقديم لـ ${succeeded} طلب${failed ? `، وفشل بدء ${failed} طلب — يمكنك إعادة المحاولة منفرداً` : ''}. ستصلك رسالة في مركز الإشعارات عند انتهاء كل طلب، ورسالة أخيرة عند انتهاء الجميع.`, failed ? 'partial' : 'success');
+            if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
             toast(failed ? `اكتمل ${succeeded} واحتاج ${failed} إلى إعادة المحاولة` : 'تم بدء كل طلبات التوقيع والتقديم', failed ? 'partial' : 'success');
         } finally {
             smcFinalizing = false;
@@ -2546,12 +2547,22 @@
         const targetIds = Array.isArray(caseIds) ? caseIds : smcCaseRows.filter(r => rowInScope(r) && r.ready).map(r => Number(r.id));
         if (!targetIds.length) { showSmcMessage('لا توجد طلبات جاهزة للإرسال ضمن الفلاتر/التحديد الحالي — راجع رسائل التنبيه أعلاه أو عدّل الفلاتر.', 'partial'); return; }
 
+        // Prepare sessions: 1 running + 1 queued is the maximum. Refuse a third BEFORE the confirm
+        // (the edge function enforces the same rule server-side; this is just the early, friendly stop).
+        if (notifState.prepareActive >= 2) {
+            showSmcMessage('<strong>لا يمكن بدء جلسة إرسال جديدة الآن.</strong> توجد جلسة قيد التنفيذ وأخرى في الانتظار بالفعل؛ ستُلغى أي جلسة ثالثة. انتظر حتى تنتهي إحداهما — ستصلك رسالة في مركز الإشعارات.', 'error');
+            toast('مرفوض: جلستا إرسال قيد التنفيذ/الانتظار بالفعل', 'error');
+            return;
+        }
+        const queueWarning = notifState.prepareActive === 1
+            ? '⚠ توجد جلسة إرسال قيد التنفيذ الآن. ستُوضع هذه الجلسة في قائمة الانتظار وتبدأ تلقائياً فور انتهاء الأولى (ولن يمكن بدء جلسة ثالثة قبل ذلك).\n\n'
+            : '';
         const dupTargets = smcCaseRows.filter(r => targetIds.includes(Number(r.id)) && r.possibleDuplicate);
         const dupWarning = dupTargets.length
             ? `⚠ تنبيه: ${dupTargets.length} من الطلبات المحددة عليها علامة "تكرار محتمل" (نفس المريض ونفس الخطة). تأكد أنها ليست مكررة قبل المتابعة.\n\n`
             : '';
         const confirmed = global.confirm(
-            dupWarning +
+            queueWarning + dupWarning +
             `سيتم إرسال ${targetIds.length} طلب${targetIds.length > 1 ? '(ات)' : ''} فعلياً إلى موقع المجالس الطبيه الآن.\n` +
             `هذا إجراء حقيقي على موقع المجالس الطبيه ولا يمكن التراجع عنه بعد الإرسال.\n` +
             `تأكد أنك راجعت بيانات كل طلب أعلاه قبل المتابعة.\n\nهل تريد المتابعة؟`
@@ -2565,12 +2576,24 @@
 
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
-            showSmcMessage(`<strong>تم بدء الإرسال.</strong> ${escapeHtml(res.data?.message || 'سيتم تحديث حالة كل طلب تلقائياً عند انتهاء المعالجة.')}`, 'success');
-            toast('تم إرسال أمر البدء ', 'success');
+            if (res.data?.queued) {
+                showSmcMessage(`<strong>وُضعت الجلسة في قائمة الانتظار.</strong> ${escapeHtml(res.data.message || '')}`, 'partial');
+                toast('الجلسة في قائمة الانتظار حتى تنتهي الجلسة الجارية', 'partial');
+            } else {
+                showSmcMessage(`<strong>تم بدء الإرسال.</strong> ${escapeHtml(res.data?.message || 'سيتم تحديث حالة كل طلب تلقائياً عند انتهاء المعالجة.')}`, 'success');
+                toast('تم إرسال أمر البدء ', 'success');
+            }
+            if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
             setTimeout(loadSmcSubmissionData, 8000);
             setTimeout(loadSmcSubmissionData, 30000);
         } catch (error) {
-            showSmcMessage(`تعذر بدء الإرسال: ${escapeHtml(error.response?.data?.error || error.message)}. لم يتم تغيير أي طلب — يمكنك المحاولة مرة أخرى.`, 'error');
+            if (error.response?.data?.code === 'PREPARE_LIMIT') {
+                showSmcMessage(`<strong>تم رفض الطلب.</strong> ${escapeHtml(error.response.data.error)}`, 'error');
+                toast('مرفوض: لا يمكن بدء جلسة ثالثة', 'error');
+                if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
+            } else {
+                showSmcMessage(`تعذر بدء الإرسال: ${escapeHtml(error.response?.data?.error || error.message)}. لم يتم تغيير أي طلب — يمكنك المحاولة مرة أخرى.`, 'error');
+            }
         } finally {
             smcSending = false;
             if (submitBtn) submitBtn.disabled = smcCaseRows.filter(r => rowInScope(r) && r.ready).length === 0;
@@ -3386,6 +3409,180 @@
             await loadSmcSubmissionData();
         }
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Notification center (bell) — run notices for prepare / finalize
+    // ═══════════════════════════════════════════════════════════════════════
+    // Rows come from decree_notifications (written by the edge function and the
+    // workflows — see decree_notifications.sql). Rows older than 24h are
+    // deleted server-side (hourly) and ignored here regardless.
+    //
+    // ONE small RPC (decree_feed) does all the polling: every 60s while nothing
+    // is running, every 15s while a session/finalize is active or just started,
+    // nothing at all while the tab is hidden. Realtime is deliberately not used.
+    const NOTIF_TOAST_TYPE = { success: 'success', info: 'info', warning: 'partial', error: 'error' };
+    const NOTIF_COLORS = {
+        success: ['#ecfdf5', '#10b981', '#065f46'], info: ['#eff6ff', '#3b82f6', '#1e3a8a'],
+        warning: ['#fffbeb', '#f59e0b', '#78350f'], error: ['#fef2f2', '#ef4444', '#7f1d1d']
+    };
+    const notifState = {
+        items: [], prepareActive: 0, prepareWaiting: 0, finalizeActive: 0,
+        lastToastId: null, timer: null, fastUntil: 0, open: false, mounted: false
+    };
+
+    function notifAgo(iso) {
+        const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+        if (sec < 45) return 'الآن';
+        if (sec < 3600) return `منذ ${Math.round(sec / 60)} دقيقة`;
+        return `منذ ${Math.round(sec / 3600)} ساعة`;
+    }
+
+    function renderNotifications() {
+        const root = document.getElementById('decreeNotifRoot');
+        if (!root) return;
+        const unread = notifState.items.filter(n => !n.read_at).length;
+        const badge = root.querySelector('#decreeNotifBadge');
+        badge.textContent = unread > 9 ? '9+' : String(unread);
+        badge.style.display = unread ? 'flex' : 'none';
+
+        const running = [];
+        if (notifState.prepareActive > 0) running.push(`جلسة إرسال قيد التنفيذ${notifState.prepareWaiting > 0 ? ' · وجلسة في الانتظار' : ''}`);
+        if (notifState.finalizeActive > 0) running.push(`${notifState.finalizeActive} عملية توقيع وتقديم جارية`);
+        const strip = root.querySelector('#decreeNotifRunning');
+        strip.innerHTML = running.length
+            ? running.map(t => `<div><i class="ri-loader-4-line"></i> ${escapeHtml(t)}</div>`).join('')
+            : '<span style="color:#64748b">لا توجد عمليات جارية الآن</span>';
+
+        const list = root.querySelector('#decreeNotifList');
+        list.innerHTML = notifState.items.length ? notifState.items.map(n => {
+            const [bg, bar, fg] = NOTIF_COLORS[n.level] || NOTIF_COLORS.info;
+            return `<div data-notif-id="${Number(n.id)}" style="cursor:pointer;background:${bg};border-right:4px solid ${bar};color:${fg};padding:8px 10px;margin-bottom:6px;border-radius:8px;${n.read_at ? 'opacity:.6;' : ''}">
+                <div style="display:flex;justify-content:space-between;gap:8px;font-weight:700;font-size:13px;"><span>${escapeHtml(n.title)}</span>${n.read_at ? '' : '<span style="width:8px;height:8px;border-radius:50%;background:' + bar + ';flex:none;margin-top:4px"></span>'}</div>
+                ${n.body ? `<div style="font-size:12px;margin-top:3px;line-height:1.5">${escapeHtml(n.body)}</div>` : ''}
+                <div style="font-size:11px;opacity:.7;margin-top:4px">${notifAgo(n.created_at)}</div>
+            </div>`;
+        }).join('') : '<div style="text-align:center;color:#94a3b8;font-size:13px;padding:24px 0">لا توجد إشعارات</div>';
+    }
+
+    function applyNotifFeed(feed) {
+        notifState.prepareActive = Number(feed.prepare_active || 0);
+        notifState.prepareWaiting = Number(feed.prepare_waiting || 0);
+        notifState.finalizeActive = Number(feed.finalize_active || 0);
+        notifState.items = Array.isArray(feed.notifications) ? feed.notifications : [];
+
+        const maxId = notifState.items.reduce((m, n) => Math.max(m, Number(n.id)), 0);
+        if (notifState.lastToastId === null) {
+            notifState.lastToastId = maxId;            // first load: old items only light the badge, no toast flood
+        } else {
+            notifState.items.filter(n => Number(n.id) > notifState.lastToastId && !n.read_at)
+                .sort((a, b) => a.id - b.id)
+                .forEach(n => toast(`${n.title}${n.body ? ' — ' + n.body : ''}`, NOTIF_TOAST_TYPE[n.level] || 'info'));
+            notifState.lastToastId = Math.max(notifState.lastToastId, maxId);
+        }
+        renderNotifications();
+    }
+
+    function scheduleNotifPoll() {
+        clearTimeout(notifState.timer);
+        const fast = notifState.prepareActive > 0 || notifState.finalizeActive > 0 || Date.now() < notifState.fastUntil;
+        notifState.timer = setTimeout(pollNotifications, fast ? 15000 : 60000);
+    }
+
+    async function pollNotifications() {
+        clearTimeout(notifState.timer);
+        if (!document.hidden) {
+            try {
+                const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/decree_feed`, {}, { headers: getHeaders() });
+                applyNotifFeed(res.data || {});
+            } catch (e) {
+                console.warn('[smc-submissions] notification poll failed', e?.response?.status || e?.message);
+            }
+        }
+        scheduleNotifPoll();
+    }
+
+    // Call after dispatching something: polls now and keeps the fast cadence for 2 minutes.
+    global.decreeNotificationsRefresh = function (fastMs = 120000) {
+        notifState.fastUntil = Date.now() + fastMs;
+        pollNotifications();
+    };
+
+    async function notifMarkRead(ids) {
+        ids = ids.filter(Boolean);
+        if (!ids.length) return;
+        const now = new Date().toISOString();
+        notifState.items.forEach(n => { if (ids.includes(Number(n.id))) n.read_at = now; });
+        renderNotifications();
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/decree_notifications?id=in.(${ids.join(',')})`,
+                { read_at: now }, { headers: getHeaders() });
+        } catch (e) { console.warn('[smc-submissions] mark-read failed', e?.message); }
+    }
+
+    async function notifClearAll() {
+        const ids = notifState.items.map(n => Number(n.id));
+        if (!ids.length) return;
+        notifState.items = [];
+        renderNotifications();
+        try {
+            await axios.delete(`${SUPABASE_URL}/rest/v1/decree_notifications?id=in.(${ids.join(',')})`, { headers: getHeaders() });
+        } catch (e) { console.warn('[smc-submissions] clear failed', e?.message); }
+    }
+
+    function mountNotificationBell() {
+        if (notifState.mounted || document.getElementById('decreeNotifRoot')) return;
+        notifState.mounted = true;
+        const root = document.createElement('div');
+        root.id = 'decreeNotifRoot';
+        root.setAttribute('dir', 'rtl');
+        root.style.cssText = 'position:fixed;top:12px;left:14px;z-index:9998;font-family:inherit;';
+        root.innerHTML = `
+            <button type="button" id="decreeNotifBtn" title="مركز الإشعارات" style="position:relative;width:42px;height:42px;border-radius:50%;background:#fff;border:1px solid #cbd5e1;box-shadow:0 2px 8px rgba(0,0,0,.15);font-size:20px;cursor:pointer;">
+                <i class="ri-notification-3-line"></i>
+                <span id="decreeNotifBadge" style="display:none;position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;padding:0 4px;border-radius:9px;background:#ef4444;color:#fff;font-size:11px;font-weight:700;align-items:center;justify-content:center;">0</span>
+            </button>
+            <div id="decreeNotifPanel" style="display:none;position:absolute;top:50px;left:0;width:340px;max-width:92vw;max-height:70vh;overflow:auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.2);padding:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <strong style="font-size:14px;">الإشعارات</strong>
+                    <span>
+                        <button type="button" id="decreeNotifReadAll" style="font-size:12px;color:#2563eb;margin-left:10px;">تعليم الكل كمقروء</button>
+                        <button type="button" id="decreeNotifClear" style="font-size:12px;color:#dc2626;">مسح الكل</button>
+                    </span>
+                </div>
+                <div id="decreeNotifRunning" style="font-size:12px;background:#f1f5f9;border-radius:8px;padding:6px 10px;margin-bottom:8px;"></div>
+                <div id="decreeNotifList"></div>
+                <div style="font-size:11px;color:#94a3b8;text-align:center;margin-top:6px;">تُحذف الإشعارات تلقائياً بعد 24 ساعة</div>
+            </div>`;
+        document.body.appendChild(root);
+
+        const panel = root.querySelector('#decreeNotifPanel');
+        root.querySelector('#decreeNotifBtn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            notifState.open = !notifState.open;
+            panel.style.display = notifState.open ? 'block' : 'none';
+            if (notifState.open) pollNotifications();
+        });
+        document.addEventListener('click', (e) => {
+            if (notifState.open && !root.contains(e.target)) { notifState.open = false; panel.style.display = 'none'; }
+        });
+        root.querySelector('#decreeNotifReadAll').addEventListener('click', () =>
+            notifMarkRead(notifState.items.filter(n => !n.read_at).map(n => Number(n.id))));
+        root.querySelector('#decreeNotifClear').addEventListener('click', notifClearAll);
+        root.querySelector('#decreeNotifList').addEventListener('click', (e) => {
+            const row = e.target.closest('[data-notif-id]');
+            if (row) notifMarkRead([Number(row.dataset.notifId)]);
+        });
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) pollNotifications(); });
+        renderNotifications();
+    }
+
+    // Admin-only, like the rest of this module. The role may not have resolved yet at load time, so retry a few times.
+    async function bootNotifications(attempt = 0) {
+        const role = await getRoleName();
+        if (ALLOWED_ROLES.includes(role)) { mountNotificationBell(); pollNotifications(); }
+        else if (attempt < 10) setTimeout(() => bootNotifications(attempt + 1), 3000);
+    }
+    setTimeout(bootNotifications, 2000);
 
     // ─── entry point (called by loader.js on navigation to this tab) ──────
     global.loadSmcSubmissions = async function loadSmcSubmissions() {
