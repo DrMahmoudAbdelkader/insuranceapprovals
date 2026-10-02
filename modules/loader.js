@@ -334,6 +334,17 @@ html, body { overflow: hidden !important; height: 100% !important; }
         (document.head || document.documentElement).appendChild(s);
     })();
 
+    /* ─── App-owner lock (User Management is visible to this one account only) ─── */
+    const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394'; // same id as shared-utils.js / the SQL trigger
+    function _isOwner() {
+        try {
+            const part = (localStorage.getItem('access_token') || '').split('.')[1] || '';
+            const p = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/')));
+            if ((p.sub || p.user_id) === OWNER_USER_ID) return true;
+        } catch (_) {}
+        return window.currentUser?.user?.id === OWNER_USER_ID;
+    }
+
     /* ─── Role cache ────────────────────────────────────────────────────────── */
     let cachedUserRole = null;
     let cachedUserRoleTime = null;
@@ -360,7 +371,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'archiveClaims',    title: 'أرشيف المطالبات المغلقة',          icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'admin',            title: 'إضافة وصف موافقة جديد',           icon: 'ri-settings-line',            allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
-        { id: 'userManagement',   title: 'إدارة المستخدمين',                 icon: 'ri-user-settings-line',       allowedRoles: ['admin'] },
+        // Owner-only: role list is wide on purpose, visibility is decided by _isOwner() (not by role).
+        { id: 'userManagement',   title: 'إدارة المستخدمين',                 icon: 'ri-user-settings-line',       allowedRoles: ['admin','manager','supervisor','staff','user','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'changepassword',   title: 'تغيير كلمة المرور',                icon: 'ri-lock-password-line',       allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'prescription',     title: 'وصفة طبية',                        icon: 'ri-medicine-bottle-line',     allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'rcmauthorization', title: 'التفويض المالي للوصفات',           icon: 'ri-shield-check-line',        allowedRoles: ['admin','manager','supervisor','rcm_authorizer','staff','viewer','dept_viewer'] },
@@ -387,9 +399,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'casemanagement', title: 'Case Mnagement', icon: 'ri-clipboard-line', allowedRoles: ['admin','manager','supervisor','staff'] },
         // Statistics + daily tracking + performance scoring for the case-management project managers.
-        // Role list is deliberately wide: the sidebar item is then hidden for everyone who is not an admin
-        // or flagged profiles.is_case_management_pm (see _canSeeCmAnalytics), and the database enforces it too.
-        { id: 'casemanagementanalytics', title: 'Case Management Analytics', icon: 'ri-bar-chart-box-line', allowedRoles: ['admin','manager','supervisor','staff'] },
+        // Visibility is NOT decided by role: every role is listed here on purpose, and the item is then shown
+        // ONLY to users whose profiles.is_case_management_pm = true (see _canSeeCmAnalytics). Admin gets no bypass.
+        // The database must enforce the same rule.
+        { id: 'casemanagementanalytics', title: 'Case Management Analytics', icon: 'ri-bar-chart-box-line', allowedRoles: ['admin','manager','supervisor','staff','user','viewer','dept_viewer','rcm_authorizer'] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -553,10 +566,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         } catch (_) { cachedUserRole = 'staff'; cachedUserRoleTime = Date.now(); return 'staff'; }
     }
 
-    /* ─── Case-management analytics: visible to admins and flagged project managers only ─── */
+    /* ─── Case-management analytics: visible ONLY to users granted is_case_management_pm (no role bypass) ─── */
     let _cmPmCache = null;
     async function _canSeeCmAnalytics() {
-        if (currentUserRole === 'admin') return true;
         if (_cmPmCache !== null) return _cmPmCache;
         try {
             let uid = null;
@@ -565,8 +577,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (!uid) return false;
             const headers = window.getHeaders ? window.getHeaders() : {};
             const r = await axios.get(`https://qayhkvtgkflxvlhstiuz.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${uid}`, { headers });
-            _cmPmCache = !!r.data?.[0]?.is_case_management_pm;
-        } catch (_) { _cmPmCache = false; }
+            _cmPmCache = r.data?.[0]?.is_case_management_pm === true;
+        } catch (_) { return false; } // fail closed, but don't cache the failure — retry on next render
         return _cmPmCache;
     }
 
@@ -582,6 +594,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
     /* ─── Navigate ──────────────────────────────────────────────────────────── */
     function navigateTo(id) {
+        // Owner-only page: block typed URLs / bookmarks / #userManagement for everyone else.
+        if (id === 'userManagement' && !_isOwner()) return;
         // Create the economy section on demand in case the host page did not
         // contain a static placeholder when modules were initialized.
         if (id === 'economyadmissions' && !document.getElementById('economyAdmissionsSection')) {
@@ -707,6 +721,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             SIDEBAR_BUTTONS.filter(b => b.allowedRoles.includes(currentUserRole)).map(b => b.id)
         );
         if (!visibleIds.size) { setTimeout(renderSidebar, 500); return; }
+        if (visibleIds.has('userManagement') && !_isOwner()) visibleIds.delete('userManagement');
         if (visibleIds.has('casemanagementanalytics') && !(await _canSeeCmAnalytics())) visibleIds.delete('casemanagementanalytics');
 
         const btnMap = {};

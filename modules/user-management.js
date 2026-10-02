@@ -9,6 +9,17 @@
     window.userManagementReady = false;
     
     let allUsers = [];
+
+    // OWNER-ONLY module: every entry point and every write below is gated on this.
+    const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
+    function isOwner() {
+        try {
+            const part = (localStorage.getItem('access_token') || '').split('.')[1] || '';
+            const p = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/')));
+            if ((p.sub || p.user_id) === OWNER_USER_ID) return true;
+        } catch (e) {}
+        return window.currentUser?.user?.id === OWNER_USER_ID;
+    }
     
     function createUserManagementSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
@@ -45,9 +56,8 @@
     
     function addSidebarButton() {
         // User Management is admin-only — skip adding the button for other roles
-        const role = window.currentUserRole || localStorage.getItem('_cachedUserRole') || '';
-        if (role && role !== 'admin') {
-            console.log('👥 User Management sidebar button skipped — not admin');
+        if (!isOwner()) {
+            console.log('👥 User Management sidebar button skipped — not the app owner');
             return;
         }
         const sidebar = findSidebarContainer();
@@ -101,8 +111,8 @@
         container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin"></i> جاري تحميل المستخدمين...</div>';
         
         // Only admin can reach this page — check BEFORE fetching anything
-        if (window.currentUserRole && window.currentUserRole !== 'admin') {
-            container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة للمسؤول (Admin) فقط</div>';
+        if (!isOwner()) {
+            container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>';
             return;
         }
         
@@ -117,8 +127,8 @@
             window._allDepartmentsForUserMgmt = depts;
             
             // Only admin can reach this page — double-check
-            if (window.currentUserRole && window.currentUserRole !== 'admin') {
-                container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة للمسؤول (Admin) فقط</div>';
+            if (!isOwner()) {
+                container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>';
                 return;
             }
             
@@ -141,7 +151,7 @@
         container.innerHTML = `
             <div class="mb-4 p-3 bg-blue-50 rounded-lg flex items-center justify-between">
                 <span><strong>إجمالي المستخدمين:</strong> ${allUsers.length}</span>
-                <span class="text-xs text-gray-500">🗂 علّم "مدير حالة" أو "مشرف مديري الحالات" ليظهر المستخدم في قوائم وحدة إدارة الحالات &nbsp;|&nbsp; 💡 لمنح مستخدم صلاحية عرض قسم محدد: اختر دور <strong>dept_viewer</strong> ثم عيّن الأقسام المسموح بها</span>
+                <span class="text-xs text-gray-500">🗂 علّم "مدير حالة" أو "مشرف مديري الحالات" ليظهر المستخدم في قوائم وحدة إدارة الحالات &nbsp;|&nbsp; 📊 "عرض تحليلات إدارة الحالات" هي الصلاحية الوحيدة للوصول لوحدة التحليلات (حتى المدير يحتاجها) &nbsp;|&nbsp; 💡 لمنح مستخدم صلاحية عرض قسم محدد: اختر دور <strong>dept_viewer</strong> ثم عيّن الأقسام المسموح بها</span>
             </div>
             <div class="overflow-x-auto">
             <table class="w-full text-sm border">
@@ -153,6 +163,7 @@
                         <th class="p-3 border text-right">الدور</th>
                         <th class="p-3 border text-center">مدير حالة<div class="text-xs font-normal text-gray-500">Case Manager</div></th>
                         <th class="p-3 border text-center">مشرف مديري الحالات<div class="text-xs font-normal text-gray-500">CM Supervisor</div></th>
+                        <th class="p-3 border text-center">عرض تحليلات إدارة الحالات<div class="text-xs font-normal text-gray-500">View Case Mgmt Analytics</div></th>
                         <th class="p-3 border text-right">الأقسام المسموح بها</th>
                         <th class="p-3 border text-right">الحالة</th>
                         <th class="p-3 border text-right">تاريخ التسجيل</th>
@@ -198,6 +209,11 @@
                                 <input type="checkbox" class="w-5 h-5 accent-emerald-600 cursor-pointer"
                                        ${user.is_case_manager_supervisor ? 'checked' : ''}
                                        onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_manager_supervisor', this.checked)">
+                            </td>
+                            <td class="p-3 border text-center">
+                                <input type="checkbox" class="w-5 h-5 accent-purple-600 cursor-pointer"
+                                       ${user.is_case_management_pm ? 'checked' : ''}
+                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_management_pm', this.checked)">
                             </td>
                             <td class="p-3 border">
                                 ${hasDeptAssign ? `
@@ -274,7 +290,7 @@
     }
 
     async function saveDeptAssignment() {
-        if (!_deptAssignUserId) return;
+        if (!_deptAssignUserId || !isOwner()) return;
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const selected = [...document.querySelectorAll('.dept-assign-check:checked')]
@@ -294,6 +310,7 @@
     }
     
     async function updateUserRoleField(userId, newRole) {
+        if (!isOwner()) return;
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
@@ -315,11 +332,13 @@
     }
     
     async function toggleCaseManagerFlag(userId, field, checked) {
-        if (!['is_case_manager', 'is_case_manager_supervisor'].includes(field)) return;
-        if (window.currentUserRole && window.currentUserRole !== 'admin') return;
+        if (!['is_case_manager', 'is_case_manager_supervisor', 'is_case_management_pm'].includes(field)) return;
+        if (!isOwner()) return;
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
-        const label = field === 'is_case_manager' ? 'مدير حالة' : 'مشرف مديري الحالات';
+        const label = field === 'is_case_manager' ? 'مدير حالة'
+                    : field === 'is_case_manager_supervisor' ? 'مشرف مديري الحالات'
+                    : 'عرض تحليلات إدارة الحالات';
         try {
             await axios.patch(
                 `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
@@ -329,6 +348,7 @@
             const u = allUsers.find(x => x.id === userId);
             if (u) u[field] = !!checked;
             if (window.showToast) window.showToast(`✅ ${checked ? 'تم تعيين' : 'تمت إزالة'} صلاحية: ${label}`, 'success');
+            if (field === 'is_case_management_pm' && window.refreshSidebar) window.refreshSidebar();
         } catch(e) {
             if (window.showToast) window.showToast('❌ خطأ في حفظ الصلاحية: ' + (e.response?.data?.message || e.message), 'error');
             loadUsersList(); // revert the checkbox to what is really stored
@@ -336,6 +356,7 @@
     }
     
     async function toggleUserStatusField(userId, newStatus) {
+        if (!isOwner()) return;
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
@@ -353,6 +374,7 @@
     }
     
     async function deleteUserField(userId) {
+        if (!isOwner()) return;
         if (!confirm('⚠️ هل أنت متأكد من حذف هذا المستخدم؟')) return;
         
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';

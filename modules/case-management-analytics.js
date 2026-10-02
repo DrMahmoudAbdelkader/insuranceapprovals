@@ -1,6 +1,6 @@
 /* Case Management Analytics  (separate module, reads the Case Management data, writes nothing except settings)
  * Requires case_management_v3_analytics.sql. Loaded by loader.js as modules/case-management-analytics.js.
- * Access: users flagged profiles.is_case_management_pm = true, and users with the admin role.
+ * Access: ONLY users flagged profiles.is_case_management_pm = true (set from User Management). No role, including admin, bypasses this.
  * Tabs: Overview (presentation statistics) · Daily Tracker · Needs Attention · Case Managers · Supervisors ·
  *       Settings (scoring weights / targets / service levels) · Method & Standards.
  * All "days" are Cairo calendar days. Self-contained styling (cma- prefix), no Tailwind / Chart.js dependency.
@@ -206,14 +206,29 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     el.innerHTML = access ? TABS.map(([k, l]) => `<button class="cma-tab ${tab === k ? "active" : ""}" data-tab="${k}">${l}</button>`).join("") : "";
   }
 
+  let bootUid = null;
+  // Re-check the flag on every open so a revoked (or newly granted) permission applies without a page reload,
+  // and so a different user logging in on the same page never inherits the previous user's access.
+  async function recheckAccess() {
+    try {
+      const r = await get("profiles", { select: "is_case_management_pm", id: `eq.${uid()}` });
+      access = r.data?.[0]?.is_case_management_pm === true;
+    } catch (_) { access = false; }
+  }
   async function boot() {
-    if (loaded) return;
+    if (loaded && bootUid === uid()) {
+      const had = access;
+      await recheckAccess();
+      if (access && !had) { try { lk = (await get("cm_lookups", { select: "*", order: "sort_order.asc" })).data || []; } catch (_) {} await loadConfig(); }
+      return;
+    }
+    loaded = false; access = false; bootUid = uid();
     loadErr = null;
     try {
       profiles = (await get("profiles", { select: "id,full_name,role,is_active,is_case_manager,is_case_manager_supervisor,is_case_management_pm", order: "full_name.asc" })).data || [];
     } catch (e) { loadErr = "Failed to load users. Make sure case_management_v3_analytics.sql has been applied. " + errMsg(e, ""); return; }
     const me = profiles.find((p) => p.id === uid());
-    access = !!(me && (me.is_case_management_pm || me.role === "admin"));
+    access = !!(me && me.is_case_management_pm === true);
     if (!access) { loaded = true; return; }
     try { lk = (await get("cm_lookups", { select: "*", order: "sort_order.asc" })).data || []; } catch (_) {}
     await loadConfig();
@@ -242,7 +257,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (tok !== renderTok) return;
     renderTabs();
     if (loadErr) { b.innerHTML = `<div class="cma-err">${esc(loadErr)}</div>`; return; }
-    if (!access) { b.innerHTML = '<div class="cma-err">This module is for case management project managers. Ask an administrator to set <b>is_case_management_pm</b> on your profile.</div>'; return; }
+    if (!access) { b.innerHTML = '<div class="cma-err">You do not have access to Case Management Analytics. Ask the application owner to grant you the <b>View Case Management Analytics</b> permission.</div>'; return; }
     try {
       const html = await ({ overview, daily, attention, managers, supervisors, settings, method }[tab] || overview)();
       if (tok !== renderTok) return;
