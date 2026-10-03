@@ -1152,6 +1152,18 @@
             );
             console.log(`Loaded ${financialCategories.length} categories`);
 
+            // Custom dropdown order: pinned categories first (by id), then the rest alphabetically.
+            // Sorting the shared array once means all three dropdowns below get the same order.
+            const PINNED_CATEGORY_ORDER = [4, 1, 6, 2]; // نفقة الدوله, التأمين الصحي الحكومي, تأمين صحي شامل, اقتصادي
+            financialCategories = [...financialCategories].sort((a, b) => {
+                const ai = PINNED_CATEGORY_ORDER.indexOf(a.id);
+                const bi = PINNED_CATEGORY_ORDER.indexOf(b.id);
+                if (ai !== -1 && bi !== -1) return ai - bi;
+                if (ai !== -1) return -1;
+                if (bi !== -1) return 1;
+                return (a.category_name || '').trim().localeCompare((b.category_name || '').trim(), 'ar');
+            });
+
             const catSelect = document.getElementById('revenueFinancialCategory');
             if (catSelect) {
                 catSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' + 

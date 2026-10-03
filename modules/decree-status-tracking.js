@@ -57,6 +57,15 @@
  * keeps still-open seed rows' statuses current — now across the whole
  * seed table, not just the original small slice.
  *
+ * DECREE NUMBER + VALUE: the approved tab also shows each request's issued
+ * decree number (filled by decree_status_and_letters_sync.py) and the
+ * decree's total value (filled by decree_value_sync.py), and the dashboard
+ * has a card summing the values of the approved decrees in the chosen
+ * period. Both columns are read straight from decree_request_attempts /
+ * decree_request_month_seed and merged in here by request number, so the
+ * decree_smc_status_tracking view does NOT need to change. Requires
+ * decree_number_value_migration.sql; without it the columns just stay empty.
+ *
  * Wiring (add once to index.html / loader.js, same pattern as every other
  * module in this app):
  *   1. A container: <div id="decreeStatusTrackingSection" class="hidden module-section"></div>
@@ -222,6 +231,16 @@
         return BUCKETS.find(b => b.key === key) || BUCKETS[0];
     }
 
+    function decreeValueOf(row) {
+        if (row.decree_value === null || row.decree_value === undefined || row.decree_value === '') return null;
+        const n = Number(row.decree_value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function formatMoney(n) {
+        return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: 2 });
+    }
+
     // Day-level, inclusive-both-ends filter against submitted_at. A row with
     // no submitted_at (shouldn't normally happen once it's in this view/
     // fallback, but the fallback's own comments flag edge cases) is dropped
@@ -296,6 +315,8 @@
             #${SECTION_ID} .dst-stat-total:hover { transform: none; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
             #${SECTION_ID} .dst-stat-total .dst-stat-count, #${SECTION_ID} .dst-stat-total .dst-stat-label, #${SECTION_ID} .dst-stat-total .dst-stat-pct { color: #fff; }
             #${SECTION_ID} .dst-stat-total .dst-stat-pct { opacity: .75; }
+            #${SECTION_ID} .dst-stat-sub { font-size: 11px; color: #94a3b8; margin-top: 6px; }
+            #${SECTION_ID} .dst-stat-value .dst-stat-count { font-size: 22px; }
             #${SECTION_ID} .dst-substat-title { font-size: 13px; font-weight: 700; color: #334155; margin: 16px 0 10px; }
             #${SECTION_ID} .dst-substat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
             #${SECTION_ID} .dst-substat-row { padding: 8px 12px; background: #fff; border: 1px solid #eef2f7; border-radius: 10px; font-size: 12px; color: #475569; transition: border-color .15s ease; }
@@ -471,7 +492,22 @@
             </div>`;
         }).join('');
 
-        cardsEl.innerHTML = totalCardHtml + bucketCardsHtml;
+        // Total value of the issued decrees listed for the period: the sum of
+        // decree_value over the approved rows in range. Rows whose value
+        // hasn't been fetched yet are excluded from the sum and counted in
+        // the sub-line so a partial total is never mistaken for a full one.
+        const approvedRows = rows.filter(r => r.tracking_bucket === 'approved');
+        const valuedRows = approvedRows.filter(r => decreeValueOf(r) !== null);
+        const totalValue = valuedRows.reduce((sum, r) => sum + decreeValueOf(r), 0);
+        const valueCardHtml = `
+            <div class="dst-stat-card dst-stat-value" style="--dst-accent:#0d9488" data-bucket-jump="approved" title="عرض القرارات المعتمدة فى القائمة أدناه">
+                <div class="dst-stat-icon">💰</div>
+                <div class="dst-stat-top-row"><span class="dst-stat-count">${escapeHtml(formatMoney(totalValue))}</span></div>
+                <div class="dst-stat-label">إجمالي قيمة القرارات الصادرة</div>
+                <div class="dst-stat-sub">تم احتساب ${valuedRows.length} من ${approvedRows.length} قرار معتمد</div>
+            </div>`;
+
+        cardsEl.innerHTML = totalCardHtml + bucketCardsHtml + valueCardHtml;
 
         // Animate the counts in, then snap the bar widths to their real
         // percentage right after (CSS transition handles the fill motion).
@@ -547,7 +583,7 @@
             if (r.tracking_bucket !== activeBucket) return false;
             if (activeBucket === 'pending' && subStatus !== 'all' && r.live_status !== subStatus) return false;
             if (!query) return true;
-            const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.live_status]
+            const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.live_status, r.decree_number]
                 .filter(Boolean).join(' ').toLowerCase();
             return haystack.includes(query);
         });
@@ -568,6 +604,12 @@
         } else if (r.tracking_bucket === 'approved') {
             extraCol = `<td class="dst-muted">${escapeHtml(formatDate(r.smc_request_date))}</td>`;
         }
+        let decreeCols = '';
+        if (r.tracking_bucket === 'approved') {
+            const v = decreeValueOf(r);
+            decreeCols = `<td class="font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '<span class="dst-muted">بانتظار الاستخراج</span>'}</td>
+                <td class="font-mono">${v !== null ? escapeHtml(formatMoney(v)) : '<span class="dst-muted">-</span>'}</td>`;
+        }
         const seedTag = r.source === 'pre_tracking_seed'
             ? ' <span class="dst-seed-tag" title="مستورد من قائمة بداية الشهر، قبل بدء التتبع الآلي — يُستبعد تلقائياً بمجرد ظهوره فى التتبع الحقيقى">قبل التتبع الآلي</span>'
             : '';
@@ -578,6 +620,7 @@
             <td>${escapeHtml(formatDate(r.submitted_at))}</td>
             <td>${badge}</td>
             ${extraCol}
+            ${decreeCols}
         </tr>`;
     }
 
@@ -600,7 +643,7 @@
             ? 'تاريخ اللجنة / نص الخطاب'
             : (activeBucket === 'approved' ? 'تاريخ آخر تحديث من الموقع' : '-');
         root.innerHTML = `<table class="dst-table"><thead><tr>
-            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>${escapeHtml(extraHeader)}</th>
+            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th><th>قيمة القرار</th>' : ''}
         </tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
         root.querySelectorAll('[data-toggle]').forEach(el => {
             el.addEventListener('click', () => {
@@ -629,6 +672,8 @@
             'نص الخطاب الإدارى': r.admin_letter_response_text || '',
             'تاريخ آخر تحديث من الموقع': r.smc_request_date || '',
             'خطة العلاج': r.treatment_plan_text || '',
+            'رقم القرار': r.decree_number || '',
+            'قيمة القرار': decreeValueOf(r) ?? '',
         }));
         const ws = global.XLSX.utils.json_to_sheet(exportRows);
         const wb = global.XLSX.utils.book_new();
@@ -861,10 +906,30 @@
                 admin_letter_committee_date: '',
                 smc_request_date: s.request_date,
                 treatment_plan_text: '',
+                decree_number: s.decree_number || '',
+                decree_value: s.decree_value ?? null,
                 source: 'pre_tracking_seed',
             }));
     }
 
+
+    // decree_number / decree_value for in-app requests, keyed by SMC request
+    // number. Best-effort: if the migration hasn't been applied (columns
+    // missing) the module simply shows empty decree columns.
+    async function fetchDecreeMap() {
+        const url = `${SUPABASE_URL}/rest/v1/decree_request_attempts`
+            + `?select=website_request_id,decree_number,decree_value&decree_number=not.is.null&order=id.asc`;
+        try {
+            const rows = await fetchAllRowsByRange(url);
+            const map = new Map();
+            rows.forEach(r => { if (r.website_request_id != null) map.set(String(r.website_request_id), r); });
+            return map;
+        } catch (error) {
+            console.warn('[decree-status-tracking] decree numbers/values not available (run decree_number_value_migration.sql)',
+                error.response?.data?.message || error.message);
+            return new Map();
+        }
+    }
 
     async function loadData(isManualRefresh) {
         const root = document.getElementById('dstResults');
@@ -894,7 +959,15 @@
             );
             const rawSeedRows = await fetchSeedRows();
             const seedRows = buildSeedRows(rawSeedRows, seenRequestNumbers);
+            const decreeMap = await fetchDecreeMap();
+            const withDecree = (r) => {
+                if (r.decree_number) return r;
+                const d = decreeMap.get(String(r.request_number));
+                if (d) { r.decree_number = d.decree_number; r.decree_value = d.decree_value; }
+                return r;
+            };
             allRows = viewRows.concat(fallbackRows, seedRows)
+                .map(withDecree)
                 .sort((a, b) => new Date(b.submitted_at || 0) - new Date(a.submitted_at || 0));
             console.log(
                 `[decree-status-tracking] in-app rows: ${viewRows.length + fallbackRows.length} `
