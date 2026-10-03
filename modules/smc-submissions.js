@@ -213,6 +213,224 @@
         return hit ? hit.key : SMC_OTHER_ERRORS_TAB.key;
     }
 
+    // ─── failure-message translation (concise, unambiguous Arabic) ─────────
+    // The Python pipeline (Unified_Decree_Submission_Pipeline.py,
+    // decree_common.py, decree_submission_prepare/finalize.py) stores its
+    // failure reason in decree_request_requirements.requirement_text —
+    // either raw English exception text written for developers, or long
+    // Arabic that wraps a raw "{exc}". That text is deliberately left
+    // untouched in the database/scripts (it is the technical hint, and
+    // classifySmcErrorTab() above matches against it). THIS layer only
+    // changes what the operator SEES: each known signature is rewritten as
+    // one short Arabic sentence stating (1) what happened and (2) what to
+    // do. The dynamic numbers (MDT #, file size, codes) are kept. The
+    // original text stays one click away under "التفاصيل الفنية".
+    // Rules are checked top to bottom, first match wins — keep specific
+    // rules above general ones. To support a new failure, add ONE rule.
+    const SMC_AR_RE = /[\u0600-\u06FF]/;
+
+    // MDT number found in a message (English "MDT #123" / "prid=123" /
+    // "pre_request_id=123", or Arabic "MDT رقم 123" / "رقم مبدئي: 123").
+    function smcMdtId(text) {
+        const m = String(text).match(/MDT\s*(?:#|رقم)?\s*(\d{3,})|prid=(\d+)|pre_request_id=(\d+)|رقم مبدئي:\s*(\d+)/i);
+        return m ? (m[1] || m[2] || m[3] || m[4] || '') : '';
+    }
+    // " (MDT #123)" — for sentences that don't already say "MDT" right before it.
+    function smcMdtTag(text) { const id = smcMdtId(text); return id ? ` (MDT #${id})` : ''; }
+    // " #123" — for sentences where the word MDT comes right before it.
+    function smcMdtNo(text) { const id = smcMdtId(text); return id ? ` #${id}` : ''; }
+
+    const SMC_STAGE_AR = [
+        [/MDT reuse check/i, 'فحص MDT السابق'],
+        [/MDT re-creation/i, 'إعادة إنشاء MDT'],
+        [/MDT creation/i, 'إنشاء MDT'],
+        [/MDT render\/sign/i, 'طباعة وتوقيع نموذج MDT'],
+        [/UHI edit/i, 'تعديل بيانات التأمين وإعادة طباعة MDT'],
+        [/Final upload/i, 'رفع الملف النهائي'],
+    ];
+    function smcStageAr(label) {
+        const hit = SMC_STAGE_AR.find(([re]) => re.test(label));
+        return hit ? hit[1] : label;
+    }
+    function smcCauseAr(inner) {
+        if (/logged-out|session expired|login page|session was (not|rejected)/i.test(inner)) return 'انتهاء الجلسة';
+        if (/timed out|timeout/i.test(inner)) return 'انتهاء مهلة تحميل الصفحة';
+        return 'انقطاع الاتصال بالموقع';
+    }
+
+    const SMC_REQUIREMENT_RULES = [
+        // ── limits / duplicates on the SMC site ───────────────────────────
+        { re: /max-open-requests limit|MaxNumberOfRequestsReached/i,
+          build: (m, t) => `وصل المريض للحد الأقصى للطلبات المفتوحة على موقع SMC${smcMdtTag(t)}. تم إنشاء MDT بنجاح ولم يتأثر. أعد إرسال هذا الطلب لاحقاً بعد إغلاق أحد طلبات المريض المفتوحة الأخرى.` },
+        { re: /PatientRequestAlreadyExist/i,
+          build: (m, t) => `يوجد طلب مسجل بالفعل للمريض على موقع SMC مرتبط بهذا الـ MDT${smcMdtNo(t)} — غالباً تم إرساله سابقاً. تحقق من قائمة طلبات المريض على الموقع قبل إعادة الإرسال حتى لا يتكرر الطلب.` },
+        { re: /no fallback diagnosis code left/i,
+          build: () => 'للمريض طلبات مفتوحة بنفس التشخيص، وجُرّبت كل أكواد التشخيص البديلة دون جدوى. أعد الإرسال بعد إغلاق أحد طلباته المفتوحة.' },
+        { re: /exempt from the re-coding fallback/i,
+          build: (m, t) => {
+              const code = (t.match(/diagnosis code (\S+) is exempt/i) || [])[1];
+              return `للمريض طلب مفتوح بنفس التشخيص${code ? ` (${code})` : ''}، ولا يمكن تغيير كود التشخيص لهذا النوع. راجع طلبات المريض المفتوحة على موقع SMC.`;
+          } },
+        { re: /SMC rejected the upload of MDT/i,
+          build: (m, t) => `رفض الموقع رفع الملف${smcMdtTag(t)}: للمريض طلب مفتوح بنفس التشخيص.` },
+        { re: /Diagnosis code .* is not in SMC's diagnosis table/i,
+          build: (m, t) => {
+              const mm = t.match(/Diagnosis code '([^']*)'(?: \(([^)]*)\))?/);
+              const code = mm ? mm[1] : '';
+              const name = mm && mm[2] ? ` (${mm[2]})` : '';
+              return `كود التشخيص ${code}${name} غير موجود في جدول تشخيصات الموقع، ولم يتم إنشاء MDT. صحّح كود التشخيص لنوع الورم هذا.`;
+          } },
+
+        // ── session / network ─────────────────────────────────────────────
+        { re: /^\s*\[(.+?)\] gave up after (\d+) reconnect attempts:([\s\S]*)$/i,
+          build: (m) => `فشل الاتصال بموقع SMC أثناء «${smcStageAr(m[1])}» بعد ${m[2]} محاولات إعادة اتصال (السبب المرجّح: ${smcCauseAr(m[3])}). أعد المحاولة.` },
+        { re: /re-login failed after network interruption/i,
+          build: () => 'تعذر تسجيل الدخول من جديد على موقع SMC بعد انقطاع الاتصال. أعد المحاولة.' },
+        { re: /non-object JSON payload|desynced session/i,
+          build: () => 'استجابة غير صالحة من الموقع (الجلسة غير متزامنة). أعد المحاولة وسيُعاد تسجيل الدخول تلقائياً.' },
+        { re: /logged-out SMC|session expired/i,
+          build: (m, t) => `انتهت جلسة الدخول على موقع SMC أثناء تجهيز نموذج MDT${smcMdtNo(t)}. أعد المحاولة.` },
+        { re: /__RequestVerificationToken/i,
+          build: () => 'تعذر قراءة رمز الأمان من صفحة الموقع (غالباً انتهت الجلسة). أعد المحاولة.' },
+
+        // ── MDT form / print page ─────────────────────────────────────────
+        { re: /also returned HTTP 404 on its print page/i,
+          build: (m, t) => `نموذج الطباعة ما زال غير متاح (404) حتى بعد إنشاء MDT بديل أكثر من مرة${smcMdtTag(t)}. توقف النظام عن إعادة الإنشاء — راجع الطلب يدوياً على موقع SMC.` },
+        { re: /cannot be replaced \(/i,
+          build: (m, t) => `تعذر استبدال MDT${smcMdtNo(t)}: لا يوجد نص خطة علاجية محفوظ للطلب لإنشاء MDT جديد منه.` },
+        { re: /Could not load Requests\/Create page/i,
+          build: (m, t) => `تعذر فتح صفحة إنشاء الطلب${smcMdtTag(t)} — غالباً أُنشئ طلب على هذا الـ MDT من قبل، أو أن كود التشخيص غير معروف للموقع.` },
+        { re: /Could not fetch MDT print page .*HTTP 404|no printable form/i,
+          build: (m, t) => `نموذج MDT${smcMdtNo(t)} غير متاح للطباعة على الموقع (404).` },
+        { re: /Could not fetch MDT print page .*HTTP (\d+)/i,
+          build: (m, t) => `تعذر تحميل نموذج MDT${smcMdtNo(t)} من الموقع (HTTP ${m[1]}) — ستتم إعادة المحاولة تلقائياً.` },
+        { re: /Chromium timed out/i,
+          build: (m, t) => `انتهت مهلة تحويل نموذج MDT${smcMdtNo(t)} إلى PDF. أعد المحاولة.` },
+        { re: /Chromium render failed/i,
+          build: () => 'فشل تحويل نموذج MDT إلى PDF. أعد المحاولة.' },
+        { re: /Could not load PreRequest\/(Create|Edit)/i,
+          build: (m, t) => `تعذر تحميل صفحة ${m[1] === 'Edit' ? 'تعديل' : 'إنشاء'} MDT من الموقع${smcMdtTag(t)}. أعد المحاولة.` },
+
+        // ── patient lookup / MDT creation ─────────────────────────────────
+        { re: /SearchSSN returned no patient data|PreRequest\/SearchSSN/i,
+          build: () => 'الموقع لم يُرجع بيانات لهذا الرقم القومي. تأكد من صحة الرقم القومي ومن تسجيل المريض على موقع SMC.' },
+        { re: /Could not determine patient full name/i,
+          build: () => 'تعذر تحديد اسم المريض من بيانات الموقع.' },
+        { re: /Create did not return a request number/i,
+          build: () => 'لم يُرجع الموقع رقم MDT بعد الإنشاء — غالباً فشل الإنشاء. أعد المحاولة، وإن تكرر بلّغ المسؤول.' },
+        { re: /UHI-exclusion fallback failed/i,
+          build: () => 'فشل تعديل بيانات التأمين (UHI) على MDT قبل إعادة طباعته.' },
+
+        // ── final upload ──────────────────────────────────────────────────
+        { re: /^\s*Upload validation errors:([\s\S]*)$/i,
+          build: (m) => `رفض الموقع الملف المرفوع للأسباب التالية:${m[1].replace(/\s+/g, ' ')}` },
+        { re: /Upload response looks like a login page/i,
+          build: () => 'رفض الموقع رفع الملف لأن الجلسة انتهت. أعد المحاولة.' },
+        { re: /did not confirm the request/i,
+          build: (m, t) => {
+              const size = (t.match(/PDF sent: ([\d.]+) MB/) || [])[1];
+              return `لم يؤكد الموقع استلام الطلب بعد رفع الملف${size ? ` (حجم الملف ${size} MB)` : ''} ولم تظهر رسالة خطأ واضحة. تحقق من قائمة طلبات المريض على الموقع قبل إعادة الإرسال.`;
+          } },
+        { re: /Merged PDF is ([\d.]+) MB and could not be compressed under ([\d.]+) MB/i,
+          build: (m) => `حجم الملف النهائي ${m[1]} MB وتعذر ضغطه تحت الحد المسموح (${m[2]} MB) — سيرفضه الموقع. قلّل حجم مستند المريض ثم أعد المحاولة.` },
+        { re: /Merged PDF write failed|Re-merged PDF .* write failed/i,
+          build: () => 'فشل تجميع ملف PDF النهائي (الملف غير موجود أو حجمه غير طبيعي). أعد المحاولة.' },
+
+        // ── server set-up problems (not the operator's fault) ─────────────
+        { re: /Amiri font not found/i,
+          build: () => 'خط Amiri غير مثبت على خادم التنفيذ (GitHub Actions) — خطأ في الإعداد، بلّغ المسؤول.' },
+        { re: /(Signature|Stamp) file not found/i,
+          build: (m) => `ملف ${/signature/i.test(m[1]) ? 'التوقيع' : 'الختم'} غير موجود على خادم التنفيذ — خطأ في الإعداد، بلّغ المسؤول.` },
+
+        // ── Arabic messages written by the scripts (shortened) ────────────
+        { re: /^\s*فشل إنشاء طلب MDT — حاول مرة أخرى بعد قليل\.\s*\(([\s\S]*)\)\s*$/,
+          build: (m) => `فشل إنشاء طلب MDT: ${smcInnerReason(m[1], 'سبب غير معروف — أعد المحاولة بعد قليل.')}` },
+        { re: /^\s*(?:خطأ غير متوقع أثناء تجهيز هذا الطلب|حدث خطأ غير متوقع أثناء الإرسال)[^(]*\(([\s\S]*)\)\s*$/,
+          build: (m) => `خطأ غير متوقع أثناء تجهيز الطلب: ${smcInnerReason(m[1], 'راجع الطلب يدوياً أو أعد المحاولة.')}` },
+        { re: /^\s*تعذر تنزيل المستند المعتمد — ([\s\S]*)$/,
+          build: (m) => `تعذر تنزيل المستند المعتمد من التخزين: ${smcInnerReason(m[1], 'أعد المحاولة.')}` },
+        { re: /تعذر رفعه للمراجعة على Cloudflare R2/,
+          build: () => 'تم استخراج مستند المريض لكن تعذر رفعه للمراجعة (Cloudflare R2). أعد المحاولة.' },
+        { re: /ملف المريض محفوظ ومصنّف من قبل/, level: 'info',
+          build: (m, t) => `بانتظار مراجعة الأوراق الجديدة فقط${smcMdtTag(t)}. راجعها ثم اضغط «موافقة ومتابعة».` },
+        { re: /وتم استخراج مستند مريض جديد يحتاج مراجعة/, level: 'info',
+          build: (m, t) => `بانتظار مراجعة مستند المريض${smcMdtTag(t)}. راجعه ثم اضغط «موافقة ومتابعة».` },
+        { re: /^\s*لم يتم التعرف على نوع الورم "([^"]*)"/,
+          build: (m) => `نوع الورم «${m[1]}» غير معرّف في النظام. أضفه في جدول cancer_type_aliases أو في قائمة الأنواع بالسكربت.` },
+        { re: /^\s*لم يتم العثور على بيانات المريض \(id=(\d+)\)/,
+          build: (m) => `بيانات المريض غير موجودة في النظام (id=${m[1]}) — لا يمكن تحديد الرقم القومي.` },
+        { re: /^\s*فئة الطلب "([^"]*)" غير معروفة/,
+          build: (m) => `فئة الطلب «${m[1]}» غير صالحة. المسموح: scan أو surgery أو فارغ (عادي).` },
+        { re: /لم يتم العثور على مستند المريض لا في الأرشيف الدائم/,
+          build: (m, t) => `لم يُعثر على مستند المريض (لا في الأرشيف الدائم ولا موقع SMC ولا أرشيف CMIS). تم إنشاء MDT${smcMdtNo(t)} بالفعل — أضف مستند المريض ثم أعد المحاولة.` },
+        { re: /حالة مراجعة المستند الحالية هي/,
+          build: () => 'لا يمكن إكمال الطلب — لم تتم الموافقة على مستنده بعد. وافق على المستند من الوحدة أولاً.' },
+        { re: /pipeline_state فارغ/,
+          build: () => 'لا توجد بيانات محفوظة لإكمال الطلب — أعد الإرسال من البداية.' },
+        { re: /^\s*Submission failed at the sign\/report\/merge\/upload stage/i,
+          build: () => 'فشل الطلب أثناء التوقيع أو التقرير أو الدمج أو الرفع دون تحديد السبب. أعد المحاولة.' },
+    ];
+
+    // Used by the Arabic "wrapper" rules above, whose text embeds a raw
+    // "{exc}": translate the inner part if we know it, else the fallback.
+    function smcInnerReason(inner, fallback) {
+        const r = translateSmcRequirement(inner);
+        return r.known ? r.text : fallback;
+    }
+
+    // Returns { text, level, known, changed }.
+    //   known   - a rule matched (or it was already Arabic and left alone)
+    //   changed - text differs from the original (show "التفاصيل الفنية")
+    function translateSmcRequirement(raw) {
+        const t = String(raw == null ? '' : raw).trim();
+        for (const rule of SMC_REQUIREMENT_RULES) {
+            const m = t.match(rule.re);
+            if (m) return { text: rule.build(m, t), level: rule.level || 'error', known: true, changed: true };
+        }
+        if (SMC_AR_RE.test(t)) return { text: t, level: 'error', known: true, changed: false };
+        return {
+            text: 'حدث خطأ غير متوقع أثناء الإرسال. أعد المحاولة، وإن تكرر بلّغ المسؤول وأرفق «التفاصيل الفنية».',
+            level: 'error', known: false, changed: !!t,
+        };
+    }
+
+    // One failure/notice line, used by every list that shows open requirements.
+    function renderSmcRequirementChip(raw) {
+        const r = translateSmcRequirement(raw);
+        const info = r.level === 'info';
+        const cls = info ? 'text-sky-800 bg-sky-100' : 'text-rose-800 bg-rose-100';
+        const icon = info ? 'ri-information-line' : 'ri-close-circle-line';
+        const prefix = info ? '' : 'محاولة سابقة فشلت: ';
+        const details = r.changed
+            ? `<details class="mt-1 opacity-70"><summary class="cursor-pointer">التفاصيل الفنية</summary><div dir="ltr" class="mt-1 font-mono text-left whitespace-pre-wrap break-words">${escapeHtml(String(raw))}</div></details>`
+            : '';
+        return `<div class="text-xs ${cls} rounded px-2 py-1"><i class="${icon}"></i> ${prefix}${escapeHtml(r.text)}${details}</div>`;
+    }
+
+    // Plain-text version (Excel exports).
+    function smcRequirementPlainText(raw) { return translateSmcRequirement(raw).text; }
+
+    // Arabic reason for "could not start the run" (edge function / GitHub
+    // refused). index.ts passes GitHub's raw JSON body through on a refused
+    // dispatch, so error.response.data.error is usually undefined and the
+    // operator used to see axios's English "Request failed with status code 422".
+    function smcStartErrorArabic(error) {
+        const res = error && error.response;
+        const d = res && res.data;
+        const status = res && res.status;
+        const msg = String((d && (d.error || d.message)) || (error && error.message) || '');
+        if (d && d.error && SMC_AR_RE.test(d.error)) return d.error;             // already Arabic from the edge function
+        if (!res) return 'تعذر الاتصال بالخادم. تحقق من الإنترنت ثم أعد المحاولة.';
+        if (/requires exactly one case_id/i.test(msg)) return 'يجب اختيار طلب واحد فقط عند «موافقة ومتابعة».';
+        if (/not configured/i.test(msg)) return 'إعدادات GitHub غير مكتملة في الـ Edge Function — بلّغ المسؤول.';
+        if (/bad credentials|resource not accessible|personal access token/i.test(msg)) return 'رمز الوصول إلى GitHub غير صالح أو لا يملك صلاحية تشغيل الـ workflows — بلّغ المسؤول.';
+        if (status === 401 || status === 403) return 'انتهت صلاحية تسجيل دخولك أو لا تملك الصلاحية. أعد تسجيل الدخول ثم حاول مجدداً.';
+        if (status === 404) return 'لم يُعثر على ملف الـ workflow أو المستودع على GitHub — بلّغ المسؤول.';
+        if (status === 422) return 'رفض GitHub تشغيل الـ workflow (غالباً الملف على GitHub لا يحتوي على المدخلات المطلوبة أو الفرع غير موجود) — بلّغ المسؤول.';
+        if (status === 429) return 'عدد كبير من الطلبات خلال وقت قصير. انتظر قليلاً ثم أعد المحاولة.';
+        return `خطأ غير متوقع من الخادم (${status}). أعد المحاولة، وإن تكرر بلّغ المسؤول.`;
+    }
+
     function getSmcTabMeta() {
         return [
             { key: 'ready', label: 'جاهز للإرسال (بلا خطأ سابق)', icon: 'ri-checkbox-circle-line' },
@@ -826,7 +1044,7 @@
             'تاريخ الإنشاء': r.created_at || '',
             'جاهز للإرسال؟': r.ready ? 'جاهز' : 'يحتاج مراجعة',
             'أسباب عدم الجاهزية': (r.issues || []).join(' | '),
-            'متطلبات مفتوحة': (r.openRequirements || []).join(' | '),
+            'متطلبات مفتوحة': (r.openRequirements || []).map(smcRequirementPlainText).join(' | '),
         }));
         const ws = global.XLSX.utils.json_to_sheet(exportRows);
         const wb = global.XLSX.utils.book_new();
@@ -1973,7 +2191,7 @@
                         ${r.nationalId ? `<button type="button" data-action="smc-copy-national-id" data-value="${escapeHtml(r.nationalId)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${escapeHtml(r.nationalId)}</button>` : ''}
                     </div>
                     <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(smcCancerTypeText(r.tumorType, r.tumorTypeCustom))}${r.preRequestId ? ` · طلب MDT رقم ${escapeHtml(r.preRequestId)}` : ''}</div>
-                    ${r.openRequirements && r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
+                    ${r.openRequirements && r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => renderSmcRequirementChip(t)).join('')}</div>` : ''}
                     ${linkedHtml}
                 </div>
                 <div class="flex items-center gap-2">
@@ -2009,7 +2227,7 @@
             'نوع المراجعة': r.reviewMode === 'delta' ? 'أوراق جديدة فقط' : 'الملف كاملاً',
             'مرتبط بطلب رقم': r.linkedPrimaryCaseId ?? '',
             'نوع الورم': smcCancerTypeText(r.tumorType, r.tumorTypeCustom),
-            'محاولات سابقة فشلت': (r.openRequirements || []).join(' | '),
+            'محاولات سابقة فشلت': (r.openRequirements || []).map(smcRequirementPlainText).join(' | '),
         }));
         const ws = global.XLSX.utils.json_to_sheet(exportRows);
         const wb = global.XLSX.utils.book_new();
@@ -2311,6 +2529,7 @@
         smcFinalizing = true;
         let succeeded = 0;
         let failed = 0;
+        let lastStartReason = '';
         try {
             for (const caseId of ids) {
                 try {
@@ -2319,10 +2538,11 @@
                     succeeded += 1;
                 } catch (error) {
                     failed += 1;
+                    lastStartReason = smcStartErrorArabic(error);
                     console.warn('[smc-submissions] finalize failed', caseId, error);
                 }
             }
-            showSmcMessage(`تم بدء التوقيع والتقديم لـ ${succeeded} طلب${failed ? `، وفشل بدء ${failed} طلب — يمكنك إعادة المحاولة منفرداً` : ''}. ستصلك رسالة في مركز الإشعارات عند انتهاء كل طلب، ورسالة أخيرة عند انتهاء الجميع.`, failed ? 'partial' : 'success');
+            showSmcMessage(`تم بدء التوقيع والتقديم لـ ${succeeded} طلب${failed ? `، وفشل بدء ${failed} طلب (${escapeHtml(lastStartReason)}) — يمكنك إعادة المحاولة منفرداً` : ''}. ستصلك رسالة في مركز الإشعارات عند انتهاء كل طلب، ورسالة أخيرة عند انتهاء الجميع.`, failed ? 'partial' : 'success');
             if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
             toast(failed ? `اكتمل ${succeeded} واحتاج ${failed} إلى إعادة المحاولة` : 'تم بدء كل طلبات التوقيع والتقديم', failed ? 'partial' : 'success');
         } finally {
@@ -2522,7 +2742,7 @@
                         ${r.possibleDuplicate ? renderSmcDuplicateBox(r) : ''}
                         ${renderSmcRecentRequestsStrip(r)}
                         ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
-                        ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => `<div class="text-xs text-rose-800 bg-rose-100 rounded px-2 py-1"><i class="ri-close-circle-line"></i> محاولة سابقة فشلت: ${escapeHtml(t)}</div>`).join('')}</div>` : ''}
+                        ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => renderSmcRequirementChip(t)).join('')}</div>` : ''}
                     </div>
                 </div>
                 <div class="flex flex-col items-end gap-2">
@@ -2592,7 +2812,7 @@
                 toast('مرفوض: لا يمكن بدء جلسة ثالثة', 'error');
                 if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
             } else {
-                showSmcMessage(`تعذر بدء الإرسال: ${escapeHtml(error.response?.data?.error || error.message)}. لم يتم تغيير أي طلب — يمكنك المحاولة مرة أخرى.`, 'error');
+                showSmcMessage(`تعذر بدء الإرسال: ${escapeHtml(smcStartErrorArabic(error))} لم يتم تغيير أي طلب — يمكنك المحاولة مرة أخرى.`, 'error');
             }
         } finally {
             smcSending = false;
