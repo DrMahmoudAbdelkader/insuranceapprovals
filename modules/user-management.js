@@ -1,17 +1,34 @@
 /**
- * User Management Module - Admin only
- * CLEAN VERSION - Loads users from profiles table
+ * User Management Module — OWNER ONLY
+ *
+ * v2: full per-user control over modules and the sub-parts inside them.
+ *   • Per user: an "إدارة الصلاحيات" panel with a card per module (grouped
+ *     like the sidebar). Tick a module to grant it, untick to revoke it.
+ *     Modules with sub-parts (see MODULE_META in access-control.js) expose
+ *     their own checkboxes / department scope under the card.
+ *   • Anything that is not ticked is blocked for that user.
+ *   • "ترحيل المستخدمين الحاليين" converts everyone's CURRENT access (role,
+ *     case-management flags, department scope) into explicit grants in one
+ *     click, so nothing breaks on deploy. Un-migrated users keep working on
+ *     the legacy role rules until you migrate or save them.
+ *   • The role dropdown stays (it is still the user's identity for in-module
+ *     logic such as admin-only actions) but it no longer decides which
+ *     modules appear — the grants do.
+ *   • Requires access-control.js and the SQL in access_control_migration.sql.
  */
-
-(function() {
+(function () {
     console.log('👥 User Management Module loading...');
-    
     window.userManagementReady = false;
-    
-    let allUsers = [];
 
-    // OWNER-ONLY module: every entry point and every write below is gated on this.
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
+    const AC = () => window.AccessControl;
+
+    let allUsers = [];
+    let allDepts = [];
+    let draft = null;          // { userId, userName, grants, original }
+    let draftSearch = '';
+
     function isOwner() {
         try {
             const part = (localStorage.getItem('access_token') || '').split('.')[1] || '';
@@ -20,54 +37,49 @@
         } catch (e) {}
         return window.currentUser?.user?.id === OWNER_USER_ID;
     }
-    
+    const hdrs = () => (window.getHeaders ? window.getHeaders() : {});
+    const toast = (m, t) => { if (window.showToast) window.showToast(m, t); };
+    function esc(v) {
+        return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+    }
+    const clone = o => JSON.parse(JSON.stringify(o));
+
+    /* ───────────────────────── section + sidebar ───────────────────────── */
     function createUserManagementSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) return false;
-        
         if (document.getElementById('userManagementSection')) return true;
-        
+
         const userSection = document.createElement('div');
         userSection.id = 'userManagementSection';
         userSection.className = 'section hidden';
         userSection.innerHTML = `
             <div class="bg-white rounded-xl shadow p-6">
-                <h2 class="text-2xl font-bold mb-6">👥 إدارة المستخدمين</h2>
-                
-                <div class="mb-6 flex justify-between items-center">
-                    <button onclick="window.refreshUsersList()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">
-                        <i class="ri-refresh-line"></i> تحديث القائمة
-                    </button>
+                <h2 class="text-2xl font-bold mb-6">👥 إدارة المستخدمين والصلاحيات</h2>
+                <div class="mb-6 flex flex-wrap gap-2 justify-between items-center">
+                    <div class="flex gap-2 flex-wrap">
+                        <button onclick="window.refreshUsersList()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">
+                            <i class="ri-refresh-line"></i> تحديث القائمة
+                        </button>
+                        <button onclick="window.migrateAllUsersToGrants()" class="bg-amber-600 text-white px-4 py-2 rounded-lg hover:bg-amber-700">
+                            <i class="ri-shuffle-line"></i> ترحيل المستخدمين الحاليين إلى الصلاحيات الجديدة
+                        </button>
+                    </div>
                 </div>
-                
                 <div id="usersTableContainer" class="overflow-x-auto">
                     <div class="text-center text-gray-400 py-8">جاري تحميل المستخدمين...</div>
                 </div>
-            </div>
-        `;
-        
+            </div>`;
         mainContainer.appendChild(userSection);
-        console.log('✅ User Management section created');
-        
         addSidebarButton();
-        
         return true;
     }
-    
+
     function addSidebarButton() {
-        // User Management is admin-only — skip adding the button for other roles
-        if (!isOwner()) {
-            console.log('👥 User Management sidebar button skipped — not the app owner');
-            return;
-        }
+        if (!isOwner()) return;
         const sidebar = findSidebarContainer();
-        if (!sidebar) {
-            setTimeout(addSidebarButton, 500);
-            return;
-        }
-        
+        if (!sidebar) { setTimeout(addSidebarButton, 500); return; }
         if (document.querySelector('button[data-module="userMgmtSection"]')) return;
-        
         const button = document.createElement('button');
         button.setAttribute('data-module', 'userMgmtSection');
         button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
@@ -75,345 +87,379 @@
         button.onclick = () => {
             document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
             const section = document.getElementById('userManagementSection');
-            if (section) {
-                section.classList.remove('hidden');
-                loadUsersList();
-            }
+            if (section) { section.classList.remove('hidden'); loadUsersList(); }
         };
         sidebar.appendChild(button);
-        console.log('✅ Added sidebar button: إدارة المستخدمين');
     }
-    
+
     function findSidebarContainer() {
-        const selectors = [
-            '.w-64 .space-y-2',
-            '.w-64.bg-white.shadow-md .p-4.space-y-2',
-            '.p-4.space-y-2',
-            '.sidebar-container'
-        ];
-        
-        for (const selector of selectors) {
-            const element = document.querySelector(selector);
-            if (element && element.children.length > 0) return element;
-        }
-        
-        const existingBtn = document.querySelector('.sidebar-btn');
-        if (existingBtn && existingBtn.parentElement) return existingBtn.parentElement;
-        
-        return null;
+        const selectors = ['.w-64 .space-y-2', '.w-64.bg-white.shadow-md .p-4.space-y-2', '.p-4.space-y-2', '.sidebar-container'];
+        for (const s of selectors) { const el = document.querySelector(s); if (el && el.children.length > 0) return el; }
+        const b = document.querySelector('.sidebar-btn');
+        return b && b.parentElement ? b.parentElement : null;
     }
-    
+
+    /* ───────────────────────── users list ───────────────────────── */
     async function loadUsersList() {
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
         const container = document.getElementById('usersTableContainer');
+        if (!container) return;
+        if (!isOwner()) { container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>'; return; }
         container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin"></i> جاري تحميل المستخدمين...</div>';
-        
-        // Only admin can reach this page — check BEFORE fetching anything
-        if (!isOwner()) {
-            container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>';
-            return;
-        }
-        
         try {
             const [usersRes, deptsRes] = await Promise.all([
-                axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&order=created_at.desc`, { headers }),
-                axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`, { headers })
+                axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&order=created_at.desc`, { headers: hdrs() }),
+                axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`, { headers: hdrs() }),
             ]);
-            
-            allUsers = usersRes.data;
-            const depts = deptsRes.data || [];
-            window._allDepartmentsForUserMgmt = depts;
-            
-            // Only admin can reach this page — double-check
-            if (!isOwner()) {
-                container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>';
-                return;
-            }
-            
-            if (allUsers.length === 0) {
-                container.innerHTML = '<div class="text-center text-gray-400 py-8">لا يوجد مستخدمين</div>';
-                return;
-            }
-            
-            displayUsersTable(depts);
-        } catch(e) {
+            allUsers = usersRes.data || [];
+            allDepts = deptsRes.data || [];
+            window._allDepartmentsForUserMgmt = allDepts;
+            if (!isOwner()) { container.innerHTML = '<div class="text-center text-red-500 py-8">⛔ هذه الصفحة لمالك التطبيق فقط</div>'; return; }
+            if (!allUsers.length) { container.innerHTML = '<div class="text-center text-gray-400 py-8">لا يوجد مستخدمين</div>'; return; }
+            displayUsersTable();
+        } catch (e) {
             console.error('Error loading users:', e);
-            container.innerHTML = `<div class="text-center text-red-500 py-8">خطأ: ${e.response?.data?.message || e.message}</div>`;
+            container.innerHTML = `<div class="text-center text-red-500 py-8">خطأ: ${esc(e.response?.data?.message || e.message)}</div>`;
         }
     }
-    
-    function displayUsersTable(depts) {
+
+    function grantSummary(user) {
+        const g = user.module_permissions;
+        if (!g || typeof g !== 'object') return null;
+        const total = AC().getModules().filter(m => !m.meta.hardOwnerOnly).length;
+        const on = Object.keys(g).filter(id => g[id] && g[id].on && AC().getModule(id)).length;
+        return { on, total };
+    }
+
+    function displayUsersTable() {
         const container = document.getElementById('usersTableContainer');
-        const deptOptions = (depts || []).map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
-        
+        const permColumn = allUsers.some(u => 'module_permissions' in u);
+        const migratedCount = allUsers.filter(u => u.module_permissions).length;
+
         container.innerHTML = `
-            <div class="mb-4 p-3 bg-blue-50 rounded-lg flex items-center justify-between">
-                <span><strong>إجمالي المستخدمين:</strong> ${allUsers.length}</span>
-                <span class="text-xs text-gray-500">🗂 علّم "مدير حالة" أو "مشرف مديري الحالات" ليظهر المستخدم في قوائم وحدة إدارة الحالات &nbsp;|&nbsp; 📊 "عرض تحليلات إدارة الحالات" هي الصلاحية الوحيدة للوصول لوحدة التحليلات (حتى المدير يحتاجها) &nbsp;|&nbsp; 💡 لمنح مستخدم صلاحية عرض قسم محدد: اختر دور <strong>dept_viewer</strong> ثم عيّن الأقسام المسموح بها</span>
+            ${permColumn ? '' : `<div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+                ⚠ عمود <b>module_permissions</b> غير موجود في جدول profiles. شغّل ملف access_control_migration.sql في Supabase أولاً — حتى ذلك الحين يعمل النظام بالصلاحيات القديمة (حسب الدور) ولا يمكن حفظ الصلاحيات الجديدة.</div>`}
+            <div class="mb-4 p-3 bg-blue-50 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                <span><strong>إجمالي المستخدمين:</strong> ${allUsers.length} &nbsp;|&nbsp; <strong>مُرحَّل للصلاحيات الجديدة:</strong> ${migratedCount}</span>
+                <span class="text-xs text-gray-500">المستخدم غير المُرحَّل يعمل بقواعد الدور القديمة. بعد الترحيل/الحفظ يصبح الوصول <b>حصرياً</b> لما تعلّمه له فقط، وأي وحدة جديدة لا تظهر له إلا إذا أضفتها.</span>
             </div>
             <div class="overflow-x-auto">
             <table class="w-full text-sm border">
-                <thead class="bg-gray-100">
-                    <tr>
-                        <th class="p-3 border text-right">#</th>
-                        <th class="p-3 border text-right">الاسم</th>
-                        <th class="p-3 border text-right">البريد الإلكتروني</th>
-                        <th class="p-3 border text-right">الدور</th>
-                        <th class="p-3 border text-center">مدير حالة<div class="text-xs font-normal text-gray-500">Case Manager</div></th>
-                        <th class="p-3 border text-center">مشرف مديري الحالات<div class="text-xs font-normal text-gray-500">CM Supervisor</div></th>
-                        <th class="p-3 border text-center">عرض تحليلات إدارة الحالات<div class="text-xs font-normal text-gray-500">View Case Mgmt Analytics</div></th>
-                        <th class="p-3 border text-right">الأقسام المسموح بها</th>
-                        <th class="p-3 border text-right">الحالة</th>
-                        <th class="p-3 border text-right">تاريخ التسجيل</th>
-                        <th class="p-3 border text-right">إجراءات</th>
-                    </tr>
-                </thead>
+                <thead class="bg-gray-100"><tr>
+                    <th class="p-3 border text-right">#</th>
+                    <th class="p-3 border text-right">الاسم</th>
+                    <th class="p-3 border text-right">البريد الإلكتروني</th>
+                    <th class="p-3 border text-right">الدور</th>
+                    <th class="p-3 border text-right">الصلاحيات</th>
+                    <th class="p-3 border text-right">الحالة</th>
+                    <th class="p-3 border text-right">تاريخ التسجيل</th>
+                    <th class="p-3 border text-right">إجراءات</th>
+                </tr></thead>
                 <tbody>
-                    ${allUsers.map((user, index) => {
-                        // roles that support dept-scoped assignment: viewer + supervisor
-                        const isViewer     = user.role === 'viewer';
-                        const isSupervisor = user.role === 'supervisor';
-                        const hasDeptAssign = isViewer || isSupervisor;
-                        const assignedIds = Array.isArray(user.allowed_department_ids) ? user.allowed_department_ids : [];
-                        const assignedNames = assignedIds.map(id => {
-                            const d = (depts||[]).find(d => d.id === id || d.id === parseInt(id));
-                            return d ? d.name_ar : id;
-                        }).join('، ');
-                        const rowBg = isViewer ? 'bg-indigo-50' : isSupervisor ? 'bg-amber-50' : '';
-                        
-                        return `
-                        <tr class="border-b hover:bg-gray-50 ${rowBg}">
-                            <td class="p-3 border">${index + 1}</td>
-                            <td class="p-3 border font-semibold">${user.full_name || user.username || '-'}</td>
-                            <td class="p-3 border text-xs">${user.email || '-'}</td>
-                            <td class="p-3 border">
-                                <select onchange="window.updateUserRoleField('${user.id}', this.value)"
-                                        class="p-1 border rounded text-sm w-full">
-                                    <option value="admin"          ${user.role==='admin'          ? 'selected':''}>مدير (Admin)</option>
-                                    <option value="manager"        ${user.role==='manager'        ? 'selected':''}>مشرف (Manager)</option>
-                                    <option value="supervisor"     ${user.role==='supervisor'     ? 'selected':''}>مراقب (Supervisor)</option>
-                                    <option value="staff"          ${user.role==='staff'          ? 'selected':''}>موظف (Staff)</option>
-                                    <option value="user"           ${user.role==='user'           ? 'selected':''}>مستخدم (User)</option>
-                                    <option value="viewer"         ${user.role==='viewer'         ? 'selected':''}>👁 مشاهد — إذا عُيِّنت له أقسام يرى إيرادات أقسام محددة فقط</option>
-                                    <option value="rcm_authorizer" ${user.role==='rcm_authorizer' ? 'selected':''}>💳 مُفوِّض RCM</option>
-                                </select>
-                            </td>
-                            <td class="p-3 border text-center">
-                                <input type="checkbox" class="w-5 h-5 accent-indigo-600 cursor-pointer"
-                                       ${user.is_case_manager ? 'checked' : ''}
-                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_manager', this.checked)">
-                            </td>
-                            <td class="p-3 border text-center">
-                                <input type="checkbox" class="w-5 h-5 accent-emerald-600 cursor-pointer"
-                                       ${user.is_case_manager_supervisor ? 'checked' : ''}
-                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_manager_supervisor', this.checked)">
-                            </td>
-                            <td class="p-3 border text-center">
-                                <input type="checkbox" class="w-5 h-5 accent-purple-600 cursor-pointer"
-                                       ${user.is_case_management_pm ? 'checked' : ''}
-                                       onchange="window.toggleCaseManagerFlag('${user.id}', 'is_case_management_pm', this.checked)">
-                            </td>
-                            <td class="p-3 border">
-                                ${hasDeptAssign ? `
-                                <div class="space-y-1">
-                                    <div class="text-xs text-gray-500 mb-1">
-                                        ${assignedIds.length > 0
-                                            ? '<b>' + assignedNames + '</b>'
-                                            : isSupervisor
-                                                ? '<span style="color:orange">⚠ لم تُعيَّن أقسام — يرى كل البيانات</span>'
-                                                : '<span style="color:orange">⚠ لم تُعيَّن أقسام — يرى كل الإيرادات</span>'}
-                                    </div>
-                                    <button onclick="window.openDeptAssignModal('${user.id}', '${(user.full_name||'').replace(/'/g,"\\'")}', JSON.parse(decodeURIComponent('${encodeURIComponent(JSON.stringify(assignedIds))}')))"
-                                            class="text-xs ${isSupervisor ? 'bg-amber-600 hover:bg-amber-700' : 'bg-indigo-600 hover:bg-indigo-700'} text-white px-2 py-1 rounded">
-                                        <i class="ri-building-line"></i> ${assignedIds.length > 0 ? 'تعديل الأقسام' : 'تعيين الأقسام'}
-                                    </button>
-                                </div>` : `<span class="text-xs text-gray-400">—</span>`}
-                            </td>
-                            <td class="p-3 border">
-                                <button onclick="window.toggleUserStatusField('${user.id}', ${!user.is_active})"
-                                        class="${user.is_active ? 'text-green-600' : 'text-red-600'} px-2 py-1 rounded text-sm">
-                                    ${user.is_active ? '🟢 نشط' : '🔴 غير نشط'}
-                                </button>
-                            </td>
-                            <td class="p-3 border text-xs">${user.created_at ? new Date(user.created_at).toLocaleDateString('ar-EG') : '-'}</td>
-                            <td class="p-3 border">
-                                <button onclick="window.deleteUserField('${user.id}')" class="text-red-500 hover:text-red-700 text-sm">
-                                    <i class="ri-delete-bin-line"></i> حذف
-                                </button>
-                            </td>
-                        </tr>`;
-                    }).join('')}
+                ${allUsers.map((user, i) => {
+                    const owner = user.id === OWNER_USER_ID;
+                    const s = grantSummary(user);
+                    const permCell = owner
+                        ? '<span class="text-xs px-2 py-1 rounded-full bg-emerald-100 text-emerald-700 font-semibold">👑 المالك — وصول كامل</span>'
+                        : `<div class="space-y-1">
+                              ${s ? `<span class="text-xs px-2 py-1 rounded-full bg-indigo-100 text-indigo-700 font-semibold">${s.on} من ${s.total} وحدة</span>`
+                                  : '<span class="text-xs px-2 py-1 rounded-full bg-gray-100 text-gray-600">قديم — حسب الدور</span>'}
+                              <div><button onclick="window.openPermissionsPanel('${esc(user.id)}')" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded"><i class="ri-shield-keyhole-line"></i> إدارة الصلاحيات</button></div>
+                           </div>`;
+                    return `
+                    <tr class="border-b hover:bg-gray-50 ${owner ? 'bg-emerald-50' : ''}">
+                        <td class="p-3 border">${i + 1}</td>
+                        <td class="p-3 border font-semibold">${esc(user.full_name || user.username || '-')}</td>
+                        <td class="p-3 border text-xs">${esc(user.email || '-')}</td>
+                        <td class="p-3 border">
+                            <select onchange="window.updateUserRoleField('${esc(user.id)}', this.value)" class="p-1 border rounded text-sm w-full" ${owner ? 'disabled' : ''}>
+                                ${[['admin','مدير (Admin)'],['manager','مشرف (Manager)'],['supervisor','مراقب (Supervisor)'],['staff','موظف (Staff)'],['user','مستخدم (User)'],['viewer','👁 مشاهد (Viewer)'],['rcm_authorizer','💳 مُفوِّض RCM']]
+                                    .map(([v, l]) => `<option value="${v}" ${user.role === v ? 'selected' : ''}>${l}</option>`).join('')}
+                            </select>
+                        </td>
+                        <td class="p-3 border">${permCell}</td>
+                        <td class="p-3 border">
+                            <button onclick="window.toggleUserStatusField('${esc(user.id)}', ${!user.is_active})" class="${user.is_active ? 'text-green-600' : 'text-red-600'} px-2 py-1 rounded text-sm" ${owner ? 'disabled' : ''}>
+                                ${user.is_active ? '🟢 نشط' : '🔴 غير نشط'}
+                            </button>
+                        </td>
+                        <td class="p-3 border text-xs">${user.created_at ? new Date(user.created_at).toLocaleDateString('ar-EG') : '-'}</td>
+                        <td class="p-3 border">
+                            ${owner ? '' : `<button onclick="window.deleteUserField('${esc(user.id)}')" class="text-red-500 hover:text-red-700 text-sm"><i class="ri-delete-bin-line"></i> حذف</button>`}
+                        </td>
+                    </tr>`;
+                }).join('')}
                 </tbody>
             </table>
             </div>
+            <div id="permModalRoot"></div>`;
+    }
 
-            <!-- Dept Assignment Modal -->
-            <div id="deptAssignModal" class="hidden fixed inset-0 bg-black bg-opacity-40 z-50 flex items-center justify-center">
-                <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg mx-4">
-                    <h3 class="text-lg font-bold mb-1">🏥 تعيين الأقسام المسموح بها</h3>
-                    <p id="deptAssignUserName" class="text-sm text-gray-500 mb-4"></p>
-                    <p class="text-xs text-indigo-600 mb-3">سيتمكن هذا المستخدم من رؤية إيرادات الأقسام المحددة فقط في صفحة الإيرادات والإحصائيات.</p>
-                    <div id="deptAssignCheckboxes" class="max-h-64 overflow-y-auto border rounded-lg p-3 space-y-2 mb-4">
-                        ${(depts||[]).map(d => `
-                        <label class="flex items-center gap-2 cursor-pointer hover:bg-gray-50 p-1 rounded">
-                            <input type="checkbox" value="${d.id}" class="dept-assign-check w-4 h-4 accent-indigo-600">
-                            <span class="text-sm">${d.name_ar}</span>
-                        </label>`).join('')}
+    /* ───────────────────────── permissions panel ───────────────────────── */
+    function ensureDraftEntry(m) {
+        if (!draft.grants[m.id]) draft.grants[m.id] = { on: false };
+        const e = draft.grants[m.id];
+        if (m.meta.features && !e.features) { e.features = {}; m.meta.features.forEach(f => { e.features[f.key] = false; }); }
+        if (m.meta.departments && e.departments === undefined) e.departments = null;
+        return e;
+    }
+
+    function openPermissionsPanel(userId) {
+        if (!isOwner() || userId === OWNER_USER_ID) return;
+        const user = allUsers.find(u => u.id === userId);
+        if (!user) return;
+        const migrated = !!user.module_permissions;
+        const grants = clone(migrated ? user.module_permissions : AC().buildLegacyGrants(user));
+        draft = { userId, userName: user.full_name || user.email || '', grants, migrated };
+        draftSearch = '';
+        AC().getModules().forEach(m => { if (!m.meta.hardOwnerOnly) ensureDraftEntry(m); });
+        renderPermissionsPanel();
+    }
+
+    function permCounts() {
+        const mods = AC().getModules().filter(m => !m.meta.hardOwnerOnly);
+        return { on: mods.filter(m => draft.grants[m.id]?.on).length, total: mods.length };
+    }
+
+    function moduleCardHtml(m) {
+        const e = draft.grants[m.id];
+        const on = !!e.on;
+        let extra = '';
+        if (on && m.meta.features) {
+            extra += `<div class="mt-2 pt-2 border-t border-dashed space-y-1">
+                <div class="text-[11px] text-gray-500 font-semibold">أجزاء داخل الوحدة</div>
+                ${m.meta.features.map(f => `
+                <label class="flex items-center gap-2 text-xs cursor-pointer">
+                    <input type="checkbox" class="w-4 h-4 accent-indigo-600" ${e.features?.[f.key] ? 'checked' : ''}
+                           onchange="window._permSetFeature('${m.id}','${f.key}',this.checked)">
+                    <span>${esc(f.label)}</span>
+                </label>`).join('')}
+            </div>`;
+        }
+        if (on && m.meta.departments) {
+            const all = e.departments === null || e.departments === undefined;
+            extra += `<div class="mt-2 pt-2 border-t border-dashed">
+                <div class="text-[11px] text-gray-500 font-semibold mb-1">نطاق الأقسام</div>
+                <label class="flex items-center gap-2 text-xs cursor-pointer"><input type="radio" name="deptscope-${m.id}" ${all ? 'checked' : ''} onchange="window._permSetDeptMode('${m.id}', 'all')"> كل الأقسام</label>
+                <label class="flex items-center gap-2 text-xs cursor-pointer"><input type="radio" name="deptscope-${m.id}" ${all ? '' : 'checked'} onchange="window._permSetDeptMode('${m.id}', 'some')"> أقسام محددة فقط</label>
+                ${all ? '' : `<div class="mt-1 max-h-40 overflow-y-auto border rounded p-2 bg-white space-y-1">
+                    ${allDepts.map(d => `<label class="flex items-center gap-2 text-xs cursor-pointer">
+                        <input type="checkbox" class="w-4 h-4 accent-indigo-600" ${e.departments.map(Number).includes(Number(d.id)) ? 'checked' : ''}
+                               onchange="window._permSetDept('${m.id}', ${Number(d.id)}, this.checked)"> ${esc(d.name_ar)}</label>`).join('')}
+                </div>`}
+                <div class="text-[10px] text-gray-400 mt-1">${esc(m.meta.departmentsNote || '')}</div>
+            </div>`;
+        }
+        return `
+        <div class="border rounded-xl p-3 ${on ? 'border-indigo-400 bg-indigo-50' : 'bg-white'}" data-mod="${m.id}">
+            <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" class="w-5 h-5 accent-indigo-600" ${on ? 'checked' : ''} onchange="window._permToggleModule('${m.id}', this.checked)">
+                <i class="${esc(m.icon)} text-lg ${on ? 'text-indigo-600' : 'text-gray-400'}"></i>
+                <span class="text-sm font-semibold ${on ? 'text-gray-900' : 'text-gray-500'}">${esc(m.title)}</span>
+            </label>
+            ${extra}
+        </div>`;
+    }
+
+    function renderPermissionsPanel() {
+        const root = document.getElementById('permModalRoot');
+        if (!root || !draft) return;
+        const q = draftSearch.trim().toLowerCase();
+        const mods = AC().getModules().filter(m => !m.meta.hardOwnerOnly);
+        const groupsList = AC().getGroups();
+        const seen = new Set();
+        const sections = groupsList.map(g => {
+            const list = mods.filter(m => g.ids.includes(m.id) && (!q || m.title.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)));
+            list.forEach(m => seen.add(m.id));
+            return { label: g.label, icon: g.icon, id: g.id, list };
+        });
+        const rest = mods.filter(m => !seen.has(m.id) && (!q || m.title.toLowerCase().includes(q)));
+        if (rest.length) sections.push({ label: 'أخرى', icon: 'ri-more-line', id: 'other', list: rest });
+
+        const c = permCounts();
+        const otherUsers = allUsers.filter(u => u.id !== draft.userId && u.id !== OWNER_USER_ID);
+
+        root.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-start justify-center bg-black bg-opacity-50 overflow-y-auto py-6" dir="rtl">
+            <div class="bg-white rounded-2xl shadow-2xl w-full max-w-5xl mx-4">
+                <div class="p-5 border-b flex flex-wrap items-center justify-between gap-3 sticky top-0 bg-white rounded-t-2xl z-10">
+                    <div>
+                        <h3 class="text-lg font-bold">🛡 صلاحيات: ${esc(draft.userName)}</h3>
+                        <p class="text-xs text-gray-500 mt-1">${draft.migrated ? 'صلاحيات مُرحَّلة (حصرية)' : 'المستخدم يعمل حالياً بالقواعد القديمة — الحفظ سيحوّله للصلاحيات الحصرية الجديدة'} · الوحدات الممنوحة: <b id="permCount">${c.on} / ${c.total}</b></p>
                     </div>
-                    <div class="flex gap-3 justify-end">
-                        <button onclick="window.closeDeptAssignModal()" class="px-4 py-2 border rounded-lg text-sm hover:bg-gray-50">إلغاء</button>
-                        <button onclick="window.saveDeptAssignment()" class="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm hover:bg-indigo-700 font-semibold">
-                            <i class="ri-save-line"></i> حفظ التعيين
-                        </button>
+                    <div class="flex flex-wrap gap-2 items-center">
+                        <input type="text" placeholder="🔍 بحث عن وحدة" value="${esc(draftSearch)}" oninput="window._permSearch(this.value)" class="border rounded-lg px-3 py-1.5 text-sm">
+                        <button onclick="window._permAll(true)"  class="px-3 py-1.5 border rounded-lg text-sm hover:bg-gray-50">تحديد الكل</button>
+                        <button onclick="window._permAll(false)" class="px-3 py-1.5 border rounded-lg text-sm hover:bg-gray-50">إلغاء الكل</button>
+                        <button onclick="window._permResetLegacy()" class="px-3 py-1.5 border rounded-lg text-sm hover:bg-gray-50" title="يعيد الصلاحيات لما يتيحه دور المستخدم الحالي">↺ افتراضي الدور</button>
+                        <select onchange="window._permCopyFrom(this.value); this.value=''" class="border rounded-lg px-2 py-1.5 text-sm">
+                            <option value="">📋 نسخ من مستخدم…</option>
+                            ${otherUsers.map(u => `<option value="${esc(u.id)}">${esc(u.full_name || u.email)}</option>`).join('')}
+                        </select>
                     </div>
                 </div>
+                <div class="p-5 space-y-6">
+                    ${sections.filter(s => s.list.length).map(s => `
+                    <div>
+                        <div class="flex items-center justify-between mb-2">
+                            <h4 class="font-bold text-gray-700 flex items-center gap-2"><i class="${esc(s.icon)}"></i> ${esc(s.label)}</h4>
+                            <span class="text-xs space-x-2 space-x-reverse">
+                                <button class="text-indigo-600 hover:underline" onclick="window._permGroup('${s.id}', true)">تحديد المجموعة</button>
+                                <button class="text-gray-500 hover:underline" onclick="window._permGroup('${s.id}', false)">إلغاء المجموعة</button>
+                            </span>
+                        </div>
+                        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">${s.list.map(moduleCardHtml).join('')}</div>
+                    </div>`).join('') || '<div class="text-center text-gray-400 py-8">لا توجد وحدات مطابقة</div>'}
+                </div>
+                <div class="p-4 border-t flex justify-end gap-3 sticky bottom-0 bg-white rounded-b-2xl">
+                    <button onclick="window._permCancel()" class="px-4 py-2 border rounded-lg text-sm hover:bg-gray-50">إلغاء</button>
+                    <button onclick="window._permSave()" class="px-5 py-2 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700"><i class="ri-save-line"></i> حفظ الصلاحيات</button>
+                </div>
             </div>
-        `;
+        </div>`;
     }
 
-    let _deptAssignUserId = null;
-
-    function openDeptAssignModal(userId, userName, currentIds) {
-        _deptAssignUserId = userId;
-        document.getElementById('deptAssignUserName').textContent = 'المستخدم: ' + userName;
-        document.querySelectorAll('.dept-assign-check').forEach(chk => {
-            chk.checked = currentIds.includes(parseInt(chk.value)) || currentIds.includes(chk.value);
-        });
-        document.getElementById('deptAssignModal').classList.remove('hidden');
+    function setModuleOn(m, on) {
+        const e = ensureDraftEntry(m);
+        e.on = !!on;
+        if (on && m.meta.features) m.meta.features.forEach(f => { if (e.features[f.key] !== true && e.features[f.key] !== false) e.features[f.key] = !!f.def; });
+        if (on && m.meta.features && !Object.values(e.features).some(Boolean)) m.meta.features.forEach(f => { e.features[f.key] = !!f.def; });
+        if (!on && m.meta.features) m.meta.features.forEach(f => { e.features[f.key] = false; });
     }
 
-    function closeDeptAssignModal() {
-        document.getElementById('deptAssignModal').classList.add('hidden');
-        _deptAssignUserId = null;
-    }
+    window._permToggleModule = (id, on) => { setModuleOn(AC().getModule(id), on); renderPermissionsPanel(); };
+    window._permSetFeature = (id, key, on) => { draft.grants[id].features[key] = !!on; };
+    window._permSetDeptMode = (id, mode) => { draft.grants[id].departments = mode === 'all' ? null : []; renderPermissionsPanel(); };
+    window._permSetDept = (id, deptId, on) => {
+        const e = draft.grants[id];
+        const set = new Set((e.departments || []).map(Number));
+        on ? set.add(Number(deptId)) : set.delete(Number(deptId));
+        e.departments = [...set];
+    };
+    window._permAll = on => { AC().getModules().filter(m => !m.meta.hardOwnerOnly).forEach(m => setModuleOn(m, on)); renderPermissionsPanel(); };
+    window._permGroup = (gid, on) => {
+        const g = AC().getGroups().find(x => x.id === gid);
+        const ids = g ? g.ids : AC().getModules().filter(m => m.groupId === 'other').map(m => m.id);
+        ids.forEach(id => { const m = AC().getModule(id); if (m && !m.meta.hardOwnerOnly) setModuleOn(m, on); });
+        renderPermissionsPanel();
+    };
+    window._permSearch = v => { draftSearch = v; renderPermissionsPanel(); const i = document.querySelector('#permModalRoot input[type=text]'); if (i) { i.focus(); i.setSelectionRange(v.length, v.length); } };
+    window._permResetLegacy = () => {
+        const user = allUsers.find(u => u.id === draft.userId);
+        draft.grants = clone(AC().buildLegacyGrants(user));
+        AC().getModules().forEach(m => { if (!m.meta.hardOwnerOnly) ensureDraftEntry(m); });
+        renderPermissionsPanel();
+    };
+    window._permCopyFrom = srcId => {
+        if (!srcId) return;
+        const src = allUsers.find(u => u.id === srcId);
+        if (!src) return;
+        draft.grants = clone(src.module_permissions || AC().buildLegacyGrants(src));
+        AC().getModules().forEach(m => { if (!m.meta.hardOwnerOnly) ensureDraftEntry(m); });
+        renderPermissionsPanel();
+        toast('تم نسخ الصلاحيات — اضغط "حفظ" لتطبيقها', 'info');
+    };
+    window._permCancel = () => { draft = null; const r = document.getElementById('permModalRoot'); if (r) r.innerHTML = ''; };
 
-    async function saveDeptAssignment() {
-        if (!_deptAssignUserId || !isOwner()) return;
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const selected = [...document.querySelectorAll('.dept-assign-check:checked')]
-            .map(c => parseInt(c.value));
-        try {
-            await axios.patch(
-                `${SUPABASE_URL}/rest/v1/profiles?id=eq.${_deptAssignUserId}`,
-                { allowed_department_ids: selected },
-                { headers }
-            );
-            if (window.showToast) window.showToast(`✅ تم تعيين ${selected.length} قسم للمستخدم`, 'success');
-            closeDeptAssignModal();
-            loadUsersList();
-        } catch(e) {
-            if (window.showToast) window.showToast('❌ خطأ في حفظ التعيين: ' + (e.response?.data?.message || e.message), 'error');
-        }
-    }
-    
-    async function updateUserRoleField(userId, newRole) {
-        if (!isOwner()) return;
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
-        try {
-            await axios.patch(
-                `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
-                { role: newRole },
-                { headers: headers }
-            );
-            if (window.refreshSidebar) {
-               window.refreshSidebar();
+    window._permSave = async () => {
+        if (!draft || !isOwner()) return;
+        // department scope "specific" with nothing ticked would silently mean "all" in the legacy column — refuse
+        for (const m of AC().getModules()) {
+            const e = draft.grants[m.id];
+            if (m.meta.departments && e && e.on && Array.isArray(e.departments) && !e.departments.length) {
+                toast(`❌ ${m.title}: اخترت "أقسام محددة" دون تحديد أي قسم`, 'error');
+                return;
             }
+        }
+        // store only known, non-owner-only modules; hard-owner modules can never be granted
+        const out = {};
+        AC().getModules().forEach(m => {
+            if (m.meta.hardOwnerOnly) return;
+            const e = draft.grants[m.id];
+            if (!e) return;
+            const entry = { on: !!e.on };
+            if (m.meta.features) { entry.features = {}; m.meta.features.forEach(f => { entry.features[f.key] = !!(e.on && e.features?.[f.key]); }); }
+            if (m.meta.departments) entry.departments = Array.isArray(e.departments) ? e.departments.map(Number) : null;
+            out[m.id] = entry;
+        });
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${draft.userId}`,
+                { module_permissions: out, ...AC().syncColumnsFor(out) }, { headers: hdrs() });
+            toast('✅ تم حفظ صلاحيات المستخدم — تسري عند فتح التطبيق/تحديث الصفحة لدى المستخدم', 'success');
+            window._permCancel();
+            loadUsersList();
+        } catch (e) {
+            const msg = e.response?.data?.message || e.message;
+            toast('❌ تعذر الحفظ: ' + msg + (/module_permissions/.test(msg || '') ? ' — شغّل access_control_migration.sql' : ''), 'error');
+        }
+    };
 
-            if (window.showToast) window.showToast('✅ تم تحديث دور المستخدم', 'success');
-            loadUsersList();
-        } catch(e) {
-            if (window.showToast) window.showToast('❌ خطأ في تحديث الدور', 'error');
-        }
-    }
-    
-    async function toggleCaseManagerFlag(userId, field, checked) {
-        if (!['is_case_manager', 'is_case_manager_supervisor', 'is_case_management_pm'].includes(field)) return;
+    /* ───────────────────────── one-click migration ───────────────────────── */
+    async function migrateAllUsersToGrants() {
         if (!isOwner()) return;
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        const label = field === 'is_case_manager' ? 'مدير حالة'
-                    : field === 'is_case_manager_supervisor' ? 'مشرف مديري الحالات'
-                    : 'عرض تحليلات إدارة الحالات';
-        try {
-            await axios.patch(
-                `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
-                { [field]: !!checked },
-                { headers: headers }
-            );
-            const u = allUsers.find(x => x.id === userId);
-            if (u) u[field] = !!checked;
-            if (window.showToast) window.showToast(`✅ ${checked ? 'تم تعيين' : 'تمت إزالة'} صلاحية: ${label}`, 'success');
-            if (field === 'is_case_management_pm' && window.refreshSidebar) window.refreshSidebar();
-        } catch(e) {
-            if (window.showToast) window.showToast('❌ خطأ في حفظ الصلاحية: ' + (e.response?.data?.message || e.message), 'error');
-            loadUsersList(); // revert the checkbox to what is really stored
+        if (!allUsers.length) await loadUsersList();
+        const targets = allUsers.filter(u => u.id !== OWNER_USER_ID && !u.module_permissions);
+        if (!targets.length) { toast('كل المستخدمين مُرحَّلون بالفعل', 'info'); return; }
+        if (!confirm(`سيتم تحويل صلاحيات ${targets.length} مستخدم الحالية (حسب الدور/الأعلام/الأقسام) إلى صلاحيات صريحة بدون تغيير ما يصلون إليه اليوم.\n\nملاحظة: وحدة "متابعة حالة الطلبات (SMC)" ستكون للمالك فقط.\n\nمتابعة؟`)) return;
+        let ok = 0, failed = 0;
+        for (const u of targets) {
+            try {
+                await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${u.id}`,
+                    { module_permissions: AC().buildLegacyGrants(u) }, { headers: hdrs() });
+                ok++;
+            } catch (e) { failed++; console.error('migrate failed for', u.id, e.response?.data || e.message); }
         }
+        toast(failed ? `⚠ تم ترحيل ${ok}، وفشل ${failed} (راجع الكونسول / شغّل ملف SQL)` : `✅ تم ترحيل ${ok} مستخدم بنجاح`, failed ? 'error' : 'success');
+        loadUsersList();
     }
-    
+
+    /* ───────────────────────── existing simple actions ───────────────────────── */
+    async function updateUserRoleField(userId, newRole) {
+        if (!isOwner() || userId === OWNER_USER_ID) return;
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, { role: newRole }, { headers: hdrs() });
+            toast('✅ تم تحديث دور المستخدم', 'success');
+            loadUsersList();
+        } catch (e) { toast('❌ خطأ في تحديث الدور', 'error'); }
+    }
     async function toggleUserStatusField(userId, newStatus) {
-        if (!isOwner()) return;
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
+        if (!isOwner() || userId === OWNER_USER_ID) return;
         try {
-            await axios.patch(
-                `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
-                { is_active: newStatus },
-                { headers: headers }
-            );
-            if (window.showToast) window.showToast(`✅ تم ${newStatus ? 'تفعيل' : 'تعطيل'} المستخدم`, 'success');
+            await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, { is_active: newStatus }, { headers: hdrs() });
+            toast(`✅ تم ${newStatus ? 'تفعيل' : 'تعطيل'} المستخدم`, 'success');
             loadUsersList();
-        } catch(e) {
-            if (window.showToast) window.showToast('❌ خطأ في تغيير الحالة', 'error');
-        }
+        } catch (e) { toast('❌ خطأ في تغيير الحالة', 'error'); }
     }
-    
     async function deleteUserField(userId) {
-        if (!isOwner()) return;
+        if (!isOwner() || userId === OWNER_USER_ID) return;
         if (!confirm('⚠️ هل أنت متأكد من حذف هذا المستخدم؟')) return;
-        
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
-        
         try {
-            await axios.delete(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, { headers: headers });
-            if (window.showToast) window.showToast('✅ تم حذف المستخدم', 'success');
+            await axios.delete(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, { headers: hdrs() });
+            toast('✅ تم حذف المستخدم', 'success');
             loadUsersList();
-        } catch(e) {
-            if (window.showToast) window.showToast('❌ خطأ في حذف المستخدم', 'error');
-        }
+        } catch (e) { toast('❌ خطأ في حذف المستخدم', 'error'); }
     }
-    
-    // Expose functions globally with unique names
+
     window.refreshUsersList = loadUsersList;
     window.updateUserRoleField = updateUserRoleField;
     window.toggleUserStatusField = toggleUserStatusField;
-    window.toggleCaseManagerFlag = toggleCaseManagerFlag;
     window.deleteUserField = deleteUserField;
-    window.openDeptAssignModal = openDeptAssignModal;
-    window.closeDeptAssignModal = closeDeptAssignModal;
-    window.saveDeptAssignment = saveDeptAssignment;
-    
+    window.openPermissionsPanel = openPermissionsPanel;
+    window.migrateAllUsersToGrants = migrateAllUsersToGrants;
+    // kept so any old inline handler / other module that still calls it doesn't throw
+    window.toggleCaseManagerFlag = () => toast('تم نقل هذه الصلاحية إلى "إدارة الصلاحيات" (وحدة Case Management)', 'info');
+    window.openDeptAssignModal = (id) => openPermissionsPanel(id);
+    window.closeDeptAssignModal = () => {};
+    window.saveDeptAssignment = () => {};
+
     function init() {
-        console.log('👥 Initializing User Management Module...');
         try {
             createUserManagementSection();
-            console.log('✅ User Management Module ready');
             window.userManagementReady = true;
-        } catch(e) {
+            console.log('✅ User Management Module ready');
+        } catch (e) {
             console.error('❌ User Management Module failed:', e);
             window.userManagementReady = false;
         }
     }
-    
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();

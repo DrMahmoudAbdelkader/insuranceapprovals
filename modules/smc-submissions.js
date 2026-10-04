@@ -62,26 +62,49 @@
     // header and reads Content-Range to know when it's done, exactly like
     // decree-request-entry.js's fetchAllRows().
     async function fetchAllRows(url, chunkSize = 1000) {
-        let offset = 0;
-        let rows = [];
+        // EGRESS FIX: pages with ?limit=&offset= QUERY PARAMS, not a `Range`
+        // header. Any request carrying a Range header makes the browser send
+        // "Accept-Encoding: identity", which switches gzip OFF — every page
+        // used to come back at full size (roughly 13x larger on the wire),
+        // and that was the main thing exhausting Supabase's egress quota.
+        // Query-param paging keeps gzip on. The REAL total still comes from
+        // Content-Range (Prefer: count=exact, first page only), and the
+        // offset advances by the rows actually received, so a server-side
+        // max-rows cap below chunkSize can never silently truncate results.
+        const clean = String(url)
+            .replace(/([?&])(limit|offset)=\d+/g, '$1')
+            .replace(/&&+/g, '&').replace('?&', '?').replace(/[?&]+$/, '');
+        const sep = clean.includes('?') ? '&' : '?';
+        let offset = 0, rows = [], total = null;
         for (;;) {
-            const response = await axios.get(url, {
-                headers: {
-                    ...getHeaders(),
-                    'Range-Unit': 'items',
-                    Range: `${offset}-${offset + chunkSize - 1}`,
-                },
-            });
+            const headers = offset === 0 ? { ...getHeaders(), Prefer: 'count=exact' } : getHeaders();
+            const response = await axios.get(`${clean}${sep}limit=${chunkSize}&offset=${offset}`, { headers });
             const page = response.data || [];
             rows = rows.concat(page);
-            const contentRange = response.headers?.['content-range']; // "start-end/total"
-            const total = contentRange && contentRange.includes('/') ? Number(contentRange.split('/')[1]) : null;
-            if (page.length < chunkSize) break; // last page
-            if (total && rows.length >= total) break;
-            offset += chunkSize;
+            if (offset === 0) {
+                const cr = response.headers?.['content-range']; // "start-end/total"
+                const t = cr && cr.includes('/') ? parseInt(cr.split('/')[1], 10) : NaN;
+                total = Number.isFinite(t) ? t : null;
+            }
+            if (!page.length) break;
+            offset += page.length;
+            if (total != null && rows.length >= total) break;
             if (offset > 50000) break; // sanity guard against a runaway loop
         }
         return rows;
+    }
+
+
+    // EGRESS FIX: the active plan catalog (~2,300 rows, ~1 MB of JSON) was being
+    // re-downloaded in full on EVERY open / refresh of this tab. It changes
+    // rarely, so keep it for 10 minutes per browser tab (sessionStorage).
+    // The "تحديث القائمة" button clears it, so a manual refresh is always fresh.
+    const SMC_CATALOG_TTL_MS = 10 * 60 * 1000;
+    function smcCachedCatalog(url) {
+        const load = () => fetchAllRows(url);
+        return typeof global.getCachedReferenceData === 'function'
+            ? global.getCachedReferenceData('smc_official_plan_catalog', load, SMC_CATALOG_TTL_MS)
+            : load();
     }
 
     // Kept in sync with TUMOR_TYPES in decree-request-entry.js — needed
@@ -836,7 +859,10 @@
                 <div id="smcResults"></div>
             </div>
         `;
-        section.querySelector('#smcRefreshBtn').addEventListener('click', loadSmcSubmissionData);
+        section.querySelector('#smcRefreshBtn').addEventListener('click', () => {
+            try { sessionStorage.removeItem('_refcache_smc_official_plan_catalog'); } catch (_) {}
+            loadSmcSubmissionData();
+        });
         section.querySelector('#smcImportBtn').addEventListener('click', () => openRevenueImport());
         section.querySelector('#smcExportBtn').addEventListener('click', exportSmcResults);
         section.querySelector('#smcReviewExportBtn').addEventListener('click', exportSmcReviewQueue);
@@ -1111,7 +1137,7 @@
             // silently dropped.
             const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code,default_request_category,medical_report_treatment_plan_text&is_active=eq.true`;
             const catalogPromise = needsCatalog
-                ? fetchAllRows(catalogUrl).then(data => ({ data }))
+                ? smcCachedCatalog(catalogUrl).then(data => ({ data }))
                 : Promise.resolve(null);
             const [patientsRes, officialRes, customRes, catalogRes] = await Promise.all([
                 patientIdsToFetch.length ? axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&id=in.(${patientIdsToFetch.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
@@ -1940,7 +1966,7 @@
             // were both fine. fetchAllRows() pages through the full
             // catalog with the Range header instead.
             const catalogUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code,default_request_category,medical_report_treatment_plan_text&is_active=eq.true`;
-            const catalogPromise = fetchAllRows(catalogUrl).then(data => ({ data }));
+            const catalogPromise = smcCachedCatalog(catalogUrl).then(data => ({ data }));
             const [patientsRes, officialRes, customRes, catalogRes] = await Promise.all([
                 patientIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&id=in.(${patientIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),
                 officialPlanIds.length ? axios.get(`${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,reception_display_name,mdt_treatment_plan_text,website_submission_treatment_plan,website_protocol_code,default_request_category,medical_report_treatment_plan_text&id=in.(${officialPlanIds.join(',')})`, { headers: getHeaders() }) : Promise.resolve({ data: [] }),

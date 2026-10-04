@@ -338,5 +338,47 @@
         }
     };
 
+    // ── 6. PersistentCache — IndexedDB-backed cache that survives page reloads ──
+    // sessionStorage is capped at ~5 MB, far too small for tables with tens of
+    // thousands of rows, and in-memory caches die on every F5. Every reload of a
+    // heavy module used to re-download its whole dataset (egress). This stores
+    // arbitrary JSON-able values in IndexedDB, never throws, and silently
+    // behaves as "no cache" if IndexedDB is unavailable.
+    //   await PersistentCache.get(key)        -> value | null
+    //   await PersistentCache.set(key, value)
+    //   await PersistentCache.del(key)
+    window.PersistentCache = (function () {
+        const DB = 'rcm_persistent_cache', STORE = 'kv', VER = 1;
+        let _dbPromise = null;
+        function db() {
+            if (_dbPromise) return _dbPromise;
+            _dbPromise = new Promise((resolve) => {
+                try {
+                    const req = indexedDB.open(DB, VER);
+                    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => resolve(null);
+                    req.onblocked = () => resolve(null);
+                } catch (e) { resolve(null); }
+            });
+            return _dbPromise;
+        }
+        function run(mode, fn) {
+            return db().then(d => !d ? null : new Promise((resolve) => {
+                try {
+                    const tx = d.transaction(STORE, mode);
+                    const req = fn(tx.objectStore(STORE));
+                    tx.oncomplete = () => resolve(req && 'result' in req ? req.result : null);
+                    tx.onerror = tx.onabort = () => resolve(null);
+                } catch (e) { resolve(null); }
+            }));
+        }
+        return {
+            get: async (key) => { const v = await run('readonly', s => s.get(key)); return v === undefined ? null : v; },
+            set: async (key, value) => { await run('readwrite', s => s.put(value, key)); },
+            del: async (key) => { await run('readwrite', s => s.delete(key)); },
+        };
+    })();
+
     console.log('✅ shared-utils.js loaded');
 })();

@@ -44,6 +44,7 @@
         decreeValueLeft: false,
         decreeDailyScan: false,
         decreeStatusTracking: false,
+        accessControl: false,
         caseManagement: false,
         caseManagementAnalytics: false,
     };
@@ -396,7 +397,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
-        { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        // Owner-only for now: visibility comes from AccessControl grants (owner always; others only if you tick it
+        // in إدارة المستخدمين). allowedRoles is deliberately empty so a failed access-control.js load fails CLOSED.
+        { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: [] },
         { id: 'casemanagement', title: 'Case Mnagement', icon: 'ri-clipboard-line', allowedRoles: ['admin','manager','supervisor','staff'] },
         // Statistics + daily tracking + performance scoring for the case-management project managers.
         // Visibility is NOT decided by role: every role is listed here on purpose, and the item is then shown
@@ -596,6 +599,15 @@ html, body { overflow: hidden !important; height: 100% !important; }
     function navigateTo(id) {
         // Owner-only page: block typed URLs / bookmarks / #userManagement for everyone else.
         if (id === 'userManagement' && !_isOwner()) return;
+        // Per-user grant check: blocks typed URLs / bookmarks / #hash for any
+        // module this user was not granted. Falls back to the first allowed
+        // module so a refused hash never leaves a blank screen.
+        if (window.AccessControl && !window.AccessControl.canAccess(id)) {
+            if (window.showToast) window.showToast('⛔ غير مصرح لك بفتح هذه الوحدة', 'error');
+            const fallback = SIDEBAR_BUTTONS.find(b => window.AccessControl.canAccess(b.id));
+            if (fallback && fallback.id !== id) navigateTo(fallback.id);
+            return;
+        }
         // Create the economy section on demand in case the host page did not
         // contain a static placeholder when modules were initialized.
         if (id === 'economyadmissions' && !document.getElementById('economyAdmissionsSection')) {
@@ -717,12 +729,22 @@ html, body { overflow: hidden !important; height: 100% !important; }
         currentUserRole = await getCurrentUserRole();
         window.currentUserRole = currentUserRole;
 
+        // Per-user grants (access-control.js) decide visibility. Users not yet
+        // migrated keep the legacy role rules inside AccessControl itself, so
+        // nothing disappears on deploy day. Falls back to plain roles only if
+        // access-control.js failed to load.
+        if (window.AccessControl) {
+            window.AccessControl.registerModules(SIDEBAR_BUTTONS, NAV_GROUPS);
+            await window.AccessControl.refresh();
+        }
         const visibleIds = new Set(
-            SIDEBAR_BUTTONS.filter(b => b.allowedRoles.includes(currentUserRole)).map(b => b.id)
+            SIDEBAR_BUTTONS.filter(b => window.AccessControl
+                ? window.AccessControl.canAccess(b.id)
+                : b.allowedRoles.includes(currentUserRole)).map(b => b.id)
         );
         if (!visibleIds.size) { setTimeout(renderSidebar, 500); return; }
         if (visibleIds.has('userManagement') && !_isOwner()) visibleIds.delete('userManagement');
-        if (visibleIds.has('casemanagementanalytics') && !(await _canSeeCmAnalytics())) visibleIds.delete('casemanagementanalytics');
+        if (!window.AccessControl && visibleIds.has('casemanagementanalytics') && !(await _canSeeCmAnalytics())) visibleIds.delete('casemanagementanalytics');
 
         const btnMap = {};
         SIDEBAR_BUTTONS.forEach(b => { btnMap[b.id] = b; });
@@ -830,6 +852,14 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // dashboard is initialized. This module now serves both the revenue
         // dashboard's department-specific rules and the prescription
         // dashboard's outpatient/daycare-only rules.
+        // Per-user module grants. Loaded first so the sidebar, navigateTo()
+        // and every module can call window.AccessControl.canAccess / canUse.
+        try {
+            await loadScript('modules/access-control.js', 'accessControl');
+        } catch (_) {
+            console.warn('Module accessControl failed — falling back to role-only visibility');
+        }
+
         try {
             await loadScript('modules/dept-normalization.js', 'deptNormalization');
         } catch (_) {

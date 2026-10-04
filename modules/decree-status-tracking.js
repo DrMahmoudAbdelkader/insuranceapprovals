@@ -74,9 +74,46 @@
  *      </a>
  *   3. Load this script after decree-request-entry.js.
  */
+
+/**
+ * ── v3 CHANGES (dashboard-style period control, count fix, comparison, access) ──
+ *
+ * 1. PERIOD CONTROL (same pill pattern as the revenue dashboard): اليوم /
+ *    آخر 7 أيام / هذا الشهر (DEFAULT) / الشهر الماضي / كل الفترات / فترة مخصصة.
+ *    Opening the module now reads the CURRENT MONTH by default. The period
+ *    filters on submitted_at, day-level, inclusive, using LOCAL dates (no
+ *    toISOString → no month-boundary rollback in Cairo's timezone).
+ *
+ * 2. COUNT BUG FIXED: the tab badges (the small status pills with the number
+ *    behind each) were counted from the FULL data set, so they ignored the
+ *    selected period while the dashboard cards honoured it. Everything now
+ *    derives from ONE function, getPeriodRows(), and renderAll() redraws
+ *    tabs + cards + list together on every period/search/sub-status change.
+ *    The sub-status rows under "قيد المراجعة" are now clickable too (they
+ *    jump to the pending tab filtered to that sub-status).
+ *
+ * 3. TWO-PERIOD COMPARISON: same logic as the revenue dashboard — pick
+ *    Period A (baseline) and Period B, run, and every metric is shown raw AND
+ *    normalized per day (working days = no Fridays / national holidays via
+ *    DeptNormalization when loaded, or calendar days — switchable) so periods
+ *    of different length are comparable. Public API on window._dst:
+ *    setPeriod, setCustom, toggleCompare, closeCompare, runCompare,
+ *    setCompareNormalization, exportCompareExcel.
+ *
+ * 4. ACCESS: gated through window.AccessControl (access-control.js) with the
+ *    module id 'decreestatustracking' — owner always, everyone else only if
+ *    granted in إدارة المستخدمين. Sub-parts the owner can grant separately:
+ *    compare (مقارنة فترتين), export (تصدير Excel), values (قيم القرارات).
+ *    If access-control.js isn't loaded it falls back to the same owner-only
+ *    check the prescribing dashboard uses (window.isAppOwner()).
+ *
+ * The data layer (view + FINAL_* fallback + month seed + decree map) below is
+ * unchanged from the previous version.
+ */
 (function (global) {
     'use strict';
 
+    const MODULE_ID = 'decreestatustracking';
     const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
     const VIEW_NAME = 'decree_smc_status_tracking';
     // Full-month backfill table: every decree request the SMC website shows
@@ -181,30 +218,43 @@
         return null;
     }
 
+
+    // ─── access ──────────────────────────────────────────────────────────
+    function hasModuleAccess() {
+        if (global.AccessControl) return global.AccessControl.canAccess(MODULE_ID);
+        return typeof global.isAppOwner === 'function' && global.isAppOwner();
+    }
+    function can(feature) {
+        if (global.AccessControl) return global.AccessControl.canUse(MODULE_ID, feature);
+        return typeof global.isAppOwner === 'function' && global.isAppOwner();
+    }
+
+    // ─── state ───────────────────────────────────────────────────────────
     let allRows = [];
     let dataLoaded = false;
     let activeBucket = 'pending';
+    let subStatusFilter = 'all';
 
-    // ─── Live counting dashboard: chosen from/to range ──────────────────
-    // 'YYYY-MM-DD' strings straight from the <input type="date"> elements,
-    // or null when that bound isn't set. Filters against submitted_at
-    // (day-level, inclusive on both ends) — see inDateRange() below. This
-    // is deliberately separate from activeBucket/search/sub-status: the
-    // date range narrows the universe of rows BOTH the dashboard counts
-    // and the tab list below draw from, while the tab/search/sub-status
-    // controls only decide which slice of that universe is currently shown.
-    let dateFrom = null;
-    let dateTo = null;
+    // Period control (default: current month). 'all' = no date filter.
+    let period = 'month';          // today | week | month | lastmonth | all | custom
+    let customFrom = null;
+    let customTo = null;
+
+    // Comparison
+    let compareMode = false;
+    let cmpA = { from: null, to: null };
+    let cmpB = { from: null, to: null };
+    let cmpNorm = 'working';       // working | calendar
+    let lastCompare = null;        // { mA, mB, rowsA, rowsB, fromA, toA, fromB, toB, wdA, wdB, cdA, cdB }
+    let cmpChart = null;
 
     // Set as soon as the script parses (not after data loads) — loader.js
     // checks this ~2s after all module scripts finish loading to decide
-    // whether to create #decreeStatusTrackingSection via ensureSection(),
-    // same convention decree-request-entry.js uses for its own READY_FLAG.
+    // whether to create #decreeStatusTrackingSection via ensureSection().
     global[READY_FLAG] = true;
 
-    function getHeaders() {
-        return global.getHeaders ? global.getHeaders() : {};
-    }
+    // ─── helpers ─────────────────────────────────────────────────────────
+    function getHeaders() { return global.getHeaders ? global.getHeaders() : {}; }
 
     function toast(message, type = 'info') {
         if (typeof global.showToast === 'function') global.showToast(message, type);
@@ -213,11 +263,8 @@
 
     function escapeHtml(value) {
         return String(value ?? '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
     }
 
     function formatDate(value) {
@@ -227,51 +274,109 @@
         return d.toLocaleString('ar-EG', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     }
 
-    function bucketMeta(key) {
-        return BUCKETS.find(b => b.key === key) || BUCKETS[0];
-    }
+    function bucketMeta(key) { return BUCKETS.find(b => b.key === key) || BUCKETS[0]; }
 
     function decreeValueOf(row) {
         if (row.decree_value === null || row.decree_value === undefined || row.decree_value === '') return null;
         const n = Number(row.decree_value);
         return Number.isFinite(n) ? n : null;
     }
+    function formatMoney(n) { return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: 2 }); }
+    function fmtNum(n, digits = 0) { return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: digits }); }
 
-    function formatMoney(n) {
-        return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: 2 });
+    // LOCAL yyyy-mm-dd (never toISOString — that rolls the 1st back a day in Cairo).
+    function localISODate(d) {
+        if (global.DeptNormalization && global.DeptNormalization.localISODate) return global.DeptNormalization.localISODate(d);
+        const p = n => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
     }
 
-    // Day-level, inclusive-both-ends filter against submitted_at. A row with
-    // no submitted_at (shouldn't normally happen once it's in this view/
-    // fallback, but the fallback's own comments flag edge cases) is dropped
-    // by any active range rather than silently included, since "was this
-    // submitted between X and Y" can't be answered for it either way.
-    function inDateRange(row) {
-        if (!dateFrom && !dateTo) return true;
+    // Day (local) a row was submitted — cached on the row; date-only strings are used as-is.
+    function dayOf(row) {
+        if (row._day !== undefined) return row._day;
         const raw = row.submitted_at;
-        if (!raw) return false;
-        const d = new Date(raw);
-        if (Number.isNaN(d.getTime())) return false;
-        if (dateFrom && d < new Date(`${dateFrom}T00:00:00`)) return false;
-        if (dateTo && d > new Date(`${dateTo}T23:59:59.999`)) return false;
+        let day = null;
+        if (raw) {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(String(raw))) day = String(raw);
+            else {
+                const d = new Date(raw);
+                if (!Number.isNaN(d.getTime())) day = localISODate(d);
+            }
+        }
+        row._day = day;
+        return day;
+    }
+
+    // Range for the main period control, or null for "all".
+    function getPeriodRange() {
+        const now = new Date();
+        const today = localISODate(now);
+        switch (period) {
+            case 'today': return { from: today, to: today };
+            case 'week': { const f = new Date(now); f.setDate(now.getDate() - 6); return { from: localISODate(f), to: today }; }
+            case 'month': return { from: localISODate(new Date(now.getFullYear(), now.getMonth(), 1)), to: today };
+            case 'lastmonth': return {
+                from: localISODate(new Date(now.getFullYear(), now.getMonth() - 1, 1)),
+                to: localISODate(new Date(now.getFullYear(), now.getMonth(), 0)),
+            };
+            case 'custom': return (customFrom || customTo) ? { from: customFrom || null, to: customTo || null } : null;
+            default: return null; // 'all'
+        }
+    }
+
+    function inRange(row, range) {
+        if (!range) return true;
+        const day = dayOf(row);
+        if (!day) return false;       // no submitted_at can't be placed in any period
+        if (range.from && day < range.from) return false;
+        if (range.to && day > range.to) return false;
         return true;
     }
 
-    // The universe the dashboard counts across ALL buckets at once —
-    // independent of which tab is currently active.
-    function getDateFilteredRows() {
-        return allRows.filter(inDateRange);
+    // THE single source of truth for "rows in the chosen period". Tabs,
+    // cards, sub-status breakdown, list and export ALL start from this —
+    // that is the fix for the stale tab counts.
+    function getPeriodRows() {
+        const range = getPeriodRange();
+        return allRows.filter(r => inRange(r, range));
     }
 
+    function periodLabel() {
+        const r = getPeriodRange();
+        if (!r) return 'كل الفترات';
+        return `${r.from || 'أول تاريخ'} ← ${r.to || 'الآن'}`;
+    }
+
+    function calendarDaysBetween(from, to) {
+        const a = new Date(from + 'T00:00:00'), b = new Date(to + 'T00:00:00');
+        return Math.max(1, Math.round((b - a) / 86400000) + 1);
+    }
+    // Working days = no Fridays, no national holidays. Uses the same helper as
+    // the prescribing dashboard when loaded (outpatient rule), else Fridays only.
+    function workingDaysBetween(from, to) {
+        const N = global.DeptNormalization;
+        if (N && typeof N.computePrescribingWorkingDays === 'function') {
+            try { return Math.max(1, N.computePrescribingWorkingDays('outpatient', from, to)); } catch (_) {}
+        }
+        let c = 0;
+        const cur = new Date(from + 'T00:00:00'), end = new Date(to + 'T00:00:00');
+        while (cur <= end) { if (cur.getDay() !== 5) c++; cur.setDate(cur.getDate() + 1); }
+        return Math.max(1, c);
+    }
+
+    function pct(count, total) { return total ? `${Math.round((count / total) * 100)}%` : '—'; }
+
+    // ─── styles ──────────────────────────────────────────────────────────
     function ensureStyles() {
-        if (document.getElementById('dst-styles')) return;
+        if (document.getElementById('dst-styles')) document.getElementById('dst-styles').remove();
         const style = document.createElement('style');
         style.id = 'dst-styles';
         style.textContent = `
             #${SECTION_ID} .dst-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-            #${SECTION_ID} .dst-tab { padding: 8px 16px; border-radius: 999px; border: 1px solid #e2e8f0; background: #fff; cursor: pointer; font-size: 14px; font-weight: 600; color: #475569; }
+            #${SECTION_ID} .dst-tab { padding: 8px 16px; border-radius: 999px; border: 1px solid #e2e8f0; background: #fff; cursor: pointer; font-size: 14px; font-weight: 600; color: #475569; transition: all .15s; }
+            #${SECTION_ID} .dst-tab:hover { border-color: #0f172a; }
             #${SECTION_ID} .dst-tab.active { background: #0f172a; color: #fff; border-color: #0f172a; }
-            #${SECTION_ID} .dst-tab .dst-count { opacity: .7; margin-inline-start: 4px; }
+            #${SECTION_ID} .dst-tab .dst-count { opacity: .75; margin-inline-start: 4px; font-variant-numeric: tabular-nums; }
             #${SECTION_ID} table.dst-table { width: 100%; border-collapse: collapse; font-size: 13px; }
             #${SECTION_ID} table.dst-table th, #${SECTION_ID} table.dst-table td { padding: 8px 10px; border-bottom: 1px solid #eef2f7; text-align: right; vertical-align: top; }
             #${SECTION_ID} table.dst-table th { background: #f8fafc; font-weight: 700; color: #334155; }
@@ -288,16 +393,22 @@
             #${SECTION_ID} .dst-response-text { white-space: pre-wrap; max-width: 420px; }
             #${SECTION_ID} .dst-muted { color: #94a3b8; }
             #${SECTION_ID} .dst-seed-tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #f1f5f9; color: #64748b; border: 1px dashed #cbd5e1; margin-inline-start: 4px; }
+
+            /* period bar — same pill look as the revenue dashboard */
+            #${SECTION_ID} .dst-periodbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+            #${SECTION_ID} .dst-pill { padding: 6px 16px; border-radius: 999px; font-size: 13px; font-weight: 600; background: #fff; border: 1px solid #e2e8f0; color: #475569; cursor: pointer; box-shadow: 0 1px 2px rgba(15,23,42,.05); transition: all .15s; }
+            #${SECTION_ID} .dst-pill:hover { border-color: #4f46e5; color: #4f46e5; }
+            #${SECTION_ID} .dst-pill.active { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+            #${SECTION_ID} .dst-custom { display: none; gap: 6px; align-items: center; background: #fff; border: 1px solid #e2e8f0; padding: 4px 10px; border-radius: 999px; font-size: 12px; color: #64748b; }
+            #${SECTION_ID} .dst-custom.show { display: flex; }
+            #${SECTION_ID} .dst-custom input[type="date"], #${SECTION_ID} .dst-cmp-inputs input[type="date"] { padding: 4px 8px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: #f8fafc; }
+            #${SECTION_ID} .dst-pill-compare { border-color: #fda4af; color: #e11d48; }
+            #${SECTION_ID} .dst-pill-compare.active { background: #e11d48; border-color: #e11d48; color: #fff; }
+            #${SECTION_ID} .dst-periodlabel { font-size: 12px; color: #64748b; margin-inline-start: 4px; }
+
             #${SECTION_ID} .dst-dashboard { margin-bottom: 22px; padding: 20px; border-radius: 16px; background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%); border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
-            #${SECTION_ID} .dst-dashboard-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-            #${SECTION_ID} .dst-dashboard-title { margin: 0; font-size: 17px; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px; }
+            #${SECTION_ID} .dst-dashboard-title { margin: 0 0 14px; font-size: 17px; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px; }
             #${SECTION_ID} .dst-dashboard-title::before { content: '📊'; font-size: 18px; }
-            #${SECTION_ID} .dst-date-range { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: #475569; background: #fff; padding: 6px 10px; border-radius: 999px; border: 1px solid #e2e8f0; }
-            #${SECTION_ID} .dst-date-range label { display: flex; align-items: center; gap: 4px; }
-            #${SECTION_ID} .dst-date-range input[type="date"] { padding: 5px 8px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 13px; background: #f8fafc; }
-            #${SECTION_ID} .dst-date-range input[type="date"]:focus { outline: 2px solid #0f172a22; border-color: #0f172a; }
-            #${SECTION_ID} .dst-date-clear-btn { padding: 5px 14px; border-radius: 999px; border: none; background: #0f172a; color: #fff; cursor: pointer; font-size: 12px; font-weight: 700; transition: opacity .15s ease; }
-            #${SECTION_ID} .dst-date-clear-btn:hover { opacity: .8; }
             #${SECTION_ID} .dst-stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 4px; }
             #${SECTION_ID} .dst-stat-card { position: relative; overflow: hidden; padding: 14px 16px 16px; border-radius: 14px; background: #fff; border: 1px solid #e2e8f0; cursor: pointer; transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease; }
             #${SECTION_ID} .dst-stat-card::before { content: ''; position: absolute; inset-inline-start: 0; top: 0; bottom: 0; width: 4px; background: var(--dst-accent, #0f172a); }
@@ -319,39 +430,75 @@
             #${SECTION_ID} .dst-stat-value .dst-stat-count { font-size: 22px; }
             #${SECTION_ID} .dst-substat-title { font-size: 13px; font-weight: 700; color: #334155; margin: 16px 0 10px; }
             #${SECTION_ID} .dst-substat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
-            #${SECTION_ID} .dst-substat-row { padding: 8px 12px; background: #fff; border: 1px solid #eef2f7; border-radius: 10px; font-size: 12px; color: #475569; transition: border-color .15s ease; }
-            #${SECTION_ID} .dst-substat-row:hover { border-color: #cbd5e1; }
+            #${SECTION_ID} .dst-substat-row { padding: 8px 12px; background: #fff; border: 1px solid #eef2f7; border-radius: 10px; font-size: 12px; color: #475569; cursor: pointer; transition: border-color .15s ease, box-shadow .15s ease; }
+            #${SECTION_ID} .dst-substat-row:hover { border-color: #f59e0b; }
+            #${SECTION_ID} .dst-substat-row.active { border-color: #f59e0b; box-shadow: 0 0 0 2px #f59e0b inset; }
             #${SECTION_ID} .dst-substat-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
             #${SECTION_ID} .dst-substat-count { font-weight: 800; color: #0f172a; }
             #${SECTION_ID} .dst-substat-pct { font-size: 11px; font-weight: 700; color: #94a3b8; }
             #${SECTION_ID} .dst-substat-bar-track { height: 4px; border-radius: 999px; background: #eef2f7; overflow: hidden; }
             #${SECTION_ID} .dst-substat-bar-fill { height: 100%; border-radius: 999px; background: #f59e0b; width: 0%; transition: width .6s cubic-bezier(.16,1,.3,1); }
+
+            /* comparison */
+            #${SECTION_ID} .dst-cmp-box { background: #fff1f2; border: 1px solid #fecdd3; border-radius: 14px; padding: 14px; margin-bottom: 16px; }
+            #${SECTION_ID} .dst-cmp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+            #${SECTION_ID} .dst-cmp-card { background: #fff; border-radius: 10px; padding: 10px 12px; border: 1px solid #e2e8f0; }
+            #${SECTION_ID} .dst-cmp-card.a { border-color: #c7d2fe; } #${SECTION_ID} .dst-cmp-card.b { border-color: #fecdd3; }
+            #${SECTION_ID} .dst-cmp-card h5 { margin: 0 0 8px; font-size: 12px; font-weight: 800; letter-spacing: .02em; }
+            #${SECTION_ID} .dst-cmp-card.a h5 { color: #4338ca; } #${SECTION_ID} .dst-cmp-card.b h5 { color: #be123c; }
+            #${SECTION_ID} .dst-cmp-inputs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+            #${SECTION_ID} .dst-cmp-btn { padding: 8px 18px; border-radius: 10px; background: #e11d48; color: #fff; border: none; cursor: pointer; font-weight: 700; font-size: 13px; }
+            #${SECTION_ID} .dst-cmp-panel { background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 16px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(15,23,42,.05); }
+            #${SECTION_ID} .dst-cmp-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
+            #${SECTION_ID} .dst-cmp-table th.a { color: #4338ca; } #${SECTION_ID} .dst-cmp-table th.b { color: #be123c; }
+            #${SECTION_ID} .dst-up { color: #16a34a; font-weight: 700; } #${SECTION_ID} .dst-down { color: #dc2626; font-weight: 700; } #${SECTION_ID} .dst-flat { color: #64748b; }
+            #${SECTION_ID} .dst-insights { margin: 12px 0 0; padding: 10px 14px; background: #f8fafc; border-radius: 10px; font-size: 13px; color: #334155; line-height: 1.8; }
+            #${SECTION_ID} .dst-seg { display: inline-flex; border: 1px solid #e2e8f0; border-radius: 999px; overflow: hidden; }
+            #${SECTION_ID} .dst-seg button { padding: 4px 12px; font-size: 12px; background: #fff; border: none; cursor: pointer; color: #475569; }
+            #${SECTION_ID} .dst-seg button.active { background: #0f172a; color: #fff; }
         `;
         document.head.appendChild(style);
     }
 
+    // ─── shell ───────────────────────────────────────────────────────────
+    const PERIOD_LABELS = [
+        ['today', 'اليوم'], ['week', 'آخر 7 أيام'], ['month', 'هذا الشهر'],
+        ['lastmonth', 'الشهر الماضي'], ['all', 'كل الفترات'], ['custom', 'فترة مخصصة'],
+    ];
+
     function renderShell() {
-        let section = document.getElementById(SECTION_ID);
+        const section = document.getElementById(SECTION_ID);
         if (!section) {
             console.warn(`#${SECTION_ID} container not found — add it to index.html (see the header comment in decree-status-tracking.js).`);
             return null;
         }
         ensureStyles();
+        const showCompareBtn = can('compare');
+        const showExport = can('export');
         section.innerHTML = `
-            <div class="dst-header" style="margin-bottom: 12px;">
-                <h2 style="font-size: 20px; font-weight: 800; margin: 0;">متابعة حالة طلبات القرارات (SMC)</h2>
-                <p class="dst-muted" style="margin: 4px 0 0;">يتم تحديث الحالة يومياً تلقائياً حتى الوصول لحالة نهائية (قرار نهائى / خطاب إدارى / إلغاء).</p>
+            <div class="dst-header" style="margin-bottom: 14px;">
+                <h2 style="font-size: 22px; font-weight: 800; margin: 0; display:flex; align-items:center; gap:8px;">
+                    <span style="display:inline-block;width:4px;height:26px;border-radius:99px;background:#4f46e5;"></span>
+                    متابعة حالة طلبات القرارات (SMC)
+                </h2>
+                <p class="dst-muted" style="margin: 4px 0 0;">يتم تحديث الحالة يومياً تلقائياً حتى الوصول لحالة نهائية (قرار نهائى / خطاب إدارى / إلغاء). الفترة الافتراضية: الشهر الحالى.</p>
             </div>
-            <div class="dst-dashboard" id="dstDashboard">
-                <div class="dst-dashboard-header">
-                    <h3 class="dst-dashboard-title">لوحة الإحصائيات المباشرة</h3>
-                    <div class="dst-date-range">
-                        <label>من <input type="date" id="dstDateFrom"></label>
-                        <label>إلى <input type="date" id="dstDateTo"></label>
-                        <button type="button" class="dst-date-clear-btn" id="dstDateClear">كل الفترات</button>
-                        <span id="dstRangeLabel" class="dst-muted"></span>
-                    </div>
+
+            <div class="dst-periodbar" id="dstPeriodBar">
+                ${PERIOD_LABELS.map(([k, l]) => `<button type="button" class="dst-pill" data-period="${k}">${l}</button>`).join('')}
+                <div class="dst-custom" id="dstCustomRange">
+                    <input type="date" id="dstDateFrom"> <span>—</span> <input type="date" id="dstDateTo">
                 </div>
+                <button type="button" class="dst-pill" id="dstRefreshBtn" style="background:#4f46e5;border-color:#4f46e5;color:#fff;">↻ تحديث</button>
+                ${showCompareBtn ? `<button type="button" class="dst-pill dst-pill-compare" id="dstCompareBtn">⚖ مقارنة فترتين</button>` : ''}
+                <span class="dst-periodlabel" id="dstPeriodLabel"></span>
+            </div>
+
+            <div id="dstCompareInputs"></div>
+            <div id="dstComparePanel"></div>
+
+            <div class="dst-dashboard" id="dstDashboard">
+                <h3 class="dst-dashboard-title">لوحة الإحصائيات المباشرة</h3>
                 <div class="dst-stat-cards" id="dstStatCards"></div>
                 <div id="dstSubBreakdown"></div>
             </div>
@@ -363,109 +510,94 @@
                     ${PENDING_SUB_STATUSES.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
                 </select>
                 <span id="dstResultCount" class="dst-muted"></span>
-                <button class="dst-export-btn" id="dstExportBtn" type="button">
-                    <i class="ri-file-excel-2-line"></i> تصدير Excel
-                </button>
-                <button class="dst-export-btn" id="dstRefreshBtn" type="button" style="background:#334155;">
-                    <i class="ri-refresh-line"></i> تحديث
-                </button>
+                ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>` : ''}
             </div>
             <div id="dstResults"></div>
         `;
-        section.querySelector('#dstSearch').addEventListener('input', renderActiveTab);
-        section.querySelector('#dstSubStatus').addEventListener('change', renderActiveTab);
-        section.querySelector('#dstExportBtn').addEventListener('click', exportActiveTab);
+        section.querySelectorAll('[data-period]').forEach(btn => btn.addEventListener('click', () => api.setPeriod(btn.dataset.period)));
+        section.querySelector('#dstDateFrom').addEventListener('change', () => api.setCustom());
+        section.querySelector('#dstDateTo').addEventListener('change', () => api.setCustom());
         section.querySelector('#dstRefreshBtn').addEventListener('click', () => loadData(true));
-        section.querySelector('#dstDateFrom').addEventListener('change', (e) => {
-            dateFrom = e.target.value || null;
+        const cmpBtn = section.querySelector('#dstCompareBtn');
+        if (cmpBtn) cmpBtn.addEventListener('click', () => api.toggleCompare());
+        const expBtn = section.querySelector('#dstExportBtn');
+        if (expBtn) expBtn.addEventListener('click', exportActiveTab);
+        section.querySelector('#dstSearch').addEventListener('input', renderActiveTab);
+        section.querySelector('#dstSubStatus').addEventListener('change', (e) => {
+            subStatusFilter = e.target.value;
             renderDashboard();
             renderActiveTab();
         });
-        section.querySelector('#dstDateTo').addEventListener('change', (e) => {
-            dateTo = e.target.value || null;
-            renderDashboard();
-            renderActiveTab();
-        });
-        section.querySelector('#dstDateClear').addEventListener('click', () => {
-            dateFrom = null;
-            dateTo = null;
-            section.querySelector('#dstDateFrom').value = '';
-            section.querySelector('#dstDateTo').value = '';
-            renderDashboard();
-            renderActiveTab();
-        });
+        syncPeriodControls();
         return section;
+    }
+
+    function syncPeriodControls() {
+        const section = document.getElementById(SECTION_ID);
+        if (!section) return;
+        section.querySelectorAll('[data-period]').forEach(b => b.classList.toggle('active', b.dataset.period === period));
+        section.querySelector('#dstCustomRange')?.classList.toggle('show', period === 'custom');
+        const lbl = section.querySelector('#dstPeriodLabel');
+        if (lbl) lbl.textContent = `الفترة: ${periodLabel()}`;
+        const cb = section.querySelector('#dstCompareBtn');
+        if (cb) cb.classList.toggle('active', compareMode);
+    }
+
+    // One redraw for everything that depends on the period / filters. Tabs,
+    // cards and the list ALWAYS come from getPeriodRows(), so they can never
+    // disagree again.
+    function renderAll() {
+        syncPeriodControls();
+        renderTabs();
+        renderDashboard();
+        renderActiveTab();
+    }
+
+    function setActiveBucket(key) {
+        activeBucket = key;
+        if (key !== 'pending') subStatusFilter = 'all';
+        const subEl = document.getElementById('dstSubStatus');
+        if (subEl) { subEl.style.display = key === 'pending' ? '' : 'none'; subEl.value = subStatusFilter; }
+        renderAll();
     }
 
     function renderTabs() {
         const el = document.getElementById('dstTabs');
         if (!el) return;
+        const rows = getPeriodRows();                                   // ← the fix: period-aware counts
         el.innerHTML = BUCKETS.map(b => {
-            const count = allRows.filter(r => r.tracking_bucket === b.key).length;
-            const active = b.key === activeBucket ? 'active' : '';
-            return `<button type="button" class="dst-tab ${active}" data-bucket="${b.key}">
-                ${escapeHtml(b.label)} <span class="dst-count">(${count})</span>
+            const count = rows.filter(r => r.tracking_bucket === b.key).length;
+            return `<button type="button" class="dst-tab ${b.key === activeBucket ? 'active' : ''}" data-bucket="${b.key}">
+                ${escapeHtml(b.label)} <span class="dst-count">(${fmtNum(count)})</span>
             </button>`;
         }).join('');
-        el.querySelectorAll('[data-bucket]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                activeBucket = btn.dataset.bucket;
-                renderTabs();
-                const subStatusEl = document.getElementById('dstSubStatus');
-                if (subStatusEl) subStatusEl.style.display = activeBucket === 'pending' ? '' : 'none';
-                renderActiveTab();
-            });
-        });
+        el.querySelectorAll('[data-bucket]').forEach(btn => btn.addEventListener('click', () => setActiveBucket(btn.dataset.bucket)));
     }
 
-    // Percentage of `total`, formatted for display — "—" instead of "0%"
-    // when there's nothing to divide by, so an empty period reads as "no
-    // data" rather than a misleading 0%.
-    function pct(count, total) {
-        if (!total) return '—';
-        return `${Math.round((count / total) * 100)}%`;
-    }
-
-    // Animates a card's number counting up from its previous value to the
-    // new one (skips the animation entirely if the user prefers reduced
-    // motion). Purely cosmetic — the final DOM state is identical either way.
     function animateCount(el, target) {
+        if (!el) return;
         const prefersReduced = global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        if (prefersReduced || target === 0) { el.textContent = target; return; }
+        if (prefersReduced || target === 0) { el.textContent = fmtNum(target); el.dataset.prevValue = target; return; }
         const start = Number(el.dataset.prevValue || 0);
-        const duration = 500;
-        const startTime = performance.now();
+        const duration = 450, t0 = performance.now();
         function tick(now) {
-            const progress = Math.min(1, (now - startTime) / duration);
-            const eased = 1 - Math.pow(1 - progress, 3); // ease-out cubic
-            el.textContent = Math.round(start + (target - start) * eased);
-            if (progress < 1) requestAnimationFrame(tick);
-            else el.dataset.prevValue = target;
+            const p = Math.min(1, (now - t0) / duration);
+            const eased = 1 - Math.pow(1 - p, 3);
+            el.textContent = fmtNum(Math.round(start + (target - start) * eased));
+            if (p < 1) requestAnimationFrame(tick); else el.dataset.prevValue = target;
         }
         requestAnimationFrame(tick);
     }
 
-    // ─── Live counting dashboard ──────────────────────────────────────────
-    // Pure re-count over allRows restricted to [dateFrom, dateTo] — no
-    // separate query, so it's always exactly consistent with the tabs below
-    // it and updates the instant loadData() (auto or manual "تحديث") brings
-    // in new rows or the date range changes. Every bucket count is shown
-    // alongside its share (%) of the period's total, with an animated
-    // progress bar reinforcing the same percentage visually.
     function renderDashboard() {
         const cardsEl = document.getElementById('dstStatCards');
         const subEl = document.getElementById('dstSubBreakdown');
-        const rangeLabelEl = document.getElementById('dstRangeLabel');
         if (!cardsEl) return;
 
-        const rows = getDateFilteredRows();
+        const rows = getPeriodRows();
         const total = rows.length;
-
-        if (rangeLabelEl) {
-            rangeLabelEl.textContent = (dateFrom || dateTo)
-                ? `الفترة: ${dateFrom || 'أول تاريخ'} → ${dateTo || 'الآن'}`
-                : 'كل الفترات (لم يتم اختيار مدى تاريخ)';
-        }
+        const counts = {};
+        BUCKETS.forEach(b => { counts[b.key] = rows.filter(r => r.tracking_bucket === b.key).length; });
 
         const totalCardHtml = `
             <div class="dst-stat-card dst-stat-total">
@@ -474,114 +606,69 @@
                 <div class="dst-stat-label">إجمالي الطلبات المرسلة فى الفترة</div>
             </div>`;
 
-        // One card per bucket this module already tracks (قيد المراجعة /
-        // معتمد / خطاب إدارى / ملغى / بانتظار أول مزامنة) — same BUCKETS
-        // list the tabs use, so a new bucket added there shows up here too
-        // without any change needed in this function. Each card's % share
-        // and progress-bar width are both count/total for the chosen period.
-        const bucketCardsHtml = BUCKETS.map(b => {
-            const count = rows.filter(r => r.tracking_bucket === b.key).length;
-            const share = total ? Math.round((count / total) * 100) : 0;
-            const active = b.key === activeBucket ? 'active' : '';
-            return `
-            <div class="dst-stat-card ${active}" style="--dst-accent:${b.accent}" data-bucket-jump="${b.key}" title="عرض هذه الحالة فى القائمة أدناه">
+        const bucketCardsHtml = BUCKETS.map(b => `
+            <div class="dst-stat-card ${b.key === activeBucket ? 'active' : ''}" style="--dst-accent:${b.accent}" data-bucket-jump="${b.key}" title="عرض هذه الحالة فى القائمة أدناه">
                 <div class="dst-stat-icon">${b.icon}</div>
-                <div class="dst-stat-top-row"><span class="dst-stat-count" data-count="${b.key}">0</span><span class="dst-stat-pct">${pct(count, total)}</span></div>
+                <div class="dst-stat-top-row"><span class="dst-stat-count" data-count="${b.key}">0</span><span class="dst-stat-pct">${pct(counts[b.key], total)}</span></div>
                 <div class="dst-stat-label">${escapeHtml(b.label)}</div>
                 <div class="dst-stat-bar-track"><div class="dst-stat-bar-fill" data-bar="${b.key}" style="width:0%"></div></div>
-            </div>`;
-        }).join('');
+            </div>`).join('');
 
-        // Total value of the issued decrees listed for the period: the sum of
-        // decree_value over the approved rows in range. Rows whose value
-        // hasn't been fetched yet are excluded from the sum and counted in
-        // the sub-line so a partial total is never mistaken for a full one.
-        const approvedRows = rows.filter(r => r.tracking_bucket === 'approved');
-        const valuedRows = approvedRows.filter(r => decreeValueOf(r) !== null);
-        const totalValue = valuedRows.reduce((sum, r) => sum + decreeValueOf(r), 0);
-        const valueCardHtml = `
+        let valueCardHtml = '';
+        if (can('values')) {
+            const approvedRows = rows.filter(r => r.tracking_bucket === 'approved');
+            const valuedRows = approvedRows.filter(r => decreeValueOf(r) !== null);
+            const totalValue = valuedRows.reduce((s, r) => s + decreeValueOf(r), 0);
+            valueCardHtml = `
             <div class="dst-stat-card dst-stat-value" style="--dst-accent:#0d9488" data-bucket-jump="approved" title="عرض القرارات المعتمدة فى القائمة أدناه">
                 <div class="dst-stat-icon">💰</div>
                 <div class="dst-stat-top-row"><span class="dst-stat-count">${escapeHtml(formatMoney(totalValue))}</span></div>
                 <div class="dst-stat-label">إجمالي قيمة القرارات الصادرة</div>
-                <div class="dst-stat-sub">تم احتساب ${valuedRows.length} من ${approvedRows.length} قرار معتمد</div>
+                <div class="dst-stat-sub">تم احتساب ${fmtNum(valuedRows.length)} من ${fmtNum(approvedRows.length)} قرار معتمد</div>
             </div>`;
+        }
 
         cardsEl.innerHTML = totalCardHtml + bucketCardsHtml + valueCardHtml;
-
-        // Animate the counts in, then snap the bar widths to their real
-        // percentage right after (CSS transition handles the fill motion).
         animateCount(cardsEl.querySelector('[data-count="total"]'), total);
         BUCKETS.forEach(b => {
-            const count = rows.filter(r => r.tracking_bucket === b.key).length;
-            const share = total ? Math.round((count / total) * 100) : 0;
-            animateCount(cardsEl.querySelector(`[data-count="${b.key}"]`), count);
-            requestAnimationFrame(() => {
-                const bar = cardsEl.querySelector(`[data-bar="${b.key}"]`);
-                if (bar) bar.style.width = `${share}%`;
-            });
+            animateCount(cardsEl.querySelector(`[data-count="${b.key}"]`), counts[b.key]);
+            const share = total ? Math.round((counts[b.key] / total) * 100) : 0;
+            requestAnimationFrame(() => { const bar = cardsEl.querySelector(`[data-bar="${b.key}"]`); if (bar) bar.style.width = `${share}%`; });
         });
+        cardsEl.querySelectorAll('[data-bucket-jump]').forEach(card => card.addEventListener('click', () => setActiveBucket(card.dataset.bucketJump)));
 
-        cardsEl.querySelectorAll('[data-bucket-jump]').forEach(card => {
-            card.addEventListener('click', () => {
-                activeBucket = card.dataset.bucketJump;
-                renderTabs();
-                renderDashboard();
-                const subStatusEl = document.getElementById('dstSubStatus');
-                if (subStatusEl) subStatusEl.style.display = activeBucket === 'pending' ? '' : 'none';
-                renderActiveTab();
-            });
-        });
-
-        // Sub-status breakdown for "قيد المراجعة" — the exact set of SMC
-        // statuses the daily GitHub Action (decree_status_and_letters_sync.py)
-        // recognizes as still-open (see PENDING_SUB_STATUSES up top, kept
-        // identical to that script's own list on purpose). Anything the sync
-        // script reports that ISN'T in that list yet still gets counted here
-        // under "حالة أخرى غير معروفة" instead of silently disappearing —
-        // that's your signal the script started throwing a new status this
-        // dashboard (and the sub-status filter dropdown) hasn't been taught
-        // about yet. Percentages here are each sub-status's share of the
-        // PENDING bucket (not the grand total), since that's the meaningful
-        // comparison — "of everything still under review, how much is at
-        // each stage".
+        // Sub-status breakdown of "قيد المراجعة" — each row is now clickable.
         const pendingRows = rows.filter(r => r.tracking_bucket === 'pending');
         const pendingTotal = pendingRows.length;
-        const knownCounts = PENDING_SUB_STATUSES.map(label => ({
-            label,
-            count: pendingRows.filter(r => r.live_status === label).length,
-        }));
-        const knownTotal = knownCounts.reduce((sum, s) => sum + s.count, 0);
-        const otherCount = pendingTotal - knownTotal;
-        const rowsHtml = knownCounts
-            .concat(otherCount > 0 ? [{ label: 'حالة أخرى غير معروفة', count: otherCount }] : [])
-            .map(s => {
-                const share = pendingTotal ? Math.round((s.count / pendingTotal) * 100) : 0;
-                return `
-                <div class="dst-substat-row">
-                    <div class="dst-substat-row-top">
-                        <span>${escapeHtml(s.label)}</span>
-                        <span><span class="dst-substat-count">${s.count}</span> <span class="dst-substat-pct">(${pct(s.count, pendingTotal)})</span></span>
-                    </div>
-                    <div class="dst-substat-bar-track"><div class="dst-substat-bar-fill" style="width:${share}%"></div></div>
-                </div>`;
-            })
-            .join('');
-
-        subEl.innerHTML = pendingRows.length
-            ? `<div class="dst-substat-title">تفصيل "${escapeHtml(bucketMeta('pending').label)}" حسب الحالة الفرعية (كما يحددها سكربت المزامنة اليومى) — النسب من إجمالي "قيد المراجعة"</div>
-               <div class="dst-substat-grid">${rowsHtml}</div>`
+        const known = PENDING_SUB_STATUSES.map(label => ({ label, count: pendingRows.filter(r => r.live_status === label).length }));
+        const otherCount = pendingTotal - known.reduce((s, x) => s + x.count, 0);
+        const list = known.concat(otherCount > 0 ? [{ label: 'حالة أخرى غير معروفة', count: otherCount, other: true }] : []);
+        subEl.innerHTML = pendingTotal
+            ? `<div class="dst-substat-title">تفصيل "${escapeHtml(bucketMeta('pending').label)}" حسب الحالة الفرعية — اضغط على أى حالة لعرضها (النسب من إجمالي "قيد المراجعة")</div>
+               <div class="dst-substat-grid">${list.map(s => {
+                    const share = pendingTotal ? Math.round((s.count / pendingTotal) * 100) : 0;
+                    const active = !s.other && activeBucket === 'pending' && subStatusFilter === s.label ? 'active' : '';
+                    return `<div class="dst-substat-row ${active}" ${s.other ? '' : `data-substatus="${escapeHtml(s.label)}"`} ${s.other ? 'style="cursor:default"' : ''}>
+                        <div class="dst-substat-row-top"><span>${escapeHtml(s.label)}</span>
+                        <span><span class="dst-substat-count">${fmtNum(s.count)}</span> <span class="dst-substat-pct">(${pct(s.count, pendingTotal)})</span></span></div>
+                        <div class="dst-substat-bar-track"><div class="dst-substat-bar-fill" style="width:${share}%"></div></div></div>`;
+               }).join('')}</div>`
             : '<div class="dst-muted" style="margin-top:8px;">لا توجد طلبات قيد المراجعة فى هذه الفترة</div>';
+        subEl.querySelectorAll('[data-substatus]').forEach(el => el.addEventListener('click', () => {
+            const label = el.dataset.substatus;
+            subStatusFilter = (activeBucket === 'pending' && subStatusFilter === label) ? 'all' : label;   // click again = clear
+            activeBucket = 'pending';
+            const sel = document.getElementById('dstSubStatus');
+            if (sel) { sel.style.display = ''; sel.value = subStatusFilter; }
+            renderAll();
+        }));
     }
 
     function getFilteredRows() {
-        const section = document.getElementById(SECTION_ID);
-        const query = (section?.querySelector('#dstSearch')?.value || '').trim().toLowerCase();
-        const subStatus = section?.querySelector('#dstSubStatus')?.value || 'all';
-        return allRows.filter(r => {
-            if (!inDateRange(r)) return false;
+        const query = (document.getElementById('dstSearch')?.value || '').trim().toLowerCase();
+        return getPeriodRows().filter(r => {
             if (r.tracking_bucket !== activeBucket) return false;
-            if (activeBucket === 'pending' && subStatus !== 'all' && r.live_status !== subStatus) return false;
+            if (activeBucket === 'pending' && subStatusFilter !== 'all' && r.live_status !== subStatusFilter) return false;
             if (!query) return true;
             const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.live_status, r.decree_number]
                 .filter(Boolean).join(' ').toLowerCase();
@@ -594,7 +681,7 @@
         const badge = `<span class="dst-badge ${meta.badgeClass}">${escapeHtml(r.live_status || meta.label)}</span>`;
         let extraCol = '<td class="dst-muted">-</td>';
         if (r.tracking_bucket === 'admin_letter') {
-            const respId = `dst-resp-${r.case_id}`;
+            const respId = `dst-resp-${String(r.case_id).replace(/[^\w-]/g, '_')}`;
             const full = escapeHtml(r.admin_letter_response_text || 'لا يوجد نص محفوظ لهذا الخطاب بعد.');
             extraCol = `<td>
                 <div>${escapeHtml(formatDate(r.admin_letter_committee_date))}</div>
@@ -607,12 +694,11 @@
         let decreeCols = '';
         if (r.tracking_bucket === 'approved') {
             const v = decreeValueOf(r);
-            decreeCols = `<td class="font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '<span class="dst-muted">بانتظار الاستخراج</span>'}</td>
-                <td class="font-mono">${v !== null ? escapeHtml(formatMoney(v)) : '<span class="dst-muted">-</span>'}</td>`;
+            decreeCols = `<td class="font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '<span class="dst-muted">بانتظار الاستخراج</span>'}</td>`
+                + (can('values') ? `<td class="font-mono">${v !== null ? escapeHtml(formatMoney(v)) : '<span class="dst-muted">-</span>'}</td>` : '');
         }
         const seedTag = r.source === 'pre_tracking_seed'
-            ? ' <span class="dst-seed-tag" title="مستورد من قائمة بداية الشهر، قبل بدء التتبع الآلي — يُستبعد تلقائياً بمجرد ظهوره فى التتبع الحقيقى">قبل التتبع الآلي</span>'
-            : '';
+            ? ' <span class="dst-seed-tag" title="مستورد من قائمة SMC الكاملة للشهر — يُستبعد تلقائياً بمجرد ظهوره فى التتبع الحقيقى">قبل التتبع الآلي</span>' : '';
         return `<tr>
             <td><strong>${escapeHtml(r.patient_name || '-')}</strong>${seedTag}<div class="dst-muted">ملف ${escapeHtml(r.patient_file_number || '-')}</div></td>
             <td class="font-mono">${escapeHtml(r.national_id || '-')}</td>
@@ -633,17 +719,15 @@
             return;
         }
         const rows = getFilteredRows();
-        if (countEl) countEl.textContent = `${rows.length} طلب`;
+        if (countEl) countEl.textContent = `${fmtNum(rows.length)} طلب`;
         if (!rows.length) {
-            root.innerHTML = '<div class="dst-muted" style="text-align:center; padding: 40px 0;">لا توجد طلبات في هذا القسم حالياً</div>';
+            root.innerHTML = '<div class="dst-muted" style="text-align:center; padding: 40px 0;">لا توجد طلبات فى هذا القسم خلال الفترة المختارة</div>';
             return;
         }
         const meta = bucketMeta(activeBucket);
-        const extraHeader = activeBucket === 'admin_letter'
-            ? 'تاريخ اللجنة / نص الخطاب'
-            : (activeBucket === 'approved' ? 'تاريخ آخر تحديث من الموقع' : '-');
+        const extraHeader = activeBucket === 'admin_letter' ? 'تاريخ اللجنة / نص الخطاب' : (activeBucket === 'approved' ? 'تاريخ آخر تحديث من الموقع' : '-');
         root.innerHTML = `<table class="dst-table"><thead><tr>
-            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th><th>قيمة القرار</th>' : ''}
+            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th>' + (can('values') ? '<th>قيمة القرار</th>' : '') : ''}
         </tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
         root.querySelectorAll('[data-toggle]').forEach(el => {
             el.addEventListener('click', () => {
@@ -656,30 +740,268 @@
         });
     }
 
-    function exportActiveTab() {
-        const rows = getFilteredRows();
-        if (!rows.length) return toast('لا توجد بيانات لتصديرها', 'error');
-        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
-        const meta = bucketMeta(activeBucket);
-        const exportRows = rows.map(r => ({
+    function exportRowShape(r, metaLabel) {
+        const o = {
             'اسم المريض': r.patient_name || '',
             'رقم الملف': r.patient_file_number || '',
             'الرقم القومي': r.national_id || '',
             'رقم الطلب': r.request_number || '',
             'تاريخ الإرسال': r.submitted_at || '',
-            'الحالة': r.live_status || meta.label,
+            'الحالة': r.live_status || metaLabel,
             'تاريخ لجنة القرار (خطاب إدارى)': r.admin_letter_committee_date || '',
             'نص الخطاب الإدارى': r.admin_letter_response_text || '',
             'تاريخ آخر تحديث من الموقع': r.smc_request_date || '',
             'خطة العلاج': r.treatment_plan_text || '',
             'رقم القرار': r.decree_number || '',
-            'قيمة القرار': decreeValueOf(r) ?? '',
-        }));
-        const ws = global.XLSX.utils.json_to_sheet(exportRows);
+        };
+        if (can('values')) o['قيمة القرار'] = decreeValueOf(r) ?? '';
+        return o;
+    }
+
+    function exportActiveTab() {
+        if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
+        const rows = getFilteredRows();
+        if (!rows.length) return toast('لا توجد بيانات لتصديرها', 'error');
+        if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+        const meta = bucketMeta(activeBucket);
+        const ws = global.XLSX.utils.json_to_sheet(rows.map(r => exportRowShape(r, meta.label)));
         const wb = global.XLSX.utils.book_new();
         global.XLSX.utils.book_append_sheet(wb, ws, meta.label.slice(0, 30));
         global.XLSX.writeFile(wb, `decree_smc_status_${meta.key}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     }
+
+    // ─── two-period comparison (same logic as the revenue dashboard) ──────
+    function computeMetrics(rows) {
+        const m = { total: rows.length, buckets: {}, approvedValue: 0, valued: 0 };
+        BUCKETS.forEach(b => { m.buckets[b.key] = 0; });
+        rows.forEach(r => {
+            m.buckets[r.tracking_bucket] = (m.buckets[r.tracking_bucket] || 0) + 1;
+            if (r.tracking_bucket === 'approved') {
+                const v = decreeValueOf(r);
+                if (v !== null) { m.approvedValue += v; m.valued++; }
+            }
+        });
+        const decided = m.buckets.approved + m.buckets.admin_letter;
+        m.approvalRate = decided ? (m.buckets.approved / decided) * 100 : null;   // approved ÷ (approved + admin letters)
+        return m;
+    }
+
+    function pctChange(a, b) {
+        if (!a) return b ? null : 0;       // null => "new" (no baseline)
+        return ((b - a) / a) * 100;
+    }
+    function changeCell(a, b, inv) {
+        const ch = pctChange(a, b);
+        if (ch === null) return '<span class="dst-flat">جديد</span>';
+        if (Math.abs(ch) < 0.05) return '<span class="dst-flat">0%</span>';
+        const good = inv ? ch < 0 : ch > 0;
+        return `<span class="${good ? 'dst-up' : 'dst-down'}">${ch > 0 ? '▲' : '▼'} ${fmtNum(Math.abs(ch), 1)}%</span>`;
+    }
+
+    function renderCompareInputs() {
+        const el = document.getElementById('dstCompareInputs');
+        if (!el) return;
+        if (!compareMode) { el.innerHTML = ''; return; }
+        el.innerHTML = `
+        <div class="dst-cmp-box">
+            <div style="font-size:12px;font-weight:800;color:#be123c;margin-bottom:10px;">⚖ اختر الفترتين للمقارنة</div>
+            <div class="dst-cmp-grid">
+                <div class="dst-cmp-card a"><h5>الفترة A (الأساس)</h5>
+                    <div class="dst-cmp-inputs"><input type="date" id="dstCmpFromA" value="${cmpA.from || ''}"> <span>—</span> <input type="date" id="dstCmpToA" value="${cmpA.to || ''}"></div></div>
+                <div class="dst-cmp-card b"><h5>الفترة B (المقارنة)</h5>
+                    <div class="dst-cmp-inputs"><input type="date" id="dstCmpFromB" value="${cmpB.from || ''}"> <span>—</span> <input type="date" id="dstCmpToB" value="${cmpB.to || ''}"></div></div>
+            </div>
+            <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <button type="button" class="dst-cmp-btn" id="dstRunCompare">تشغيل المقارنة</button>
+                <span class="dst-muted" style="font-size:12px;">تُحوَّل كل الأرقام لمتوسط يومى حتى تكون الفترتان المختلفتان فى الطول قابلتين للمقارنة.</span>
+            </div>
+        </div>`;
+        el.querySelector('#dstRunCompare').addEventListener('click', () => api.runCompare());
+    }
+
+    function defaultCompareRanges() {
+        const now = new Date();
+        const today = localISODate(now);
+        cmpA = { from: localISODate(new Date(now.getFullYear(), now.getMonth() - 1, 1)), to: localISODate(new Date(now.getFullYear(), now.getMonth(), 0)) };
+        cmpB = { from: localISODate(new Date(now.getFullYear(), now.getMonth(), 1)), to: today };
+    }
+
+    function renderComparePanel() {
+        const panel = document.getElementById('dstComparePanel');
+        if (!panel || !lastCompare) return;
+        const { mA, mB, wdA, wdB, cdA, cdB, fromA, toA, fromB, toB } = lastCompare;
+        const dA = cmpNorm === 'working' ? wdA : cdA;
+        const dB = cmpNorm === 'working' ? wdB : cdB;
+        const unit = cmpNorm === 'working' ? 'يوم عمل' : 'يوم';
+        const showValues = can('values');
+
+        // Each metric: raw A/B, per-day A/B (counts & value), change on the per-day figure.
+        const countRows = [
+            { label: 'إجمالي الطلبات المرسلة', a: mA.total, b: mB.total, inv: false },
+            ...BUCKETS.map(b => ({ label: b.label, a: mA.buckets[b.key], b: mB.buckets[b.key], inv: b.key === 'admin_letter' || b.key === 'cancelled' })),
+        ];
+        const bodyRows = countRows.map(r => {
+            const pa = r.a / dA, pb = r.b / dB;
+            return `<tr><td><strong>${escapeHtml(r.label)}</strong></td>
+                <td>${fmtNum(r.a)}</td><td>${fmtNum(r.b)}</td>
+                <td>${fmtNum(pa, 1)}</td><td>${fmtNum(pb, 1)}</td>
+                <td>${changeCell(pa, pb, r.inv)}</td></tr>`;
+        }).join('');
+        const rateRow = `<tr><td><strong>نسبة الاعتماد (معتمد ÷ معتمد + خطاب إدارى)</strong></td>
+            <td>${mA.approvalRate === null ? '—' : fmtNum(mA.approvalRate, 1) + '%'}</td><td>${mB.approvalRate === null ? '—' : fmtNum(mB.approvalRate, 1) + '%'}</td>
+            <td colspan="2" class="dst-muted">نسبة — لا تُقسم على الأيام</td>
+            <td>${(mA.approvalRate === null || mB.approvalRate === null) ? '—' : `<span class="${mB.approvalRate >= mA.approvalRate ? 'dst-up' : 'dst-down'}">${mB.approvalRate >= mA.approvalRate ? '▲' : '▼'} ${fmtNum(Math.abs(mB.approvalRate - mA.approvalRate), 1)} نقطة</span>`}</td></tr>`;
+        const valueRow = showValues ? `<tr><td><strong>إجمالي قيمة القرارات الصادرة</strong><div class="dst-muted" style="font-size:11px;">محتسب ${fmtNum(mA.valued)}/${fmtNum(mA.buckets.approved)} مقابل ${fmtNum(mB.valued)}/${fmtNum(mB.buckets.approved)}</div></td>
+            <td>${formatMoney(mA.approvedValue)}</td><td>${formatMoney(mB.approvedValue)}</td>
+            <td>${formatMoney(mA.approvedValue / dA)}</td><td>${formatMoney(mB.approvedValue / dB)}</td>
+            <td>${changeCell(mA.approvedValue / dA, mB.approvedValue / dB, false)}</td></tr>` : '';
+
+        const totA = mA.total / dA, totB = mB.total / dB, chTot = pctChange(totA, totB);
+        const insights = [];
+        if (chTot === null) insights.push('لا توجد طلبات فى الفترة A للمقارنة بها.');
+        else if (Math.abs(chTot) < 0.05) insights.push('متوسط الطلبات اليومى <strong>لم يتغير تقريباً</strong> بين الفترتين.');
+        else insights.push(`متوسط الطلبات اليومى <strong>${chTot > 0 ? 'ارتفع' : 'انخفض'} بنسبة ${fmtNum(Math.abs(chTot), 1)}%</strong> — ${fmtNum(totA, 1)} (A) مقابل ${fmtNum(totB, 1)} (B) طلب/${unit}.`);
+        if (mA.approvalRate !== null && mB.approvalRate !== null) {
+            const dr = mB.approvalRate - mA.approvalRate;
+            if (Math.abs(dr) >= 0.05) insights.push(`نسبة الاعتماد ${dr > 0 ? 'تحسنت' : 'تراجعت'} بمقدار ${fmtNum(Math.abs(dr), 1)} نقطة مئوية.`);
+        }
+        const pendA = mA.buckets.pending / (mA.total || 1), pendB = mB.buckets.pending / (mB.total || 1);
+        if (mA.total && mB.total && Math.abs(pendB - pendA) >= 0.05) insights.push(`حصة "قيد المراجعة" ${pendB > pendA ? 'زادت' : 'قلت'} من ${fmtNum(pendA * 100, 0)}% إلى ${fmtNum(pendB * 100, 0)}% (الفترة B ما زالت أحدث فقد تحتوى طلبات لم تُحسم بعد).`);
+
+        panel.innerHTML = `
+        <div class="dst-cmp-panel">
+            <div class="dst-cmp-head">
+                <div style="font-weight:800;font-size:16px;">⚖ مقارنة الفترتين</div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <div class="dst-seg" id="dstNormSeg">
+                        <button type="button" data-norm="working" class="${cmpNorm === 'working' ? 'active' : ''}">لكل يوم عمل</button>
+                        <button type="button" data-norm="calendar" class="${cmpNorm === 'calendar' ? 'active' : ''}">لكل يوم تقويمى</button>
+                    </div>
+                    ${can('export') ? `<button type="button" class="dst-export-btn" id="dstCmpExport"><i class="ri-file-excel-2-line"></i> تصدير المقارنة</button>` : ''}
+                    <button type="button" class="dst-export-btn" id="dstCmpClose" style="background:#64748b;">✕ إغلاق</button>
+                </div>
+            </div>
+            <div style="overflow-x:auto;">
+            <table class="dst-table dst-cmp-table">
+                <thead><tr>
+                    <th>المؤشر</th>
+                    <th class="a">A: ${escapeHtml(fromA)} ← ${escapeHtml(toA)}<div class="dst-muted" style="font-weight:400">${cdA} يوم · ${wdA} يوم عمل</div></th>
+                    <th class="b">B: ${escapeHtml(fromB)} ← ${escapeHtml(toB)}<div class="dst-muted" style="font-weight:400">${cdB} يوم · ${wdB} يوم عمل</div></th>
+                    <th class="a">A / ${unit}</th><th class="b">B / ${unit}</th>
+                    <th>التغيير (لكل ${unit})</th>
+                </tr></thead>
+                <tbody>${bodyRows}${rateRow}${valueRow}</tbody>
+            </table>
+            </div>
+            <div class="dst-insights">${insights.map(i => `<div>• ${i}</div>`).join('')}</div>
+            <div style="height:280px;margin-top:14px;"><canvas id="dstCmpChart"></canvas></div>
+        </div>`;
+
+        panel.querySelectorAll('[data-norm]').forEach(b => b.addEventListener('click', () => api.setCompareNormalization(b.dataset.norm)));
+        panel.querySelector('#dstCmpClose').addEventListener('click', () => api.closeCompare());
+        panel.querySelector('#dstCmpExport')?.addEventListener('click', () => api.exportCompareExcel());
+
+        if (cmpChart) { try { cmpChart.destroy(); } catch (_) {} cmpChart = null; }
+        const cvs = panel.querySelector('#dstCmpChart');
+        if (global.Chart && cvs) {
+            cmpChart = new global.Chart(cvs, {
+                type: 'bar',
+                data: {
+                    labels: BUCKETS.map(b => b.label),
+                    datasets: [
+                        { label: `A (متوسط/${unit})`, data: BUCKETS.map(b => +(mA.buckets[b.key] / dA).toFixed(2)), backgroundColor: 'rgba(99,102,241,.8)' },
+                        { label: `B (متوسط/${unit})`, data: BUCKETS.map(b => +(mB.buckets[b.key] / dB).toFixed(2)), backgroundColor: 'rgba(244,63,94,.8)' },
+                    ],
+                },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } }, scales: { y: { beginAtZero: true } } },
+            });
+        } else if (cvs) { cvs.parentElement.style.display = 'none'; }
+    }
+
+    // ─── public API (window._dst) ────────────────────────────────────────
+    const api = {
+        setPeriod(p) {
+            period = p;
+            if (p !== 'custom') renderAll();
+            else {
+                const f = document.getElementById('dstDateFrom'), t = document.getElementById('dstDateTo');
+                if (f && !f.value) f.value = customFrom || '';
+                if (t && !t.value) t.value = customTo || '';
+                syncPeriodControls();
+                if (customFrom || customTo) renderAll();
+            }
+        },
+        setCustom() {
+            customFrom = document.getElementById('dstDateFrom')?.value || null;
+            customTo = document.getElementById('dstDateTo')?.value || null;
+            period = 'custom';
+            renderAll();
+        },
+        toggleCompare() {
+            if (!can('compare')) return toast('غير مصرح لك بمقارنة الفترات', 'error');
+            compareMode = !compareMode;
+            if (compareMode && !cmpA.from) defaultCompareRanges();
+            if (!compareMode) api.closeCompare();
+            renderCompareInputs();
+            syncPeriodControls();
+        },
+        closeCompare() {
+            const panel = document.getElementById('dstComparePanel');
+            if (panel) panel.innerHTML = '';
+            if (cmpChart) { try { cmpChart.destroy(); } catch (_) {} cmpChart = null; }
+            lastCompare = null;
+        },
+        runCompare() {
+            if (!can('compare')) return toast('غير مصرح لك بمقارنة الفترات', 'error');
+            const fromA = document.getElementById('dstCmpFromA')?.value, toA = document.getElementById('dstCmpToA')?.value;
+            const fromB = document.getElementById('dstCmpFromB')?.value, toB = document.getElementById('dstCmpToB')?.value;
+            if (!fromA || !toA || !fromB || !toB) return toast('من فضلك أدخل التواريخ الأربعة قبل تشغيل المقارنة', 'error');
+            if (fromA > toA || fromB > toB) return toast('تاريخ البداية يجب ألا يكون بعد تاريخ النهاية', 'error');
+            if (!dataLoaded) return toast('البيانات لم تُحمَّل بعد', 'error');
+            cmpA = { from: fromA, to: toA };
+            cmpB = { from: fromB, to: toB };
+            const rowsA = allRows.filter(r => inRange(r, cmpA));
+            const rowsB = allRows.filter(r => inRange(r, cmpB));
+            if (!rowsA.length && !rowsB.length) {
+                document.getElementById('dstComparePanel').innerHTML = '<div class="dst-cmp-panel dst-muted" style="text-align:center;padding:30px;">لا توجد طلبات فى أى من الفترتين</div>';
+                lastCompare = null;
+                return;
+            }
+            lastCompare = {
+                rowsA, rowsB, mA: computeMetrics(rowsA), mB: computeMetrics(rowsB),
+                fromA, toA, fromB, toB,
+                cdA: calendarDaysBetween(fromA, toA), cdB: calendarDaysBetween(fromB, toB),
+                wdA: workingDaysBetween(fromA, toA), wdB: workingDaysBetween(fromB, toB),
+            };
+            renderComparePanel();
+            document.getElementById('dstComparePanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        },
+        setCompareNormalization(mode) {
+            cmpNorm = mode === 'calendar' ? 'calendar' : 'working';
+            renderComparePanel();
+        },
+        exportCompareExcel() {
+            if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
+            if (!lastCompare) return toast('شغّل المقارنة أولاً', 'error');
+            if (!global.XLSX) return toast('مكتبة Excel غير متاحة', 'error');
+            const { mA, mB, rowsA, rowsB, fromA, toA, fromB, toB, wdA, wdB, cdA, cdB } = lastCompare;
+            const showValues = can('values');
+            const metric = (label, a, b, da, db) => ({
+                'المؤشر': label, [`A (${fromA} → ${toA})`]: a, [`B (${fromB} → ${toB})`]: b,
+                'A / يوم عمل': +(a / wdA).toFixed(2), 'B / يوم عمل': +(b / wdB).toFixed(2),
+                'A / يوم تقويمى': +(a / cdA).toFixed(2), 'B / يوم تقويمى': +(b / cdB).toFixed(2),
+            });
+            const summary = [metric('إجمالي الطلبات', mA.total, mB.total)]
+                .concat(BUCKETS.map(b => metric(b.label, mA.buckets[b.key], mB.buckets[b.key])));
+            if (showValues) summary.push(metric('إجمالي قيمة القرارات الصادرة', mA.approvedValue, mB.approvedValue));
+            const wb = global.XLSX.utils.book_new();
+            global.XLSX.utils.book_append_sheet(wb, global.XLSX.utils.json_to_sheet(summary), 'Comparison');
+            global.XLSX.utils.book_append_sheet(wb, global.XLSX.utils.json_to_sheet(rowsA.map(r => exportRowShape(r, bucketMeta(r.tracking_bucket).label))), 'Period A');
+            global.XLSX.utils.book_append_sheet(wb, global.XLSX.utils.json_to_sheet(rowsB.map(r => exportRowShape(r, bucketMeta(r.tracking_bucket).label))), 'Period B');
+            global.XLSX.writeFile(wb, `decree_smc_status_compare_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        },
+    };
+    global._dst = api;
 
     // Explicit Range-header pagination — the mechanism PostgREST/Supabase
     // actually guarantees, unlike limit+offset combined with "a short page
@@ -695,33 +1017,37 @@
     // dependency entirely, since that helper's own chunking/stop logic was
     // never actually verified against this project's max-rows setting.
     async function fetchAllRowsByRange(url) {
-        const chunk = 1000; // comfortably under any typical Supabase max-rows setting
+        // EGRESS FIX: the name is kept for compatibility, but this no longer
+        // sends a Range header. A Range header makes the browser send
+        // "Accept-Encoding: identity" (gzip OFF), so the 15k-row seed table and
+        // the status view came down at full size (~10 MB per open). It now pages
+        // with ?limit=&offset= (gzip stays on). The real total still comes from
+        // Content-Range (count=exact, first page only) and the offset advances by
+        // rows actually received, so a server max-rows cap can't truncate it.
+        const chunk = 1000;
+        const clean = String(url)
+            .replace(/([?&])(limit|offset)=\d+/g, '$1')
+            .replace(/&&+/g, '&').replace('?&', '?').replace(/[?&]+$/, '');
+        const sep = clean.includes('?') ? '&' : '?';
         let offset = 0;
         let all = [];
         let total = null;
         for (;;) {
-            const res = await global.axios.get(url, {
-                headers: {
-                    ...getHeaders(),
-                    Range: `${offset}-${offset + chunk - 1}`,
-                    Prefer: 'count=exact',
-                },
+            const res = await global.axios.get(`${clean}${sep}limit=${chunk}&offset=${offset}`, {
+                headers: offset === 0 ? { ...getHeaders(), Prefer: 'count=exact' } : getHeaders(),
             });
             const page = res.data || [];
             all = all.concat(page);
-            const contentRange = res.headers && (res.headers['content-range'] || res.headers['Content-Range']);
-            if (contentRange) {
-                const totalStr = contentRange.split('/')[1];
-                total = totalStr && totalStr !== '*' ? parseInt(totalStr, 10) : total;
+            if (offset === 0) {
+                const contentRange = res.headers && (res.headers['content-range'] || res.headers['Content-Range']);
+                const totalStr = contentRange && contentRange.includes('/') ? contentRange.split('/')[1] : null;
+                total = totalStr && totalStr !== '*' ? parseInt(totalStr, 10) : null;
+                if (Number.isNaN(total)) total = null;
             }
-            offset += chunk;
-            if (page.length < chunk) break; // a genuinely short page: no more rows
-            if (total != null && offset >= total) break; // reached the REAL total per Content-Range
+            if (!page.length) break;
+            offset += page.length;
+            if (total != null && all.length >= total) break;
             if (all.length > 200000) {
-                // Sanity backstop only — real data here is in the thousands,
-                // never hundreds of thousands. Prevents a runaway loop if
-                // Content-Range is ever malformed AND every page happens to
-                // come back full.
                 console.warn(`[decree-status-tracking] fetchAllRowsByRange: stopped at ${all.length} rows as a safety backstop for`, url);
                 break;
             }
@@ -730,7 +1056,7 @@
     }
 
     async function fetchRows() {
-        const url = `${SUPABASE_URL}/rest/v1/${VIEW_NAME}?select=*&order=submitted_at.desc`;
+        const url = `${SUPABASE_URL}/rest/v1/${VIEW_NAME}?select=case_id,patient_name,national_id,patient_file_number,case_status,request_number,submitted_at,live_status,smc_request_date,treatment_plan_text,admin_letter_committee_date,admin_letter_response_text,tracking_bucket&order=submitted_at.desc`;
         return fetchAllRowsByRange(url);
     }
 
@@ -851,7 +1177,7 @@
         // length against an arbitrary requested limit, so it keeps paging
         // until it has actually reached that total. Switching the seed
         // table to the same helper.
-        const url = `${SUPABASE_URL}/rest/v1/${SEED_TABLE}?select=*&order=request_date.desc`;
+        const url = `${SUPABASE_URL}/rest/v1/${SEED_TABLE}?select=id,request_number,patient_name,national_id,request_date,last_known_status,decree_number,decree_value&order=request_date.desc`;
         try {
             return await fetchAllRowsByRange(url);
         } catch (error) {
@@ -931,35 +1257,41 @@
         }
     }
 
+
+    // EGRESS FIX: re-opening this tab used to re-download the whole status view,
+    // the 15k-row seed table and the decree map every single time. Keep the
+    // fetched inputs in memory for 5 minutes; the refresh button (isManualRefresh)
+    // always bypasses the cache.
+    const DST_CACHE_TTL_MS = 5 * 60 * 1000;
+    let _dstInputs = null;
+
+    async function fetchDstInputs() {
+        const viewRows = await fetchRows();
+        let fallbackRows = [];
+        try {
+            const seenCaseIds = new Set(viewRows.map(r => Number(r.case_id)));
+            const rawFallback = await fetchFallbackFinalRows();
+            fallbackRows = await buildFallbackRows(rawFallback, seenCaseIds);
+        } catch (fallbackError) {
+            console.warn('[decree-status-tracking] fallback fetch for admin_letter/approved/cancelled failed',
+                fallbackError.response?.data?.message || fallbackError.message);
+        }
+        const rawSeedRows = await fetchSeedRows();
+        const decreeMap = await fetchDecreeMap();
+        return { t: Date.now(), viewRows, fallbackRows, rawSeedRows, decreeMap };
+    }
+
     async function loadData(isManualRefresh) {
         const root = document.getElementById('dstResults');
         try {
-            const viewRows = await fetchRows();
-            let fallbackRows = [];
-            try {
-                const seenCaseIds = new Set(viewRows.map(r => Number(r.case_id)));
-                const rawFallback = await fetchFallbackFinalRows();
-                fallbackRows = await buildFallbackRows(rawFallback, seenCaseIds);
-            } catch (fallbackError) {
-                // Best-effort: if the fallback query itself fails (e.g. RLS,
-                // or the patients/decree_request_attempts embed rejected for
-                // some reason) the view's own rows still render as before —
-                // this only ever adds coverage, never removes it.
-                console.warn('[decree-status-tracking] fallback fetch for admin_letter/approved/cancelled failed',
-                    fallbackError.response?.data?.message || fallbackError.message);
+            if (isManualRefresh || !_dstInputs || (Date.now() - _dstInputs.t) > DST_CACHE_TTL_MS) {
+                _dstInputs = await fetchDstInputs();
             }
-            // Real, already-tracked request_numbers from BOTH sources above —
-            // this is what buildSeedRows() checks each pre-tracking seed row
-            // against so nothing ever gets counted twice (see its comment).
+            const { viewRows, fallbackRows, rawSeedRows, decreeMap } = _dstInputs;
             const seenRequestNumbers = new Set(
-                viewRows.concat(fallbackRows)
-                    .map(r => r.request_number)
-                    .filter(n => n != null)
-                    .map(String)
+                viewRows.concat(fallbackRows).map(r => r.request_number).filter(n => n != null).map(String)
             );
-            const rawSeedRows = await fetchSeedRows();
             const seedRows = buildSeedRows(rawSeedRows, seenRequestNumbers);
-            const decreeMap = await fetchDecreeMap();
             const withDecree = (r) => {
                 if (r.decree_number) return r;
                 const d = decreeMap.get(String(r.request_number));
@@ -972,14 +1304,12 @@
             console.log(
                 `[decree-status-tracking] in-app rows: ${viewRows.length + fallbackRows.length} `
                 + `(view ${viewRows.length} + fallback ${fallbackRows.length}), `
-                + `seed rows fetched: ${rawSeedRows.length}, seed rows kept after dedup: ${seedRows.length} `
-                + `(${rawSeedRows.length - seedRows.length} dropped as already-tracked duplicates), `
-                + `total: ${allRows.length}`
+                + `seed rows fetched: ${rawSeedRows.length}, kept after dedup: ${seedRows.length}, total: ${allRows.length}`
             );
             dataLoaded = true;
-            renderTabs();
-            renderActiveTab();
-            renderDashboard();
+            renderAll();
+            // a comparison already on screen should reflect the refreshed data
+            if (lastCompare) api.runCompare();
             if (isManualRefresh) toast('تم تحديث البيانات', 'success');
         } catch (error) {
             const message = error.response?.data?.message || error.message || 'خطأ غير معروف';
@@ -993,14 +1323,32 @@
     }
 
     global.loadDecreeStatusTracking = async function () {
+        // Access gate — same idea as the prescribing dashboard's owner lock,
+        // but driven by per-user grants (owner always passes).
+        if (global.AccessControl) {
+            if (!global.AccessControl.guard(SECTION_ID, MODULE_ID, 'متابعة حالة الطلبات (SMC)')) return;
+        } else if (!hasModuleAccess()) {
+            if (typeof global.renderOwnerLockedNotice === 'function') global.renderOwnerLockedNotice(SECTION_ID, 'متابعة حالة الطلبات (SMC)');
+            return;
+        }
         const section = renderShell();
         if (!section) return;
         section.classList.remove('hidden');
         activeBucket = 'pending';
-        dateFrom = null;
-        dateTo = null;
+        subStatusFilter = 'all';
+        period = 'month';              // default: current month
+        customFrom = null;
+        customTo = null;
+        compareMode = false;
+        lastCompare = null;
+        const subSel = document.getElementById('dstSubStatus');
+        if (subSel) { subSel.style.display = ''; subSel.value = 'all'; }   // pending is the default tab
+        syncPeriodControls();
+        renderTabs();
+        renderDashboard();
+        renderActiveTab();             // shows "loading" until data arrives
         await loadData(false);
     };
 
-    console.log('✅ Decree status tracking module loaded');
+    console.log('✅ Decree status tracking module loaded (v3)');
 })(window);

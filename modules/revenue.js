@@ -1973,19 +1973,24 @@
             const cols = 'id,reception_display_name,cancer_type_group,default_request_category,'
                 + 'diagnosis_required,diagnosis_codes,diagnosis_names,'
                 + 'mdt_treatment_plan_text,medical_report_treatment_plan_text';
-            let offset = 0, rows = [];
+            // EGRESS FIX: ?limit=&offset= instead of a Range header (a Range
+            // header disables gzip in the browser — see decree-request-entry.js).
+            let offset = 0, rows = [], total = null;
             for (;;) {
                 const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=${cols}&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc`,
-                    { headers: { ...headers, 'Range-Unit': 'items', Range: `${offset}-${offset + 999}` } }
+                    `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=${cols}&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=1000&offset=${offset}`,
+                    { headers: offset === 0 ? { ...headers, Prefer: 'count=exact' } : headers }
                 );
                 const page = res.data || [];
                 rows = rows.concat(page);
-                const cr = res.headers?.['content-range'];
-                const total = cr && cr.includes('/') ? Number(cr.split('/')[1]) : null;
-                if (page.length < 1000) break;
-                if (total && rows.length >= total) break;
-                offset += 1000;
+                if (offset === 0) {
+                    const cr = res.headers?.['content-range'];
+                    const t = cr && cr.includes('/') ? parseInt(cr.split('/')[1], 10) : NaN;
+                    total = Number.isFinite(t) ? t : null;
+                }
+                if (!page.length) break;
+                offset += page.length;
+                if (total != null && rows.length >= total) break;
                 if (offset > 50000) break;
             }
             _revenuePlanCatalog = rows;

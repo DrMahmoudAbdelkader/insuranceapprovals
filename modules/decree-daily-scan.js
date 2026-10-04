@@ -625,7 +625,7 @@
             }
             setStatus('جاري فحص حجز المرضى...  ثم استخراج قرارات كل مريض ... قد يستغرق هذا عدة دقائق.');
             pollDeadline = Date.now() + POLL_TIMEOUT_MS;
-            pollTimer = setInterval(() => pollRun(requestId), POLL_INTERVAL_MS);
+            startPolling(requestId, pollRun, 3000, 15000);
         } catch (e) {
             console.error('ddsRunScan error:', e);
             setStatus(`تعذر بدء الفحص: ${e.response?.data?.error || e.message}`, true);
@@ -981,8 +981,27 @@
         if (el) el.innerHTML = html;
     }
 
+
+    // Polling with gentle back-off: first check after 3s, then the wait grows
+    // by 25% of the base each round up to 15s. A fixed-interval poll made
+    // dozens-to-hundreds of REST calls per search (log ingestion).
+    let pollGen = 0;
+    function startPolling(requestId, tickFn, baseMs, capMs) {
+        const gen = ++pollGen;
+        let n = 0;
+        const tick = async () => {
+            if (gen !== pollGen) return;           // superseded or stopped
+            await tickFn(requestId);
+            if (gen !== pollGen || pollTimer === null) return;
+            n++;
+            pollTimer = setTimeout(tick, Math.min(baseMs * (1 + n * 0.25), capMs));
+        };
+        pollTimer = setTimeout(tick, baseMs);
+    }
+
     function stopPolling() {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        pollGen++;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     }
 
     function setButtonsDisabled(disabled) {

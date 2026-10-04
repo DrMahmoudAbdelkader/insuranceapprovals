@@ -154,7 +154,7 @@
     function headers() { return window.getHeaders ? window.getHeaders() : {}; }
 
     // ---------------------------------------------------------------
-    // Fetch helpers — chunked "in.()" + Range-header pagination, since
+    // Fetch helpers — chunked "in.()" + limit/offset pagination, since
     // patient lists and result sets can exceed PostgREST's default page.
     // ---------------------------------------------------------------
     function chunk(arr, size) {
@@ -163,13 +163,13 @@
         return out;
     }
 
+    // limit/offset in the URL, NOT a Range header (Range disables gzip).
     async function fetchAllPages(baseUrl) {
         const PAGE = 1000;
         let offset = 0, all = [];
+        const sep = baseUrl.includes('?') ? '&' : '?';
         while (true) {
-            const res = await axios.get(baseUrl, {
-                headers: { ...headers(), Range: `${offset}-${offset + PAGE - 1}` },
-            });
+            const res = await axios.get(`${baseUrl}${sep}limit=${PAGE}&offset=${offset}`, { headers: headers() });
             const rows = res.data || [];
             all = all.concat(rows);
             if (rows.length < PAGE) break;

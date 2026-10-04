@@ -418,40 +418,96 @@
         loading = true;
         const headers = window.getHeaders ? window.getHeaders() : {};
 
-        const [countsResult, invResult, patientsResult, revenueResult, deptResult, reportsResult, mdtResult] = await Promise.all([
+        // EGRESS FIX (1/2): departments are tiny, so fetch them FIRST. The revenue
+        // query below then only asks for the 4 investigation departments
+        // (lab / pathology / radiology / IR). This is behaviour-preserving:
+        // revenueByPatient is only ever read through targetRevenue(), which
+        // discards every entry whose department isn't one of those 4
+        // (convType == null), so rows from the ~14 other departments were
+        // downloaded (about 70% of the table) and thrown away.
+        const deptResult = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar`, { headers })
+            .then(r => r.data || []).catch(() => []);
+        const targetDeptIds = deptResult
+            .filter(d => CONVERSION_DEPT_NAMES[normAr(d.name_ar)])
+            .map(d => d.id);
+
+        // EGRESS FIX (3/3): everything below used to be re-downloaded in full on
+        // every page load (~72k investigation rows alone = 1.6 MB, 25% of a whole
+        // working session). Now:
+        //  - `investigations` is an append-only archive keyed by run_date, so the
+        //    full history is kept in IndexedDB and only rows from the newest
+        //    cached run_date onward are fetched (gte, so a second run on the same
+        //    day is never missed), then re-deduplicated exactly as before.
+        //    A full reload still happens if the cache is missing or >24h old.
+        //  - the other tables use a short snapshot cache (15 min).
+        //  - the Refresh button (force) bypasses the snapshot caches.
+        const PC = window.PersistentCache;
+        const SNAP_TTL = 15 * 60 * 1000, INV_FULL_RELOAD_MS = 24 * 60 * 60 * 1000;
+        async function snapshot(key, fetchFn) {
+            if (PC && !force) {
+                const c = await PC.get('pd_snap_' + key);
+                if (c && (Date.now() - c.t) < SNAP_TTL && Array.isArray(c.rows)) return c.rows;
+            }
+            const rows = await fetchFn();
+            if (PC) PC.set('pd_snap_' + key, { t: Date.now(), rows });
+            return rows;
+        }
+        async function loadInvestigations() {
+            const base = `${SUPABASE_URL}/rest/v1/investigations` +
+                `?select=mr_code,clinic,status,order_type,test_name,order_date,requesting_physician,schedule_date,order_number,run_date` +
+                `&order=mr_code.asc,order_number.asc`;
+            const cached = PC ? await PC.get('pd_investigations_v1') : null;
+            if (cached && Array.isArray(cached.rows) && cached.maxRun && (Date.now() - cached.fullAt) < INV_FULL_RELOAD_MS) {
+                try {
+                    const fresh = await fetchAllPages(`${base}&run_date=gte.${encodeURIComponent(cached.maxRun)}`, headers);
+                    const merged = dedupeRows(cached.rows.concat(fresh));
+                    let maxRun = cached.maxRun;
+                    for (const r of fresh) if (r.run_date != null && String(r.run_date) > String(maxRun)) maxRun = String(r.run_date);
+                    PC.set('pd_investigations_v1', { fullAt: cached.fullAt, maxRun, rows: merged });
+                    return merged;
+                } catch (e) { console.warn('[prescribing-dashboard] incremental load failed, doing full load', e); }
+            }
+            const all = await fetchAllPages(base, headers);
+            const deduped = dedupeRows(all);
+            let maxRun = null;
+            for (const r of all) if (r.run_date != null && (maxRun == null || String(r.run_date) > maxRun)) maxRun = String(r.run_date);
+            if (PC && maxRun) PC.set('pd_investigations_v1', { fullAt: Date.now(), maxRun, rows: deduped });
+            return deduped;
+        }
+
+        const [countsResult, invResult, patientsResult, revenueResult, reportsResult, mdtResult] = await Promise.all([
             Promise.all([
                 fetchCount('medical_reports', headers),
                 fetchCount('mdt_forms', headers),
             ]),
-            fetchAllPages(
-                `${SUPABASE_URL}/rest/v1/investigations` +
-                `?select=mr_code,clinic,status,order_type,test_name,order_date,requesting_physician,schedule_date,order_number,case_number,run_date` +
-                `&order=mr_code.asc,order_number.asc`,
-                headers
-            ),
+            loadInvestigations(),
             // mr_code → patients.id bridge (populated by the mr-code importer)
-            fetchAllPages(
+            snapshot('patients', () => fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/patients?select=id,mr_code&mr_code=not.is.null`,
                 headers
-            ),
-            // Only non-refunded entries count toward conversion; only patient_id/department_id/total_value are needed
-            fetchAllPages(
-                `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                `?select=patient_id,department_id,sub_department_id,total_value,is_refunded` +
-                `&is_refunded=eq.false&patient_id=not.is.null`,
-                headers
-            ),
-            axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar`, { headers }).then(r => r.data || []).catch(() => []),
+            )),
+            // Only non-refunded entries in the 4 investigation departments can ever
+            // count toward conversion. If no department matched (names changed), the
+            // old code ended up with zero usable entries too, so skip the download.
+            targetDeptIds.length
+                ? snapshot('revenue_' + targetDeptIds.join('-'), () => fetchAllPages(
+                    `${SUPABASE_URL}/rest/v1/revenue_entries` +
+                    `?select=patient_id,department_id,sub_department_id,total_value` +
+                    `&is_refunded=eq.false&patient_id=not.is.null` +
+                    `&department_id=in.(${targetDeptIds.join(',')})`,
+                    headers
+                ))
+                : Promise.resolve([]),
             // For the scan/IR → medical-report same-day documentation crosslink
-            fetchAllPages(
+            snapshot('medical_reports', () => fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/medical_reports?select=mr_code,report_date`,
                 headers
-            ),
+            )),
             // MDT outcomes — parsed client-side for intervention-service requests (see classifyIntervention)
-            fetchAllPages(
+            snapshot('mdt_forms', () => fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/mdt_forms?select=mr_code,clinic,mdt_date,outcome,run_date`,
                 headers
-            ),
+            )),
         ]);
 
         overview.medicalReports = countsResult[0];

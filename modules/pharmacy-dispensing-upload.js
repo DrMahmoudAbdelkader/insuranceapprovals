@@ -235,6 +235,7 @@
 
         _uploading = false;
         await fetchPeriodTotals();
+        _totalsLoadedAt = Date.now();
         render();
     }
 
@@ -257,24 +258,33 @@
     // responsibility is to land clean, correctly-typed rows.
     // -----------------------------------------------------------------
     async function fetchPeriodTotals() {
-        // Aggregation client-side over a light projection — fine at this
-        // volume (thousands of rows/month), and avoids needing a second
-        // DB view just for this summary card.
-        //
-        // NOTE: `limit=` alone is not enough — PostgREST silently caps a
-        // single response at its own configured max-rows setting (often
-        // 1000) regardless of what `limit` in the query string asks for.
-        // Without an explicit Range header this function was only ever
-        // seeing the first ~1000 rows in the table, so the stats card was
-        // undercounting everything past that. Page through with Range,
-        // same pattern as the other fetch functions in this pipeline,
-        // until a page comes back short.
+        // PREFERRED: the server-side view `pharmacy_dispensing_period_totals`
+        // (supabase_egress_views.sql) already groups by period + pharmacy and
+        // only needs the newest 12 rows -> about 1 KB.
+        // FALLBACK (view not created yet): aggregate client-side as before,
+        // but page with limit/offset (NOT a Range header, which disables gzip).
+        try {
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_period_totals?select=period,dispensing_pharmacy,total,count&order=period.desc&limit=12`,
+                { headers: headers() }
+            );
+            _periodTotals = (r.data || []).map(x => ({
+                period: x.period,
+                dispensing_pharmacy: x.dispensing_pharmacy,
+                total: Number(x.total) || 0,
+                count: Number(x.count) || 0,
+            })).sort((a, b) => String(b.period).localeCompare(String(a.period)));
+            return;
+        } catch (e) {
+            if (!(e.response && (e.response.status === 404 || e.response.status === 400))) throw e;
+        }
+
         const PAGE = 1000;
         let offset = 0, rows = [];
         while (true) {
             const r = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_entries?select=period,dispensing_pharmacy,total_value&order=period.desc`,
-                { headers: headers({ Range: `${offset}-${offset + PAGE - 1}` }) }
+                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_entries?select=period,dispensing_pharmacy,total_value&order=period.desc&limit=${PAGE}&offset=${offset}`,
+                { headers: headers() }
             );
             const batch = r.data || [];
             rows = rows.concat(batch);
@@ -368,9 +378,13 @@
             </div>`;
     }
 
+    let _totalsLoadedAt = 0;
     window.loadPharmacyDispensing = async function () {
         try {
-            await fetchPeriodTotals();
+            if (!_totalsLoadedAt || (Date.now() - _totalsLoadedAt) > 5 * 60 * 1000) {
+                await fetchPeriodTotals();
+                _totalsLoadedAt = Date.now();
+            }
             render();
         } catch (e) {
             const el = document.getElementById('pharmacyDispensingSection');

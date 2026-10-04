@@ -116,13 +116,15 @@
     // -----------------------------------------------------------------
     // Data loading
     // -----------------------------------------------------------------
+    // Paging uses limit/offset in the URL, NOT a Range header: requests with a
+    // Range header are served uncompressed (no gzip) by Supabase, ~10x the egress.
     async function fetchMappingRows() {
         const PAGE = 1000;
         let offset = 0, all = [];
         while (true) {
             const r = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pharmacy_patient_code_mapping?select=id,patient_code,patient_id,national_id_raw,name_snapshot,match_method,updated_at&order=updated_at.desc`,
-                { headers: headers({ Range: `${offset}-${offset + PAGE - 1}` }) }
+                `${SUPABASE_URL}/rest/v1/pharmacy_patient_code_mapping?select=id,patient_code,patient_id,national_id_raw,name_snapshot,match_method,updated_at&order=updated_at.desc&limit=${PAGE}&offset=${offset}`,
+                { headers: headers() }
             );
             const batch = r.data || [];
             all = all.concat(batch);
@@ -136,18 +138,30 @@
     // Pharmacy codes that show up in pharmacy_dispensing_entries but have
     // no row in the mapping table yet.
     //
-    // NOTE: PostgREST caps a single response at its own configured
-    // max-rows setting regardless of intent, so this has to page through
-    // with Range like fetchMappingRows() above — otherwise dispensing rows
-    // past the first page (and any codes that only appear there) silently
-    // never show up in the unresolved queue.
+    // PREFERRED: the server-side view `pharmacy_unresolved_codes`
+    // (supabase_egress_views.sql) does the anti-join in the database and
+    // returns only the unresolved codes (usually a few KB).
+    // FALLBACK (view not created yet): the original behaviour — page through
+    // pharmacy_dispensing_entries — but with limit/offset so gzip applies.
     async function fetchUnresolvedCodes() {
+        try {
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pharmacy_unresolved_codes?select=patient_code,patient_name_raw&order=patient_code.asc&limit=1000`,
+                { headers: headers() }
+            );
+            _unresolvedCodes = r.data || [];
+            _stats.unresolved = _unresolvedCodes.length;
+            return;
+        } catch (e) {
+            if (!(e.response && (e.response.status === 404 || e.response.status === 400))) throw e;
+        }
+
         const PAGE = 1000;
         let offset = 0, allDispensing = [];
         while (true) {
             const r = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_entries?select=patient_code,patient_name_raw&order=patient_code.asc`,
-                { headers: headers({ Range: `${offset}-${offset + PAGE - 1}` }) }
+                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_entries?select=patient_code,patient_name_raw&order=patient_code.asc&limit=${PAGE}&offset=${offset}`,
+                { headers: headers() }
             );
             const batch = r.data || [];
             allDispensing = allDispensing.concat(batch);
@@ -634,13 +648,25 @@
         render();
         await fetchMappingRows();
         await fetchUnresolvedCodes();
+        _lastFullLoad = Date.now();
         _loading = false;
         render();
     }
 
+    // Opening the screen again within 5 minutes reuses what is already in
+    // memory. Anything that changes data calls refreshAll() directly, which
+    // always reloads, so edits are never hidden by the cache.
+    let _lastFullLoad = 0;
+    const OPEN_CACHE_MS = 5 * 60 * 1000;
+
     window.loadPharmacyMapping = async function () {
         try {
+            if (_lastFullLoad && (Date.now() - _lastFullLoad) < OPEN_CACHE_MS) {
+                render();
+                return;
+            }
             await refreshAll();
+            _lastFullLoad = Date.now();
         } catch (e) {
             const el = document.getElementById('pharmacyMappingSection');
             if (el) el.innerHTML = `<div class="bg-white rounded-xl shadow p-6 text-red-500">تعذّر تحميل بيانات الربط: ${esc(e.message || e)}</div>`;

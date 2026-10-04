@@ -203,14 +203,12 @@
         if (!_showAll) baseParams.set('status', 'eq.pending');
         const baseUrl = `${SUPABASE_URL}/rest/v1/${cfg.table}?${baseParams.toString()}`;
 
-        // Paginate with Range so "select all" is never silently truncated by
-        // a server-side default row cap on tables with a lot of pending text.
+        // Paginate with limit/offset (NOT a Range header, which disables gzip)
+        // so "select all" is never silently truncated by a server-side row cap.
         const PAGE = 1000;
         let offset = 0, all = [];
         while (true) {
-            const r = await axios.get(baseUrl, {
-                headers: headers({ Range: `${offset}-${offset + PAGE - 1}` }),
-            });
+            const r = await axios.get(`${baseUrl}&limit=${PAGE}&offset=${offset}`, { headers: headers() });
             const batch = r.data || [];
             all = all.concat(batch);
             if (batch.length < PAGE) break;

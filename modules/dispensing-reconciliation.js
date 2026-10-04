@@ -294,7 +294,22 @@
         return _deptNameById[deptId] || `Department #${deptId}`;
     }
 
-    // ---- Generic paged PostgREST fetch (Range-paged) ----
+    // ---- Short-lived in-memory cache (egress saver) ----
+    // Re-opening the module or flipping back to a period within the TTL reuses
+    // what was already downloaded instead of re-pulling thousands of rows.
+    // The "تحديث" button (window._reconRefreshFresh) bypasses it.
+    const CACHE_TTL_MS = 10 * 60 * 1000;
+    const _memo = new Map();
+    function memoGet(key) {
+        const e = _memo.get(key);
+        return e && (Date.now() - e.t) < CACHE_TTL_MS ? e.v : undefined;
+    }
+    function memoSet(key, v) { _memo.set(key, { t: Date.now(), v }); return v; }
+
+    // ---- Generic paged PostgREST fetch ----
+    // IMPORTANT: pages with limit/offset in the URL, NOT a Range header.
+    // Requests carrying a Range header come back uncompressed (no gzip),
+    // which made every payload ~10x bigger on the wire (egress).
     async function pgFetchAll(table, { select, filters = [], order } = {}) {
         const params = new URLSearchParams();
         if (select) params.set('select', select);
@@ -302,11 +317,11 @@
         const base = params.toString();
         const extra = filters.length ? filters.join('&') : '';
         const qs = [base, extra].filter(Boolean).join('&');
-        const url = `${SUPABASE_URL}/rest/v1/${table}?${qs}`;
         const PAGE = 1000;
         let offset = 0, all = [];
         while (true) {
-            const r = await axios.get(url, { headers: headers({ Range: `${offset}-${offset + PAGE - 1}` }) });
+            const url = `${SUPABASE_URL}/rest/v1/${table}?${qs}&limit=${PAGE}&offset=${offset}`;
+            const r = await axios.get(url, { headers: headers() });
             const batch = r.data || [];
             all = all.concat(batch);
             if (batch.length < PAGE) break;
@@ -315,40 +330,101 @@
         return all;
     }
 
+    // Patients are looked up again and again (same people every month, and by
+    // both id and national_id). Remember every row we've seen, and every
+    // national_id/id we asked for that had no match, so we only ask for
+    // what is genuinely new.
+    const _patientCache = { id: new Map(), national_id: new Map() };
+    const _patientMiss  = { id: new Set(), national_id: new Set() };
+
     // Fetch rows matching column IN (values), batched to keep URLs short.
     // quote=true for text columns (patient_code, national_id), false for numeric ids.
     async function fetchInBatches(table, column, values, select, { quote = false } = {}) {
         const clean = Array.from(new Set(values.filter(v => v !== null && v !== undefined && v !== '')));
         if (!clean.length) return [];
-        const BATCH = 150;
+
+        const isPatients = table === 'patients' && (column === 'id' || column === 'national_id');
+        let hits = [], todo = clean;
+        if (isPatients) {
+            const cache = _patientCache[column], miss = _patientMiss[column];
+            todo = [];
+            for (const v of clean) {
+                const k = String(v);
+                if (cache.has(k)) hits.push(cache.get(k));
+                else if (!miss.has(k)) todo.push(v);
+            }
+            if (!todo.length) return hits;
+        }
+
+        const BATCH = quote ? 150 : 300;
         let all = [];
-        for (let i = 0; i < clean.length; i += BATCH) {
-            const chunk = clean.slice(i, i + BATCH);
+        for (let i = 0; i < todo.length; i += BATCH) {
+            const chunk = todo.slice(i, i + BATCH);
             const list = chunk.map(v => quote ? `"${String(v).replace(/"/g, '\\"')}"` : String(v)).join(',');
             const rows = await pgFetchAll(table, { select, filters: [`${column}=in.(${list})`] });
             all = all.concat(rows);
+        }
+
+        if (isPatients) {
+            const cache = _patientCache[column], miss = _patientMiss[column];
+            for (const r of all) cache.set(String(r[column]), r);
+            for (const v of todo) if (!cache.has(String(v))) miss.add(String(v));
+            return hits.concat(all);
         }
         return all;
     }
 
     async function fetchDepartmentNames() {
+        const cached = memoGet('departments');
+        if (cached) { _deptNameById = cached; return; }
         const rows = await pgFetchAll('departments', { select: 'id,name_ar' });
         const map = {};
         for (const d of rows) map[d.id] = d.name_ar;
-        _deptNameById = map;
+        _deptNameById = memoSet('departments', map);
+    }
+
+    // Distinct raw period values from pharmacy_dispensing_entries, newest first.
+    // PREFERRED: the tiny view `pharmacy_dispensing_periods` (see
+    // supabase_egress_views.sql) -> a few hundred bytes.
+    // FALLBACK (view not created yet): "probe" one row at a time, each time
+    // asking for the next period below the last one found. A handful of
+    // ~300-byte requests instead of downloading the whole table.
+    async function fetchDistinctRawPeriods() {
+        try {
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_periods?select=period&order=period.desc&limit=1000`,
+                { headers: headers() }
+            );
+            return (r.data || []).map(x => x.period).filter(p => p != null);
+        } catch (e) {
+            if (!(e.response && (e.response.status === 404 || e.response.status === 400))) throw e;
+        }
+        const out = [];
+        let upper = null;
+        for (let i = 0; i < 120; i++) {
+            const url = `${SUPABASE_URL}/rest/v1/pharmacy_dispensing_entries?select=period&period=not.is.null&order=period.desc&limit=1`
+                + (upper ? `&period=lt.${encodeURIComponent(upper)}` : '');
+            const r = await axios.get(url, { headers: headers() });
+            const row = (r.data || [])[0];
+            if (!row) break;
+            out.push(row.period);
+            upper = row.period;
+        }
+        return out;
     }
 
     async function fetchAvailablePeriods() {
         // Distinct periods, newest first, pulled from the pharmacy side
         // (the most reliably-populated source at any given time, and the
         // starting point every main-tab row is anchored to).
-        const rows = await pgFetchAll('pharmacy_dispensing_entries', { select: 'period', order: 'period.desc' });
+        let rawPeriods = memoGet('periods');
+        if (!rawPeriods) rawPeriods = memoSet('periods', await fetchDistinctRawPeriods());
         _periodRawMap = new Map();
-        for (const row of rows) {
-            if (row.period == null) continue;
-            const norm = normalizePeriod(row.period);
+        for (const raw of rawPeriods) {
+            if (raw == null) continue;
+            const norm = normalizePeriod(raw);
             if (!_periodRawMap.has(norm)) _periodRawMap.set(norm, new Set());
-            _periodRawMap.get(norm).add(row.period);
+            _periodRawMap.get(norm).add(raw);
         }
         const periods = Array.from(_periodRawMap.keys()).sort((a, b) => b.localeCompare(a)); // 'YYYY-MM-01' sorts correctly as a string
         _availablePeriods = periods;
@@ -772,6 +848,12 @@
 
     async function fetchReconciliation() {
         const period = _period || null;
+        const cacheKey = `recon:${period}`;
+        const snap = memoGet(cacheKey);
+        if (snap) {
+            ({ _mainRows, _misfiledRows, _sfOnlyRows, _crossExcludedCount, _crossExcludedByLinkOrNoteOnly, _coverage } = snap);
+            return;
+        }
         const [phMap, sfMap, revResult, sfDecreeMap] = await Promise.all([
             fetchPharmacyMonthly(period),
             fetchStateFundMonthly(period),
@@ -784,7 +866,20 @@
         _crossExcludedCount = revResult.crossExcludedCount || 0;
         _crossExcludedByLinkOrNoteOnly = revResult.crossExcludedByLinkOrNoteOnly || 0;
         _coverage = computeCoverage(_mainRows);
+        memoSet(cacheKey, { _mainRows, _misfiledRows, _sfOnlyRows, _crossExcludedCount, _crossExcludedByLinkOrNoteOnly, _coverage });
     }
+
+    // Manual "reload from the database" — drops every cached snapshot first.
+    window._reconRefreshFresh = async function () {
+        _memo.clear();
+        _patientCache.id.clear(); _patientCache.national_id.clear();
+        _patientMiss.id.clear(); _patientMiss.national_id.clear();
+        _loading = true; render();
+        try {
+            await Promise.all([fetchDepartmentNames(), fetchAvailablePeriods()]);
+            await fetchReconciliation();
+        } finally { _loading = false; render(); }
+    };
 
     // ---- Main tab: filtering + summary ----
     function getFilteredMainRows() {
@@ -1550,6 +1645,9 @@
                             <option value="statefund_decree_missing">Missing in State Fund (Decree)</option>
                             <option value="all">All loaded rows</option>
                         </select>` : ''}
+                        <button onclick="window._reconRefreshFresh()" title="Reload from database (data is cached for 10 minutes)" class="px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 text-sm inline-flex items-center gap-1.5 transition-colors">
+                            <i class="ri-refresh-line"></i> تحديث
+                        </button>
                         <button onclick="window._reconExport()" class="px-3 py-1.5 rounded-lg border border-purple-300 text-purple-700 hover:bg-purple-50 text-sm inline-flex items-center gap-1.5 transition-colors">
                             <i class="ri-file-excel-2-line"></i> Export current view
                         </button>

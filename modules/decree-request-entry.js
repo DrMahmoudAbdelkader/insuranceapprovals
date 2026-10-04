@@ -1748,30 +1748,41 @@
     // with the Range header fetches every page regardless of that
     // project setting, so the catalog is never silently short.
     async function fetchAllRows(url, chunkSize = 1000) {
-        let offset = 0;
-        let rows = [];
+        // EGRESS FIX: pages with ?limit=&offset= QUERY PARAMS, not a `Range`
+        // header. Any request carrying a Range header makes the browser send
+        // "Accept-Encoding: identity", which switches gzip OFF — every page
+        // used to come back at full size (roughly 13x larger on the wire),
+        // and that was the main thing exhausting Supabase's egress quota.
+        // Query-param paging keeps gzip on. The REAL total still comes from
+        // Content-Range (Prefer: count=exact, first page only), and the
+        // offset advances by the rows actually received, so a server-side
+        // max-rows cap below chunkSize can never silently truncate results.
+        const clean = String(url)
+            .replace(/([?&])(limit|offset)=\d+/g, '$1')
+            .replace(/&&+/g, '&').replace('?&', '?').replace(/[?&]+$/, '');
+        const sep = clean.includes('?') ? '&' : '?';
+        let offset = 0, rows = [], total = null;
         for (;;) {
-            const response = await axios.get(url, {
-                headers: {
-                    ...getHeaders(),
-                    'Range-Unit': 'items',
-                    Range: `${offset}-${offset + chunkSize - 1}`,
-                },
-            });
+            const headers = offset === 0 ? { ...getHeaders(), Prefer: 'count=exact' } : getHeaders();
+            const response = await axios.get(`${clean}${sep}limit=${chunkSize}&offset=${offset}`, { headers });
             const page = response.data || [];
             rows = rows.concat(page);
-            const contentRange = response.headers?.['content-range']; // "start-end/total"
-            const total = contentRange && contentRange.includes('/') ? Number(contentRange.split('/')[1]) : null;
-            dreLog(`fetchAllRows ${url.split('?')[0].split('/').pop()}: got ${page.length} (offset ${offset}), total=${total ?? '?'}`);
-            if (page.length < chunkSize) break; // last page
-            if (total && rows.length >= total) break;
-            offset += chunkSize;
+            if (offset === 0) {
+                const cr = response.headers?.['content-range']; // "start-end/total"
+                const t = cr && cr.includes('/') ? parseInt(cr.split('/')[1], 10) : NaN;
+                total = Number.isFinite(t) ? t : null;
+            }
+            if (!page.length) break;
+            offset += page.length;
+            if (total != null && rows.length >= total) break;
             if (offset > 50000) break; // sanity guard against a runaway loop
         }
         return rows;
     }
 
-    async function loadCatalog() {
+    let _catalogFetchedAt = 0, _catalogRaw = null;
+    const CATALOG_OPEN_CACHE_MS = 5 * 60 * 1000;
+    async function loadCatalog(opts) {
         // Load every ACTIVE plan, not just the ones flagged
         // approved_for_automatic_use — that flag turned out to be the exact
         // inverse of review_required (i.e. it silently excluded every plan
@@ -1780,7 +1791,7 @@
         // active plan; review_required is now shown as a badge on the
         // result instead of being a hidden gate. See renderPlanResults()
         // and selectPlan() for where that badge is rendered.
-        const base = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=*&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=${CATALOG_LIMIT}`;
+        const base = `${SUPABASE_URL}/rest/v1/decree_treatment_plans?select=id,plan_group_id,cycle_category,reception_display_name,website_submission_treatment_plan,website_protocol_code,current_full_value,diagnosis_codes,diagnosis_names,diagnosis_required,review_required,frequency_rank,is_active,created_at,default_request_category,mdt_treatment_plan_text,medical_report_treatment_plan_text,cancer_type_group,approved_for_automatic_use&is_active=eq.true&order=frequency_rank.asc,reception_display_name.asc&limit=${CATALOG_LIMIT}`;
         const aliasUrl = `${SUPABASE_URL}/rest/v1/decree_treatment_plan_aliases?select=treatment_plan_id,alias_text,normalized_alias&approved=eq.true&limit=${CATALOG_LIMIT}`;
         // Custom plans previously added by ANY user (this module or the
         // revenue module reads the same table) — is_active=false means
@@ -1788,7 +1799,11 @@
         // (see promoteCustomPlan()) or manually retired, so it's excluded
         // from search either way.
         const customUrl = `${SUPABASE_URL}/rest/v1/decree_custom_treatment_plans?select=*&is_active=eq.true&order=reception_display_name.asc&limit=${CATALOG_LIMIT}`;
-        const [planRows, aliasRows, customRows] = await Promise.all([
+        const reuseCatalog = opts && opts.cached && _catalogRaw && (Date.now() - _catalogFetchedAt) < CATALOG_OPEN_CACHE_MS;
+        // decree_treatment_plan_aliases may not exist in this project (it 404s on
+        // every load). Remember that for the session instead of retrying.
+        const aliasesMissing = sessionStorage.getItem('_dre_aliases_missing') === '1';
+        const [planRows, aliasRows, customRows] = reuseCatalog ? _catalogRaw : await Promise.all([
             fetchAllRows(base),
             // Non-fatal, same reasoning as customUrl below: aliases are a
             // pure search-convenience layer (extra synonyms to match
@@ -1798,7 +1813,10 @@
             // rejection — including the cancer-type/category dropdowns,
             // which have nothing to do with aliases — so this is now
             // caught the same way customUrl already was.
-            fetchAllRows(aliasUrl).catch(error => {
+            aliasesMissing ? Promise.resolve([]) : fetchAllRows(aliasUrl).catch(error => {
+                if (error && error.response && error.response.status === 404) {
+                    try { sessionStorage.setItem('_dre_aliases_missing', '1'); } catch (e) { /* ignore */ }
+                }
                 console.error('Error loading treatment plan aliases:', error);
                 return [];
             }),
@@ -1811,6 +1829,7 @@
                 return [];
             }),
         ]);
+        if (!reuseCatalog) { _catalogRaw = [planRows, aliasRows, customRows]; _catalogFetchedAt = Date.now(); }
         catalog = planRows.map(p => ({
             ...p,
             diagnosis_codes: asArray(p.diagnosis_codes),
@@ -3548,11 +3567,21 @@
         }).join('')}</tbody></table>`;
     }
 
-    async function loadCases() {
-        const base = `${SUPABASE_URL}/rest/v1/decree_request_case_export?select=*&order=created_at.desc`;
+    // Module-open calls pass {cached:true} and reuse the case list fetched in the
+    // last 5 minutes (navigating away and back used to re-download ~0.9 MB each
+    // time). Every write path and the manual refresh call loadCases() with no
+    // argument, which ALWAYS re-fetches, so edits are never hidden.
+    let _casesFetchedAt = 0;
+    const CASES_OPEN_CACHE_MS = 5 * 60 * 1000;
+    async function loadCases(opts) {
+        const base = `${SUPABASE_URL}/rest/v1/decree_request_case_export?select=case_id,created_at,case_status,tumor_type,tumor_type_custom,diagnosis_code,cycle_category,notes,patient_id,patient_name,national_id,patient_file_number,plan_group_id,reception_display_name,website_submission_treatment_plan,website_protocol_code,current_full_value,attempt_id,website_request_id,attempt_status,response_text,needs_document_update,submitted_by,plan_source,marked_done_at,smc_status_raw,smc_status_normalized&order=created_at.desc`;
         try {
-            if (typeof global.fetchAllPages === 'function') caseRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT);
-            else caseRows = (await axios.get(`${base}&limit=${CASE_LIMIT}`, { headers: getHeaders() })).data || [];
+            const canReuse = opts && opts.cached && caseRows && caseRows.length && (Date.now() - _casesFetchedAt) < CASES_OPEN_CACHE_MS;
+            if (!canReuse) {
+                if (typeof global.fetchAllPages === 'function') caseRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT);
+                else caseRows = (await axios.get(`${base}&limit=${CASE_LIMIT}`, { headers: getHeaders() })).data || [];
+                _casesFetchedAt = Date.now();
+            }
             await loadRevenueCaseLinks();
             tagRevenueSourcedCases();
             populateSubmittedByFilter();
@@ -5145,7 +5174,7 @@
         const section = renderShell();
         if (section) section.classList.remove('hidden');
         await requireAllowedRole();
-        await Promise.all([loadCatalog(), loadCases()]);
+        await Promise.all([loadCatalog({ cached: true }), loadCases({ cached: true })]);
     };
 
     console.log('✅ Decree request entry module loaded');
