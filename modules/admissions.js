@@ -1842,4 +1842,1668 @@ alter table patient_admissions
                 ${detailsSection(ctx, details.join(''))}
                 ${alertBox}${emptyNote}
             </div>`;
-   
+    }
+
+    async function renderStats(ctx) {
+        if (panelState[ctx] && panelState[ctx].deptKey === 'CASES') return renderCasesStats(ctx);
+        const root = document.getElementById(`adm_${ctx}_statsRoot`);
+        if (!root) return;
+        const st = panelState[ctx];
+        if (!statsState[ctx]) statsState[ctx] = currentMonthState();
+        const { year, month } = statsState[ctx];
+        root.innerHTML = '<div dir="ltr" class="bg-white border border-gray-200 rounded-2xl p-6 text-center text-gray-500"><i class="ri-loader-4-line animate-spin text-xl"></i></div>';
+        try {
+            const s = await monthlyDeptStats(st.deptId, year, month, { isIcu: st.deptKey === 'ICU', isBmt: st.deptKey === 'BMT' });
+            root.innerHTML = statsHTML(ctx, s, st.deptKey);
+        } catch (e) {
+            console.error('Admissions stats failed:', e);
+            root.innerHTML = '<div dir="ltr" class="bg-rose-50 border border-rose-100 text-rose-700 text-sm rounded-2xl p-4 text-left">Failed to load department statistics.</div>';
+        }
+    }
+
+    /* ── UI: shared check-in/check-out panel ──────────────────────────
+     * Used by BOTH the standalone Admissions page (one tab per dept)
+     * and the legacy _adm.open() modal (still here for any other module
+     * that calls it directly, e.g. an ICU-bills "Manage Admissions"
+     * button). Only one instance of each context ('modal' | 'page') is
+     * ever visible at once, so state is kept per-context rather than
+     * per-department — switching the page's active tab just swaps
+     * `panelState.page.deptId` and re-renders into the same container. */
+    const panelState = {
+        modal: { deptId: null, deptKey: null, containerId: 'admModalBody', searchTimeout: null },
+        page:  { deptId: null, deptKey: null, containerId: 'admissionsPageBody', searchTimeout: null },
+    };
+
+    // Financial-category select, used by BOTH the ICU and BMT check-in
+    // forms — showNeuro adds the "is neuro surgery" checkbox (ICU only;
+    // that flag has no meaning for BMT). Hidden entirely (and never sent
+    // to checkIn()) when the schema doesn't have the columns yet
+    // (icuCategorySupported === false).
+    function financialCheckInFieldsHTML(ctx, financialCategories, showNeuro) {
+        return `
+            <div class="w-full flex flex-col sm:flex-row sm:items-end gap-3 mt-3 pt-3 border-t border-indigo-100/70">
+                <div class="flex-1 min-w-[10rem]">
+                    <label class="block text-xs font-semibold text-gray-500 mb-1.5">فئة التحصيل المالية</label>
+                    <select id="adm_${ctx}_finCat"
+                            class="w-full p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm">
+                        <option value="">— اختر الفئة —</option>
+                        ${financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('')}
+                    </select>
+                </div>
+                ${showNeuro ? `
+                <label class="inline-flex items-center gap-2 bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm cursor-pointer select-none">
+                    <input type="checkbox" id="adm_${ctx}_neuro" class="w-4 h-4 accent-indigo-600">
+                    <span class="text-sm font-medium text-gray-700">عملية جراحة أعصاب (يُحسب ضمن Bed الأعصاب/الخاص بغض النظر عن الفئة)</span>
+                </label>` : ''}
+            </div>`;
+    }
+
+    function panelHTML(ctx, active, departureSupported, deptKey, financialCategories, icuCategorySupported) {
+        const showFinCat = (deptKey === 'ICU' || deptKey === 'BMT') && icuCategorySupported !== false;
+        return `
+            <div class="space-y-7">
+                ${departureSupported === false ? departureMigrationBanner() : ''}
+
+                <!-- Department statistics strip — filled async by renderStats()
+                     right after this panel is inserted into the DOM. -->
+                <div id="adm_${ctx}_statsRoot"></div>
+
+                <!-- Search + check-in -->
+                <div class="bg-gradient-to-br from-indigo-50 via-white to-white border border-indigo-100/70 rounded-2xl p-4 sm:p-5">
+                    <div class="flex items-center gap-2 mb-3.5">
+                        <i class="ri-user-add-line text-indigo-500"></i>
+                        <p class="text-sm font-bold text-gray-700">تسجيل دخول جديد</p>
+                    </div>
+                    <div class="flex flex-wrap">
+                        <div class="w-full flex flex-col sm:flex-row sm:items-end gap-3">
+                            <div class="flex-1 relative">
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">بحث عن مريض</label>
+                                <div class="relative">
+                                    <i class="ri-search-line absolute top-1/2 -translate-y-1/2 right-3 text-gray-400 pointer-events-none"></i>
+                                    <input type="text" id="adm_${ctx}_search" placeholder="ابحث بالاسم / الرقم القومي / رقم الملف"
+                                           class="w-full pr-9 pl-3 py-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm"
+                                           autocomplete="off" oninput="window._admPanel.search('${ctx}')">
+                                </div>
+                                <input type="hidden" id="adm_${ctx}_patientId">
+                                <div id="adm_${ctx}_dropdown" class="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto hidden"></div>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">تاريخ الدخول</label>
+                                <!-- Intentionally no min/max: past-dated (backfilled) check-ins must be allowed. -->
+                                <input type="date" id="adm_${ctx}_checkInDate" value="${localISODate()}"
+                                       class="p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm">
+                            </div>
+                            <button onclick="window._admPanel.doCheckIn('${ctx}')"
+                                    class="inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm shadow-indigo-200/70 transition-colors whitespace-nowrap">
+                                <i class="ri-login-box-line"></i> تسجيل دخول
+                            </button>
+                        </div>
+                        ${showFinCat ? financialCheckInFieldsHTML(ctx, financialCategories || [], deptKey === 'ICU') : ''}
+                    </div>
+                </div>
+
+                <!-- Active patients -->
+                <div>
+                    <div class="flex items-center gap-2 mb-3">
+                        <i class="ri-pulse-line text-emerald-500"></i>
+                        <p class="text-sm font-bold text-gray-700">المرضى Currently Active Cases</p>
+                        <span class="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full">${active.length}</span>
+                    </div>
+                    <div class="space-y-2">
+                        ${active.length ? active.map(a => `
+                            <div class="bg-white border border-gray-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 hover:border-indigo-200 hover:shadow-md transition-all">
+                                <div class="flex items-center gap-3 min-w-0">
+                                    <div class="w-9 h-9 rounded-full ${avatarClass(a.id)} font-bold flex items-center justify-center shrink-0">
+                                        ${initials(a.patients?.name)}
+                                    </div>
+                                    <div class="min-w-0">
+                                        <div class="flex items-center gap-2 flex-wrap">
+                                            <div class="font-semibold text-gray-800 truncate">${a.patients?.name || 'غير معروف'}</div>
+                                            ${activeStatusPill()}
+                                        </div>
+                                        <div class="text-xs text-gray-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                            <span>${a.patients?.national_id || '-'}</span>
+                                            <span class="text-gray-300">|</span>
+                                            <span>العمر: ${ageCell(a.patients?.national_id)}</span>
+                                            ${(deptKey === 'ICU' || deptKey === 'BMT') && a.financial_category_id != null ? `
+                                            <span class="text-gray-300">|</span>
+                                            <span class="text-indigo-600 font-medium">${financialCategoryName(a.financial_category_id) || 'فئة غير معروفة'}</span>` : ''}
+                                            ${deptKey === 'ICU' && a.is_neuro_surgery ? `
+                                            <span class="inline-flex items-center gap-0.5 text-[10px] font-semibold text-violet-700 bg-violet-50 px-1.5 py-0.5 rounded-full border border-violet-100">
+                                                <i class="ri-brain-line"></i> جراحة أعصاب
+                                            </span>` : ''}
+                                            <span class="text-gray-300">|</span>
+                                            <span>دخول:</span>
+                                            <span id="adm_${ctx}_cid_view_${a.id}" class="font-medium text-gray-700">${a.check_in_date}</span>
+                                            <!-- Intentionally no min/max on this edit field either. -->
+                                            <input type="date" id="adm_${ctx}_cid_edit_${a.id}" value="${a.check_in_date}"
+                                                   class="hidden p-1 border border-gray-200 rounded-lg text-xs">
+                                            <button id="adm_${ctx}_cid_savebtn_${a.id}" onclick="window._admPanel.saveCheckInEdit('${ctx}', ${a.id})"
+                                                    class="hidden text-emerald-600 hover:text-emerald-800 font-semibold">حفظ</button>
+                                            <button id="adm_${ctx}_cid_cancelbtn_${a.id}" onclick="window._admPanel.cancelCheckInEdit('${ctx}', ${a.id})"
+                                                    class="hidden text-gray-400 hover:text-gray-600">إلغاء</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="flex flex-wrap items-center gap-1.5 shrink-0 justify-end">
+                                    <!-- Intentionally no min/max: allows recording a checkout dated before today. -->
+                                    <input type="date" id="adm_${ctx}_out_${a.id}" value="${localISODate()}"
+                                           class="p-1.5 border border-gray-200 rounded-lg text-sm bg-white shadow-sm">
+                                    <!-- نوع الخروج: normal discharge vs DIED CASE DEPARTURE.
+                                         Picking "وفاة" reveals an optional note field and
+                                         changes the confirmation prompt (see doCheckOut). -->
+                                    <select id="adm_${ctx}_outtype_${a.id}" onchange="window._admPanel.onDepartureTypeChange('${ctx}', ${a.id})"
+                                            class="p-1.5 border border-gray-200 rounded-lg text-sm bg-white shadow-sm" title="نوع الخروج">
+                                        <option value="${DEPARTURE_REGULAR}">${DEPARTURE_LABELS.regular}</option>
+                                        <option value="${DEPARTURE_DIED}">${DEPARTURE_LABELS.died}</option>
+                                        <option value="${DEPARTURE_INTERNAL}">${DEPARTURE_LABELS.internal_transfer}</option>
+                                    </select>
+                                    <input type="text" id="adm_${ctx}_outnote_${a.id}" placeholder="ملاحظة الوفاة (اختياري)"
+                                           class="hidden p-1.5 border border-rose-200 rounded-lg text-sm bg-rose-50/50 w-48 shadow-sm">
+                                    <button id="adm_${ctx}_outbtn_${a.id}" onclick="window._admPanel.doCheckOut('${ctx}', ${a.id})"
+                                            class="inline-flex items-center gap-1 bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg text-sm font-medium transition-colors shadow-sm">
+                                        <i class="ri-logout-box-line"></i> خروج
+                                    </button>
+                                    <div class="w-px h-6 bg-gray-200 mx-1"></div>
+                                    <!-- The two per-entry actions: edit the check-in date, or remove the
+                                         record entirely. -->
+                                    <button id="adm_${ctx}_cid_editbtn_${a.id}" onclick="window._admPanel.editCheckIn('${ctx}', ${a.id})"
+                                            class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل تاريخ الدخول">
+                                        <i class="ri-pencil-line"></i>
+                                    </button>
+                                    <button onclick="window._admPanel.deleteAdmissionRow('${ctx}', ${a.id})"
+                                            class="text-gray-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors" title="حذف هذا السجل نهائياً">
+                                        <i class="ri-delete-bin-line"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        `).join('') : `<div class="p-8 text-sm text-gray-400 text-center bg-gray-50 rounded-xl border border-dashed border-gray-200">
+                                <i class="ri-hotel-bed-line text-3xl block mb-2 text-gray-300"></i>
+                                لا يوجد مرضى مقيمون حالياً
+                            </div>`}
+                    </div>
+                </div>
+
+                <!-- Admissions history / records log — filters + table, see
+                     renderHistoryTable() below. Filled async right after this
+                     panel is inserted into the DOM. -->
+                <div id="adm_${ctx}_historyRoot"></div>
+            </div>`;
+    }
+
+    async function renderPanel(ctx) {
+        const st = panelState[ctx];
+        const container = document.getElementById(st.containerId);
+        if (!container) return;
+        container.innerHTML = '<div class="text-center text-gray-400 py-10"><i class="ri-loader-4-line animate-spin text-3xl"></i></div>';
+        const [active, departureSupported, icuCategorySupported, financialCategories] = await Promise.all([
+            fetchActiveAdmissions(st.deptId),
+            probeDepartureSupport(),
+            probeIcuCategorySupport(),
+            st.deptKey === 'ICU' || st.deptKey === 'BMT' ? fetchFinancialCategories() : Promise.resolve([]),
+        ]);
+        container.innerHTML = panelHTML(ctx, active, departureSupported, st.deptKey, financialCategories, icuCategorySupported);
+        // Fire-and-forget — fill #adm_<ctx>_statsRoot and
+        // #adm_<ctx>_historyRoot once resolved, neither blocks the
+        // (already-rendered) active-patients list above. Because both run
+        // on every renderPanel(), the stats strip is recalculated after
+        // every check-in / check-out / edit / delete.
+        renderStats(ctx);
+        initHistoryTable(ctx);
+    }
+
+    /* ── UI: admissions history / records table ────────────────────────
+     * Per-context filter state (national ID / creator / date range) +
+     * the current page of rows. Reset every time a department tab is
+     * (re)opened via initHistoryTable(). */
+    const HISTORY_PAGE_SIZE = 50;
+    const historyState = {}; // ctx -> { deptId, nationalId, createdBy, departureType, from, to, offset, rows, totalCount }
+
+    function historyFiltersHTML(ctx, creatorOptions) {
+        const hs = historyState[ctx];
+        return `
+            <div class="flex flex-wrap items-end gap-3 mb-4 bg-gray-50/80 border border-gray-100 rounded-2xl p-3.5">
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-gray-500">الرقم القومي</label>
+                    <input type="text" id="adm_${ctx}_f_nid" value="${hs.nationalId || ''}"
+                           placeholder="ابحث بالرقم القومي" class="p-2 border border-gray-200 rounded-lg text-sm w-44 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-gray-500">سجّله</label>
+                    <select id="adm_${ctx}_f_creator" class="p-2 border border-gray-200 rounded-lg text-sm w-44 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                        <option value="">الكل</option>
+                        ${creatorOptions.map(o => `<option value="${o.id}" ${hs.createdBy === o.id ? 'selected' : ''}>${o.label}</option>`).join('')}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-gray-500">نوع الخروج</label>
+                    <select id="adm_${ctx}_f_dtype" class="p-2 border border-gray-200 rounded-lg text-sm w-36 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                        <option value="" ${!hs.departureType ? 'selected' : ''}>الكل</option>
+                        <option value="active" ${hs.departureType === 'active' ? 'selected' : ''}>مقيم حالياً</option>
+                        <option value="${DEPARTURE_REGULAR}" ${hs.departureType === DEPARTURE_REGULAR ? 'selected' : ''}>${DEPARTURE_LABELS.regular}</option>
+                        <option value="${DEPARTURE_DIED}" ${hs.departureType === DEPARTURE_DIED ? 'selected' : ''}>${DEPARTURE_LABELS.died}</option>
+                        <option value="${DEPARTURE_INTERNAL}" ${hs.departureType === DEPARTURE_INTERNAL ? 'selected' : ''}>${DEPARTURE_LABELS.internal_transfer}</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-gray-500">من تاريخ الدخول</label>
+                    <input type="date" id="adm_${ctx}_f_from" value="${hs.from || ''}" class="p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-gray-500">إلى تاريخ الدخول</label>
+                    <input type="date" id="adm_${ctx}_f_to" value="${hs.to || ''}" class="p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                </div>
+                <button onclick="window._admPanel.applyHistoryFilters('${ctx}')"
+                        class="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-lg text-sm font-semibold transition-colors shadow-sm">
+                    <i class="ri-search-line"></i> بحث
+                </button>
+                <button onclick="window._admPanel.clearHistoryFilters('${ctx}')"
+                        class="inline-flex items-center gap-1.5 text-gray-500 hover:text-gray-700 hover:bg-gray-100 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors">
+                    <i class="ri-filter-off-line"></i> مسح الفلاتر
+                </button>
+            </div>`;
+    }
+
+    function occupationCell(checkIn, checkOut) {
+        const nights = totalStayNights(checkIn, checkOut);
+        if (checkOut) return `${nights} يوم`;
+        return `<span class="text-emerald-700 font-medium">${nights} يوم (مستمر)</span>`;
+    }
+
+    function historyTableHTML(ctx) {
+        const hs = historyState[ctx];
+        const rows = hs.rows || [];
+        return `
+            <div class="border border-gray-200 rounded-2xl overflow-hidden shadow-sm">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm">
+                        <thead class="bg-gray-50 sticky top-0 z-10">
+                            <tr class="border-b border-gray-200">
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">المريض</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">الرقم القومي</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">تاريخ الدخول</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">تاريخ الخروج</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">نوع الخروج</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">مدة الإقامة</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">سجّله</th>
+                                <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">إجراءات</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                            ${rows.length ? rows.map(r => `
+                                <tr class="hover:bg-indigo-50/40 transition-colors">
+                                    <td class="py-2.5 px-3 font-medium text-gray-700 whitespace-nowrap">${r.patients?.name || 'غير معروف'}</td>
+                                    <td class="py-2.5 px-3 text-gray-500 whitespace-nowrap">${r.patients?.national_id || '-'}</td>
+                                    <td class="py-2.5 px-3 whitespace-nowrap">
+                                        <span id="adm_${ctx}_hcid_view_${r.id}">${r.check_in_date}</span>
+                                        <!-- Intentionally no min/max: correcting to a past date must work. -->
+                                        <input type="date" id="adm_${ctx}_hcid_edit_${r.id}" value="${r.check_in_date}"
+                                               class="hidden p-1 border border-gray-200 rounded-lg text-xs w-36">
+                                    </td>
+                                    <td class="py-2.5 px-3 whitespace-nowrap">
+                                        <span id="adm_${ctx}_hcod_view_${r.id}">${r.check_out_date ? r.check_out_date : activeStatusPill()}</span>
+                                        <!-- Intentionally no min/max here either. -->
+                                        <input type="date" id="adm_${ctx}_hcod_edit_${r.id}" value="${r.check_out_date || ''}"
+                                               class="hidden p-1 border border-gray-200 rounded-lg text-xs w-36">
+                                    </td>
+                                    <!-- نوع الخروج — view is a pill, edit turns it into a
+                                         select so a discharge wrongly saved as normal can be
+                                         corrected to a died case (and vice versa). -->
+                                    <td class="py-2.5 px-3 whitespace-nowrap">
+                                        <span id="adm_${ctx}_hdtype_view_${r.id}">
+                                            ${departurePill(r)}
+                                            ${r.departure_note ? `<span class="block text-[11px] text-gray-400 mt-0.5 max-w-[12rem] truncate" title="${String(r.departure_note).replace(/"/g, '&quot;')}">${r.departure_note}</span>` : ''}
+                                        </span>
+                                        <span id="adm_${ctx}_hdtype_editwrap_${r.id}" class="hidden flex flex-col gap-1">
+                                            <select id="adm_${ctx}_hdtype_edit_${r.id}" class="p-1 border border-gray-200 rounded-lg text-xs w-32">
+                                                <option value="${DEPARTURE_REGULAR}" ${departureStatusOf(r) === DEPARTURE_REGULAR ? 'selected' : ''}>${DEPARTURE_LABELS.regular}</option>
+                                                <option value="${DEPARTURE_DIED}" ${isDiedRow(r) ? 'selected' : ''}>${DEPARTURE_LABELS.died}</option>
+                                                <option value="${DEPARTURE_INTERNAL}" ${isInternalTransferRow(r) ? 'selected' : ''}>${DEPARTURE_LABELS.internal_transfer}</option>
+                                            </select>
+                                            <input type="text" id="adm_${ctx}_hdnote_edit_${r.id}" value="${String(r.departure_note || '').replace(/"/g, '&quot;')}"
+                                                   placeholder="ملاحظة (اختياري)" class="p-1 border border-gray-200 rounded-lg text-xs w-32">
+                                        </span>
+                                    </td>
+                                    <td class="py-2.5 px-3 whitespace-nowrap">${occupationCell(r.check_in_date, r.check_out_date)}</td>
+                                    <td class="py-2.5 px-3 text-gray-500 whitespace-nowrap">${r._creatorLabel || '-'}</td>
+                                    <td class="py-2.5 px-3">
+                                        <div class="flex items-center gap-1">
+                                            <!-- The two per-record actions: edit both dates, or remove the
+                                                 record entirely. -->
+                                            <button id="adm_${ctx}_hedit_${r.id}" onclick="window._admPanel.editHistoryDates('${ctx}', ${r.id})"
+                                                    class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل تواريخ الدخول والخروج">
+                                                <i class="ri-pencil-line"></i>
+                                            </button>
+                                            <button id="adm_${ctx}_hdel_${r.id}" onclick="window._admPanel.deleteHistoryRow('${ctx}', ${r.id})"
+                                                    class="text-gray-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors" title="حذف هذا السجل نهائياً">
+                                                <i class="ri-delete-bin-line"></i>
+                                            </button>
+                                            <button id="adm_${ctx}_hsave_${r.id}" onclick="window._admPanel.saveHistoryDatesEdit('${ctx}', ${r.id})"
+                                                    class="hidden text-emerald-600 hover:text-emerald-800 font-semibold text-xs px-1.5 py-1">حفظ</button>
+                                            <button id="adm_${ctx}_hcancel_${r.id}" onclick="window._admPanel.cancelHistoryDatesEdit('${ctx}', ${r.id})"
+                                                    class="hidden text-gray-400 hover:text-gray-600 text-xs px-1.5 py-1">إلغاء</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                            `).join('') : `<tr><td colspan="8" class="py-10 text-center text-gray-400"><i class="ri-inbox-line text-2xl block mb-1.5 text-gray-300"></i>لا توجد نتائج مطابقة</td></tr>`}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="flex items-center justify-between mt-2.5">
+                <p class="text-xs text-gray-400">
+                    ${hs.totalCount != null ? `عرض ${rows.length} من ${hs.totalCount}` : `عرض ${rows.length} سجل`}
+                </p>
+                ${(hs.totalCount == null || rows.length < hs.totalCount) ? `
+                    <button onclick="window._admPanel.loadMoreHistory('${ctx}')" class="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 text-sm font-medium">
+                        تحميل المزيد <i class="ri-arrow-down-line"></i>
+                    </button>` : ''}
+            </div>`;
+    }
+
+    async function initHistoryTable(ctx) {
+        const st = panelState[ctx];
+        historyState[ctx] = { deptId: st.deptId, nationalId: '', createdBy: '', departureType: '', from: '', to: '', offset: 0, rows: [], totalCount: null };
+        await loadHistoryPage(ctx, /* reset */ true);
+    }
+
+    async function loadHistoryPage(ctx, reset) {
+        const root = document.getElementById(`adm_${ctx}_historyRoot`);
+        if (!root) return;
+        const hs = historyState[ctx];
+        if (reset) {
+            root.innerHTML = '<p class="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2"><i class="ri-history-line text-indigo-500"></i>سجل الدخول والخروج</p><div class="text-center text-gray-400 py-6"><i class="ri-loader-4-line animate-spin text-xl"></i></div>';
+        }
+        const creatorOptions = await fetchCreatorOptions(hs.deptId);
+        try {
+            const { rows, totalCount } = await fetchAdmissionsFiltered(hs.deptId, {
+                nationalId: hs.nationalId, createdBy: hs.createdBy, departureType: hs.departureType, from: hs.from, to: hs.to,
+                limit: HISTORY_PAGE_SIZE, offset: hs.offset,
+            });
+            const byId = {};
+            creatorOptions.forEach(o => { byId[o.id] = o.label; });
+            rows.forEach(r => { r._creatorLabel = r.created_by ? (byId[r.created_by] || `مستخدم ${String(r.created_by).slice(0, 8)}`) : '-'; });
+
+            hs.rows = reset ? rows : hs.rows.concat(rows);
+            hs.totalCount = totalCount;
+
+            root.innerHTML = `
+                <p class="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2"><i class="ri-history-line text-indigo-500"></i>سجل الدخول والخروج</p>
+                ${historyFiltersHTML(ctx, creatorOptions)}
+                <div id="adm_${ctx}_historyTable">${historyTableHTML(ctx)}</div>`;
+        } catch (e) {
+            console.error('Admissions history load failed:', e);
+            root.innerHTML = '<p class="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2"><i class="ri-history-line text-indigo-500"></i>سجل الدخول والخروج</p><p class="text-sm text-rose-500">فشل تحميل السجل.</p>';
+        }
+    }
+
+    window._admPanel = {
+        search(ctx) {
+            const st = panelState[ctx];
+            const input = document.getElementById(`adm_${ctx}_search`);
+            const dropdown = document.getElementById(`adm_${ctx}_dropdown`);
+            const searchTerm = input.value.trim();
+            if (searchTerm.length < 2) { dropdown.classList.add('hidden'); return; }
+            const headers = global.getHeaders ? global.getHeaders() : {};
+            if (st.searchTimeout) clearTimeout(st.searchTimeout);
+            st.searchTimeout = setTimeout(async () => {
+                try {
+                    const r = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50&order=name.asc`,
+                        { headers }
+                    );
+                    const results = r.data || [];
+                    dropdown.innerHTML = results.length ? results.map(p => `
+                        <div class="p-3 border-b border-gray-100 last:border-b-0 cursor-pointer hover:bg-gray-50 transition-colors"
+                             onclick="window._admPanel.selectPatient('${ctx}', ${p.id}, '${(p.name || '').replace(/'/g, "\\'")}', '${p.national_id || ''}')">
+                            <div class="font-semibold text-gray-800">${p.name}</div>
+                            <div class="text-sm text-gray-500">${p.national_id || '-'} ${p.patient_file_number ? '| ملف: ' + p.patient_file_number : ''}</div>
+                        </div>`).join('')
+                        : '<div class="p-3 text-gray-500 text-sm">لا توجد نتائج</div>';
+                    dropdown.classList.remove('hidden');
+                } catch (e) {
+                    console.error('Admissions patient search error:', e);
+                    dropdown.innerHTML = '<div class="p-3 text-rose-500 text-sm">خطأ في البحث</div>';
+                    dropdown.classList.remove('hidden');
+                }
+            }, 300);
+        },
+        selectPatient(ctx, id, name, nationalId) {
+            document.getElementById(`adm_${ctx}_search`).value = `${name} (${nationalId})`;
+            document.getElementById(`adm_${ctx}_patientId`).value = id;
+            document.getElementById(`adm_${ctx}_dropdown`).classList.add('hidden');
+        },
+        async doCheckIn(ctx) {
+            const st = panelState[ctx];
+            const patientId = document.getElementById(`adm_${ctx}_patientId`).value;
+            const checkInDate = document.getElementById(`adm_${ctx}_checkInDate`).value;
+            if (!patientId) { admToast('ابحث واختر مريضاً أولاً.', 'error'); return; }
+            if (!checkInDate) { admToast('اختر تاريخ الدخول.', 'error'); return; }
+            const finCatEl = document.getElementById(`adm_${ctx}_finCat`);
+            const neuroEl = document.getElementById(`adm_${ctx}_neuro`);
+            const icuCategory = finCatEl ? {
+                financialCategoryId: finCatEl.value || null,
+                isNeuroSurgery: neuroEl ? neuroEl.checked : false,
+            } : null;
+            try {
+                await checkIn(st.deptId, patientId, checkInDate, icuCategory);
+                await renderPanel(ctx);
+                admToast('تم تسجيل الدخول بنجاح.', 'success');
+            } catch (e) {
+                console.error('Check-in failed:', e);
+                admToast('فشل تسجيل الدخول: ' + (e.message || e), 'error');
+            }
+        },
+        editCheckIn(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_cid_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_cid_editbtn_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_cid_savebtn_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_cid_cancelbtn_${admissionId}`)?.classList.remove('hidden');
+        },
+        cancelCheckInEdit(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_cid_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_cid_editbtn_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_cid_savebtn_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_cid_cancelbtn_${admissionId}`)?.classList.add('hidden');
+        },
+        async saveCheckInEdit(ctx, admissionId) {
+            const input = document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`);
+            const newDate = input ? input.value : '';
+            if (!newDate) { admToast('اختر تاريخاً صحيحاً.', 'error'); return; }
+            if (!confirm(`تأكيد تعديل تاريخ الدخول إلى ${newDate}؟\nهذا التصحيح يُستخدم فقط لتصحيح خطأ حقيقي عند التسجيل.`)) return;
+            try {
+                await updateCheckInDate(admissionId, newDate);
+                await renderPanel(ctx);
+                admToast('تم حفظ التعديل بنجاح.', 'success');
+            } catch (e) {
+                console.error('Check-in date edit failed:', e);
+                admToast('فشل تعديل تاريخ الدخول: ' + (e.message || e), 'error');
+            }
+        },
+        async deleteAdmissionRow(ctx, admissionId) {
+            if (!confirm('هل أنت متأكد من حذف سجل هذا الدخول نهائياً؟ لا يمكن التراجع عن هذا الإجراء.')) return;
+            try {
+                await deleteAdmission(admissionId);
+                await renderPanel(ctx);
+                admToast('تم حذف السجل بنجاح.', 'success');
+            } catch (e) {
+                console.error('Delete admission failed:', e);
+                admToast('فشل حذف السجل: ' + (e.message || e), 'error');
+            }
+        },
+        editHistoryDates(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_hdtype_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hdtype_editwrap_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hcid_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hcid_edit_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hcod_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hcod_edit_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hedit_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hdel_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hsave_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hcancel_${admissionId}`)?.classList.remove('hidden');
+        },
+        cancelHistoryDatesEdit(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_hdtype_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hdtype_editwrap_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hcid_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hcid_edit_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hcod_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hcod_edit_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hedit_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hdel_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hsave_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hcancel_${admissionId}`)?.classList.add('hidden');
+        },
+        async saveHistoryDatesEdit(ctx, admissionId) {
+            const cinInput = document.getElementById(`adm_${ctx}_hcid_edit_${admissionId}`);
+            const coutInput = document.getElementById(`adm_${ctx}_hcod_edit_${admissionId}`);
+            const newCheckIn = cinInput ? cinInput.value : '';
+            const newCheckOut = coutInput ? coutInput.value : '';
+            if (!newCheckIn) { admToast('اختر تاريخ دخول صحيحاً.', 'error'); return; }
+            if (newCheckOut && newCheckOut < newCheckIn) { admToast('تاريخ الخروج لا يمكن أن يسبق تاريخ الدخول.', 'error'); return; }
+            const dtype = document.getElementById(`adm_${ctx}_hdtype_edit_${admissionId}`)?.value || DEPARTURE_REGULAR;
+            const dnote = document.getElementById(`adm_${ctx}_hdnote_edit_${admissionId}`)?.value || '';
+            const confirmMsg = newCheckOut && dtype === DEPARTURE_DIED
+                ? `تأكيد حفظ التعديلات؟\nسيتم تسجيل هذا السجل كـ "Patient وفاة" بتاريخ ${newCheckOut}.`
+                : 'تأكيد حفظ التعديلات على هذا السجل؟';
+            if (!confirm(confirmMsg)) return;
+            try {
+                await updateAdmissionDates(admissionId, newCheckIn, newCheckOut || null, dtype, dnote);
+                await renderPanel(ctx);
+                admToast('تم حفظ التعديلات بنجاح.', 'success');
+            } catch (e) {
+                console.error('Admission dates edit failed:', e);
+                admToast('فشل حفظ التعديلات: ' + (e.message || e), 'error');
+            }
+        },
+        async deleteHistoryRow(ctx, admissionId) {
+            if (!confirm('هل أنت متأكد من حذف هذا السجل نهائياً؟ لا يمكن التراجع عن هذا الإجراء.')) return;
+            try {
+                await deleteAdmission(admissionId);
+                await renderPanel(ctx);
+                admToast('تم حذف السجل بنجاح.', 'success');
+            } catch (e) {
+                console.error('Delete admission failed:', e);
+                admToast('فشل حذف السجل: ' + (e.message || e), 'error');
+            }
+        },
+        async applyHistoryFilters(ctx) {
+            const hs = historyState[ctx];
+            if (!hs) return;
+            hs.nationalId = (document.getElementById(`adm_${ctx}_f_nid`)?.value || '').trim();
+            hs.createdBy  = document.getElementById(`adm_${ctx}_f_creator`)?.value || '';
+            hs.departureType = document.getElementById(`adm_${ctx}_f_dtype`)?.value || '';
+            hs.from       = document.getElementById(`adm_${ctx}_f_from`)?.value || '';
+            hs.to         = document.getElementById(`adm_${ctx}_f_to`)?.value || '';
+            hs.offset = 0;
+            await loadHistoryPage(ctx, true);
+        },
+        async clearHistoryFilters(ctx) {
+            const hs = historyState[ctx];
+            if (!hs) return;
+            hs.nationalId = ''; hs.createdBy = ''; hs.departureType = ''; hs.from = ''; hs.to = ''; hs.offset = 0;
+            await loadHistoryPage(ctx, true);
+        },
+        async loadMoreHistory(ctx) {
+            const hs = historyState[ctx];
+            if (!hs) return;
+            hs.offset += HISTORY_PAGE_SIZE;
+            await loadHistoryPage(ctx, false);
+        },
+        onDepartureTypeChange(ctx, admissionId) {
+            const type = document.getElementById(`adm_${ctx}_outtype_${admissionId}`)?.value;
+            const note = document.getElementById(`adm_${ctx}_outnote_${admissionId}`);
+            const btn  = document.getElementById(`adm_${ctx}_outbtn_${admissionId}`);
+            const died = type === DEPARTURE_DIED;
+            const internal = type === DEPARTURE_INTERNAL;
+            if (note) note.classList.toggle('hidden', !died);
+            if (btn) {
+                btn.classList.toggle('bg-rose-600', !died && !internal);
+                btn.classList.toggle('hover:bg-rose-700', !died && !internal);
+                btn.classList.toggle('bg-gray-800', died);
+                btn.classList.toggle('hover:bg-black', died);
+                btn.classList.toggle('bg-amber-600', internal);
+                btn.classList.toggle('hover:bg-amber-700', internal);
+                btn.innerHTML = died
+                    ? '<i class="ri-heart-2-line"></i> تسجيل وفاة'
+                    : internal
+                        ? '<i class="ri-shuffle-line"></i> تحويل داخلي'
+                        : '<i class="ri-logout-box-line"></i> خروج';
+            }
+        },
+        async doCheckOut(ctx, admissionId) {
+            const dateInput = document.getElementById(`adm_${ctx}_out_${admissionId}`);
+            const checkOutDate = dateInput ? dateInput.value : localISODate();
+            const type = document.getElementById(`adm_${ctx}_outtype_${admissionId}`)?.value || DEPARTURE_REGULAR;
+            const note = document.getElementById(`adm_${ctx}_outnote_${admissionId}`)?.value || '';
+            const died = type === DEPARTURE_DIED;
+            const msg = died
+                ? `تأكيد تسجيل Patient وفاة بتاريخ ${checkOutDate}؟\nسيُسجَّل خروج هذا المريض كـ "Patient وفاة" وسيظهر ضمن إحصائيات الوفيات.`
+                : `تأكيد تسجيل الخروج بتاريخ ${checkOutDate}؟`;
+            if (!confirm(msg)) return;
+            try {
+                await checkOut(admissionId, checkOutDate, type, note);
+                await renderPanel(ctx);
+                admToast(died ? 'تم تسجيل Patient الوفاة بنجاح.' : 'تم تسجيل الخروج بنجاح.', 'success');
+            } catch (e) {
+                console.error('Check-out failed:', e);
+                admToast('فشل تسجيل الخروج: ' + (e.message || e), 'error');
+            }
+        },
+        async shiftStatsMonth(ctx, delta) {
+            if (!statsState[ctx]) statsState[ctx] = currentMonthState();
+            const st = statsState[ctx];
+            const d = new Date(st.year, st.month - 1 + delta, 1);
+            statsState[ctx] = { year: d.getFullYear(), month: d.getMonth() + 1 };
+            await renderStats(ctx);
+        },
+        async resetStatsMonth(ctx) {
+            statsState[ctx] = currentMonthState();
+            await renderStats(ctx);
+        },
+        // Expands/collapses the "detailed breakdown" cards under the main
+        // stats strip. Pure DOM toggle — no re-fetch, no re-render, so any
+        // future detailed stat cards added to detailsSection() just work.
+        toggleStatsDetails(ctx) {
+            const body = document.getElementById(`adm_${ctx}_detailsBody`);
+            const btn = document.getElementById(`adm_${ctx}_detailsToggle`);
+            if (!body || !btn) return;
+            const nowHidden = body.classList.toggle('hidden');
+            const icon = btn.querySelector('i');
+            const label = btn.querySelector('span');
+            if (icon) icon.classList.toggle('rotate-180', !nowHidden);
+            if (label) label.textContent = nowHidden ? 'Show Detailed Breakdown' : 'Hide Detailed Breakdown';
+        },
+        async editBmtActiveRooms(ctx) {
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const current = await fetchBmtActiveRooms(st.deptId);
+            openUtilModal('Active Rooms - BMT', `
+                <p class="text-xs text-gray-600 mb-3">
+                    BMT's full capacity is ${BMT_TOTAL_ROOMS} rooms. Lower the active count now if a room is temporarily closed (e.g. maintenance), then restore it to ${BMT_TOTAL_ROOMS} once it's ready.
+                </p>
+                <label class="block text-xs font-bold mb-1 text-gray-600">Active rooms right now</label>
+                <input type="number" id="admUtil_bmtRooms" min="1" max="${BMT_TOTAL_ROOMS}" value="${current}"
+                       class="w-full p-2 border border-gray-200 rounded-lg text-sm mb-4 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                <div class="flex justify-end gap-2">
+                    <button onclick="window._admUtil.close()" class="px-3.5 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">Cancel</button>
+                    <button onclick="window._admPanel.saveBmtActiveRooms('${ctx}', ${st.deptId})"
+                            class="px-3.5 py-2 rounded-lg text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-colors">Save</button>
+                </div>
+            `);
+        },
+        async saveBmtActiveRooms(ctx, deptId) {
+            const input = document.getElementById('admUtil_bmtRooms');
+            const n = parseInt(input ? input.value : '', 10);
+            if (!Number.isFinite(n) || n < 1 || n > BMT_TOTAL_ROOMS) {
+                admToast(`Enter a whole number between 1 and ${BMT_TOTAL_ROOMS}.`, 'error');
+                return;
+            }
+            try {
+                await setBmtActiveRooms(deptId, n);
+                closeUtilModal();
+                await renderStats(ctx);
+                admToast('Active room count updated successfully.', 'success');
+            } catch (e) {
+                console.error('saveBmtActiveRooms failed:', e);
+                admToast('Failed to update room count: ' + (e.message || e), 'error');
+            }
+        },
+        async exportActivePatients(ctx) {
+            if (!ensureExcelJsLoaded()) return;
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            admToast('Preparing Excel file...', 'success');
+            try {
+                await generateActivePatientsExport(st.deptId, st.deptKey);
+            } catch (e) {
+                console.error('exportActivePatients failed:', e);
+                admToast('Failed to export report: ' + (e.message || e), 'error');
+            }
+        },
+        promptHistoricalExport(ctx) {
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const today = localISODate();
+            const monthStart = today.slice(0, 8) + '01';
+            openUtilModal('Export Historical Period Report', `
+                <p class="text-xs text-gray-600 mb-3">
+                    The report includes every stay that overlaps the selected period (including patients still admitted); if the same patient was admitted more than once during the period, each stay appears as a separate row.
+                </p>
+                <div class="grid grid-cols-2 gap-3 mb-4">
+                    <div>
+                        <label class="block text-xs font-bold mb-1 text-gray-600">From date</label>
+                        <input type="date" id="admUtil_expFrom" value="${monthStart}"
+                               class="w-full p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-1 text-gray-600">To date</label>
+                        <input type="date" id="admUtil_expTo" value="${today}"
+                               class="w-full p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40">
+                    </div>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <button onclick="window._admUtil.close()" class="px-3.5 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">Cancel</button>
+                    <button onclick="window._admPanel.runHistoricalExport('${ctx}')"
+                            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-colors">
+                        <i class="ri-file-excel-2-line"></i> Export
+                    </button>
+                </div>
+            `);
+        },
+        async runHistoricalExport(ctx) {
+            if (!ensureExcelJsLoaded()) return;
+            const st = panelState[ctx];
+            if (!st || !st.deptId) return;
+            const from = document.getElementById('admUtil_expFrom')?.value;
+            const to = document.getElementById('admUtil_expTo')?.value;
+            if (!from || !to) { admToast('Choose a start and end date.', 'error'); return; }
+            if (from > to) { admToast('The start date must be before the end date.', 'error'); return; }
+            closeUtilModal();
+            admToast('Preparing report...', 'success');
+            try {
+                await generateHistoricalExport(st.deptId, st.deptKey, from, to);
+            } catch (e) {
+                console.error('runHistoricalExport failed:', e);
+                admToast('Failed to export report: ' + (e.message || e), 'error');
+            }
+        },
+    };
+
+
+    /* ═══════════════════════════════════════════════════════════════════
+     * ADMISSION CASES TAB  (تبويب حالات الدخول — كل الأقسام والإجراءات)
+     * ═══════════════════════════════════════════════════════════════════
+     * A registry-style tab (key 'CASES') for every admission REASON the
+     * hospital handles, pre-sorted FIRST by department/category and THEN
+     * by the specific service performed. Unlike the ICU / BMT tabs there
+     * is NO check-out: each saved entry is one counted case, so the
+     * dashboard shows registered VOLUME per department / service only
+     * (month-scoped, ‹ › navigation, same strip look as the other tabs).
+     *
+     * This tab REPLACES the old standalone "الاقتصادي" tab: private
+     * patients are now a category ('PRIVATE') inside this tab.
+     *
+     * DATA: its own table `admission_cases` (01_admission_cases_migration.sql).
+     * Deliberately NOT stored in patient_admissions, so it can never
+     * disturb ICU/BMT bed-occupancy, length-of-stay or discharge maths.
+     *
+     * CONSENT FORM: saving can also print FRM-MED-014 (2 × A4). See
+     * consentFormHTML() — wording/layout untouched, only name + MRN +
+     * registering user + time stamp are filled. Reprint per row always
+     * uses the entry's ORIGINAL saved timestamp + user.
+     *
+     * ICU SECOND-STEP VERIFICATION: entries under "قسم الرعاية" are
+     * cross-checked against the standalone ICU tab (patient_admissions);
+     * each such row carries a badge: matched / not registered in ICU tab.
+     * ═══════════════════════════════════════════════════════════════════ */
+
+    const CASES_TABLE = 'admission_cases';
+
+    // Department/category → services. Arabic UI labels exactly as requested.
+    // `key`s are what is stored in the DB (never rename them).
+    const CASE_GROUPS = [
+        { key: 'SURGERY', label: 'قسم الجراحة', icon: 'ri-scissors-cut-line', tone: 'indigo', services: [
+            { key: 'SURGERY_DAILY', label: 'جراحة - حالات يومية' },
+            { key: 'ENDOSCOPY',     label: 'مناظير' },
+        ]},
+        { key: 'IR', label: 'قسم الأشعة التداخلية', icon: 'ri-focus-3-line', tone: 'sky', services: [
+            { key: 'IR_PLEURAL_TAP',      label: 'بزل بللوري' },
+            { key: 'IR_PERITONEAL_TAP',   label: 'بزل بريتوني' },
+            { key: 'IR_SPINAL_INJECTION', label: 'حقنة ظهر' },
+            { key: 'IR_PORTCATH',         label: 'بورتكاث' },
+            { key: 'IR_PIGTAIL',          label: 'بيج تيل' },
+            { key: 'IR_NEPHROSTOMY',      label: 'انبوبه كلويه' },
+            { key: 'IR_BIOPSY',           label: 'اخذ عينه' },
+            { key: 'IR_MAHURKAR',         label: 'تركيب ماهوكر' },
+            { key: 'IR_PORTCATH_REMOVAL', label: 'ازاله بورتكاث' },
+            { key: 'IR_CLIP_INSERTION',   label: 'تركيب كلبس Clip - Insertion' },
+        ]},
+        { key: 'BMT', label: 'قسم زرع النخاع', icon: 'ri-drop-line', tone: 'rose', services: [
+            { key: 'BMT_TRANSPLANT',      label: 'زرع نخاع' },
+            { key: 'BMT_CELL_SEPARATION', label: 'فصل خلايا' },
+        ]},
+        { key: 'PRIVATE', label: 'المرضى الخاصون', icon: 'ri-vip-crown-2-line', tone: 'amber', services: [
+            { key: 'PRV_CHEMO_ONE_DAY',   label: 'دخول - جرعة كيماوي يوم واحد' },
+            { key: 'PRV_CHEMO_MULTI_DAY', label: 'دخول جرعه كيماوي اكثر من يوم' },
+            { key: 'PRV_CARE',            label: 'دخول رعايه' },
+            { key: 'PRV_BMT',             label: 'دخول زرع نخاع' },
+            { key: 'PRV_CELL_SEPARATION', label: 'دخول فصل خلايا' },
+            { key: 'PRV_INPATIENT_BOOK',  label: 'حجز بالقسم الداخلي' },
+        ]},
+        { key: 'ICU', label: 'قسم الرعاية', icon: 'ri-heart-pulse-line', tone: 'emerald', services: [
+            { key: 'ICU_ADMISSION', label: 'دخول رعاية مركزة (ICU)' },
+        ]},
+        { key: 'PEDIATRIC', label: 'قسم الأطفال', icon: 'ri-bear-smile-line', tone: 'sky', services: [
+            { key: 'PED_INPATIENT', label: 'قسم الاطفال داخلي' },
+        ]},
+        { key: 'INPATIENT_BOOKING', label: 'حجز بقسم داخلي', icon: 'ri-hotel-bed-line', tone: 'gray', services: [
+            { key: 'INPATIENT_BOOKING', label: 'حجز بقسم من اقسام الداخلي' },
+        ]},
+    ];
+    const CASE_GROUP_BY_KEY = {};
+    const CASE_SERVICE_BY_KEY = {};
+    CASE_GROUPS.forEach(g => {
+        CASE_GROUP_BY_KEY[g.key] = g;
+        g.services.forEach(s => { CASE_SERVICE_BY_KEY[s.key] = Object.assign({ groupKey: g.key }, s); });
+    });
+    // English names — used ONLY in the stats strip / Excel export.
+    const CASE_GROUP_LABELS_EN = {
+        SURGERY: 'Surgery', IR: 'Interventional Radiology', BMT: 'Bone Marrow Transplant',
+        PRIVATE: 'Private Patients', ICU: 'Intensive Care (ICU)', PEDIATRIC: 'Pediatrics',
+        INPATIENT_BOOKING: 'Inpatient Booking',
+    };
+    DEPT_REPORT_TITLES.CASES = 'Admission Cases — All Departments';
+
+    const CASES_MIGRATION_SQL =
+`create table if not exists admission_cases (
+  id                    bigint generated always as identity primary key,
+  patient_id            bigint not null references patients(id),
+  case_group            text   not null,
+  service_key           text   not null,
+  service_label         text   not null,
+  admission_date        date   not null,
+  financial_category_id bigint references financial_categories(id),
+  notes                 text,
+  created_by            uuid,
+  created_by_name       text,
+  created_at            timestamptz not null default now()
+);
+-- (full script with indexes + RLS policies: 01_admission_cases_migration.sql)`;
+
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    let casesSupportCache = null;
+    async function probeCasesSupport() {
+        if (casesSupportCache !== null) return casesSupportCache;
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        try {
+            await axios.get(`${SUPABASE_URL}/rest/v1/${CASES_TABLE}?select=id&limit=1`, { headers });
+            casesSupportCache = true;
+        } catch (e) { casesSupportCache = false; }
+        return casesSupportCache;
+    }
+
+    // Registering user's display name (stored on the row, so the printed
+    // form never depends on a later profile lookup).
+    let casesUserNameCache = null;
+    async function currentUserDisplayName() {
+        if (casesUserNameCache) return casesUserNameCache;
+        const u = global.currentUser?.user || {};
+        const direct = global.currentUser?.profile?.full_name || u.user_metadata?.full_name || u.user_metadata?.name;
+        if (direct) return (casesUserNameCache = direct);
+        if (u.id) {
+            try {
+                const headers = global.getHeaders ? global.getHeaders() : {};
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/${PROFILES_TABLE}?select=${PROFILES_NAME_COL}&id=eq.${u.id}`, { headers });
+                if (r.data && r.data[0] && r.data[0][PROFILES_NAME_COL]) return (casesUserNameCache = r.data[0][PROFILES_NAME_COL]);
+            } catch (e) { /* fall through to email */ }
+        }
+        return (casesUserNameCache = u.email || '');
+    }
+
+    function fmtStamp(iso) {
+        const d = iso ? new Date(iso) : new Date();
+        const p = n => String(n).padStart(2, '0');
+        return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    // ── data access ──────────────────────────────────────────────────
+    const CASES_SELECT = 'id,patient_id,case_group,service_key,service_label,admission_date,financial_category_id,notes,created_by,created_by_name,created_at,patients!inner(name,national_id,patient_file_number)';
+
+    function casesFilterQuery(f) {
+        let q = '';
+        if (f.group)   q += `&case_group=eq.${encodeURIComponent(f.group)}`;
+        if (f.service) q += `&service_key=eq.${encodeURIComponent(f.service)}`;
+        if (f.from)    q += `&admission_date=gte.${f.from}`;
+        if (f.to)      q += `&admission_date=lte.${f.to}`;
+        if (f.text) {
+            const t = encodeURIComponent(f.text.replace(/[,()*]/g, ' ').trim());
+            if (t) q += `&patients.or=(name.ilike.*${t}*,national_id.ilike.*${t}*,patient_file_number.ilike.*${t}*)`;
+        }
+        return q;
+    }
+
+    async function fetchCasesPage(f, limit, offset) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const url = `${SUPABASE_URL}/rest/v1/${CASES_TABLE}?select=${CASES_SELECT}${casesFilterQuery(f)}` +
+            `&order=admission_date.desc,id.desc&limit=${limit}&offset=${offset}`;
+        const r = await axios.get(url, { headers: { ...headers, Prefer: 'count=exact' } });
+        const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
+        const total = range && range.includes('/') ? parseInt(range.split('/')[1], 10) : null;
+        return { rows: r.data || [], total: isNaN(total) ? null : total };
+    }
+
+    async function insertCase(payload) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const r = await axios.post(`${SUPABASE_URL}/rest/v1/${CASES_TABLE}`, payload,
+            { headers: { ...headers, Prefer: 'return=representation' } });
+        if (!Array.isArray(r.data) || !r.data.length) {
+            throw new Error('لم يتم حفظ السجل — على الأغلب سياسة RLS على جدول admission_cases تمنع الإضافة لحسابك الحالي.');
+        }
+        return r.data[0];
+    }
+
+    async function deleteCase(id) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const r = await axios.delete(`${SUPABASE_URL}/rest/v1/${CASES_TABLE}?id=eq.${id}`,
+            { headers: { ...headers, Prefer: 'return=representation' } });
+        if (!Array.isArray(r.data) || !r.data.length) {
+            throw new Error('لم يتم حذف السجل — على الأغلب سياسة RLS على جدول admission_cases تمنع الحذف لحسابك الحالي.');
+        }
+    }
+
+    async function fetchPatientFull(patientId) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=*&id=eq.${patientId}`, { headers });
+        return (r.data && r.data[0]) || null;
+    }
+    // National ID, or the passport number for foreign patients.
+    function patientIdNumber(p) {
+        if (!p) return '';
+        return p.national_id || p.passport_number || p.passport_no || p.passport || '';
+    }
+
+    // ICU second-step verification: does the standalone ICU tab hold an
+    // admission for this patient covering the case's date?
+    async function icuVerificationMap(rows) {
+        const icuRows = rows.filter(r => r.case_group === 'ICU');
+        const out = {};
+        if (!icuRows.length) return out;
+        try {
+            const icuDeptId = await getDeptId('ICU');
+            if (!icuDeptId) return out;
+            const headers = global.getHeaders ? global.getHeaders() : {};
+            const ids = [...new Set(icuRows.map(r => r.patient_id))];
+            const r = await axios.get(
+                `${SUPABASE_URL}/rest/v1/patient_admissions?select=patient_id,check_in_date,check_out_date&department_id=eq.${icuDeptId}&patient_id=in.(${ids.join(',')})&limit=5000`,
+                { headers });
+            const adms = r.data || [];
+            icuRows.forEach(c => {
+                out[c.id] = adms.some(a => String(a.patient_id) === String(c.patient_id) &&
+                    a.check_in_date <= c.admission_date && (!a.check_out_date || a.check_out_date >= c.admission_date));
+            });
+        } catch (e) { console.warn('ICU verification lookup failed:', e); }
+        return out;
+    }
+
+    // ── statistics (volume only — no discharges) ─────────────────────
+    async function monthlyCasesStats(year, month) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const cur = monthBounds(year, month);
+        const pd = new Date(year, month - 2, 1);
+        const prev = monthBounds(pd.getFullYear(), pd.getMonth() + 1);
+        const r = await axios.get(
+            `${SUPABASE_URL}/rest/v1/${CASES_TABLE}?select=case_group,service_key,admission_date,financial_category_id,created_by_name` +
+            `&admission_date=gte.${prev.first}&admission_date=lte.${cur.last}&limit=20000`, { headers });
+        const all = r.data || [];
+        const rows = all.filter(x => x.admission_date >= cur.first);
+        const prevCount = all.length - rows.length;
+        const byGroup = {}, byService = {}, byCat = {}, byUser = {}, byDay = {};
+        rows.forEach(x => {
+            byGroup[x.case_group] = (byGroup[x.case_group] || 0) + 1;
+            byService[x.service_key] = (byService[x.service_key] || 0) + 1;
+            const c = x.financial_category_id == null ? 'none' : String(x.financial_category_id);
+            byCat[c] = (byCat[c] || 0) + 1;
+            const u = x.created_by_name || '—';
+            byUser[u] = (byUser[u] || 0) + 1;
+            byDay[x.admission_date] = (byDay[x.admission_date] || 0) + 1;
+        });
+        const today = localISODate();
+        return {
+            year, month, first: cur.first, last: cur.last, total: rows.length, prevCount,
+            todayCount: byDay[today] || 0, isCurrentMonth: today >= cur.first && today <= cur.last,
+            elapsedDays: elapsedMonthDays(cur.first, cur.last),
+            byGroup, byService, byCat, byUser, byDay,
+        };
+    }
+
+    function casesStatsHTML(ctx, s) {
+        const monthLabel = `${AR_MONTHS[s.month - 1]} ${s.year}`;
+        const delta = s.total - s.prevCount;
+        const trend = { dir: delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat', label: `${delta > 0 ? '+' : ''}${delta} vs last month` };
+        const days = Object.entries(s.byDay).sort((a, b) => b[1] - a[1]);
+        const busiest = days[0];
+        const topGroup = Object.entries(s.byGroup).sort((a, b) => b[1] - a[1])[0];
+        const avg = s.elapsedDays ? s.total / s.elapsedDays : null;
+
+        const primary = [
+            statCard({ label: 'Total Cases This Month', value: s.total, icon: 'ri-stack-line', tone: 'indigo', trend,
+                sub: s.isCurrentMonth ? `Registered today: ${s.todayCount}` : 'Registered admission cases' }),
+            statCard({ label: 'Avg. Cases / Day', value: fmtNum(avg, 1), icon: 'ri-line-chart-line', tone: 'sky',
+                sub: `Over ${s.elapsedDays} day${s.elapsedDays === 1 ? '' : 's'}` }),
+            statCard({ label: 'Busiest Day', value: busiest ? busiest[1] : '—', icon: 'ri-fire-line', tone: 'amber',
+                sub: busiest ? busiest[0] : 'No cases yet' }),
+            statCard({ label: 'Top Department', value: topGroup ? topGroup[1] : '—', icon: 'ri-trophy-line', tone: 'emerald',
+                sub: topGroup ? (CASE_GROUP_LABELS_EN[topGroup[0]] || topGroup[0]) : 'No cases yet' }),
+        ];
+        const groupCards = CASE_GROUPS.map(g => {
+            const n = s.byGroup[g.key] || 0;
+            return statCard({ label: CASE_GROUP_LABELS_EN[g.key], value: n, icon: g.icon, tone: g.tone,
+                sub: `${g.label} — ${s.total ? Math.round(n * 100 / s.total) : 0}% of total` });
+        });
+
+        const box = (title, inner) => `
+            <div class="bg-white border border-gray-200 rounded-2xl p-3.5 sm:col-span-2">
+                <p class="text-[11px] font-bold text-gray-600 uppercase tracking-wide mb-2">${title}</p>${inner}
+            </div>`;
+        const listRows = (pairs) => pairs.length ? pairs.map(([k, v]) => `
+            <div class="flex items-center justify-between text-xs py-1 border-b border-gray-50 last:border-0">
+                <span class="text-gray-700 truncate ml-2">${k}</span><span class="font-bold text-gray-900">${v}</span>
+            </div>`).join('') : '<p class="text-xs text-gray-400">—</p>';
+
+        const svcPairs = [];
+        CASE_GROUPS.forEach(g => g.services.forEach(sv => {
+            const n = s.byService[sv.key] || 0;
+            if (n) svcPairs.push([`<span class="text-gray-400">${g.label} ›</span> ${sv.label}`, n]);
+        }));
+        const catPairs = Object.entries(s.byCat).sort((a, b) => b[1] - a[1])
+            .map(([id, n]) => [id === 'none' ? 'بدون فئة' : esc(financialCategoryName(id) || `فئة ${id}`), n]);
+        const userPairs = Object.entries(s.byUser).sort((a, b) => b[1] - a[1]).map(([k, v]) => [esc(k), v]);
+
+        const maxDay = days.length ? days[0][1] : 0;
+        const dayKeys = Object.keys(s.byDay).sort();
+        const bars = dayKeys.length ? `
+            <div class="flex items-end gap-[3px] h-24" dir="ltr">
+                ${dayKeys.map(d => `<div class="flex-1 min-w-[6px] bg-indigo-400 hover:bg-indigo-600 rounded-t transition-colors"
+                    style="height:${Math.max(6, Math.round(s.byDay[d] * 100 / maxDay))}%" title="${d}: ${s.byDay[d]}"></div>`).join('')}
+            </div>` : '<p class="text-xs text-gray-400">—</p>';
+
+        const details = [
+            box('Cases by Service', listRows(svcPairs)),
+            box('Cases by Financial Category', listRows(catPairs)),
+            box('Cases by Registering User', listRows(userPairs)),
+            box('Daily Volume', bars),
+        ].join('');
+
+        return `
+            <div dir="ltr" class="bg-white border border-gray-200 rounded-2xl p-4 sm:p-5 shadow-sm text-left">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <p class="text-sm font-bold text-gray-800 flex items-center gap-2">
+                        <i class="ri-bar-chart-box-line text-indigo-500"></i> Admission Cases Statistics
+                    </p>
+                    <div class="flex items-center gap-1">
+                        <button onclick="window._admPanel.shiftStatsMonth('${ctx}', -1)" class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors" title="Previous month"><i class="ri-arrow-left-s-line"></i></button>
+                        <span class="text-sm font-bold text-gray-800 px-2 min-w-[7.5rem] text-center">${monthLabel}</span>
+                        <button onclick="window._admPanel.shiftStatsMonth('${ctx}', 1)" class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors" title="Next month"><i class="ri-arrow-right-s-line"></i></button>
+                        <button onclick="window._admPanel.resetStatsMonth('${ctx}')" class="text-xs font-bold text-indigo-600 hover:text-indigo-800 px-2 py-1 rounded-lg hover:bg-indigo-50 transition-colors">This Month</button>
+                        <div class="w-px h-6 bg-gray-200 mx-1"></div>
+                        <button onclick="window._admCases.exportExcel()" class="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 rounded-lg transition-colors" title="Export the filtered log below">
+                            <i class="ri-file-excel-2-line"></i> Export Cases
+                        </button>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">${primary.join('')}</div>
+                <p class="text-[11px] font-bold text-gray-500 uppercase tracking-wide mt-5 mb-2">Cases by Department</p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">${groupCards.join('')}</div>
+                ${detailsSection(ctx, details)}
+            </div>`;
+    }
+
+    async function renderCasesStats(ctx) {
+        const root = document.getElementById(`adm_${ctx}_statsRoot`);
+        if (!root) return;
+        if (!statsState[ctx]) statsState[ctx] = currentMonthState();
+        const { year, month } = statsState[ctx];
+        root.innerHTML = '<div dir="ltr" class="bg-white border border-gray-200 rounded-2xl p-6 text-center text-gray-500"><i class="ri-loader-4-line animate-spin text-xl"></i></div>';
+        try {
+            await fetchFinancialCategories();
+            root.innerHTML = casesStatsHTML(ctx, await monthlyCasesStats(year, month));
+        } catch (e) {
+            console.error('Admission cases stats failed:', e);
+            root.innerHTML = '<div dir="ltr" class="bg-rose-50 border border-rose-100 text-rose-700 text-sm rounded-2xl p-4 text-left">Failed to load admission cases statistics.</div>';
+        }
+    }
+
+    // ── entry form ───────────────────────────────────────────────────
+    const casesForm = { groupKey: null, serviceKey: null };
+    const casesHist = { group: '', service: '', text: '', from: '', to: '', offset: 0, rows: [], total: null, icu: {} };
+    const CASE_TONES = {
+        indigo: 'border-indigo-200 bg-indigo-50 text-indigo-700', sky: 'border-sky-200 bg-sky-50 text-sky-700',
+        rose: 'border-rose-200 bg-rose-50 text-rose-700', amber: 'border-amber-200 bg-amber-50 text-amber-700',
+        emerald: 'border-emerald-200 bg-emerald-50 text-emerald-700', gray: 'border-gray-300 bg-gray-100 text-gray-700',
+    };
+
+    function groupPickerHTML() {
+        return CASE_GROUPS.map(g => {
+            const sel = casesForm.groupKey === g.key;
+            return `<button type="button" onclick="window._admCases.pickGroup('${g.key}')"
+                class="flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-sm font-bold transition-all
+                ${sel ? CASE_TONES[g.tone] + ' ring-2 ring-offset-1 ring-indigo-300 shadow-sm' : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'}">
+                <i class="${g.icon} text-base"></i>${g.label}</button>`;
+        }).join('');
+    }
+    function servicePickerHTML() {
+        const g = CASE_GROUP_BY_KEY[casesForm.groupKey];
+        if (!g) return '<p class="text-xs text-gray-400">اختر القسم أولاً لعرض الإجراءات.</p>';
+        return g.services.map(s => {
+            const sel = casesForm.serviceKey === s.key;
+            return `<button type="button" onclick="window._admCases.pickService('${s.key}')"
+                class="px-3.5 py-2 rounded-xl border text-sm font-semibold transition-all
+                ${sel ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm' : 'border-gray-200 bg-white text-gray-700 hover:border-indigo-300 hover:bg-indigo-50/50'}">${s.label}</button>`;
+        }).join('');
+    }
+
+    function casesMigrationBanner() {
+        return `
+            <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-amber-900">
+                <p class="text-sm font-bold flex items-center gap-1.5 mb-1"><i class="ri-alert-line"></i> جدول حالات الدخول غير موجود بعد</p>
+                <p class="text-xs leading-relaxed mb-2">نفّذ ملف <code>01_admission_cases_migration.sql</code> مرة واحدة في Supabase (SQL Editor) ثم أعد تحميل الصفحة. ملخص الجدول:</p>
+                <pre class="text-[11px] bg-white/70 border border-amber-200 rounded-lg p-2 overflow-x-auto text-left" dir="ltr">${esc(CASES_MIGRATION_SQL)}</pre>
+            </div>`;
+    }
+
+    function casesPanelHTML(ctx, finCats) {
+        const sv = 'w-full p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition shadow-sm';
+        return `
+            <div class="space-y-7">
+                <div id="adm_${ctx}_statsRoot"></div>
+
+                <div class="bg-gradient-to-br from-indigo-50 via-white to-white border border-indigo-100/70 rounded-2xl p-4 sm:p-5">
+                    <div class="flex items-center gap-2 mb-4">
+                        <i class="ri-file-add-line text-indigo-500"></i>
+                        <p class="text-sm font-bold text-gray-700">تسجيل حالة دخول جديدة</p>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div class="relative">
+                            <label class="block text-xs font-semibold text-gray-500 mb-1.5">١ — بحث عن مريض</label>
+                            <div class="relative">
+                                <i class="ri-search-line absolute top-1/2 -translate-y-1/2 right-3 text-gray-400 pointer-events-none"></i>
+                                <input type="text" id="adm_${ctx}_search" placeholder="ابحث بالاسم / الرقم القومي / رقم الملف"
+                                       class="${sv} pr-9 pl-3" autocomplete="off" oninput="window._admPanel.search('${ctx}')">
+                            </div>
+                            <input type="hidden" id="adm_${ctx}_patientId">
+                            <div id="adm_${ctx}_dropdown" class="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto hidden"></div>
+                        </div>
+
+                        <div>
+                            <label class="block text-xs font-semibold text-gray-500 mb-1.5">٢ — القسم / التصنيف</label>
+                            <div id="adm_cases_groups" class="flex flex-wrap gap-2">${groupPickerHTML()}</div>
+                        </div>
+
+                        <div>
+                            <label class="block text-xs font-semibold text-gray-500 mb-1.5">٣ — الإجراء / سبب الدخول</label>
+                            <div id="adm_cases_services" class="flex flex-wrap gap-2">${servicePickerHTML()}</div>
+                        </div>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">تاريخ الدخول</label>
+                                <input type="date" id="adm_cases_date" value="${localISODate()}" class="${sv}">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">فئة التحصيل المالية</label>
+                                <select id="adm_cases_finCat" class="${sv}">
+                                    <option value="">— اختر الفئة —</option>
+                                    ${finCats.map(c => `<option value="${c.id}">${esc(c.category_name)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-500 mb-1.5">ملاحظات (اختياري)</label>
+                                <input type="text" id="adm_cases_notes" class="${sv}" placeholder="ملاحظات">
+                            </div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-2 pt-1">
+                            <button onclick="window._admCases.save(true)"
+                                    class="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm shadow-indigo-200/70 transition-colors">
+                                <i class="ri-printer-line"></i> حفظ وطباعة الإقرار
+                            </button>
+                            <button onclick="window._admCases.save(false)"
+                                    class="inline-flex items-center gap-1.5 bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors">
+                                <i class="ri-save-3-line"></i> حفظ فقط
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="adm_cases_historyRoot"></div>
+            </div>`;
+    }
+
+    // ── history log ──────────────────────────────────────────────────
+    function casesFiltersHTML() {
+        const h = casesHist;
+        const inp = 'p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40';
+        const svcs = h.group && CASE_GROUP_BY_KEY[h.group] ? CASE_GROUP_BY_KEY[h.group].services : [];
+        return `
+            <div class="flex flex-wrap items-end gap-3 mb-4 bg-gray-50/80 border border-gray-100 rounded-2xl p-3.5">
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">القسم</label>
+                    <select id="adm_cases_f_group" class="${inp}" onchange="window._admCases.filterGroupChange()">
+                        <option value="">الكل</option>
+                        ${CASE_GROUPS.map(g => `<option value="${g.key}" ${h.group === g.key ? 'selected' : ''}>${g.label}</option>`).join('')}
+                    </select></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">الإجراء</label>
+                    <select id="adm_cases_f_service" class="${inp}">
+                        <option value="">الكل</option>
+                        ${svcs.map(s => `<option value="${s.key}" ${h.service === s.key ? 'selected' : ''}>${s.label}</option>`).join('')}
+                    </select></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">مريض (اسم / رقم قومي)</label>
+                    <input type="text" id="adm_cases_f_text" value="${esc(h.text)}" class="${inp} w-44" placeholder="بحث"></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">من تاريخ</label>
+                    <input type="date" id="adm_cases_f_from" value="${h.from}" class="${inp}"></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">إلى تاريخ</label>
+                    <input type="date" id="adm_cases_f_to" value="${h.to}" class="${inp}"></div>
+                <button onclick="window._admCases.applyFilters()" class="inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-lg text-sm font-semibold shadow-sm"><i class="ri-filter-3-line"></i> تطبيق</button>
+                <button onclick="window._admCases.clearFilters()" class="text-sm text-gray-500 hover:text-gray-800 px-2 py-2">مسح</button>
+            </div>`;
+    }
+
+    function casesTableHTML() {
+        const h = casesHist;
+        if (!h.rows.length) return `<div class="p-8 text-sm text-gray-400 text-center bg-gray-50 rounded-xl border border-dashed border-gray-200">
+            <i class="ri-folder-open-line text-3xl block mb-2 text-gray-300"></i>لا توجد حالات مسجلة</div>`;
+        const body = h.rows.map(r => {
+            const g = CASE_GROUP_BY_KEY[r.case_group];
+            const icu = r.case_group === 'ICU' ? (h.icu[r.id]
+                ? '<span class="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-100 px-1.5 py-0.5 rounded-full mr-1" title="يوجد دخول ICU مسجل لهذا المريض في تاب العناية المركزة"><i class="ri-shield-check-line"></i> مطابق لتاب ICU</span>'
+                : '<span class="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-100 px-1.5 py-0.5 rounded-full mr-1" title="لا يوجد دخول ICU مسجل لهذا المريض في تاب العناية المركزة بهذا التاريخ"><i class="ri-error-warning-line"></i> غير مسجل في تاب ICU</span>') : '';
+            return `<tr class="border-b border-gray-50 hover:bg-gray-50/60">
+                <td class="px-3 py-2.5 whitespace-nowrap text-gray-700">${r.admission_date}</td>
+                <td class="px-3 py-2.5"><div class="font-semibold text-gray-800">${esc(r.patients?.name || 'غير معروف')}</div>
+                    <div class="text-xs text-gray-500">${esc(r.patients?.national_id || '-')}</div></td>
+                <td class="px-3 py-2.5 whitespace-nowrap"><span class="text-[11px] font-bold px-2 py-0.5 rounded-full border ${CASE_TONES[g?.tone || 'gray']}">${g ? g.label : esc(r.case_group)}</span></td>
+                <td class="px-3 py-2.5 text-gray-800">${esc(r.service_label)} ${icu}</td>
+                <td class="px-3 py-2.5 text-xs text-indigo-700">${esc(financialCategoryName(r.financial_category_id) || '-')}</td>
+                <td class="px-3 py-2.5 text-xs text-gray-600"><div>${esc(r.created_by_name || '-')}</div><div class="text-gray-400">${fmtStamp(r.created_at)}</div></td>
+                <td class="px-3 py-2.5 text-xs text-gray-500 max-w-[12rem] truncate" title="${esc(r.notes || '')}">${esc(r.notes || '')}</td>
+                <td class="px-3 py-2.5 whitespace-nowrap">
+                    <button onclick="window._admCases.reprint(${r.id})" class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50" title="طباعة الإقرار"><i class="ri-printer-line"></i></button>
+                    <button onclick="window._admCases.remove(${r.id})" class="text-gray-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50" title="حذف السجل"><i class="ri-delete-bin-line"></i></button>
+                </td></tr>`;
+        }).join('');
+        const more = h.total != null && h.rows.length < h.total
+            ? `<div class="text-center mt-3"><button onclick="window._admCases.loadMore()" class="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 text-sm font-medium"><i class="ri-arrow-down-line"></i> عرض المزيد (${h.rows.length} / ${h.total})</button></div>` : '';
+        return `<div class="overflow-x-auto border border-gray-100 rounded-2xl">
+            <table class="w-full text-sm text-right"><thead class="bg-gray-50 text-xs text-gray-500">
+                <tr><th class="px-3 py-2.5 font-semibold">التاريخ</th><th class="px-3 py-2.5 font-semibold">المريض</th><th class="px-3 py-2.5 font-semibold">القسم</th>
+                <th class="px-3 py-2.5 font-semibold">الإجراء</th><th class="px-3 py-2.5 font-semibold">الفئة المالية</th><th class="px-3 py-2.5 font-semibold">سُجّل بواسطة</th>
+                <th class="px-3 py-2.5 font-semibold">ملاحظات</th><th class="px-3 py-2.5"></th></tr></thead>
+            <tbody>${body}</tbody></table></div>${more}`;
+    }
+
+    async function loadCasesHistory(reset) {
+        const root = document.getElementById('adm_cases_historyRoot');
+        if (!root) return;
+        const h = casesHist;
+        if (reset) { h.offset = 0; h.rows = []; }
+        const title = '<p class="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2"><i class="ri-history-line text-indigo-500"></i>سجل حالات الدخول</p>';
+        try {
+            const { rows, total } = await fetchCasesPage(h, HISTORY_PAGE_SIZE, h.offset);
+            h.rows = reset ? rows : h.rows.concat(rows);
+            h.total = total;
+            h.icu = Object.assign(reset ? {} : h.icu, await icuVerificationMap(rows));
+            root.innerHTML = `${title}${casesFiltersHTML()}<div id="adm_cases_table">${casesTableHTML()}</div>`;
+        } catch (e) {
+            console.error('Admission cases history failed:', e);
+            root.innerHTML = `${title}<p class="text-sm text-rose-500">فشل تحميل السجل.</p>`;
+        }
+    }
+
+    async function renderCasesPanel(ctx) {
+        const st = panelState[ctx];
+        const container = document.getElementById(st.containerId);
+        if (!container) return;
+        container.innerHTML = '<div class="text-center text-gray-400 py-10"><i class="ri-loader-4-line animate-spin text-3xl"></i></div>';
+        const [ok, finCats] = await Promise.all([probeCasesSupport(), fetchFinancialCategories()]);
+        if (!ok) { container.innerHTML = casesMigrationBanner(); return; }
+        container.innerHTML = casesPanelHTML(ctx, finCats);
+        renderCasesStats(ctx);
+        loadCasesHistory(true);
+    }
+
+    // ═══ THE CONSENT FORM (FRM-MED-014) ═══════════════════════════════
+    // Text, order, numbering, headings and footer are reproduced from the
+    // supplied template WITHOUT any change. Only the values passed in `v`
+    // are ever filled:
+    //   page 1 + page 2 header box : Patient Name + MRN (national ID / passport)
+    //   page 2 Admission Office    : Name (registering user) + Date/time,
+    //                                same values on the English and Arabic sides
+    // Guardian block, Staff ID and Witness block stay blank (manual).
+    function consentFormHTML(v) {
+        const name = esc(v.patientName), mrn = esc(v.idNumber), staff = esc(v.staffName), stamp = '<bdi dir="ltr">' + esc(v.stamp) + '</bdi>';
+        const box = `<div class="pbox"><div>Patient Name: <bdi class="v">${name}</bdi></div><div class="mrn">MRN: <bdi class="v">${mrn}</bdi></div></div>`;
+        const head = `<img class="logo" src="${REPORT_LOGO_URL}" alt="">${box}
+            <div class="title">Hospital admission and patient and family rights acknowledgment<br>consent - Gustave Roussey International -Egypt</div>`;
+        const foot = n => `<div class="foot"><span>FRM-MED-014-Original Date:01/03/2026 Ver.1 Expiry Date:01/03/2029</span><span>Page ${n} of 2</span></div>`;
+        const cl = (n, t) => `<div class="cl"><span class="n">${n}</span><span class="t">${t}</span></div>`;
+        const fe = (label, val) => `<div class="f"><b>${label}</b><span class="d">${val || ''}</span></div>`;
+        const fa = (label, val) => `<div class="f"><span>${label}</span><span class="d">${val || ''}</span></div>`;
+
+        const page1 = `<section class="page">${head}
+            <table class="tbl"><tr>
+              <td class="col en">
+                ${cl('1.', 'I, ................................................ acknowledge that I accept admission to the hospital and those services provided by the hospital which aim to diagnose my medical condition, procedures to treat my condition.')}
+                ${cl('2.', 'I understand that my agreement to accept these services will remain in effect unless I say that I no longer want them or until my treatment is completed, my discharge shall be authorized by my physician and in case I would like to leave the hospital against medical advice or refuse any treatment I will consent to that with no liability on the physician or the hospital.')}
+                ${cl('3.', 'I understand that my agreement to accept these services includes any routine procedure(s) or treatment(s) recommended by doctors such as blood drawing, physical examination, administration of medication(s), and taking X-rays when necessary.')}
+                ${cl('4.', 'To understand that the hospital’s scope of services is limited to providing healthcare for oncology patients and related complications. It does not cover accidents of any kind or other diseases unrelated to cancer. In case of conditions outside the hospital’s scope, I agree to seek care at a general hospital.')}
+                <div class="h">Financial consent:</div>
+                ${cl('5.', 'I pledge that I will pay all these expenses in a timely manner, and the hospital reserves it’s right to apply any necessary measures for that purpose.')}
+                ${cl('6.', 'I acknowledge that I have been informed about the visiting hours subject to change by the hospital policy and infection control regulations, in case the companion exceeds the visiting hours.')}
+              </td>
+              <td class="col ar">
+                ${cl('١.', 'أقر أنا ..................................... الموقع ادناه بأنني أوافق على الدخول الى المستشفى و إجراء الفحوصات اللازمة و تلقي العلاجات التي يوصي بها الأطباء.')}
+                ${cl('٢.', 'أقر أنا الموقع أدناه بعلمي بأن هذا الإقرار ساري حتى انتهاء فترة علاجي أو إذا رغبت بالغائه. كما أقر بأن خروجي من المستشفى سيتم فقط بناءً على تعليمات الطبيب. وفي حالة رغبتي بالخروج ضد تعليمات الطبيب أو رفض أي علاج فإنني أوافق على التوقيع على إقرار بذلك ولا أحمل الطبيب المعالج أو المستشفى أي مسؤولية عن النتائج التي قد تترتب على ذلك.')}
+                ${cl('٣.', 'كما أوافق على إجراء الفحوصات و جميع التحاليل الموصى بها من قبل الأطباء كسحب الدم والكشف وإعطاء الأدوية  وإجراء أشعات إن تطلب الأمر.')}
+                ${cl('٤.', 'تفهم أن نطاق خدمات المستشفى هو تقديم الرعاية الصحية لمرضى الأورام وما يترتب عليه من مضاعفات ولا يشتمل علي :الحوادث بجميع أنواعها ، او أي أمراض اخري ليس لها علاقة بأورام ، وأنه عند حدوث أى حالات مرضية خارج نطاق خدمات المستشفى يجب التوجه الى أحد المستشفيات التى تقدم خدمه طبية لجميع التخصصات.')}
+                <div class="h">الشؤون المالية:</div>
+                ${cl('٥.', 'أتعهد وألتزم بسداد كافة المستحقات المالية السابق اطلاعي عليها والتي تمثل قيمة الرعاية الطبية والخدمات بها فور المطالبة بها أو عند مغادرتي للمستشفى لأي سبب من الأسباب ويحق للمستشفى في حالة عدم السداد اتخاذ كافة الإجراءات القانونية اللازمة لاستيفاء تلك المستحقات بكافة الطرق التي تراءى للإدارة.')}
+                ${cl('٦.', 'كما أقر بأنه تم إعلامي بمواعيد الزيارة والتي قد تخضع للتغيير وفقاً لسياسة المستشفى وإجراءات مكافحة العدوى.')}
+              </td>
+            </tr></table>${foot(1)}</section>`;
+
+        const page2 = `<section class="page">${head}
+            <table class="tbl"><tr>
+              <td class="col en">
+                <div class="h">Valuable belongings:</div>
+                ${cl('7.', 'I acknowledge the hospital is not liable for the loss or damage of any valuable items like money or jewelry that are not deposited in the hospital safe for safekeeping.')}
+                <div class="h">Hospital rules and regulations:</div>
+                ${cl('8.', 'I acknowledge being informed about the hospital rules concerning their no smoking policy, no possession of illegal substances or any weapons or fire arms and I hereby will abide to these rules.')}
+                ${cl('9.', 'I acknowledge being educated about my rights and responsibilities.')}
+                ${fe('Patient/ legal guardian name:')}
+                ${fe('Relative relationship :')}
+                ${fe('ID number:')}
+                ${fe('Signature:')}
+                ${fe('Date/ time:')}
+                <div class="h sp">Admission Office</div>
+                ${fe('Name:', staff)}
+                ${fe('Staff ID:')}
+                ${fe('Date/ time:', stamp)}
+                <div class="h sp">Witness:</div>
+                ${fe('Name:')}
+                ${fe('ID Number:')}
+                ${fe('Date/ time:')}
+              </td>
+              <td class="col ar">
+                <div class="h">المتعلقات الشخصية:</div>
+                ${cl('٧.', 'كما أقر أن المستشفى غير مسؤول عن أي ضياع أو تلف يلحق بالمال أو المجوهرات أو المنقولات أو أي أغراض أخرى  ذات قيمة ما لم تحفظ بالخزينة التابعة للمستشفى.')}
+                <div class="h">القواعد و القوانين التنظيمية:</div>
+                ${cl('٨.', 'أقر بعلمي بقوانين المستشفى فيما يخص سياسة عدم التدخين أو سياسة عدم حيازة أي مواد مخدرة أو أسلحة غير مشروعة وأنني سوف ألتزم بالقواعد المشار إليها.')}
+                ${cl('٩.', 'كما أقر أنني على علم بكافة حقوقي ومسؤولياتي.')}
+                <div class="h">المريض – الوصي الشرعي</div>
+                ${fa('اسم المريض/ الموصي:')}
+                ${fa('صلة القرابة:')}
+                ${fa('رقم البطاقة:')}
+                ${fa('التوقيع:')}
+                ${fa('الوقت والتاريخ:')}
+                <div class="h sp">مكتب الدخول</div>
+                ${fa('اسم الموظف:', staff)}
+                ${fa('كود الموظف:')}
+                ${fa('الوقت والتاريخ:', stamp)}
+                <div class="h sp">الشاهد:</div>
+                ${fa('الاسم:')}
+                ${fa('رقم البطاقةاو كود الموظف:')}
+                ${fa('الوقت والتاريخ:')}
+              </td>
+            </tr></table>${foot(2)}</section>`;
+
+        return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>FRM-MED-014 — ${name}</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma,"Segoe UI",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.page{width:210mm;height:296.5mm;position:relative;overflow:hidden;page-break-after:always;break-after:page}
+.page:last-child{page-break-after:auto;break-after:auto}
+.logo{position:absolute;left:26mm;top:8mm;height:26mm;width:auto}
+.pbox{position:absolute;left:141mm;top:10mm;width:56mm;min-height:27mm;border:.3mm solid #333;padding:3.2mm 3.5mm;font-size:9pt;font-weight:700}
+.pbox .mrn{margin-top:5mm}
+.pbox .v{font-weight:400}
+.title{position:absolute;top:38mm;left:0;right:0;text-align:center;font-weight:700;font-size:12pt;line-height:1.4}
+.tbl{position:absolute;left:16mm;right:16mm;top:56mm;width:178mm;height:190mm;border-collapse:collapse;border:.3mm solid #333;table-layout:fixed}
+.col{width:50%;vertical-align:top;padding:3.5mm 4mm}
+.col.en{direction:ltr;text-align:left;font-size:calc(9.2pt*var(--s,1));line-height:1.5;border-right:.3mm solid #333}
+.col.ar{direction:rtl;text-align:right;font-size:calc(9.6pt*var(--s,1));line-height:1.7;font-family:Tahoma,"Segoe UI","Noto Naskh Arabic",Arial,sans-serif}
+.cl{display:flex;gap:2.2mm;margin-bottom:3.2mm}
+.cl .n{flex:0 0 5mm}
+.col.en .n{font-weight:700;text-align:right}
+.cl .t{flex:1}
+.h{font-weight:700;text-decoration:underline;margin:1mm 0 2mm}
+.h.sp{margin-top:4mm}
+.f{display:flex;align-items:flex-end;margin-top:3.2mm;font-size:9pt}
+.col.ar .f{font-size:calc(9.6pt*var(--s,1))}
+.f .d{flex:1;border-bottom:.3mm dotted #333;min-height:4.6mm;margin:0 1.2mm;padding:0 1mm;font-weight:400;font-size:9pt;line-height:1.2}
+.foot{position:absolute;left:24mm;right:30mm;bottom:24mm;display:flex;justify-content:space-between;font-weight:700;font-size:9pt}
+@media screen{body{background:#e5e7eb}.page{margin:8mm auto;box-shadow:0 2px 12px rgba(0,0,0,.25);background:#fff}}
+</style></head><body>${page1}${page2}
+<script>window.onload=function(){setTimeout(function(){
+  /* auto-fit: if a page's text block would overflow (font differences between PCs), shrink text slightly until it fits */
+  document.querySelectorAll('.page').forEach(function(p){var t=p.querySelector('.tbl'),lim=190*3.7795+2,s=1;while(t.offsetHeight>lim&&s>0.7){s-=0.02;p.style.setProperty('--s',s.toFixed(2));}});
+  window.focus();window.print();},450);};<\/script>
+</body></html>`;
+    }
+
+    async function openConsentWindow(caseRow, win) {
+        const p = await fetchPatientFull(caseRow.patient_id);
+        const html = consentFormHTML({
+            patientName: p?.name || caseRow.patients?.name || '',
+            idNumber: patientIdNumber(p) || caseRow.patients?.national_id || '',
+            staffName: caseRow.created_by_name || '',
+            stamp: fmtStamp(caseRow.created_at),
+        });
+        win.document.open();
+        win.document.write(html);
+        win.document.close();
+    }
+    function openPendingWindow() {
+        const w = window.open('', '_blank');
+        if (w) w.document.write('<p style="font-family:Arial;padding:24px;direction:rtl">جاري تجهيز نموذج الإقرار…</p>');
+        else admToast('المتصفح منع النافذة المنبثقة — اسمح بالنوافذ المنبثقة لهذا الموقع.', 'error');
+        return w;
+    }
+
+    // ── public handlers ──────────────────────────────────────────────
+    window._admCases = {
+        pickGroup(key) {
+            casesForm.groupKey = key; casesForm.serviceKey = null;
+            // a department with exactly one service is selected automatically
+            const g = CASE_GROUP_BY_KEY[key];
+            if (g && g.services.length === 1) casesForm.serviceKey = g.services[0].key;
+            document.getElementById('adm_cases_groups').innerHTML = groupPickerHTML();
+            document.getElementById('adm_cases_services').innerHTML = servicePickerHTML();
+        },
+        pickService(key) {
+            casesForm.serviceKey = key;
+            document.getElementById('adm_cases_services').innerHTML = servicePickerHTML();
+        },
+        async save(andPrint) {
+            const patientId = document.getElementById('adm_page_patientId')?.value;
+            const date = document.getElementById('adm_cases_date')?.value;
+            const finCat = document.getElementById('adm_cases_finCat')?.value;
+            const notes = (document.getElementById('adm_cases_notes')?.value || '').trim();
+            const svc = CASE_SERVICE_BY_KEY[casesForm.serviceKey];
+            if (!patientId) { admToast('ابحث واختر مريضاً أولاً.', 'error'); return; }
+            if (!casesForm.groupKey) { admToast('اختر القسم / التصنيف.', 'error'); return; }
+            if (!svc) { admToast('اختر الإجراء / سبب الدخول.', 'error'); return; }
+            if (!date) { admToast('اختر تاريخ الدخول.', 'error'); return; }
+            if (!finCat) { admToast('اختر فئة التحصيل المالية.', 'error'); return; }
+            // open the print window NOW (inside the click) so popup blockers allow it
+            const win = andPrint ? openPendingWindow() : null;
+            try {
+                const uid = global.currentUser?.user?.id || null;
+                const row = await insertCase({
+                    patient_id: patientId, case_group: svc.groupKey, service_key: svc.key, service_label: svc.label,
+                    admission_date: date, financial_category_id: finCat, notes: notes || null,
+                    created_by: uid, created_by_name: await currentUserDisplayName(),
+                });
+                if (win) await openConsentWindow(row, win);
+                // clear patient + notes, keep department/service/date for fast repeat entry
+                ['adm_page_search', 'adm_page_patientId', 'adm_cases_notes'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+                admToast('تم حفظ حالة الدخول بنجاح.', 'success');
+                renderCasesStats('page');
+                loadCasesHistory(true);
+                if (svc.groupKey === 'ICU') {
+                    const m = await icuVerificationMap([{ id: row.id, patient_id: row.patient_id, case_group: 'ICU', admission_date: row.admission_date }]);
+                    if (!m[row.id]) setTimeout(() => admToast('تنبيه: لا يوجد دخول ICU مسجل لهذا المريض في تاب العناية المركزة.', 'error'), 2600);
+                }
+            } catch (e) {
+                console.error('Save admission case failed:', e);
+                if (win) win.close();
+                admToast('فشل الحفظ: ' + (e.message || e), 'error');
+            }
+        },
+        async reprint(id) {
+            const row = casesHist.rows.find(r => r.id === id);
+            if (!row) return;
+            const win = openPendingWindow();
+            if (!win) return;
+            try { await openConsentWindow(row, win); }
+            catch (e) { win.close(); admToast('فشل تجهيز الإقرار: ' + (e.message || e), 'error'); }
+        },
+        async remove(id) {
+            if (!confirm('هل أنت متأكد من حذف هذا السجل نهائياً؟ لا يمكن التراجع عن هذا الإجراء.')) return;
+            try {
+                await deleteCase(id);
+                admToast('تم حذف السجل بنجاح.', 'success');
+                renderCasesStats('page');
+                loadCasesHistory(true);
+            } catch (e) { admToast('فشل الحذف: ' + (e.message || e), 'error'); }
+        },
+        filterGroupChange() {
+            casesHist.group = document.getElementById('adm_cases_f_group').value;
+            casesHist.service = '';
+            const svcs = CASE_GROUP_BY_KEY[casesHist.group]?.services || [];
+            document.getElementById('adm_cases_f_service').innerHTML = '<option value="">الكل</option>' +
+                svcs.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
+        },
+        async applyFilters() {
+            casesHist.group = document.getElementById('adm_cases_f_group').value;
+            casesHist.service = document.getElementById('adm_cases_f_service').value;
+            casesHist.text = document.getElementById('adm_cases_f_text').value.trim();
+            casesHist.from = document.getElementById('adm_cases_f_from').value;
+            casesHist.to = document.getElementById('adm_cases_f_to').value;
+            await loadCasesHistory(true);
+        },
+        async clearFilters() {
+            Object.assign(casesHist, { group: '', service: '', text: '', from: '', to: '' });
+            await loadCasesHistory(true);
+        },
+        async loadMore() {
+            casesHist.offset = casesHist.rows.length;
+            await loadCasesHistory(false);
+        },
+        // Exports EVERYTHING matching the current log filters (not just the visible page).
+        async exportExcel() {
+            if (!ensureExcelJsLoaded()) return;
+            try {
+                await fetchFinancialCategories();
+                let rows = [], offset = 0, total = null;
+                do {
+                    const page = await fetchCasesPage(casesHist, 1000, offset);
+                    rows = rows.concat(page.rows); total = page.total; offset = rows.length;
+                    if (!page.rows.length) break;
+                } while (total != null && rows.length < total && rows.length < 20000);
+                const columns = [
+                    { header: '#', key: 'idx', width: 6 }, { header: 'Patient Name', key: 'name', width: 28 },
+                    { header: 'National ID', key: 'nid', width: 18 }, { header: 'Department', key: 'dept', width: 24 },
+                    { header: 'Service', key: 'svc', width: 30 }, { header: 'Admission Date', key: 'date', width: 15 },
+                    { header: 'Financial Category', key: 'cat', width: 24 }, { header: 'Registered By', key: 'by', width: 22 },
+                    { header: 'Registered At', key: 'at', width: 18 }, { header: 'Notes', key: 'notes', width: 30 },
+                ];
+                const data = rows.map((r, i) => ({
+                    idx: i + 1, name: r.patients?.name || 'Unknown', nid: r.patients?.national_id || '-',
+                    dept: `${CASE_GROUP_LABELS_EN[r.case_group] || r.case_group} — ${CASE_GROUP_BY_KEY[r.case_group]?.label || ''}`,
+                    svc: r.service_label, date: r.admission_date, cat: financialCategoryName(r.financial_category_id) || '-',
+                    by: r.created_by_name || '-', at: fmtStamp(r.created_at), notes: r.notes || '',
+                }));
+                const wb = await buildReportWorkbook({
+                    deptKey: 'CASES', columns, rows: data, sheetName: 'Admission Cases',
+                    subtitle: `Admission cases report — Records: ${data.length}`,
+                });
+                triggerXlsxDownload(await wb.xlsx.writeBuffer(), `Admission_Cases_${localISODate()}.xlsx`);
+            } catch (e) {
+                console.error('Cases export failed:', e);
+                admToast('Failed to export report: ' + (e.message || e), 'error');
+            }
+        },
+    };
+
+    /* ── UI: modal wrapper around the shared panel (legacy entry point,
+     * for any module that calls _adm.open() directly instead of using
+     * the standalone page) ── */
+    function ensureModalShell() {
+        if (document.getElementById('admModal')) return;
+        const div = document.createElement('div');
+        div.id = 'admModal';
+        div.className = 'fixed inset-0 bg-black/40 backdrop-blur-sm z-[999] hidden flex items-center justify-center p-4';
+        div.innerHTML = `
+        <div class="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[85vh] overflow-y-auto">
+            <div class="p-5 border-b border-gray-100 flex items-center justify-between sticky top-0 bg-white/95 backdrop-blur rounded-t-3xl">
+                <h3 class="text-lg font-bold text-gray-800" id="admModalTitle">Admissions</h3>
+                <button onclick="window._adm.close()" class="text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg p-1.5 transition-colors"><i class="ri-close-line text-xl"></i></button>
+            </div>
+            <div class="p-5" id="admModalBody"></div>
+        </div>`;
+        document.body.appendChild(div);
+    }
+
+    /* ── UI: standalone Admissions PAGE (sidebar → "تسجيل الدخول والخروج")
+     * One tab per supported department, sharing the same panel renderer
+     * as the modal above. This is the piece that was actually missing —
+     * the module loaded but nothing in loader.js ever pointed at it. ── */
+    async function renderAdmissionsPage() {
+        const el = document.getElementById('admissionsSection');
+        if (!el) return;
+        await fetchDepts();
+
+        const firstKey = DEPT_TABS[0].key;
+        el.innerHTML = `
+            <div class="bg-white rounded-3xl shadow-sm border border-gray-100 p-5 sm:p-7">
+                <div class="flex items-center gap-3.5 mb-6">
+                    <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-indigo-600 text-white flex items-center justify-center text-xl shrink-0 shadow-sm shadow-indigo-200">
+                        <i class="ri-hotel-bed-line"></i>
+                    </div>
+                    <div>
+                        <h2 class="text-lg font-bold text-gray-800">تسجيل حالات الدخول والخروج</h2>
+                        <p class="text-xs text-gray-400 mt-0.5">اختر القسم لعرض المرضى المقيمين وتسجيل الدخول والخروج</p>
+                    </div>
+                </div>
+                <div class="inline-flex flex-wrap gap-1 p-1 mb-6 bg-gray-100/80 rounded-2xl" id="admissionsTabs">
+                    ${DEPT_TABS.map((t, i) => `
+                        <button class="adm-tab inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold transition-all duration-150 ${i === 0 ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 hover:bg-white/60'}"
+                                data-dept="${t.key}" onclick="window._admPage.switchTab('${t.key}', this)">
+                            <i class="${t.icon}"></i> ${t.label}
+                        </button>`).join('')}
+                </div>
+                <div id="admissionsPageBody"></div>
+            </div>`;
+
+        await window._admPage.switchTab(firstKey, document.querySelector(`.adm-tab[data-dept="${firstKey}"]`));
+    }
+
+    window._admPage = {
+        async switchTab(deptKey, btnEl) {
+            const deptName = SUPPORTED_DEPTS[deptKey];
+            document.querySelectorAll('.adm-tab').forEach(b => {
+                b.classList.remove('bg-white', 'text-indigo-600', 'shadow-sm');
+                b.classList.add('text-gray-500');
+            });
+            if (btnEl) {
+                btnEl.classList.add('bg-white', 'text-indigo-600', 'shadow-sm');
+                btnEl.classList.remove('text-gray-500');
+            }
+            const container = document.getElementById('admissionsPageBody');
+            if (deptKey === 'CASES') {
+                panelState.page.deptId = null;
+                panelState.page.deptKey = 'CASES';
+                statsState.page = currentMonthState();
+                Object.assign(casesForm, { groupKey: null, serviceKey: null });
+                Object.assign(casesHist, { group: '', service: '', text: '', from: '', to: '', offset: 0, rows: [], total: null, icu: {} });
+                await renderCasesPanel('page');
+                return;
+            }
+            const deptId = deptIdByName(deptName);
+            if (!deptId) {
+                if (container) container.innerHTML = `<div class="p-4 text-sm text-rose-600 bg-rose-50 rounded-xl border border-rose-100">
+                    القسم "${deptName}" غير موجود في جدول departments — تحقق من اسم القسم في SUPPORTED_DEPTS.
+                </div>`;
+                return;
+            }
+            panelState.page.deptId = deptId;
+            panelState.page.deptKey = deptKey;
+            statsState.page = currentMonthState();
+            await renderPanel('page');
+        },
+    };
+
+    /* ── Public API ───────────────────────────────────────────────── */
+    global._adm = {
+        async open(deptKey /* 'ICU' | 'BMT' | 'ECONOMY' */) {
+            const deptName = SUPPORTED_DEPTS[deptKey];
+            if (!deptName) { alert('Unsupported department for admissions: ' + deptKey); return; }
+            await fetchDepts();
+            const deptId = deptIdByName(deptName);
+            if (!deptId) { alert(`Department "${deptName}" not found.`); return; }
+            panelState.modal.deptId = deptId;
+            panelState.modal.deptKey = deptKey;
+            statsState.modal = currentMonthState();
+            ensureModalShell();
+            document.getElementById('admModalTitle').textContent = `${deptName} - Admissions`;
+            document.getElementById('admModal').classList.remove('hidden');
+            document.getElementById('admModal').classList.add('flex');
+            renderPanel('modal');
+        },
+        close() {
+            const m = document.getElementById('admModal');
+            if (m) { m.classList.add('hidden'); m.classList.remove('flex'); }
+        },
+        monthlyOccupancy,
+        monthlyIcuCategoryOccupancy,
+        monthlyAvgStay,
+        monthlyDeptStats,
+        getDeptId,
+        DEPARTURE_TYPES: { REGULAR: DEPARTURE_REGULAR, DIED: DEPARTURE_DIED },
+        DEPARTURE_LABELS,
+        departureStatusOf,
+        SUPPORTED_DEPTS,
+    };
+
+    /* ── Page entry point (called by loader.js navigateTo) ──────────── */
+    global.loadAdmissions = renderAdmissionsPage;
+    global.admissionsReady = true;
+})(window);
