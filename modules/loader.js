@@ -39,10 +39,13 @@
         pharmacyMapping: false,
         pharmacyDispensing: false,
         dispensingReconciliation: false,
+        dataIngest: false,
+        leakageMonitor: false,
         hisMonthlyAudit: false,
         revenueCycleClosing: false,
         decreeValueLeft: false,
         decreeDailyScan: false,
+        decreeOpenTracker: false,
         decreeStatusTracking: false,
         accessControl: false,
         caseManagement: false,
@@ -394,9 +397,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
         { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
+        { id: 'dataingest',        title: 'رفع بيانات الأقسام (معمل · أشعة · صيدلية)', icon: 'ri-upload-cloud-2-line', allowedRoles: ['admin','manager'] },
+        { id: 'leakagemonitor',    title: 'مراقب التسرب المالي', icon: 'ri-shield-flash-line', allowedRoles: ['admin','manager'] },
         { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
+        { id: 'decreeopentracker', title: 'متابعة فتح القرارات المعلقة', icon: 'ri-door-open-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         // Owner-only for now: visibility comes from AccessControl grants (owner always; others only if you tick it
         // in إدارة المستخدمين). allowedRoles is deliberately empty so a failed access-control.js load fails CLOSED.
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: [] },
@@ -444,13 +450,22 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','decreestatustracking','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','decreestatustracking','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
             label: 'الصيدلة',
             icon: 'ri-capsule-line',
             ids: ['pharmacymapping','pharmacydispensing','dispensingreconciliation'],
+        },
+        // Department data uploads (lab + pathology, RIS scan, pharmacy bills) and,
+        // later, the money-leakage monitor that reads that data. Own group because
+        // it serves several departments, not only the pharmacy.
+        {
+            id: 'data_leakage_group',
+            label: 'بيانات الأقسام والتسرب المالي',
+            icon: 'ri-radar-line',
+            ids: ['dataingest','leakagemonitor'],
         },
         {
             id: 'claims_group',
@@ -514,9 +529,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
             pharmacymapping:          'pharmacyMappingSection',
             pharmacydispensing:       'pharmacyDispensingSection',
             dispensingreconciliation: 'dispensingReconciliationSection',
+            dataingest:               'dataIngestSection',
+            leakagemonitor:           'leakageMonitorSection',
             hisaudit:         'hisMonthlyAuditSection',
             decreevalueleft: 'decreeValueLeftSection',
             decreedailyscan: 'decreeDailyScanSection',
+            decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
         };
         return MAP[id] || `${id}Section`;
@@ -633,11 +651,14 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'pharmacymapping' && window.loadPharmacyMapping) window.loadPharmacyMapping();
         if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
+        if (id === 'dataingest' && window.loadDataIngest) window.loadDataIngest();
+        if (id === 'leakagemonitor' && window.loadLeakageMonitor) window.loadLeakageMonitor();
         if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
         if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
+        if (id === 'decreeopentracker' && window.loadDecreeOpenTracker) window.loadDecreeOpenTracker();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
         if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
@@ -935,10 +956,13 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
             ['pharmacyDispensing',         'modules/pharmacy-dispensing-upload.js'],
             ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
+            ['dataIngest',                 'modules/data-ingest.js'],
+            ['leakageMonitor',             'modules/leakage-monitor.js'],
             ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
             ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
+            ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
@@ -1006,10 +1030,13 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.pharmacyMappingReady)          ensureSection('pharmacyMappingSection',          'ربط أكواد الصيدلية');
             if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
+            if (window.dataIngestReady)               ensureSection('dataIngestSection',               'رفع بيانات الأقسام');
+            if (window.leakageMonitorReady)           ensureSection('leakageMonitorSection',           'مراقب التسرب المالي');
             if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
             if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
             if (window.decreeValueLeftReady)        ensureSection('decreeValueLeftSection',         'القيمة المتبقية بقرارات المريض');
             if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'متابعة حجز المرضي بالداي كير');
+            if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
 
             await renderSidebar();

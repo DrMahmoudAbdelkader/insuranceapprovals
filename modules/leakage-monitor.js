@@ -1,0 +1,806 @@
+/**
+ * leakage-monitor.js — "مراقب التسرب المالي"
+ *
+ * The screen on top of the universal matching engine (leakage_engine_v2.sql).
+ * The engine decides what is a leak; this file only READS its results and
+ * sends the user's decisions back (run now, dismiss, undo, settings).
+ * No leakage logic lives here, so the screen can never disagree with the engine.
+ *
+ * DATABASE OBJECTS USED
+ *   v_leakage_findings      findings + patient name / national id / department
+ *   leakage_findings        evidence JSON, loaded lazily when a row is opened
+ *   leakage_runs            run history
+ *   v_ingest_coverage       what period each upload covers (stale-data warning)
+ *   leakage_settings        editable rules   (writes via leakage_set_setting)
+ *   rpc leakage_run, leakage_dismiss, leakage_patient_duplicates   (leakage_monitor.sql / engine_v2)
+ *   rpc leakage_request_run, leakage_undismiss, leakage_dismiss_bulk (leakage_ui_addons.sql)
+ *
+ * MONEY RULES (so the headline number is never inflated)
+ *   - The EGP headline counts only HARD findings that are OPEN.
+ *   - "Soft" findings (orders never performed) are counted, never summed.
+ *   - A finding with no price on file counts as 1 item with no amount, and the
+ *     headline is then labelled a lower bound. Findings priced from a partial
+ *     price list are flagged too.
+ *
+ * Loaded by loader.js as modules/leakage-monitor.js.
+ */
+(function () {
+    'use strict';
+
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SECTION_ID = 'leakageMonitorSection';
+    const RUN_FN_TIMEOUT_MS = 150000;
+    const POLL_EVERY_MS = 5000;
+    const POLL_MAX_MS = 6 * 60 * 1000;
+    const STALE_UPLOAD_DAYS = 3;       // upload coverage older than this → amber
+    const STALE_RUN_HOURS = 36;        // no successful run for this long → red
+    const PAGE_SIZES = [25, 50, 100, 200];
+
+    // ── Vocabulary ───────────────────────────────────────────────────────
+    const CHECKS = {
+        LAB:   { ar: 'معمل',            icon: 'ri-test-tube-line',      chip: 'bg-sky-50 text-sky-700 border-sky-200' },
+        PA:    { ar: 'باثولوجي',        icon: 'ri-microscope-line',     chip: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200' },
+        SCAN:  { ar: 'أشعة',            icon: 'ri-scan-2-line',         chip: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        PHARM: { ar: 'صيدلية',          icon: 'ri-capsule-line',        chip: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        BMT:   { ar: 'زراعة نخاع',      icon: 'ri-heart-pulse-line',    chip: 'bg-rose-50 text-rose-700 border-rose-200' },
+        ICU:   { ar: 'رعاية مركزة',     icon: 'ri-hospital-line',       chip: 'bg-orange-50 text-orange-700 border-orange-200' },
+        ECON:  { ar: 'اقتصادي',         icon: 'ri-bank-card-line',      chip: 'bg-amber-50 text-amber-700 border-amber-200' },
+        ORD:   { ar: 'طلبات لم تُنفَّذ', icon: 'ri-file-list-3-line',    chip: 'bg-gray-100 text-gray-600 border-gray-200' },
+    };
+    const CHECK_ORDER = ['LAB', 'PA', 'SCAN', 'PHARM', 'BMT', 'ICU', 'ECON', 'ORD'];
+    const CHART_COLORS = { LAB: '#0ea5e9', PA: '#d946ef', SCAN: '#6366f1', PHARM: '#10b981', BMT: '#f43f5e', ICU: '#f97316', ECON: '#f59e0b', ORD: '#9ca3af' };
+
+    const KINDS = {
+        missing:             { ar: 'غير مسجَّل',              cls: 'bg-red-50 text-red-700 border-red-200' },
+        short:               { ar: 'قيمة ناقصة',              cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+        wrong_value:         { ar: 'قيمة غير مطابقة',          cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+        identity_mismatch:   { ar: 'إيراد تحت ملف آخر',        cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+        unresolved_patient:  { ar: 'مريض غير مطابق لملف',      cls: 'bg-pink-50 text-pink-700 border-pink-200' },
+        order_not_performed: { ar: 'طلب لم يُنفَّذ',           cls: 'bg-gray-100 text-gray-600 border-gray-200' },
+    };
+
+    const STATUS_AR = { open: 'مفتوح', resolved: 'تم الحل', dismissed: 'مستبعد' };
+
+    const DISMISS_REASONS = [
+        'خدمة غير قابلة للفوترة (مجانية / تحمّلها المستشفى)',
+        'تمت الفوترة في قسم أو بطريقة أخرى',
+        'الخدمة لم تُنفَّذ فعليًا',
+        'ملف مريض مكرر — تم التصحيح',
+        'أخرى',
+    ];
+
+    // Plain-language meaning of each engine setting (shown in the settings tab)
+    const SETTING_HELP = {
+        go_live_date:              'تُتجاهل أي أحداث قبل هذا التاريخ',
+        grace_days:                'مهلة بالأيام قبل اعتبار الحدث تسرّبًا',
+        match_days_before:         'عدد الأيام قبل الحدث التي يُقبل فيها الإيراد',
+        match_days_after:          'عدد الأيام بعد الحدث التي يُقبل فيها الإيراد',
+        economy_match_window_days: 'نافذة مطابقة الدخول الاقتصادي (أيام)',
+        short_tolerance_pct:       'نسبة السماح قبل اعتبار الإيراد ناقصًا (%)',
+        pharm_abs_tolerance:       'سماح الصيدلية بالجنيه (قيمة مطلقة)',
+        pharm_pct_tolerance:       'سماح الصيدلية كنسبة (%)',
+        pharm_grace_days:          'مهلة إضافية لإيراد الصيدلية بعد نهاية الشهر (أيام)',
+        order_stale_days:          'بعد كم يوم يُعتبر الطلب غير المنفَّذ متروكًا',
+        order_service_window_days: 'المدة التي يُبحث فيها عن تنفيذ للطلب (أيام)',
+        lab_done_statuses:         'حالات المعمل التي تعني أن التحليل تم',
+        ris_done_statuses:         'أكواد حالة الأشعة التي تعني أن الفحص تم',
+        lab_dept_id: 'رقم قسم المعمل', scan_dept_id: 'رقم قسم الأشعة', ir_dept_id: 'رقم قسم الأشعة التداخلية',
+        pa_dept_id: 'رقم قسم الباثولوجي', icu_dept_id: 'رقم قسم الرعاية المركزة',
+        pharm_outpatient_dept_id: 'رقم صيدلية الخارجي', pharm_daycare_dept_id: 'رقم صيدلية الداي كير',
+        pharm_inpatient_dept_id: 'رقم صيدلية الداخلي',
+    };
+
+    const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
+    const PHARMACY_LABELS = { OUTPATIENT: 'الخارجي', DAYCARE: 'الداي كير', INPATIENT: 'الداخلي' };
+
+    // ── State ────────────────────────────────────────────────────────────
+    const S = {
+        tab: 'list',
+        loading: false,
+        loadErrors: [],
+        findings: [],
+        runs: [],
+        coverage: [],
+        settings: [],
+        cats: new Map(),
+        f: { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' },
+        sort: { key: 'gap', dir: 'desc' },
+        page: 1,
+        pageSize: 50,
+        selected: new Set(),
+        expanded: new Set(),
+        evCache: new Map(),
+        running: false,
+        runMsg: '',
+        dups: null,
+        dupsLoading: false,
+        dupsError: '',
+        dupThreshold: 0.85,
+        dismissQ: '',
+        charts: [],
+    };
+
+    // ── Small helpers ────────────────────────────────────────────────────
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const num = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
+    const egp = (v) => v == null ? '—' : Math.round(v).toLocaleString('en-US');
+    const headers = () => ({ ...(window.getHeaders ? window.getHeaders() : {}) });
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    function todayStr() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+    function dayNum(s) { // 'YYYY-MM-DD' → whole days since epoch, timezone-proof
+        if (!s) return null;
+        const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
+        return m ? Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000) : null;
+    }
+    function ageDays(s) { const a = dayNum(s), b = dayNum(todayStr()); return a == null ? null : b - a; }
+    function fmtDateTime(ts) {
+        if (!ts) return '—';
+        try { return new Date(ts).toLocaleString('en-GB', { timeZone: 'Africa/Cairo', dateStyle: 'short', timeStyle: 'short' }); }
+        catch (e) { return String(ts); }
+    }
+    function normAr(t) { // same folding as leakage_norm_ar() in SQL
+        return String(t || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/\s+/g, ' ').trim();
+    }
+    function errMsg(e) {
+        const d = e && e.response && e.response.data;
+        return (d && (d.message || d.hint || d.details)) || (e && e.message) || String(e);
+    }
+    function isMissingFn(e) {
+        const d = e && e.response && e.response.data;
+        return (d && d.code === 'PGRST202') || (e && e.response && e.response.status === 404);
+    }
+    function isTimeout(e) {
+        const d = e && e.response && e.response.data;
+        const st = e && e.response && e.response.status;
+        return (e && e.code === 'ECONNABORTED') || st === 504 || st === 502 || st === 408
+            || (d && (d.code === '57014' || /timeout/i.test(String(d.message || ''))))
+            || /timeout/i.test(String((e && e.message) || ''));
+    }
+
+    // Every call goes through SessionManager.safeQuery when present, so an expired token is refreshed once.
+    function guarded(fn) {
+        return (window.SessionManager && window.SessionManager.safeQuery) ? window.SessionManager.safeQuery(fn) : fn();
+    }
+    function apiGet(path) {
+        return guarded(() => axios.get(`${SUPABASE_URL}/rest/v1/${path}`, { headers: headers() })).then(r => r.data);
+    }
+    function rpc(name, body, timeout) {
+        return guarded(() => axios.post(`${SUPABASE_URL}/rest/v1/rpc/${name}`, body || {}, {
+            headers: { ...headers(), 'Content-Type': 'application/json' },
+            timeout: timeout || 60000,
+        })).then(r => r.data);
+    }
+    async function pagedGet(baseQuery) {
+        if (window.fetchAllPages) return window.fetchAllPages(`${SUPABASE_URL}/rest/v1/${baseQuery}`, headers());
+        let all = [], off = 0;
+        for (;;) {
+            const rows = await apiGet(`${baseQuery}&limit=1000&offset=${off}`);
+            all = all.concat(rows);
+            if (rows.length < 1000) break;
+            off += 1000;
+        }
+        return all;
+    }
+
+    // ── Derived values ───────────────────────────────────────────────────
+    // Money at stake for one finding. null = no price on file (never silently 0).
+    function gapOf(f) {
+        if (f.severity === 'soft') return null;
+        if (f.gap_egp != null) return Number(f.gap_egp);
+        if (f.expected_egp != null) return Number(f.expected_egp);
+        return null;
+    }
+    const isPartial = (f) => f.pc === 'false';
+
+    function computeKpis() {
+        const k = { gap: 0, unknown: 0, partial: 0, expected: 0, recorded: 0, open: 0, byCheck: {}, softOpen: 0,
+                    identityN: 0, identityGap: 0, resolved7: 0, resolvedAuto7: 0, dismissed: 0, oldest: 0 };
+        CHECK_ORDER.forEach(c => { k.byCheck[c] = { n: 0, gap: 0, unknown: 0 }; });
+        const t = dayNum(todayStr());
+        for (const f of S.findings) {
+            if (f.status === 'open') {
+                if (f.severity === 'soft') { k.softOpen++; (k.byCheck[f.check_code] || (k.byCheck[f.check_code] = { n: 0, gap: 0, unknown: 0 })).n++; continue; }
+                k.open++;
+                const g = gapOf(f);
+                const b = k.byCheck[f.check_code] || (k.byCheck[f.check_code] = { n: 0, gap: 0, unknown: 0 });
+                b.n++;
+                if (g == null) { k.unknown++; b.unknown++; } else { k.gap += g; b.gap += g; }
+                if (isPartial(f)) k.partial++;
+                if (f.expected_egp != null) { k.expected += Number(f.expected_egp); k.recorded += Number(f.recorded_egp || 0); }
+                if (f.kind === 'identity_mismatch') { k.identityN++; if (g != null) k.identityGap += g; }
+                const a = ageDays(f.event_date); if (a != null && a > k.oldest) k.oldest = a;
+            } else if (f.status === 'resolved' && f.resolved_at) {
+                const rd = dayNum(String(f.resolved_at).slice(0, 10));
+                if (rd != null && t - rd <= 7) { k.resolved7++; if (f.resolution === 'auto') k.resolvedAuto7++; }
+            } else if (f.status === 'dismissed') k.dismissed++;
+        }
+        return k;
+    }
+
+    function filtered() {
+        const F = S.f, q = normAr(F.q), minGap = num(F.minGap);
+        let rows = S.findings.filter(f => {
+            if (F.status && f.status !== F.status) return false;
+            if (F.severity && (f.severity || 'hard') !== F.severity) return false;
+            if (F.check && f.check_code !== F.check) return false;
+            if (F.kind && f.kind !== F.kind) return false;
+            if (F.from && (f.event_date || '') < F.from) return false;
+            if (F.to && (f.event_date || '') > F.to) return false;
+            if (minGap != null) { const g = gapOf(f); if (g == null || g < minGap) return false; }
+            if (q) {
+                const hay = normAr(`${f.patient_name || ''} ${f.national_id || ''} ${f.nid_ev || ''} ${f.summary || ''} ${f.dept_name || ''}`);
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+        const { key, dir } = S.sort, m = dir === 'asc' ? 1 : -1;
+        const val = {
+            gap:   (f) => gapOf(f) ?? -1,
+            date:  (f) => dayNum(f.event_date) ?? 0,
+            age:   (f) => -(dayNum(f.event_date) ?? 0),
+            patient: (f) => normAr(f.patient_name),
+            check: (f) => CHECK_ORDER.indexOf(f.check_code),
+        }[key] || (() => 0);
+        rows.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * m || (a.id - b.id); });
+        return rows;
+    }
+
+    // ── Data loading ─────────────────────────────────────────────────────
+    async function loadAll() {
+        S.loadErrors = [];
+        const guard = (label, p) => p.catch(e => { S.loadErrors.push(`${label}: ${errMsg(e)}`); return null; });
+        const [findings, runs, cov, settings, cats] = await Promise.all([
+            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id&order=event_date.desc')),
+            guard('سجل التشغيل', apiGet('leakage_runs?select=id,trigger,started_at,finished_at,status,counts,error&order=id.desc&limit=30')),
+            guard('تغطية الرفع', apiGet('v_ingest_coverage?select=*')),
+            guard('الإعدادات', apiGet('leakage_settings?select=key,value,updated_at&order=key.asc')),
+            guard('الفئات المالية', (window.getCachedReferenceData
+                ? window.getCachedReferenceData('financial_categories_lk', () => apiGet('financial_categories?select=id,category_name'), 30 * 60 * 1000)
+                : apiGet('financial_categories?select=id,category_name'))),
+        ]);
+        if (findings) { S.findings = findings; S.selected.clear(); S.evCache.clear(); }
+        if (runs) S.runs = runs;
+        if (cov) S.coverage = cov;
+        if (settings) S.settings = settings;
+        if (cats) S.cats = new Map(cats.map(c => [Number(c.id), c.category_name]));
+    }
+
+    async function refresh() {
+        S.loading = true; render();
+        try { await loadAll(); } finally { S.loading = false; render(); }
+    }
+
+    async function loadEvidence(id) {
+        if (S.evCache.has(id)) return S.evCache.get(id);
+        const rows = await apiGet(`leakage_findings?id=eq.${Number(id)}&select=evidence`);
+        const ev = (rows && rows[0] && rows[0].evidence) || {};
+        S.evCache.set(id, ev);
+        return ev;
+    }
+
+    // ── Run now ──────────────────────────────────────────────────────────
+    async function runNow() {
+        if (S.running) return;
+        if (!confirm('تشغيل فحص التسرب الآن؟\nقد يستغرق من ثوانٍ إلى بضع دقائق حسب حجم البيانات.')) return;
+        S.running = true; S.runMsg = 'جاري تشغيل الفحص…'; render();
+        const lastId = S.runs.length ? S.runs[0].id : 0;
+        try {
+            try {
+                await rpc('leakage_run', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS);
+            } catch (e) {
+                if (!isTimeout(e)) throw e;
+                // The API cut the call off; the run was rolled back. Queue it for pg_cron instead.
+                S.runMsg = 'انتهت مهلة التشغيل المباشر — تم وضع الطلب في الانتظار وسيعمل خلال دقيقة…'; render();
+                try { await rpc('leakage_request_run', {}); }
+                catch (e2) {
+                    if (isMissingFn(e2)) throw new Error('انتهت المهلة، ولا توجد دالة التشغيل المؤجل. شغّل ملف leakage_ui_addons.sql في Supabase.');
+                    throw e2;
+                }
+                await pollForRun(lastId);
+            }
+            await loadAll();
+            const r = S.runs[0];
+            if (r && r.status === 'failed') alert('فشل الفحص:\n' + (r.error || 'سبب غير معروف'));
+        } catch (e) {
+            alert('تعذّر تشغيل الفحص:\n' + errMsg(e));
+        } finally {
+            S.running = false; S.runMsg = ''; render();
+        }
+    }
+    async function pollForRun(afterId) {
+        const t0 = Date.now();
+        while (Date.now() - t0 < POLL_MAX_MS) {
+            await sleep(POLL_EVERY_MS);
+            const rows = await apiGet(`leakage_runs?select=id,status&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
+            if (rows && rows[0] && rows[0].status !== 'running') return;
+        }
+        throw new Error('لم يكتمل الفحص المؤجل خلال 6 دقائق. تأكد أن مهمة pg_cron الخاصة بـ leakage_process_requests مفعّلة.');
+    }
+
+    // ── Dismiss / undo ───────────────────────────────────────────────────
+    function openDismiss(ids) {
+        if (!ids.length) return;
+        const old = $('lkModal'); if (old) old.remove();
+        const wrap = document.createElement('div');
+        wrap.id = 'lkModal';
+        wrap.className = 'fixed inset-0 z-[9999] bg-black/40 flex items-center justify-center p-4';
+        wrap.setAttribute('dir', 'rtl');
+        wrap.innerHTML = `
+            <div class="bg-white rounded-2xl shadow-xl w-full max-w-md p-5">
+                <div class="font-bold text-gray-800 mb-1">استبعاد ${ids.length > 1 ? ids.length + ' نتائج' : 'نتيجة'}</div>
+                <div class="text-xs text-gray-500 mb-3">"تمت المراجعة وليست تسرّبًا". لن تظهر هذه الحالات في الفحوص القادمة، ويمكن التراجع من تبويب المستبعَد.</div>
+                <select id="lkReason" class="w-full border border-gray-200 rounded-lg px-2 py-2 text-sm mb-2">
+                    ${DISMISS_REASONS.map(r => `<option>${esc(r)}</option>`).join('')}
+                </select>
+                <textarea id="lkReasonNote" rows="2" placeholder="ملاحظة (إلزامية عند اختيار: أخرى)" class="w-full border border-gray-200 rounded-lg px-2 py-2 text-sm mb-3"></textarea>
+                <div class="flex justify-end gap-2">
+                    <button id="lkCancel" class="px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 text-sm">إلغاء</button>
+                    <button id="lkOk" class="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-sm">تأكيد الاستبعاد</button>
+                </div>
+            </div>`;
+        document.body.appendChild(wrap);
+        $('lkCancel').onclick = () => wrap.remove();
+        $('lkOk').onclick = async () => {
+            const sel = $('lkReason').value, note = $('lkReasonNote').value.trim();
+            if (sel === 'أخرى' && !note) { $('lkReasonNote').focus(); return; }
+            const reason = note ? `${sel}: ${note}` : sel;
+            $('lkOk').disabled = true; $('lkOk').textContent = '…';
+            try { await doDismiss(ids, reason); wrap.remove(); }
+            catch (e) { alert('تعذّر الاستبعاد:\n' + errMsg(e)); $('lkOk').disabled = false; $('lkOk').textContent = 'تأكيد الاستبعاد'; }
+        };
+    }
+    async function doDismiss(ids, reason) {
+        if (ids.length === 1) await rpc('leakage_dismiss', { p_id: ids[0], p_reason: reason });
+        else {
+            try { await rpc('leakage_dismiss_bulk', { p_ids: ids, p_reason: reason }); }
+            catch (e) {
+                if (!isMissingFn(e)) throw e;
+                for (const id of ids) await rpc('leakage_dismiss', { p_id: id, p_reason: reason }); // add-on SQL not installed yet
+            }
+        }
+        const set = new Set(ids), now = new Date().toISOString();
+        S.findings.forEach(f => { if (set.has(f.id)) { f.status = 'dismissed'; f.resolution = reason; f.resolved_at = now; } });
+        ids.forEach(id => S.selected.delete(id));
+        render();
+    }
+    async function undismiss(id) {
+        if (!confirm('إرجاع هذه الحالة إلى القائمة المفتوحة؟')) return;
+        try {
+            await rpc('leakage_undismiss', { p_id: id });
+            const f = S.findings.find(x => x.id === id);
+            if (f) { f.status = 'open'; f.resolution = null; f.resolved_at = null; }
+            render();
+        } catch (e) {
+            alert(isMissingFn(e) ? 'شغّل ملف leakage_ui_addons.sql في Supabase أولًا.' : 'تعذّر التراجع:\n' + errMsg(e));
+        }
+    }
+
+    // ── Settings ─────────────────────────────────────────────────────────
+    async function saveSetting(key) {
+        const inp = $('lkSet_' + key); if (!inp) return;
+        let val;
+        try { val = JSON.parse(inp.value); } catch (e) { alert('القيمة ليست JSON صحيحًا.\nالأرقام تُكتب كما هي، والنصوص بين علامتي تنصيص، والقوائم بين أقواس مربعة.'); return; }
+        try {
+            await rpc('leakage_set_setting', { p_key: key, p_value: val });
+            const s = S.settings.find(x => x.key === key); if (s) s.value = val;
+            alert('تم الحفظ. التغيير يسري عند التشغيل القادم للفحص.');
+        } catch (e) { alert('تعذّر الحفظ:\n' + errMsg(e)); }
+    }
+
+    // ── Duplicates ───────────────────────────────────────────────────────
+    async function loadDups() {
+        S.dupsLoading = true; S.dupsError = ''; render();
+        try { S.dups = await rpc('leakage_patient_duplicates', { p_threshold: S.dupThreshold, p_limit: 500 }, 120000); }
+        catch (e) { S.dupsError = isTimeout(e) ? 'انتهت المهلة. ارفع حد التشابه (مثلاً 0.9) لتقليل المقارنات ثم أعد المحاولة.' : errMsg(e); S.dups = null; }
+        S.dupsLoading = false; render();
+    }
+
+    // ── Export ───────────────────────────────────────────────────────────
+    function exportRows(rows, name) {
+        if (typeof XLSX === 'undefined') { alert('مكتبة Excel غير محمّلة.'); return; }
+        const data = rows.map(f => ({
+            'Check': f.check_code, 'Check (AR)': (CHECKS[f.check_code] || {}).ar || '', 'Kind': (KINDS[f.kind] || {}).ar || f.kind,
+            'Severity': f.severity, 'Status': STATUS_AR[f.status] || f.status,
+            'Patient': f.patient_name || '', 'National ID': f.national_id || f.nid_ev || '', 'Patient ID': f.patient_id ?? '',
+            'Department': f.dept_name || '', 'Event date': f.event_date, 'Age (days)': ageDays(f.event_date) ?? '',
+            'Expected EGP': f.expected_egp ?? '', 'Recorded EGP': f.recorded_egp ?? '', 'Gap EGP': gapOf(f) ?? '',
+            'Price complete': f.pc === 'false' ? 'no' : (f.pc === 'true' ? 'yes' : ''),
+            'Summary': f.summary || '', 'Resolution': f.resolution || '', 'First seen': f.first_seen, 'Last seen': f.last_seen,
+        }));
+        const ws = XLSX.utils.json_to_sheet(data), wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Leakage');
+        XLSX.writeFile(wb, `${name}_${todayStr()}.xlsx`);
+    }
+
+    // ── Rendering ────────────────────────────────────────────────────────
+    function badge(text, cls) { return `<span class="inline-block px-2 py-0.5 rounded-full border text-[11px] whitespace-nowrap ${cls}">${esc(text)}</span>`; }
+    function checkBadge(c) { const x = CHECKS[c] || { ar: c, chip: 'bg-gray-100 text-gray-600 border-gray-200' }; return badge(x.ar, x.chip); }
+    function kindBadge(k) { const x = KINDS[k] || { ar: k, cls: 'bg-gray-100 text-gray-600 border-gray-200' }; return badge(x.ar, x.cls); }
+
+    function renderRunBar() {
+        const last = S.runs[0], lastOk = S.runs.find(r => r.status === 'ok');
+        const hrs = lastOk && lastOk.finished_at ? (Date.now() - new Date(lastOk.finished_at).getTime()) / 3600000 : null;
+        let state;
+        if (S.running) state = `<span class="text-blue-600"><i class="ri-loader-4-line animate-spin"></i> ${esc(S.runMsg)}</span>`;
+        else if (!last) state = `<span class="text-red-600">لم يُشغَّل أي فحص بعد</span>`;
+        else {
+            const st = last.status === 'ok' ? '<span class="text-emerald-600">ناجح</span>' : last.status === 'failed' ? '<span class="text-red-600">فشل</span>' : '<span class="text-blue-600">جارٍ</span>';
+            state = `آخر فحص: <b>${esc(fmtDateTime(last.finished_at || last.started_at))}</b> · ${st} · ${last.trigger === 'cron' ? 'ليلي' : 'يدوي'}`;
+        }
+        const stale = (!S.running && (hrs == null || hrs > STALE_RUN_HOURS))
+            ? `<div class="mt-2 p-2.5 rounded-lg bg-red-50 border border-red-100 text-xs text-red-700"><i class="ri-error-warning-line"></i> لا يوجد فحص ناجح خلال آخر ${STALE_RUN_HOURS} ساعة${hrs == null ? '' : ` (آخر نجاح منذ ${Math.round(hrs)} ساعة)`}. تحقق من مهمة الفحص الليلي في pg_cron. الأرقام أدناه قد تكون قديمة.</div>` : '';
+        const failed = (last && last.status === 'failed' && last.error)
+            ? `<div class="mt-2 p-2.5 rounded-lg bg-red-50 border border-red-100 text-xs text-red-700">سبب فشل آخر فحص: ${esc(last.error)}</div>` : '';
+        return `<div class="text-xs text-gray-500">${state}</div>${stale}${failed}`;
+    }
+
+    function renderCoverage() {
+        const bySource = { LAB: [], RIS: [], PHARM: [] };
+        S.coverage.forEach(c => { (bySource[c.source] || (bySource[c.source] = [])).push(c); });
+        const cells = Object.keys(bySource).map(src => {
+            const rows = bySource[src];
+            if (!rows.length) return `<div class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"><b>${esc(SOURCE_LABELS[src] || src)}</b><br>لم تُرفع بيانات — لن يُفحص هذا المصدر</div>`;
+            return rows.map(r => {
+                const a = ageDays(r.period_to);
+                const old = a != null && a > STALE_UPLOAD_DAYS;
+                const label = (SOURCE_LABELS[src] || src) + (r.pharmacy ? ` · ${PHARMACY_LABELS[r.pharmacy] || r.pharmacy}` : '');
+                return `<div class="rounded-lg border px-3 py-2 text-xs ${old ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-gray-200 bg-gray-50 text-gray-600'}">
+                    <b>${esc(label)}</b><br>حتى ${esc(String(r.period_to || '—').slice(0, 10))}${a != null ? ` (منذ ${a} يوم)` : ''}
+                    <br><span class="opacity-70">آخر رفع ${esc(fmtDateTime(r.last_upload))}</span>${old ? '<br>⚠ بيانات قديمة: قد تظهر حالات خاطئة' : ''}</div>`;
+            }).join('');
+        }).join('');
+        return `<div class="mb-4"><div class="text-xs font-semibold text-gray-500 mb-1.5">تغطية البيانات المرفوعة <span class="font-normal text-gray-400">— الفحص يغطي فقط الفترات المرفوعة</span></div>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-2">${cells}</div></div>`;
+    }
+
+    function renderKpis() {
+        const k = computeKpis();
+        const lb = (k.unknown || k.partial) ? '<span class="text-[11px] text-amber-600 block">حدٌّ أدنى</span>' : '';
+        const notes = [];
+        if (k.unknown) notes.push(`${k.unknown} حالة بلا سعر في قائمة الأسعار (بدون مبلغ)`);
+        if (k.partial) notes.push(`${k.partial} حالة مسعّرة جزئيًا`);
+        const checkCards = CHECK_ORDER.filter(c => k.byCheck[c] && k.byCheck[c].n).map(c => {
+            const b = k.byCheck[c], x = CHECKS[c];
+            const active = S.f.check === c;
+            return `<button onclick="window._lk.pickCheck('${c}')" class="text-right rounded-xl border p-3 bg-white hover:shadow-sm transition ${active ? 'ring-2 ring-gray-800' : 'border-gray-100'}">
+                <div class="flex items-center gap-1.5 text-xs text-gray-500"><i class="${x.icon}"></i>${esc(x.ar)}</div>
+                <div class="text-lg font-bold text-gray-800">${b.n}</div>
+                <div class="text-[11px] text-gray-500">${c === 'ORD' ? 'غير محسوب مالياً' : egp(b.gap) + ' ج.م' + (b.unknown ? ` · ${b.unknown} بلا سعر` : '')}</div></button>`;
+        }).join('');
+        return `
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+            <div class="rounded-xl border border-red-100 bg-red-50 p-4">
+                <div class="text-xs text-red-600 font-semibold">إجمالي التسرب المفتوح</div>
+                <div class="text-2xl font-bold text-red-700">${egp(k.gap)} <span class="text-sm font-medium">ج.م</span></div>${lb}
+                <div class="text-[11px] text-red-500">${k.open} حالة مؤكَّدة</div>
+            </div>
+            <div class="rounded-xl border border-gray-100 bg-white p-4">
+                <div class="text-xs text-gray-500">المتوقع مقابل المسجَّل</div>
+                <div class="text-base font-bold text-gray-800">${egp(k.expected)} / ${egp(k.recorded)}</div>
+                <div class="text-[11px] text-gray-400">للحالات المسعّرة فقط</div>
+            </div>
+            <div class="rounded-xl border border-violet-100 bg-violet-50 p-4">
+                <div class="text-xs text-violet-600 font-semibold">إيراد تحت ملف مريض آخر</div>
+                <div class="text-xl font-bold text-violet-700">${k.identityN} <span class="text-sm font-medium">· ${egp(k.identityGap)} ج.م</span></div>
+                <div class="text-[11px] text-violet-500">أغلبها يُحل بدمج الملفات المكررة</div>
+            </div>
+            <div class="rounded-xl border border-emerald-100 bg-emerald-50 p-4">
+                <div class="text-xs text-emerald-600 font-semibold">تم حلّه آخر 7 أيام</div>
+                <div class="text-xl font-bold text-emerald-700">${k.resolved7}</div>
+                <div class="text-[11px] text-emerald-600">${k.resolvedAuto7} تلقائيًا (ظهر الإيراد) · أقدم مفتوح ${k.oldest} يوم</div>
+            </div>
+        </div>
+        ${notes.length ? `<div class="mb-3 text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">الرقم الإجمالي أقل من الواقع: ${notes.join(' · ')}. أضف الأسعار الناقصة في قائمة الأسعار لتكتمل التقديرات.</div>` : ''}
+        <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2 mb-4">${checkCards || '<div class="col-span-full text-sm text-gray-400 text-center py-3">لا توجد حالات مفتوحة 🎉</div>'}</div>`;
+    }
+
+    function renderTabs() {
+        const k = S.findings.filter(f => f.status === 'dismissed').length;
+        const tabs = [['list', 'قائمة الإجراءات', 'ri-list-check-2'], ['trends', 'الاتجاهات', 'ri-line-chart-line'], ['dismissed', `المستبعَد (${k})`, 'ri-eye-off-line'],
+                      ['dups', 'ملفات مكررة', 'ri-user-search-line'], ['settings', 'الإعدادات', 'ri-settings-3-line']];
+        return `<div class="flex gap-1 border-b border-gray-200 mb-4 overflow-x-auto">${tabs.map(([id, t, ic]) => `
+            <button onclick="window._lk.tab('${id}')" class="px-3 py-2 text-sm whitespace-nowrap border-b-2 -mb-px ${S.tab === id ? 'border-gray-800 text-gray-900 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-700'}"><i class="${ic}"></i> ${t}</button>`).join('')}</div>`;
+    }
+
+    function sortHead(key, label) {
+        const on = S.sort.key === key, arrow = on ? (S.sort.dir === 'asc' ? '▲' : '▼') : '';
+        return `<th class="px-2 py-2 text-right font-semibold cursor-pointer select-none whitespace-nowrap" onclick="window._lk.sort('${key}')">${label} <span class="text-[9px]">${arrow}</span></th>`;
+    }
+
+    function renderFilters() {
+        const F = S.f, opt = (v, l, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(l)}</option>`;
+        return `<div class="flex flex-wrap items-end gap-2 mb-3 text-sm">
+            <input id="lkQ" value="${esc(F.q)}" placeholder="بحث: اسم / رقم قومي / ملخص" class="border border-gray-200 rounded-lg px-2 py-1.5 w-52" oninput="window._lk.filterText(this.value)">
+            <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.setF('status',this.value)">
+                ${opt('open', 'مفتوح', F.status)}${opt('resolved', 'تم الحل', F.status)}${opt('', 'كل الحالات', F.status)}</select>
+            <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.setF('severity',this.value)">
+                ${opt('hard', 'مؤكَّد (مالي)', F.severity)}${opt('soft', 'طلبات لم تُنفَّذ (غير مالي)', F.severity)}${opt('', 'الكل', F.severity)}</select>
+            <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.setF('check',this.value)">
+                ${opt('', 'كل الفحوص', F.check)}${CHECK_ORDER.map(c => opt(c, CHECKS[c].ar, F.check)).join('')}</select>
+            <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.setF('kind',this.value)">
+                ${opt('', 'كل الأنواع', F.kind)}${Object.keys(KINDS).map(k => opt(k, KINDS[k].ar, F.kind)).join('')}</select>
+            <label class="text-xs text-gray-500">من <input type="date" value="${esc(F.from)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('from',this.value)"></label>
+            <label class="text-xs text-gray-500">إلى <input type="date" value="${esc(F.to)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('to',this.value)"></label>
+            <input type="number" min="0" value="${esc(F.minGap)}" placeholder="أقل مبلغ" class="border border-gray-200 rounded-lg px-2 py-1.5 w-24" onchange="window._lk.setF('minGap',this.value)">
+            <button onclick="window._lk.resetF()" class="px-2 py-1.5 text-xs text-gray-500 hover:text-gray-800">مسح الفلاتر</button>
+        </div>`;
+    }
+
+    function renderRow(f) {
+        const g = gapOf(f), age = ageDays(f.event_date), open = S.expanded.has(f.id);
+        const nid = f.national_id || f.nid_ev || '';
+        const who = f.patient_name ? esc(f.patient_name) : `<span class="text-pink-600">${nid ? 'غير مطابق' : '—'}</span>`;
+        const amount = f.severity === 'soft' ? '<span class="text-gray-400">—</span>'
+            : g == null ? '<span class="text-amber-600 text-xs">بلا سعر</span>'
+            : `<b class="text-red-700">${egp(g)}</b>${isPartial(f) ? ' <span title="تسعير جزئي — المبلغ حدٌّ أدنى" class="text-amber-500">*</span>' : ''}`;
+        const ageCls = age != null && age > 14 ? 'text-red-600 font-semibold' : 'text-gray-500';
+        return `<tr class="border-t border-gray-100 hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}">
+            <td class="px-2 py-2">${f.status === 'open' ? `<input type="checkbox" ${S.selected.has(f.id) ? 'checked' : ''} onchange="window._lk.toggleSel(${f.id},this.checked)">` : ''}</td>
+            <td class="px-2 py-2">${checkBadge(f.check_code)}</td>
+            <td class="px-2 py-2"><div class="font-medium text-gray-800">${who}</div><div class="text-[11px] text-gray-400 font-mono">${esc(nid)}</div></td>
+            <td class="px-2 py-2 whitespace-nowrap text-gray-600">${esc(String(f.event_date || '').slice(0, 10))}</td>
+            <td class="px-2 py-2 whitespace-nowrap ${ageCls}">${age == null ? '—' : age + ' يوم'}</td>
+            <td class="px-2 py-2">${kindBadge(f.kind)}${f.status !== 'open' ? ' ' + badge(STATUS_AR[f.status] || f.status, 'bg-gray-100 text-gray-500 border-gray-200') : ''}</td>
+            <td class="px-2 py-2 text-xs text-gray-600 max-w-[220px]">${esc(f.summary)}</td>
+            <td class="px-2 py-2 whitespace-nowrap text-gray-500">${f.severity === 'soft' ? '—' : egp(f.expected_egp)}</td>
+            <td class="px-2 py-2 whitespace-nowrap text-gray-500">${f.severity === 'soft' ? '—' : egp(f.recorded_egp)}</td>
+            <td class="px-2 py-2 whitespace-nowrap">${amount}</td>
+            <td class="px-2 py-2 whitespace-nowrap text-left">
+                <button onclick="window._lk.toggleRow(${f.id})" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-white">${open ? 'إخفاء' : 'تفاصيل'}</button>
+                ${f.status === 'open' ? `<button onclick="window._lk.dismiss([${f.id}])" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-white" title="تمت المراجعة — ليست تسرّبًا">استبعاد</button>` : ''}
+            </td></tr>
+            ${open ? `<tr class="bg-gray-50"><td></td><td colspan="10" class="px-3 pb-3" id="lkEv_${f.id}"><span class="text-xs text-gray-400"><i class="ri-loader-4-line animate-spin"></i> تحميل التفاصيل…</span></td></tr>` : ''}`;
+    }
+
+    function renderList() {
+        const rows = filtered(), total = rows.length;
+        const pages = Math.max(1, Math.ceil(total / S.pageSize));
+        if (S.page > pages) S.page = pages;
+        const slice = rows.slice((S.page - 1) * S.pageSize, S.page * S.pageSize);
+        const sumGap = rows.reduce((a, f) => a + (gapOf(f) || 0), 0);
+        const pageIds = slice.filter(f => f.status === 'open').map(f => f.id);
+        const allSel = pageIds.length && pageIds.every(id => S.selected.has(id));
+        return `${renderFilters()}
+            <div class="flex items-center justify-between flex-wrap gap-2 mb-2 text-xs text-gray-500">
+                <div>${total.toLocaleString('en-US')} نتيجة · مجموع المبلغ في العرض <b class="text-gray-700">${egp(sumGap)} ج.م</b></div>
+                <div class="flex items-center gap-2">
+                    ${S.selected.size ? `<button onclick="window._lk.dismiss([...window._lk.selected()])" class="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-xs">استبعاد المحدد (${S.selected.size})</button>` : ''}
+                    <button onclick="window._lk.exportView()" class="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 hover:bg-emerald-50 text-xs"><i class="ri-file-excel-2-line"></i> تصدير العرض</button>
+                    <select class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.pageSize(this.value)">${PAGE_SIZES.map(n => `<option ${n === S.pageSize ? 'selected' : ''}>${n}</option>`).join('')}</select>
+                </div>
+            </div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl">
+            <table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+                <th class="px-2 py-2 w-8"><input type="checkbox" ${allSel ? 'checked' : ''} onchange="window._lk.selPage(this.checked)"></th>
+                ${sortHead('check', 'الفحص')}${sortHead('patient', 'المريض')}${sortHead('date', 'تاريخ الحدث')}${sortHead('age', 'العمر')}
+                <th class="px-2 py-2 text-right font-semibold">النوع</th><th class="px-2 py-2 text-right font-semibold">الملخص</th>
+                <th class="px-2 py-2 text-right font-semibold">المتوقع</th><th class="px-2 py-2 text-right font-semibold">المسجَّل</th>
+                ${sortHead('gap', 'الفجوة (ج.م)')}<th class="px-2 py-2"></th></tr></thead>
+            <tbody>${slice.map(renderRow).join('') || '<tr><td colspan="11" class="text-center text-gray-400 py-10">لا توجد نتائج بهذه الفلاتر</td></tr>'}</tbody></table></div>
+            ${pages > 1 ? `<div class="flex items-center justify-between mt-3 text-xs text-gray-500">
+                <div>صفحة ${S.page} من ${pages}</div>
+                <div class="flex gap-1"><button ${S.page <= 1 ? 'disabled' : ''} onclick="window._lk.goPage(${S.page - 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">السابق</button>
+                <button ${S.page >= pages ? 'disabled' : ''} onclick="window._lk.goPage(${S.page + 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">التالي</button></div></div>` : ''}
+            <div class="mt-2 text-[11px] text-gray-400">* مبلغ مسعّر جزئيًا (بعض البنود بلا سعر) فالفجوة الحقيقية أكبر. "بلا سعر": الخدمة غير موجودة في قائمة الأسعار.</div>`;
+    }
+
+    // Evidence panel: turns the engine's JSON into readable facts
+    function renderEvidence(f, ev) {
+        const part = [];
+        const kv = (k, v) => v == null || v === '' ? '' : `<div><span class="text-gray-400">${k}:</span> ${v}</div>`;
+        const list = (a) => Array.isArray(a) ? a.map(esc).join('، ') : esc(a);
+        part.push(kv('الخدمات', ev.tests ? list(ev.tests) : ''));
+        part.push(kv('عدد البنود', ev.lines != null ? `${ev.lines}${ev.unpriced_lines ? ` (منها ${ev.unpriced_lines} بلا سعر)` : ''}` : ''));
+        part.push(kv('الجهة (RIS)', ev.payers ? list(ev.payers) : ''));
+        if (ev.category_id != null) part.push(kv('الفئة المالية المستخدمة في التسعير', esc(S.cats.get(Number(ev.category_id)) || ev.category_id)));
+        if (ev.financial_category_id != null) part.push(kv('فئة الإقامة', esc(S.cats.get(Number(ev.financial_category_id)) || ev.financial_category_id)));
+        part.push(kv('قاعدة الباقة', ev.rule ? esc(ev.rule) : ''));
+        part.push(kv('القيم المقبولة', ev.allowed ? ev.allowed.map(egp).join(' / ') : ''));
+        part.push(kv('الصيدلية', ev.pharmacy ? esc(PHARMACY_LABELS[ev.pharmacy] || ev.pharmacy) : ''));
+        part.push(kv('الشهر', ev.month ? esc(String(ev.month).slice(0, 7)) : ''));
+        part.push(kv('عدد الفواتير', ev.bills));
+        part.push(kv('إجمالي المنصرف', ev.dispensed != null ? egp(ev.dispensed) + ' ج.م' : ''));
+        part.push(kv('بيانات الرفع حتى', ev.covered_until ? esc(String(ev.covered_until).slice(0, 10)) : ''));
+        part.push(kv('دخول', ev.check_in ? esc(String(ev.check_in).slice(0, 10)) : ''));
+        part.push(kv('خروج', ev.check_out ? esc(String(ev.check_out).slice(0, 10)) : (ev.check_in ? 'لم يخرج بعد' : '')));
+        part.push(kv('رسوم الكشف', ev.consultation_fees != null ? egp(ev.consultation_fees) + ' ج.م' : ''));
+        part.push(kv('الرقم القومي', ev.national_id ? `<span class="font-mono">${esc(ev.national_id)}</span>` : ''));
+        part.push(kv('نافذة البحث عن الإيراد', ev.window_from ? `${esc(String(ev.window_from).slice(0, 10))} ← ${esc(String(ev.window_to).slice(0, 10))}` : ''));
+        part.push(kv('الطلب', ev.order_type ? esc(ev.order_type) : ''));
+        if (f.kind === 'order_not_performed') part.push(`<div class="text-gray-500">لا يوجد تنفيذ مطابق للطلب منذ أكثر من ${esc(ev.stale_days)} يومًا. قد يكون متروكًا أو أُجري في مكان آخر. غير محسوب مالياً.</div>`);
+        const rr = Array.isArray(ev.recorded_rows) ? ev.recorded_rows : [];
+        const recorded = rr.length ? `<div class="mt-2"><div class="text-gray-500 mb-1">الإيرادات المطابَقة (${rr.length}):</div>
+            <table class="text-[11px] border border-gray-200 rounded bg-white"><thead class="text-gray-400"><tr><th class="px-2 py-0.5 text-right">رقم القيد</th><th class="px-2 py-0.5 text-right">التاريخ</th><th class="px-2 py-0.5 text-right">القيمة</th></tr></thead>
+            <tbody>${rr.map(r => `<tr><td class="px-2 py-0.5">${esc(r.id)}</td><td class="px-2 py-0.5">${esc(String(r.date).slice(0, 10))}</td><td class="px-2 py-0.5">${egp(r.value)}</td></tr>`).join('')}</tbody></table></div>`
+            : (f.severity === 'soft' ? '' : '<div class="mt-2 text-red-600">لا يوجد أي إيراد مطابق داخل النافذة.</div>');
+        const al = Array.isArray(ev.alias) ? ev.alias : [];
+        const alias = al.length ? `<div class="mt-2 p-2 rounded-lg bg-violet-50 border border-violet-100">
+            <div class="text-violet-700 font-semibold mb-1">وُجد إيراد لنفس الشخص تحت ملف آخر:</div>
+            ${al.map(a => `<div>ملف رقم ${esc(a.patient_id)} — ${esc(a.name)} <span class="font-mono text-gray-500">${esc(a.national_id || '')}</span> · ${esc(a.entries)} قيد · ${egp(a.total)} ج.م</div>`).join('')}
+            <div class="text-violet-600 mt-1">الحل: ادمج الملفين أو صحّح ملف الإيراد، وسيُغلق هذا البند تلقائيًا في الفحص القادم.</div></div>` : '';
+        return `<div class="text-xs text-gray-700 space-y-0.5 py-2">${part.join('')}${recorded}${alias}
+            ${f.resolution ? `<div class="mt-2 text-gray-500">سبب الإغلاق: ${esc(f.resolution)}</div>` : ''}
+            <div class="mt-2 text-[11px] text-gray-400">أول ظهور ${esc(fmtDateTime(f.first_seen))} · آخر ظهور ${esc(fmtDateTime(f.last_seen))}</div></div>`;
+    }
+
+    async function fillEvidence(id) {
+        const cell = $('lkEv_' + id); if (!cell) return;
+        const f = S.findings.find(x => x.id === id); if (!f) return;
+        try { const ev = await loadEvidence(id); const c2 = $('lkEv_' + id); if (c2) c2.innerHTML = renderEvidence(f, ev); }
+        catch (e) { const c2 = $('lkEv_' + id); if (c2) c2.innerHTML = `<span class="text-xs text-red-500">تعذّر تحميل التفاصيل: ${esc(errMsg(e))}</span>`; }
+    }
+
+    // Trends
+    function weekStart(s) { const d = dayNum(s); if (d == null) return null; const dow = (new Date(d * 86400000).getUTCDay() + 6) % 7; return d - dow; }
+    function dayLabel(n) { return new Date(n * 86400000).toISOString().slice(5, 10); }
+
+    function renderTrends() {
+        const runs = S.runs.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5">${r.id}</td><td class="px-2 py-1.5">${esc(fmtDateTime(r.started_at))}</td>
+            <td class="px-2 py-1.5">${r.trigger === 'cron' ? 'ليلي' : 'يدوي'}</td>
+            <td class="px-2 py-1.5">${r.status === 'ok' ? '<span class="text-emerald-600">ناجح</span>' : r.status === 'failed' ? `<span class="text-red-600" title="${esc(r.error || '')}">فشل</span>` : esc(r.status)}</td>
+            <td class="px-2 py-1.5 text-[11px] text-gray-500">${r.counts && r.counts.open ? Object.entries(r.counts.open).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ') : ''}</td></tr>`).join('');
+        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard');
+        const done = hard.filter(f => f.status !== 'open').length;
+        const rate = hard.length ? Math.round(done / hard.length * 100) : 0;
+        return `<div class="grid md:grid-cols-2 gap-4 mb-4">
+            <div class="border border-gray-100 rounded-xl p-3"><div class="text-sm font-semibold text-gray-700 mb-2">التسرب المفتوح حسب يوم الحدث (آخر 30 يومًا، ج.م)</div><div class="h-64"><canvas id="lkChartDay"></canvas></div></div>
+            <div class="border border-gray-100 rounded-xl p-3"><div class="text-sm font-semibold text-gray-700 mb-2">التسرب المفتوح حسب القسم (ج.م)</div><div class="h-64"><canvas id="lkChartDept"></canvas></div></div>
+            <div class="border border-gray-100 rounded-xl p-3 md:col-span-2"><div class="text-sm font-semibold text-gray-700 mb-1">حالات جديدة مقابل حالات أُغلقت (أسبوعيًا)</div>
+                <div class="text-[11px] text-gray-500 mb-2">نسبة الإغلاق الإجمالية: <b>${rate}%</b> (${done} من ${hard.length}) — الإغلاق يشمل التلقائي بظهور الإيراد والاستبعاد اليدوي</div><div class="h-64"><canvas id="lkChartWeek"></canvas></div></div></div>
+            ${typeof Chart === 'undefined' ? '<div class="text-xs text-amber-600 mb-3">مكتبة Chart.js غير محمّلة، لن تظهر الرسوم.</div>' : ''}
+            <div class="text-sm font-semibold text-gray-700 mb-2">سجل التشغيل</div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-xs"><thead class="bg-gray-50 text-gray-500"><tr><th class="px-2 py-1.5 text-right">#</th><th class="px-2 py-1.5 text-right">البداية</th><th class="px-2 py-1.5 text-right">النوع</th><th class="px-2 py-1.5 text-right">الحالة</th><th class="px-2 py-1.5 text-right">المفتوح بعد التشغيل</th></tr></thead><tbody>${runs || '<tr><td colspan="5" class="text-center text-gray-400 py-4">لا يوجد</td></tr>'}</tbody></table></div>`;
+    }
+
+    function drawCharts() {
+        S.charts.forEach(c => { try { c.destroy(); } catch (e) { /* ignore */ } }); S.charts = [];
+        if (typeof Chart === 'undefined' || S.tab !== 'trends') return;
+        const hardOpen = S.findings.filter(f => f.status === 'open' && (f.severity || 'hard') === 'hard');
+        const t = dayNum(todayStr());
+        const days = Array.from({ length: 30 }, (_, i) => t - 29 + i);
+        const checks = CHECK_ORDER.filter(c => c !== 'ORD' && hardOpen.some(f => f.check_code === c));
+        const c1 = $('lkChartDay');
+        if (c1) S.charts.push(new Chart(c1, { type: 'bar',
+            data: { labels: days.map(dayLabel), datasets: checks.map(c => ({ label: CHECKS[c].ar, backgroundColor: CHART_COLORS[c],
+                data: days.map(d => hardOpen.filter(f => f.check_code === c && dayNum(f.event_date) === d).reduce((a, f) => a + (gapOf(f) || 0), 0)) })) },
+            options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true } }, plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } } } }));
+        const byDept = {};
+        hardOpen.forEach(f => { const k = f.dept_name || (CHECKS[f.check_code] || {}).ar || f.check_code; byDept[k] = (byDept[k] || 0) + (gapOf(f) || 0); });
+        const top = Object.entries(byDept).sort((a, b) => b[1] - a[1]).slice(0, 10);
+        const c2 = $('lkChartDept');
+        if (c2) S.charts.push(new Chart(c2, { type: 'bar', data: { labels: top.map(x => x[0]), datasets: [{ data: top.map(x => x[1]), backgroundColor: '#ef4444' }] },
+            options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } } }));
+        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard');
+        const opened = {}, closed = {};
+        hard.forEach(f => {
+            const w1 = weekStart(String(f.first_seen || '').slice(0, 10)); if (w1 != null) opened[w1] = (opened[w1] || 0) + 1;
+            if (f.status !== 'open' && f.resolved_at) { const w2 = weekStart(String(f.resolved_at).slice(0, 10)); if (w2 != null) closed[w2] = (closed[w2] || 0) + 1; }
+        });
+        const weeks = [...new Set([...Object.keys(opened), ...Object.keys(closed)].map(Number))].sort((a, b) => a - b).slice(-12);
+        const c3 = $('lkChartWeek');
+        if (c3) S.charts.push(new Chart(c3, { type: 'bar',
+            data: { labels: weeks.map(dayLabel), datasets: [{ label: 'جديدة', backgroundColor: '#f87171', data: weeks.map(w => opened[w] || 0) }, { label: 'أُغلقت', backgroundColor: '#34d399', data: weeks.map(w => closed[w] || 0) }] },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } } } }));
+    }
+
+    function renderDismissed() {
+        const q = normAr(S.dismissQ);
+        const rows = S.findings.filter(f => f.status === 'dismissed' && (!q || normAr(`${f.patient_name} ${f.national_id} ${f.resolution}`).includes(q)))
+            .sort((a, b) => String(b.resolved_at || '').localeCompare(String(a.resolved_at || '')));
+        return `<div class="flex items-center justify-between mb-3 gap-2 flex-wrap">
+                <div class="text-xs text-gray-500">حالات "تمت مراجعتها وليست تسرّبًا". لا تعود للظهور إلا إذا ضغطت "تراجع".</div>
+                <input value="${esc(S.dismissQ)}" placeholder="بحث" class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-48" oninput="window._lk.dismissSearch(this.value)">
+            </div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+                <th class="px-2 py-2 text-right">الفحص</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">تاريخ الحدث</th><th class="px-2 py-2 text-right">المبلغ</th><th class="px-2 py-2 text-right">السبب</th><th class="px-2 py-2 text-right">تاريخ الاستبعاد</th><th></th></tr></thead>
+                <tbody>${rows.map(f => `<tr class="border-t border-gray-100"><td class="px-2 py-2">${checkBadge(f.check_code)}</td>
+                    <td class="px-2 py-2">${esc(f.patient_name || '—')}<div class="text-[11px] text-gray-400 font-mono">${esc(f.national_id || f.nid_ev || '')}</div></td>
+                    <td class="px-2 py-2">${esc(String(f.event_date || '').slice(0, 10))}</td><td class="px-2 py-2">${egp(gapOf(f))}</td>
+                    <td class="px-2 py-2 text-xs text-gray-600">${esc(f.resolution)}</td><td class="px-2 py-2 text-xs text-gray-500">${esc(fmtDateTime(f.resolved_at))}</td>
+                    <td class="px-2 py-2"><button onclick="window._lk.undo(${f.id})" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-gray-50">تراجع</button></td></tr>`).join('')
+                    || '<tr><td colspan="7" class="text-center text-gray-400 py-8">لا توجد حالات مستبعدة</td></tr>'}</tbody></table></div>`;
+    }
+
+    function renderDups() {
+        const d = S.dups;
+        return `<div class="mb-3 p-3 rounded-lg bg-violet-50 border border-violet-100 text-xs text-violet-800">
+                تنظيف الملفات المكررة هو أهم خطوة لدقة هذه الشاشة: الدخول يُسجَّل على ملف والإيراد على ملف آخر لنفس الشخص فيظهر تسرّب وهمي. هذا التقرير يقارن الرقم القومي والأسماء المتقاربة.
+            </div>
+            <div class="flex items-center gap-2 mb-3 text-sm flex-wrap">
+                <label class="text-xs text-gray-500">حد تشابه الاسم
+                    <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.dupThr(this.value)">${[0.95, 0.9, 0.85, 0.8, 0.75].map(v => `<option ${v === S.dupThreshold ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+                <button onclick="window._lk.loadDups()" ${S.dupsLoading ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-sm">${S.dupsLoading ? 'جاري البحث…' : 'بحث عن الملفات المكررة'}</button>
+                ${d && d.length ? `<button onclick="window._lk.exportDups()" class="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 text-sm"><i class="ri-file-excel-2-line"></i> تصدير</button>` : ''}
+                ${d ? `<span class="text-xs text-gray-500">${d.length} زوج${d.length >= 500 ? ' (الحد الأقصى 500 — ارفع حد التشابه لتضييق النتائج)' : ''}</span>` : ''}
+            </div>
+            ${S.dupsError ? `<div class="p-3 rounded-lg bg-red-50 border border-red-100 text-sm text-red-700 mb-3">${esc(S.dupsError)}</div>` : ''}
+            ${d ? `<div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+                <th class="px-2 py-2 text-right">ملف أ</th><th class="px-2 py-2 text-right">الرقم القومي أ</th><th class="px-2 py-2 text-right">ملف ب</th><th class="px-2 py-2 text-right">الرقم القومي ب</th><th class="px-2 py-2 text-right">السبب</th></tr></thead>
+                <tbody>${d.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5">${esc(r.name_a)} <span class="text-[11px] text-gray-400">#${esc(r.patient_a)}</span></td><td class="px-2 py-1.5 font-mono text-xs">${esc(r.national_id_a || '—')}</td>
+                    <td class="px-2 py-1.5">${esc(r.name_b)} <span class="text-[11px] text-gray-400">#${esc(r.patient_b)}</span></td><td class="px-2 py-1.5 font-mono text-xs">${esc(r.national_id_b || '—')}</td>
+                    <td class="px-2 py-1.5">${badge(r.reason === 'same national ID' ? 'نفس الرقم القومي' : 'اسم متقارب', r.reason === 'same national ID' ? 'bg-red-50 text-red-700 border-red-200' : 'bg-amber-50 text-amber-700 border-amber-200')}</td></tr>`).join('')
+                    || '<tr><td colspan="5" class="text-center text-gray-400 py-8">لا توجد ملفات مكررة</td></tr>'}</tbody></table></div>` : ''}`;
+    }
+
+    function renderSettings() {
+        return `<div class="text-xs text-gray-500 mb-3">هذه هي قواعد المحرك. أي تغيير يسري عند الفحص القادم. القيم بصيغة JSON: الأرقام كما هي، والنصوص بين علامتي تنصيص، والقوائم بين أقواس مربعة.</div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+                <th class="px-2 py-2 text-right">الإعداد</th><th class="px-2 py-2 text-right">المعنى</th><th class="px-2 py-2 text-right">القيمة</th><th></th></tr></thead>
+                <tbody>${S.settings.map(s => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5 font-mono text-xs text-gray-600">${esc(s.key)}</td>
+                    <td class="px-2 py-1.5 text-xs text-gray-600">${esc(SETTING_HELP[s.key] || '')}</td>
+                    <td class="px-2 py-1.5"><input id="lkSet_${esc(s.key)}" value="${esc(JSON.stringify(s.value))}" class="border border-gray-200 rounded px-2 py-1 w-56 text-xs font-mono" dir="ltr"></td>
+                    <td class="px-2 py-1.5"><button onclick="window._lk.saveSetting('${esc(s.key)}')" class="text-xs px-2 py-1 rounded border border-gray-200 hover:bg-gray-50">حفظ</button></td></tr>`).join('')
+                    || '<tr><td colspan="4" class="text-center text-gray-400 py-6">لا توجد إعدادات</td></tr>'}</tbody></table></div>`;
+    }
+
+    function render() {
+        const el = $(SECTION_ID); if (!el) return;
+        const body = S.loading ? '<div class="text-center py-16 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>'
+            : `${S.loadErrors.length ? `<div class="mb-3 p-2.5 rounded-lg bg-red-50 border border-red-100 text-xs text-red-700">تعذّر تحميل: ${S.loadErrors.map(esc).join(' · ')}<br>تأكد من تشغيل ملفات SQL (leakage_monitor, ingest_schema, leakage_engine_v2, leakage_ui_addons) وأن حسابك مدير أو مالك.</div>` : ''}
+               ${renderCoverage()}${renderKpis()}${renderTabs()}
+               ${{ list: renderList, trends: renderTrends, dismissed: renderDismissed, dups: renderDups, settings: renderSettings }[S.tab]()}`;
+        // keep focus/caret in the search box across re-renders
+        const hadFocus = document.activeElement && document.activeElement.id === 'lkQ';
+        const caret = hadFocus ? document.activeElement.selectionStart : null;
+        el.innerHTML = `<div dir="rtl" class="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
+            <div class="flex items-start justify-between flex-wrap gap-3 mb-4">
+                <div><h2 class="text-xl font-bold flex items-center gap-2 text-gray-800"><i class="ri-shield-flash-line text-red-500"></i> مراقب التسرب المالي</h2>
+                    <div class="mt-1">${renderRunBar()}</div></div>
+                <div class="flex items-center gap-2">
+                    <button onclick="window._lk.reload()" ${S.running ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 text-sm inline-flex items-center gap-1.5 disabled:opacity-50"><i class="ri-refresh-line"></i> تحديث</button>
+                    <button onclick="window._lk.run()" ${S.running ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm inline-flex items-center gap-1.5 disabled:opacity-50"><i class="ri-play-circle-line"></i> تشغيل الفحص الآن</button>
+                </div></div>${body}</div>`;
+        if (hadFocus) { const q = $('lkQ'); if (q) { q.focus(); try { q.setSelectionRange(caret, caret); } catch (e) { /* ignore */ } } }
+        S.expanded.forEach(id => fillEvidence(id));
+        drawCharts();
+    }
+
+    // ── Event handlers (inline onclick uses window._lk) ──────────────────
+    let _qTimer = null;
+    window._lk = {
+        tab: (t) => { S.tab = t; render(); },
+        reload: () => refresh(),
+        run: () => runNow(),
+        setF: (k, v) => { S.f[k] = v; S.page = 1; render(); },
+        resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' }; S.page = 1; render(); },
+        filterText: (v) => { S.f.q = v; S.page = 1; clearTimeout(_qTimer); _qTimer = setTimeout(render, 250); },
+        pickCheck: (c) => { S.tab = 'list'; S.f.check = S.f.check === c ? '' : c; S.f.status = 'open'; S.f.severity = c === 'ORD' ? 'soft' : 'hard'; S.page = 1; render(); },
+        sort: (k) => { S.sort = { key: k, dir: S.sort.key === k && S.sort.dir === 'desc' ? 'asc' : 'desc' }; render(); },
+        goPage: (p) => { S.page = p; render(); },
+        pageSize: (n) => { S.pageSize = Number(n); S.page = 1; render(); },
+        toggleRow: (id) => { S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id); render(); },
+        toggleSel: (id, on) => { on ? S.selected.add(id) : S.selected.delete(id); render(); },
+        selPage: (on) => {
+            const rows = filtered().slice((S.page - 1) * S.pageSize, S.page * S.pageSize).filter(f => f.status === 'open');
+            rows.forEach(f => on ? S.selected.add(f.id) : S.selected.delete(f.id)); render();
+        },
+        selected: () => S.selected,
+        dismiss: (ids) => openDismiss(Array.from(ids)),
+        undo: (id) => undismiss(id),
+        dismissSearch: (v) => { S.dismissQ = v; clearTimeout(_qTimer); _qTimer = setTimeout(render, 250); },
+        saveSetting: (k) => saveSetting(k),
+        dupThr: (v) => { S.dupThreshold = Number(v); },
+        loadDups: () => loadDups(),
+        exportView: () => exportRows(filtered(), 'leakage'),
+        exportDups: () => {
+            if (typeof XLSX === 'undefined' || !S.dups) return;
+            const ws = XLSX.utils.json_to_sheet(S.dups.map(r => ({ 'Patient A': r.name_a, 'ID A': r.patient_a, 'National ID A': r.national_id_a, 'Patient B': r.name_b, 'ID B': r.patient_b, 'National ID B': r.national_id_b, 'Reason': r.reason })));
+            const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Duplicates'); XLSX.writeFile(wb, `duplicate_patients_${todayStr()}.xlsx`);
+        },
+    };
+
+    // ── Entry point ──────────────────────────────────────────────────────
+    window.loadLeakageMonitor = async function () {
+        const el = $(SECTION_ID); if (!el) return;
+        try { await refresh(); }
+        catch (e) { el.innerHTML = `<div class="bg-white rounded-xl shadow p-6 text-red-500" dir="rtl">تعذّر تحميل مراقب التسرب: ${esc(errMsg(e))}</div>`; }
+    };
+
+    window.leakageMonitorReady = true;
+    console.log('✅ leakage-monitor.js loaded');
+})();
