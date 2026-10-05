@@ -47,6 +47,10 @@
     const MODULE_META = {
         userManagement: { hardOwnerOnly: true },
 
+        prescribingdashboard: {
+            legacyDefault: false,                       // owner lock removed: un-migrated users do NOT get it until you tick it
+        },
+
         decreestatustracking: {
             legacyDefault: false,                       // owner-only until you grant it
             features: [

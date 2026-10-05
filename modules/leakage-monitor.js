@@ -286,22 +286,25 @@
     // ── Run now ──────────────────────────────────────────────────────────
     async function runNow() {
         if (S.running) return;
-        if (!confirm('تشغيل فحص التسرب الآن؟\nقد يستغرق من ثوانٍ إلى بضع دقائق حسب حجم البيانات.')) return;
-        S.running = true; S.runMsg = 'جاري تشغيل الفحص…'; render();
+        if (!confirm('تشغيل فحص التسرب الآن؟\nيبدأ الفحص خلال دقيقة ويستغرق من ثوانٍ إلى بضع دقائق، ويمكنك ترك الصفحة مفتوحة.')) return;
+        S.running = true; S.runMsg = 'جاري إرسال الطلب…'; render();
         const lastId = S.runs.length ? S.runs[0].id : 0;
         try {
-            try {
-                await rpc('leakage_run', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS);
-            } catch (e) {
-                if (!isTimeout(e)) throw e;
-                // The API cut the call off; the run was rolled back. Queue it for pg_cron instead.
-                S.runMsg = 'انتهت مهلة التشغيل المباشر — تم وضع الطلب في الانتظار وسيعمل خلال دقيقة…'; render();
-                try { await rpc('leakage_request_run', {}); }
-                catch (e2) {
-                    if (isMissingFn(e2)) throw new Error('انتهت المهلة، ولا توجد دالة التشغيل المؤجل. شغّل ملف leakage_ui_addons.sql في Supabase.');
-                    throw e2;
+            let reqId = null;
+            try { reqId = await rpc('leakage_request_run', {}); }
+            catch (e) { if (!isMissingFn(e)) throw e; }
+            if (reqId != null) {
+                // Queued: pg_cron runs it with no API time limit, we just wait for the result.
+                S.runMsg = 'الطلب في الانتظار — يبدأ الفحص خلال دقيقة…'; render();
+                await pollForRun(lastId, reqId);
+            } else {
+                // Add-on SQL not installed: direct call. Large data will hit Supabase's ~8s API limit.
+                S.runMsg = 'تشغيل مباشر…'; render();
+                try { await rpc('leakage_run', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS); }
+                catch (e) {
+                    if (isTimeout(e)) throw new Error('انتهت مهلة قاعدة البيانات (57014) أثناء الفحص.\nالحل: شغّل ملف leakage_ui_addons.sql وفعّل مهمة cron الخاصة بـ leakage_process_requests، ثم أعد المحاولة.');
+                    throw e;
                 }
-                await pollForRun(lastId);
             }
             await loadAll();
             const r = S.runs[0];
@@ -312,14 +315,24 @@
             S.running = false; S.runMsg = ''; render();
         }
     }
-    async function pollForRun(afterId) {
+    async function pollForRun(afterId, reqId) {
         const t0 = Date.now();
         while (Date.now() - t0 < POLL_MAX_MS) {
             await sleep(POLL_EVERY_MS);
-            const rows = await apiGet(`leakage_runs?select=id,status&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
-            if (rows && rows[0] && rows[0].status !== 'running') return;
+            const runs = await apiGet(`leakage_runs?select=id,status&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
+            if (runs && runs[0]) {
+                if (runs[0].status !== 'running') return;
+                S.runMsg = 'الفحص قيد التنفيذ…'; render();
+                continue;
+            }
+            // Nothing started yet. After 2 minutes an unpicked request means the cron job is not running.
+            if (Date.now() - t0 > 120000) {
+                const rq = await apiGet(`leakage_run_requests?select=id,picked_at&id=eq.${Number(reqId)}`);
+                if (rq && rq[0] && !rq[0].picked_at)
+                    throw new Error('لم يبدأ الفحص: مهمة pg_cron غير مفعّلة.\nشغّل هذا السطر مرة واحدة في Supabase SQL Editor:\nselect cron.schedule(\'leakage-requests\', \'* * * * *\', $$select leakage_process_requests()$$);');
+            }
         }
-        throw new Error('لم يكتمل الفحص المؤجل خلال 6 دقائق. تأكد أن مهمة pg_cron الخاصة بـ leakage_process_requests مفعّلة.');
+        throw new Error('لم يكتمل الفحص خلال 6 دقائق. راجع سجل التشغيل أو خطأ المهمة في leakage_runs.');
     }
 
     // ── Dismiss / undo ───────────────────────────────────────────────────

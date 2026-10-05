@@ -357,7 +357,7 @@
     }
 
     // ── Excel export report constants (see header "EXCEL EXPORTS") ────
-    const REPORT_LOGO_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
+    const REPORT_LOGO_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/Logo_EN.png';
     // Full department name (English) used as the bold title at the top
     // of every exported report.
     const DEPT_REPORT_TITLES = {

@@ -2369,24 +2369,23 @@ ${state.compareMode ? `
         const section = document.getElementById('prescribingDashboardSection');
         if (!section || section.classList.contains('hidden')) return;
 
-        if (!(window.isAppOwner && window.isAppOwner())) {
-            if (window.renderOwnerLockedNotice) {
-                window.renderOwnerLockedNotice('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
-            } else {
-                section.innerHTML = `<div class="bg-white rounded-xl shadow p-10 text-center text-gray-500">This module is a system asset currently under modification.</div>`;
+        // Access is decided by the per-user grants set in إدارة المستخدمين
+        // (access-control.js). The owner-only lock and the hardcoded role list
+        // were removed; the role list below is only a fallback in case
+        // access-control.js failed to load.
+        if (window.AccessControl) {
+            if (!window.AccessControl.guard('prescribingDashboardSection', 'prescribingdashboard', 'Prescriptions-Tracker-Dashboard')) return;
+        } else {
+            const role = window.currentUserRole || window.currentUserProfile?.role || localStorage.getItem('_cachedUserRole') || '';
+            if (!['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer'].includes(role)) {
+                section.innerHTML = `
+                    <div class="flex flex-col items-center justify-center py-20 text-gray-400">
+                        <i class="ri-lock-line text-6xl mb-4 opacity-30"></i>
+                        <p class="text-xl font-semibold text-gray-600">Access Restricted</p>
+                        <p class="text-sm mt-2">The prescribing dashboard is not available for your role.</p>
+                    </div>`;
+                return;
             }
-            return;
-        }
-
-        const role = window.currentUserRole || window.currentUserProfile?.role || localStorage.getItem('_cachedUserRole') || '';
-        if (!['admin', 'manager', 'supervisor', 'staff', 'viewer', 'dept_viewer'].includes(role)) {
-            section.innerHTML = `
-                <div class="flex flex-col items-center justify-center py-20 text-gray-400">
-                    <i class="ri-lock-line text-6xl mb-4 opacity-30"></i>
-                    <p class="text-xl font-semibold text-gray-600">Access Restricted</p>
-                    <p class="text-sm mt-2">The prescribing dashboard is not available for your role.</p>
-                </div>`;
-            return;
         }
 
         renderShell();

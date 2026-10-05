@@ -504,6 +504,18 @@ html, body { overflow: hidden !important; height: 100% !important; }
         },
     ];
 
+    /* A module added to SIDEBAR_BUTTONS but forgotten in NAV_GROUPS would
+     * otherwise never reach the sidebar. This returns NAV_GROUPS plus an
+     * automatic "أخرى" group holding every ungrouped module, and is used for
+     * BOTH the sidebar and the permissions panel so they never disagree. */
+    function getNavGroups() {
+        const grouped = new Set(NAV_GROUPS.flatMap(g => g.ids));
+        const rest = SIDEBAR_BUTTONS.map(b => b.id).filter(id => !grouped.has(id));
+        return rest.length
+            ? [...NAV_GROUPS, { id: 'other_group', label: 'أخرى', icon: 'ri-more-line', ids: rest }]
+            : NAV_GROUPS;
+    }
+
     /* ─── Section ID map ────────────────────────────────────────────────────── */
     function getSectionId(id) {
         const MAP = {
@@ -755,7 +767,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // nothing disappears on deploy day. Falls back to plain roles only if
         // access-control.js failed to load.
         if (window.AccessControl) {
-            window.AccessControl.registerModules(SIDEBAR_BUTTONS, NAV_GROUPS);
+            window.AccessControl.registerModules(SIDEBAR_BUTTONS, getNavGroups());
             await window.AccessControl.refresh();
         }
         const visibleIds = new Set(
@@ -778,7 +790,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
         // Build groups
         let groupsHTML = '';
-        NAV_GROUPS.forEach((group, i) => {
+        getNavGroups().forEach((group, i) => {
             const visible = group.ids.filter(id => visibleIds.has(id));
             if (!visible.length) return;
 

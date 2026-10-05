@@ -127,7 +127,8 @@
         if (!g || typeof g !== 'object') return null;
         const total = AC().getModules().filter(m => !m.meta.hardOwnerOnly).length;
         const on = Object.keys(g).filter(id => g[id] && g[id].on && AC().getModule(id)).length;
-        return { on, total };
+        const fresh = AC().getModules().filter(m => !m.meta.hardOwnerOnly && !(m.id in g)).length;  // modules added after this user was saved
+        return { on, total, fresh };
     }
 
     function displayUsersTable() {
@@ -161,7 +162,7 @@
                     const permCell = owner
                         ? '<span class="text-xs px-2 py-1 rounded-full bg-emerald-100 text-emerald-700 font-semibold">👑 المالك — وصول كامل</span>'
                         : `<div class="space-y-1">
-                              ${s ? `<span class="text-xs px-2 py-1 rounded-full bg-indigo-100 text-indigo-700 font-semibold">${s.on} من ${s.total} وحدة</span>`
+                              ${s ? `<span class="text-xs px-2 py-1 rounded-full bg-indigo-100 text-indigo-700 font-semibold">${s.on} من ${s.total} وحدة</span>${s.fresh ? ` <span class="text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-700 font-semibold" title="وحدات أُضيفت للتطبيق ولم تُراجَع لهذا المستخدم">${s.fresh} جديدة</span>` : ''}`
                                   : '<span class="text-xs px-2 py-1 rounded-full bg-gray-100 text-gray-600">قديم — حسب الدور</span>'}
                               <div><button onclick="window.openPermissionsPanel('${esc(user.id)}')" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded"><i class="ri-shield-keyhole-line"></i> إدارة الصلاحيات</button></div>
                            </div>`;
@@ -209,7 +210,7 @@
         if (!user) return;
         const migrated = !!user.module_permissions;
         const grants = clone(migrated ? user.module_permissions : AC().buildLegacyGrants(user));
-        draft = { userId, userName: user.full_name || user.email || '', grants, migrated };
+        draft = { userId, userName: user.full_name || user.email || '', grants, migrated, known: new Set(migrated ? Object.keys(user.module_permissions) : []) };
         draftSearch = '';
         AC().getModules().forEach(m => { if (!m.meta.hardOwnerOnly) ensureDraftEntry(m); });
         renderPermissionsPanel();
@@ -255,6 +256,7 @@
                 <input type="checkbox" class="w-5 h-5 accent-indigo-600" ${on ? 'checked' : ''} onchange="window._permToggleModule('${m.id}', this.checked)">
                 <i class="${esc(m.icon)} text-lg ${on ? 'text-indigo-600' : 'text-gray-400'}"></i>
                 <span class="text-sm font-semibold ${on ? 'text-gray-900' : 'text-gray-500'}">${esc(m.title)}</span>
+                ${draft.migrated && !draft.known.has(m.id) ? '<span class="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">جديد</span>' : ''}
             </label>
             ${extra}
         </div>`;
