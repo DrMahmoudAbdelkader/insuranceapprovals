@@ -602,6 +602,9 @@
         slide.addShape('rect', { x, y, w: 0.08, h: 1.05, fill: { color: accent }, line: { type: 'none' } });
         slide.addText(label, { x: x + 0.22, y: y + 0.15, w: w - 0.35, h: 0.2, fontFace: 'Arial', fontSize: 9.5, color: COLORS.tealSubtle, bold: true, isTextBox: true });
         slide.addText(fmt === '1dp' ? fmt1(current) : fmtInt(current), { x: x + 0.22, y: y + 0.38, w: w - 0.35, h: 0.35, fontFace: 'Arial', fontSize: 21, bold: true, color: COLORS.teal, isTextBox: true });
+        // % change vs previous period (right-aligned on the value line)
+        const kc = pctCell(current, previous);
+        slide.addText(kc.text, { x: x + w - 1.35, y: y + 0.45, w: 1.2, h: 0.25, fontFace: 'Arial', fontSize: 12, bold: true, color: kc.color, align: 'right', isTextBox: true });
         slide.addText(`${fmt === '1dp' ? fmt1(previous) : fmtInt(previous)} in ${previousMonth}`, { x: x + 0.22, y: y + 0.76, w: w - 0.35, h: 0.18, fontFace: 'Arial', fontSize: 8.5, color: COLORS.gray, isTextBox: true });
     }
 
@@ -616,12 +619,12 @@
         // revenue prev | revenue cur | revenue change. Month abbreviations keep headers
         // on one line. NOTE: rowsA = PREVIOUS period, rowsB = CURRENT period here.
         const prevAbbr = String(payload.monthLabelPrevious).slice(0, 3), curAbbr = String(payload.monthLabelCurrent).slice(0, 3);
-        const cols = { name: [0.25, 1.75], pP: [2.0, 0.95], pC: [2.95, 0.95], rP: [3.85, 0.95], rC: [4.8, 0.95], chg: [5.75, 1.25] };
+        const cols = { name: [0.25, 1.4], pP: [1.65, 0.65], pC: [2.3, 0.65], pChg: [2.95, 1.05], rP: [4.0, 0.8], rC: [4.8, 0.8], chg: [5.6, 1.4] };
         const hdr = (key, label, align) => slide.addText(label, { x: x + cols[key][0], y: headerY, w: cols[key][1], h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, align, isTextBox: true });
         hdr('name', 'Category', 'left');
-        hdr('pP', `Pts ${prevAbbr}`, 'right'); hdr('pC', `Pts ${curAbbr}`, 'right');
+        hdr('pP', `Pts ${prevAbbr}`, 'right'); hdr('pC', `Pts ${curAbbr}`, 'right'); hdr('pChg', 'Pts change', 'right');
         hdr('rP', `Rev ${prevAbbr}`, 'right'); hdr('rC', `Rev ${curAbbr}`, 'right');
-        hdr('chg', 'Revenue change', 'right');
+        hdr('chg', 'Rev change', 'right');
         const cell = (key, ry, text, color, bold) => slide.addText(text, { x: x + cols[key][0], y: ry + 0.03, w: cols[key][1], h: 0.18, fontFace: 'Arial', fontSize: 9, color, bold: !!bold, align: key === 'name' ? 'left' : 'right', isTextBox: true });
         rows.forEach((r, i) => {
             const ry = y + 0.78 + i * rowH;
@@ -629,6 +632,8 @@
             cell('name', ry, r.name, COLORS.teal, true);
             cell('pP', ry, fmtInt(r.aPatients), COLORS.gray);
             cell('pC', ry, fmtInt(r.bPatients), COLORS.teal);
+            const pp = pctCell(r.bPatients, r.aPatients); // (current, previous)
+            cell('pChg', ry, pp.text, pp.color, true);
             cell('rP', ry, fmtInt(r.aRevenue), COLORS.gray);
             cell('rC', ry, fmtInt(r.bRevenue), COLORS.teal);
             const pc = pctCell(r.bRevenue, r.aRevenue); // (current, previous)
