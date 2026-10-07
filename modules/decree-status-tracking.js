@@ -143,11 +143,11 @@
     ];
 
     const BUCKETS = [
-        { key: 'pending', label: 'قيد المراجعة', badgeClass: 'dst-badge-pending', icon: '⏳', accent: '#f59e0b' },
-        { key: 'approved', label: 'معتمد (قرار نهائى)', badgeClass: 'dst-badge-approved', icon: '✅', accent: '#16a34a' },
-        { key: 'admin_letter', label: 'خطاب إدارى', badgeClass: 'dst-badge-admin', icon: '📄', accent: '#dc2626' },
-        { key: 'cancelled', label: 'ملغى', badgeClass: 'dst-badge-cancelled', icon: '⛔', accent: '#64748b' },
-        { key: 'awaiting_first_sync', label: 'بانتظار أول مزامنة', badgeClass: 'dst-badge-waiting', icon: '🔄', accent: '#4338ca' },
+        { key: 'pending', label: 'قيد المراجعة', labelEn: 'Under Review', badgeClass: 'dst-badge-pending', icon: '⏳', accent: '#f59e0b' },
+        { key: 'approved', label: 'معتمد (قرار نهائى)', labelEn: 'Approved (Final)', badgeClass: 'dst-badge-approved', icon: '✅', accent: '#16a34a' },
+        { key: 'admin_letter', label: 'خطاب إدارى', labelEn: 'Admin Letter', badgeClass: 'dst-badge-admin', icon: '📄', accent: '#dc2626' },
+        { key: 'cancelled', label: 'ملغى', labelEn: 'Cancelled', badgeClass: 'dst-badge-cancelled', icon: '⛔', accent: '#64748b' },
+        { key: 'awaiting_first_sync', label: 'بانتظار أول مزامنة', labelEn: 'Awaiting First Sync', badgeClass: 'dst-badge-waiting', icon: '🔄', accent: '#4338ca' },
     ];
 
     // ─── fallback for the confirmed decree_smc_status_tracking gap ──────────
@@ -271,7 +271,7 @@
         if (!value) return '-';
         const d = new Date(value);
         if (Number.isNaN(d.getTime())) return escapeHtml(String(value));
-        return d.toLocaleString('ar-EG', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        return d.toLocaleString('en-GB', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     }
 
     function bucketMeta(key) { return BUCKETS.find(b => b.key === key) || BUCKETS[0]; }
@@ -281,8 +281,8 @@
         const n = Number(row.decree_value);
         return Number.isFinite(n) ? n : null;
     }
-    function formatMoney(n) { return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: 2 }); }
-    function fmtNum(n, digits = 0) { return Number(n).toLocaleString('ar-EG', { maximumFractionDigits: digits }); }
+    function formatMoney(n) { return Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 }); }
+    function fmtNum(n, digits = 0) { return Number(n).toLocaleString('en-US', { maximumFractionDigits: digits }); }
 
     // LOCAL yyyy-mm-dd (never toISOString — that rolls the 1st back a day in Cairo).
     function localISODate(d) {
@@ -498,7 +498,9 @@
             <div id="dstComparePanel"></div>
 
             <div class="dst-dashboard" id="dstDashboard">
-                <h3 class="dst-dashboard-title">لوحة الإحصائيات المباشرة</h3>
+                <h3 class="dst-dashboard-title">لوحة الإحصائيات المباشرة
+                    ${showExport ? `<button type="button" class="dst-export-btn" id="dstPptxBtn" style="margin-inline-start:auto;background:#0b4650;" title="تصدير لوحة الإحصائيات كشريحة PowerPoint واحدة">📊 PowerPoint</button>` : ''}
+                </h3>
                 <div class="dst-stat-cards" id="dstStatCards"></div>
                 <div id="dstSubBreakdown"></div>
             </div>
@@ -520,6 +522,8 @@
         section.querySelector('#dstRefreshBtn').addEventListener('click', () => loadData(true));
         const cmpBtn = section.querySelector('#dstCompareBtn');
         if (cmpBtn) cmpBtn.addEventListener('click', () => api.toggleCompare());
+        const pptBtn = section.querySelector('#dstPptxBtn');
+        if (pptBtn) pptBtn.addEventListener('click', () => api.exportSummaryPptx());
         const expBtn = section.querySelector('#dstExportBtn');
         if (expBtn) expBtn.addEventListener('click', exportActiveTab);
         section.querySelector('#dstSearch').addEventListener('input', renderActiveTab);
@@ -913,9 +917,151 @@
                         { label: `B (متوسط/${unit})`, data: BUCKETS.map(b => +(mB.buckets[b.key] / dB).toFixed(2)), backgroundColor: 'rgba(244,63,94,.8)' },
                     ],
                 },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } }, scales: { y: { beginAtZero: true } } },
+                options: { locale: 'en-US', responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } }, scales: { y: { beginAtZero: true } } },
             });
         } else if (cvs) { cvs.parentElement.style.display = 'none'; }
+    }
+
+
+    // ─── one-slide PowerPoint of the live dashboard ──────────────────────
+    // Same look as pptx-export.js (dark-teal palette, white rounded cards).
+    // Slide text is English (like the rest of that deck); every number is
+    // taken from the SAME getPeriodRows()/computeMetrics() the on-screen
+    // cards use, so the slide can never disagree with the dashboard.
+    const PPT = { teal: '0B4650', tealSubtle: '5C7B7E', slideBg: 'F4F7F7', navy: '0E2A3A', gray: '667085' };
+    const PERIOD_EN = { today: 'Today', week: 'Last 7 days', month: 'This month', lastmonth: 'Last month', all: 'All periods', custom: 'Custom range' };
+
+    function periodLabelEn() {
+        const r = getPeriodRange();
+        if (!r) return PERIOD_EN.all;
+        return `${PERIOD_EN[period] || 'Period'}  |  ${r.from || 'Start'} → ${r.to || 'Now'}`;
+    }
+
+    function ensurePptxGenJS() {
+        if (global.PptxExport && typeof global.PptxExport.ensurePptxGenJS === 'function') return global.PptxExport.ensurePptxGenJS();
+        if (global.PptxGenJS) return Promise.resolve(global.PptxGenJS);
+        return new Promise(resolve => {
+            const sc = document.createElement('script');
+            sc.src = 'https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js';
+            sc.onload = () => resolve(global.PptxGenJS);
+            sc.onerror = () => resolve(null);
+            document.head.appendChild(sc);
+        });
+    }
+
+    // d = { metrics (computeMetrics output), periodText, generatedOn, showValues }
+    function buildSummaryPptx(PptxGenJSCtor, d) {
+        const pptx = new PptxGenJSCtor();
+        pptx.layout = 'LAYOUT_WIDE';                 // 13.333 x 7.5 in
+        const W = 13.333, L = 0.55, innerW = W - 1.1;
+        const m = d.metrics, total = m.total;
+        const slide = pptx.addSlide();
+        slide.background = { color: PPT.slideBg };
+
+        slide.addText('SMC Decree Requests — Status Overview', {
+            x: L, y: 0.35, w: innerW, h: 0.65, fontFace: 'Arial', fontSize: 30, bold: true, color: PPT.teal, isTextBox: true,
+        });
+        slide.addText(`Period: ${d.periodText}`, {
+            x: L, y: 0.98, w: innerW, h: 0.4, fontFace: 'Arial', fontSize: 14, color: PPT.tealSubtle, isTextBox: true,
+        });
+
+        // Row 1 — total + one card per bucket
+        const gap = 0.2, cardW = (innerW - gap * 5) / 6, cardY = 1.65, cardH = 2.3;
+        const cards = [{ label: 'Total Submitted', count: total, sub: '100%', accent: PPT.tealSubtle, dark: true }]
+            .concat(BUCKETS.map(b => ({
+                label: b.labelEn, count: m.buckets[b.key], sub: `${pct(m.buckets[b.key], total)} of total`, accent: b.accent.replace('#', ''),
+            })));
+        cards.forEach((c, i) => {
+            const x = L + i * (cardW + gap);
+            slide.addShape('roundRect', {
+                x, y: cardY, w: cardW, h: cardH, rectRadius: 0.06,
+                fill: { color: c.dark ? PPT.navy : 'FFFFFF' },
+                line: { color: c.dark ? PPT.navy : 'E7ECEC', width: 0.75 },
+                shadow: { type: 'outer', color: '000000', opacity: 0.18, blur: 8, offset: 3, angle: 90 },
+            });
+            slide.addShape('roundRect', { x: x + 0.22, y: cardY + 0.25, w: 0.55, h: 0.09, rectRadius: 0.045, fill: { color: c.accent }, line: { type: 'none' } });
+            slide.addText(c.label, {
+                x: x + 0.22, y: cardY + 0.45, w: cardW - 0.35, h: 0.55, valign: 'top', margin: 0,
+                fontFace: 'Arial', fontSize: 12, color: c.dark ? 'CBD9DC' : PPT.teal, isTextBox: true,
+            });
+            slide.addText(fmtNum(c.count), {
+                x: x + 0.22, y: cardY + 1.05, w: cardW - 0.35, h: 0.65, margin: 0,
+                fontFace: 'Arial', fontSize: 32, bold: true, color: c.dark ? 'FFFFFF' : PPT.teal, isTextBox: true,
+            });
+            slide.addText(c.sub, {
+                x: x + 0.22, y: cardY + 1.75, w: cardW - 0.35, h: 0.3, margin: 0,
+                fontFace: 'Arial', fontSize: 12, bold: true, color: c.dark ? 'A9C4CC' : c.accent, isTextBox: true,
+            });
+        });
+
+        // Row 2 — share-of-total stacked bar + legend
+        slide.addText('Share of total', {
+            x: L, y: 4.25, w: 4, h: 0.35, fontFace: 'Arial', fontSize: 16, bold: true, color: PPT.teal, isTextBox: true,
+        });
+        const barY = 4.7, barH = 0.5;
+        if (total > 0) {
+            let bx = L;
+            BUCKETS.forEach(b => {
+                const n = m.buckets[b.key];
+                if (!n) return;
+                const w = innerW * n / total;
+                slide.addShape('rect', { x: bx, y: barY, w, h: barH, fill: { color: b.accent.replace('#', '') }, line: { color: 'FFFFFF', width: 1 } });
+                if (w >= 0.75) {
+                    slide.addText(pct(n, total), {
+                        x: bx, y: barY, w, h: barH, align: 'center', valign: 'middle', margin: 0,
+                        fontFace: 'Arial', fontSize: 11, bold: true, color: 'FFFFFF', isTextBox: true,
+                    });
+                }
+                bx += w;
+            });
+        } else {
+            slide.addShape('rect', { x: L, y: barY, w: innerW, h: barH, fill: { color: 'E4E7EB' }, line: { type: 'none' } });
+        }
+        const legW = innerW / BUCKETS.length;
+        BUCKETS.forEach((b, i) => {
+            const lx = L + i * legW;
+            slide.addShape('rect', { x: lx, y: 5.37, w: 0.16, h: 0.16, fill: { color: b.accent.replace('#', '') }, line: { type: 'none' } });
+            slide.addText(`${b.labelEn}  ${fmtNum(m.buckets[b.key])}`, {
+                x: lx + 0.24, y: 5.32, w: legW - 0.3, h: 0.26, margin: 0, fontFace: 'Arial', fontSize: 10.5, color: PPT.gray, isTextBox: true,
+            });
+        });
+
+        // Row 3 — approval rate (+ decree value when the user may see values)
+        const miniKpi = (x, w, label, value, sub, accent) => {
+            slide.addShape('roundRect', {
+                x, y: 5.85, w, h: 0.95, rectRadius: 0.06, fill: { color: 'FFFFFF' }, line: { color: 'E3EBEB', width: 0.7 },
+                shadow: { type: 'outer', color: '000000', opacity: 0.12, blur: 5, offset: 2, angle: 90 },
+            });
+            slide.addShape('rect', { x, y: 5.85, w: 0.08, h: 0.95, fill: { color: accent }, line: { type: 'none' } });
+            slide.addText(label, { x: x + 0.25, y: 5.93, w: w - 0.4, h: 0.22, margin: 0, fontFace: 'Arial', fontSize: 10, bold: true, color: PPT.tealSubtle, isTextBox: true });
+            slide.addText(value, { x: x + 0.25, y: 6.17, w: w - 0.4, h: 0.38, margin: 0, fontFace: 'Arial', fontSize: 22, bold: true, color: PPT.teal, isTextBox: true });
+            slide.addText(sub, { x: x + 0.25, y: 6.55, w: w - 0.4, h: 0.2, margin: 0, fontFace: 'Arial', fontSize: 9, color: PPT.gray, isTextBox: true });
+        };
+        const miniW = d.showValues ? (innerW - 0.3) / 2 : innerW / 2;
+        miniKpi(L, miniW, 'APPROVAL RATE', m.approvalRate === null ? '—' : `${fmtNum(m.approvalRate, 1)}%`,
+            'Approved ÷ (Approved + Admin Letter)', '3E9B85');
+        if (d.showValues) {
+            miniKpi(L + miniW + 0.3, miniW, 'TOTAL VALUE OF ISSUED DECREES (EGP)', fmtNum(m.approvedValue),
+                `${fmtNum(m.valued)} of ${fmtNum(m.buckets.approved)} approved decrees valued`, 'D19A3A');
+        }
+
+        slide.addText(`Generated ${d.generatedOn}`, { x: L, y: 6.98, w: 4, h: 0.3, margin: 0, fontFace: 'Arial', fontSize: 10, color: PPT.tealSubtle, isTextBox: true });
+        slide.addText('GUSTAVE ROUSSY', { x: W - 2.55, y: 6.98, w: 2, h: 0.3, margin: 0, align: 'right', fontFace: 'Arial', fontSize: 10, bold: true, color: PPT.tealSubtle, isTextBox: true });
+        return pptx;
+    }
+
+    async function exportSummaryPptx() {
+        if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
+        if (!dataLoaded) return toast('البيانات لم تُحمَّل بعد', 'error');
+        const rows = getPeriodRows();
+        if (!rows.length) return toast('لا توجد بيانات لتصديرها فى هذه الفترة', 'error');
+        const Ctor = await ensurePptxGenJS();
+        if (!Ctor) return toast('تعذر تحميل مكتبة PowerPoint', 'error');
+        const today = localISODate(new Date());
+        const pptx = buildSummaryPptx(Ctor, {
+            metrics: computeMetrics(rows), periodText: periodLabelEn(), generatedOn: today, showValues: can('values'),
+        });
+        await pptx.writeFile({ fileName: `SMC_Decree_Status_${today}.pptx` });
     }
 
     // ─── public API (window._dst) ────────────────────────────────────────
@@ -980,6 +1126,8 @@
             cmpNorm = mode === 'calendar' ? 'calendar' : 'working';
             renderComparePanel();
         },
+        exportSummaryPptx,
+        buildSummaryPptx,
         exportCompareExcel() {
             if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
             if (!lastCompare) return toast('شغّل المقارنة أولاً', 'error');
@@ -1350,5 +1498,5 @@
         await loadData(false);
     };
 
-    console.log('✅ Decree status tracking module loaded (v3)');
+    console.log('✅ Decree status tracking module loaded (v3.1 — English digits + one-slide PPTX)');
 })(window);
