@@ -566,6 +566,10 @@
         });
     }
 
+    // CONVENTION (matches addModernCategoryRows / addHospitalCategorySlide):
+    //   rowsA = PREVIOUS period rows, rowsB = CURRENT period rows.
+    // (Not the dashboard's "Period A = current" naming — columns are labelled
+    // with month names to avoid that ambiguity.)
     function addCategoryTable(slide, rowsA, rowsB, payload, opts) {
         const { x, y, w, h, title, includeDirect } = opts;
         slide.addText(title, { x, y, w, h: 0.35, fontFace: 'Arial', fontSize: 16, bold: true, color: COLORS.teal, isTextBox: true });
@@ -575,7 +579,7 @@
             return { name, aPatients: a.patients || 0, bPatients: b.patients || 0, aRevenue: a.revenue || 0, bRevenue: b.revenue || 0, aDirect: a.directRevenue || 0, bDirect: b.directRevenue || 0 };
         }).sort((a, b) => b.aRevenue - a.aRevenue), 7, 'Other');
         const widths = includeDirect ? [2.45, 1.15, 1.15, 1.05, 1.35, 1.35] : [2.65, 1.2, 1.2, 1.25, 1.35];
-        const labels = includeDirect ? ['Financial Category', 'Patients A', 'Patients B', 'Rev / WD A', 'Rev / WD B', 'Change'] : ['Financial Category', 'Patients A', 'Patients B', 'Revenue A', 'Revenue B'];
+        const labels = includeDirect ? [ 'Financial Category', `Patients ${payload.monthLabelPrevious}`, `Patients ${payload.monthLabelCurrent}`, `Rev / WD ${payload.monthLabelPrevious}`, `Rev / WD ${payload.monthLabelCurrent}`, 'Change'] : ['Financial Category', `Patients ${payload.monthLabelPrevious}`, `Patients ${payload.monthLabelCurrent}`, `Revenue ${payload.monthLabelPrevious}`, `Revenue ${payload.monthLabelCurrent}`];
         addTableHeader(slide, x, y + 0.4, widths, labels);
         const rowH = Math.min(0.46, (h - 0.92) / Math.max(rows.length, 1));
         rows.forEach((r, i) => {
@@ -583,7 +587,7 @@
             const fill = i % 2 ? COLORS.tableRowAlt : 'FFFFFF';
             let cx = x;
             const vals = includeDirect
-                ? [r.name, fmtInt(r.aPatients), fmtInt(r.bPatients), fmt1(r.aDirect / (payload.directWdCurrent || 1)), fmt1(r.bDirect / (payload.directWdPrevious || 1)), pctCell(r.aRevenue, r.bRevenue).text]
+                ? [r.name, fmtInt(r.aPatients), fmtInt(r.bPatients), fmt1(r.aDirect / (payload.directWdPrevious || 1)), fmt1(r.bDirect / (payload.directWdCurrent || 1)), pctCell(r.bRevenue, r.aRevenue).text]
                 : [r.name, fmtInt(r.aPatients), fmtInt(r.bPatients), fmtInt(r.aRevenue), fmtInt(r.bRevenue)];
             vals.forEach((v, j) => {
                 slide.addShape('rect', { x: cx, y: ry, w: widths[j], h: rowH, fill: { color: fill }, line: { color: 'D9E2E2', width: 0.35 } });
@@ -608,18 +612,27 @@
         slide.addShape('roundRect', { x, y, w, h, rectRadius: 0.05, fill: { color: 'FFFFFF' }, line: { color: 'E3EBEB', width: 0.7 }, shadow: { type: 'outer', color: '000000', opacity: 0.1, blur: 5, offset: 2, angle: 90 } });
         slide.addText('Financial category detail', { x: x + 0.2, y: y + 0.16, w: w - 0.4, h: 0.25, fontFace: 'Arial', fontSize: 12, bold: true, color: COLORS.teal, isTextBox: true });
         const headerY = y + 0.52;
-        slide.addText('Category', { x: x + 0.2, y: headerY, w: 2.5, h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, isTextBox: true });
-        slide.addText(`Patients ${payload.monthLabelPrevious}`, { x: x + 2.85, y: headerY, w: 1.25, h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, align: 'right', isTextBox: true });
-        slide.addText(`Patients ${payload.monthLabelCurrent}`, { x: x + 4.15, y: headerY, w: 1.25, h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, align: 'right', isTextBox: true });
-        slide.addText('Revenue change', { x: x + 5.55, y: headerY, w: 1.35, h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, align: 'right', isTextBox: true });
+        // Columns (x offsets inside the card): category | patients prev | patients cur |
+        // revenue prev | revenue cur | revenue change. Month abbreviations keep headers
+        // on one line. NOTE: rowsA = PREVIOUS period, rowsB = CURRENT period here.
+        const prevAbbr = String(payload.monthLabelPrevious).slice(0, 3), curAbbr = String(payload.monthLabelCurrent).slice(0, 3);
+        const cols = { name: [0.25, 1.75], pP: [2.0, 0.95], pC: [2.95, 0.95], rP: [3.85, 0.95], rC: [4.8, 0.95], chg: [5.75, 1.25] };
+        const hdr = (key, label, align) => slide.addText(label, { x: x + cols[key][0], y: headerY, w: cols[key][1], h: 0.18, fontFace: 'Arial', fontSize: 8.5, bold: true, color: COLORS.tealSubtle, align, isTextBox: true });
+        hdr('name', 'Category', 'left');
+        hdr('pP', `Pts ${prevAbbr}`, 'right'); hdr('pC', `Pts ${curAbbr}`, 'right');
+        hdr('rP', `Rev ${prevAbbr}`, 'right'); hdr('rC', `Rev ${curAbbr}`, 'right');
+        hdr('chg', 'Revenue change', 'right');
+        const cell = (key, ry, text, color, bold) => slide.addText(text, { x: x + cols[key][0], y: ry + 0.03, w: cols[key][1], h: 0.18, fontFace: 'Arial', fontSize: 9, color, bold: !!bold, align: key === 'name' ? 'left' : 'right', isTextBox: true });
         rows.forEach((r, i) => {
             const ry = y + 0.78 + i * rowH;
             slide.addShape('roundRect', { x: x + 0.15, y: ry - 0.04, w: w - 0.3, h: rowH - 0.03, rectRadius: 0.025, fill: { color: i % 2 ? 'F5F8F8' : 'FFFFFF' }, line: { type: 'none' } });
-            slide.addText(r.name, { x: x + 0.25, y: ry + 0.03, w: 2.4, h: 0.18, fontFace: 'Arial', fontSize: 9, color: COLORS.teal, bold: true, isTextBox: true });
-            slide.addText(fmtInt(r.aPatients), { x: x + 2.85, y: ry + 0.03, w: 1.25, h: 0.18, fontFace: 'Arial', fontSize: 9, color: COLORS.gray, align: 'right', isTextBox: true });
-            slide.addText(fmtInt(r.bPatients), { x: x + 4.15, y: ry + 0.03, w: 1.25, h: 0.18, fontFace: 'Arial', fontSize: 9, color: COLORS.teal, align: 'right', isTextBox: true });
-            const pc = pctCell(r.bRevenue, r.aRevenue);
-            slide.addText(pc.text, { x: x + 5.55, y: ry + 0.03, w: 1.35, h: 0.18, fontFace: 'Arial', fontSize: 9, bold: true, color: pc.color, align: 'right', isTextBox: true });
+            cell('name', ry, r.name, COLORS.teal, true);
+            cell('pP', ry, fmtInt(r.aPatients), COLORS.gray);
+            cell('pC', ry, fmtInt(r.bPatients), COLORS.teal);
+            cell('rP', ry, fmtInt(r.aRevenue), COLORS.gray);
+            cell('rC', ry, fmtInt(r.bRevenue), COLORS.teal);
+            const pc = pctCell(r.bRevenue, r.aRevenue); // (current, previous)
+            cell('chg', ry, pc.text, pc.color, true);
         });
     }
 
@@ -686,7 +699,7 @@
         const a = payload.categoryBreakdown.previous || [], b = payload.categoryBreakdown.current || [];
         const rows = capWithOther([...new Set([...a, ...b].map(r => r.name))].map(name => { const x = a.find(r => r.name === name) || { name }; const y = b.find(r => r.name === name) || { name }; return { name, patientsA: x.patients || 0, patientsB: y.patients || 0, revenueA: x.revenue || 0, revenueB: y.revenue || 0 }; }).sort((x, y) => y.revenueB - x.revenueB), 8, 'Other');
         const widths = [2.8, 1.35, 1.35, 1.7, 1.7, 1.35, 1.35];
-        addTableHeader(slide, 0.45, 1.32, widths, ['Financial Category', 'Patients A', 'Patients B', 'Revenue A', 'Revenue B', 'Rev / WD A', 'Rev / WD B']);
+        addTableHeader(slide, 0.45, 1.32, widths, ['Financial Category', `Patients ${payload.monthLabelPrevious}`, `Patients ${payload.monthLabelCurrent}`, `Revenue ${payload.monthLabelPrevious}`, `Revenue ${payload.monthLabelCurrent}`, `Rev / WD ${payload.monthLabelPrevious}`, `Rev / WD ${payload.monthLabelCurrent}`]);
         const rowH = 0.5;
         rows.forEach((r, i) => { const ry = 1.74 + i * rowH; let x = 0.45; const vals = [r.name, fmtInt(r.patientsA), fmtInt(r.patientsB), fmtInt(r.revenueA), fmtInt(r.revenueB), fmt1(r.revenueA / (payload.wdPrevious || 1)), fmt1(r.revenueB / (payload.wdCurrent || 1))]; vals.forEach((v, j) => { slide.addShape('rect', { x, y: ry, w: widths[j], h: rowH, fill: { color: i % 2 ? COLORS.tableRowAlt : 'FFFFFF' }, line: { color: 'D9E2E2', width: 0.35 } }); slide.addText(String(v), { x: x + 0.06, y: ry + 0.14, w: widths[j] - 0.12, h: 0.22, fontFace: 'Arial', fontSize: 9.5, color: j === 0 ? COLORS.teal : COLORS.gray, bold: j === 0, align: j === 0 ? 'left' : 'right', margin: 0, isTextBox: true }); x += widths[j]; }); });
         slide.addText('This table contains the full period totals and normalized revenue figures used by the comparison logic; no dashboard comparison number is omitted.', { x: 0.55, y: 6.15, w: SLIDE_W - 1.1, h: 0.35, fontFace: 'Arial', fontSize: 10, italic: true, color: COLORS.tealSubtle, isTextBox: true });

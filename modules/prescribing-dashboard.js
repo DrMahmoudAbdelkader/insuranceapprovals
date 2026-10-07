@@ -126,6 +126,11 @@
      *    prescription only converts on Lab revenue, Scan on Scan, etc.
      *    Set to false to let any of the 4 departments count for any type. */
     const STRICT_PER_TYPE_MATCH = true;
+    // Revenue must occur on/after the prescription date and within this inclusive
+    // calendar-day window. Lab uses same day through 7 days after; Pathology,
+    // Scan, and Intervention Radiology use same day through 20 days after.
+    const REVENUE_WINDOW_DAYS = { LAB: 7, PA: 20, SCAN: 20, IR: 20 };
+    const REVENUE_WINDOW_LABELS = { LAB: '0–7 days', PA: '0–20 days', SCAN: '0–20 days', IR: '0–20 days' };
     const DAYCARE_CLINICS = new Set(['daycare', 'daycarepharmacy']);
     function prescribingSource(clinic) {
         const k = String(clinic || '').toLowerCase().replace(/[\s_\-.]+/g, '');
@@ -492,7 +497,7 @@
             targetDeptIds.length
                 ? snapshot('revenue_' + targetDeptIds.join('-'), () => fetchAllPages(
                     `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                    `?select=patient_id,department_id,sub_department_id,total_value` +
+                    `?select=id,patient_id,department_id,sub_department_id,total_value,revenue_date` +
                     `&is_refunded=eq.false&patient_id=not.is.null` +
                     `&department_id=in.(${targetDeptIds.join(',')})`,
                     headers
@@ -532,7 +537,7 @@
             // convType is set only for DIRECT entries booked in one of the 4 investigation departments
             const isDirect = e.department_id != null && (e.sub_department_id == null || e.sub_department_id === e.department_id);
             const convType = isDirect ? (convDeptType.get(e.department_id) || null) : null;
-            revenueByPatient.get(e.patient_id).push({ department_id: deptId, total_value: e.total_value || 0, convType });
+            revenueByPatient.get(e.patient_id).push({ id: e.id, department_id: deptId, total_value: e.total_value || 0, revenueDate: parseRevenueDate(e.revenue_date), convType });
         }
 
         reportDatesByMr = new Map();
@@ -550,25 +555,59 @@
         loading = false;
     }
 
+    function parseRevenueDate(value) {
+        if (!value) return null;
+        const s = String(value).slice(0, 10);
+        return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+    }
+    function daysAfter(from, to) {
+        if (!from || !to) return null;
+        const a = new Date(`${from}T00:00:00Z`), b = new Date(`${to}T00:00:00Z`);
+        const n = Math.round((b - a) / 86400000);
+        return Number.isFinite(n) ? n : null;
+    }
     /* Direct revenue entries of a patient in the 4 target departments.
-     * With a type given (and STRICT_PER_TYPE_MATCH on) only that type's own department counts. */
-    function targetRevenue(patientId, type) {
+     * With a type and prescription dates given, revenue must be in the same
+     * service type and inside that type's inclusive post-prescription window. */
+    function targetRevenue(patientId, type, prescriptionDates) {
         const revs = revenueByPatient.get(patientId);
         if (!revs) return [];
-        return revs.filter(e => e.convType && (!type || !STRICT_PER_TYPE_MATCH || e.convType === type));
+        return revs.filter(e => {
+            if (!e.convType || (type && STRICT_PER_TYPE_MATCH && e.convType !== type)) return false;
+            if (!type || !prescriptionDates || !prescriptionDates.length) return true;
+            const window = REVENUE_WINDOW_DAYS[type] ?? 0;
+            return prescriptionDates.some(pd => {
+                const delta = daysAfter(pd, e.revenueDate);
+                return delta != null && delta >= 0 && delta <= window;
+            });
+        });
     }
-
+    function matchedRevenueForPatient(patientId, mrCode, byType, datesByType) {
+        const matched = new Map();
+        for (const type of ['LAB', 'PA', 'SCAN', 'IR']) {
+            const dates = datesByType[type]?.get(mrCode) || [];
+            if (!dates.length) continue;
+            for (const e of targetRevenue(patientId, type, dates)) {
+                const key = e.id != null ? String(e.id) : `${e.department_id}|${e.revenueDate}|${e.total_value}`;
+                matched.set(key, e);
+            }
+        }
+        return Array.from(matched.values());
+    }
     /* Conversion for ONE group of prescribed patients (all / daycare / outpatient).
-     * Patient-level match: prescribed patient -> patients.id -> DIRECT revenue in the target departments. */
-    function computeConversion(prescribed, byType) {
+     * A patient converts only when revenue is in the same service department and
+     * in that service's date window after at least one prescription. */
+    function computeConversion(prescribed, byType, datesByType) {
         let converted = 0, unmatched = 0;
-        const deptConv = new Map(); // department_id -> { patients:Set(mr_code), revenue }
+        const deptConv = new Map();
+        const matchedByMr = new Map();
         for (const mrCode of prescribed) {
             const patientId = patientMrToId.get(mrCode);
             if (patientId == null) { unmatched++; continue; }
-            const revs = targetRevenue(patientId); // any of the 4 departments for the overall rate
+            const revs = matchedRevenueForPatient(patientId, mrCode, byType, datesByType);
             if (!revs.length) continue;
             converted++;
+            matchedByMr.set(mrCode, revs);
             const seenDept = new Set();
             for (const e of revs) {
                 const deptId = e.department_id;
@@ -587,13 +626,13 @@
             let conv = 0;
             for (const mrCode of set) {
                 const patientId = patientMrToId.get(mrCode);
-                if (patientId != null && targetRevenue(patientId, t).length) conv++;
+                const dates = datesByType[t]?.get(mrCode) || [];
+                if (patientId != null && targetRevenue(patientId, t, dates).length) conv++;
             }
-            return { type: t, name: svcLabelBi(t), prescribed: set.size, converted: conv, rate: pct(conv, set.size) };
+            return { type: t, name: svcLabelBi(t), window: REVENUE_WINDOW_LABELS[t], prescribed: set.size, converted: conv, rate: pct(conv, set.size) };
         });
-        return { prescribed: prescribed.size, converted, rate: pct(converted, prescribed.size), unmatched, deptConversionList, serviceTypeConversion };
+        return { prescribed: prescribed.size, converted, rate: pct(converted, prescribed.size), unmatched, deptConversionList, serviceTypeConversion, matchedByMr };
     }
-
     /* ── Core aggregation ── */
     function computeMetrics(rows, from, to) {
         let filtered = rows;
@@ -621,10 +660,12 @@
         let minDate = null, maxDate = null;
         const prescribedPatients = new Set(); // mr_codes with ≥1 non-cancelled line in period, in a real service type — the conversion denominator
         const prescribedByType = { LAB: new Set(), PA: new Set(), SCAN: new Set(), IR: new Set() };
+        const prescribedDatesByType = { LAB: new Map(), PA: new Map(), SCAN: new Map(), IR: new Map() };
         const mkTypeSets = () => ({ LAB: new Set(), PA: new Set(), SCAN: new Set(), IR: new Set() });
+        const mkTypeDates = () => ({ LAB: new Map(), PA: new Map(), SCAN: new Map(), IR: new Map() });
         const prescribedBySource = {
-            daycare:    { all: new Set(), byType: mkTypeSets() },
-            outpatient: { all: new Set(), byType: mkTypeSets() },
+            daycare:    { all: new Set(), byType: mkTypeSets(), datesByType: mkTypeDates() },
+            outpatient: { all: new Set(), byType: mkTypeSets(), datesByType: mkTypeDates() },
         };
         // Documentation compliance: for every non-cancelled Scan/IR order (NOT lab/pathology),
         // a medical_reports row for that patient dated the SAME DAY as order_date should exist.
@@ -666,9 +707,17 @@
             if (!isCancelled(status) && r.mr_code != null && type !== 'OTHER') {
                 prescribedPatients.add(r.mr_code);
                 prescribedByType[type].add(r.mr_code);
+                if (dayKey !== 'Unknown Date') {
+                    if (!prescribedDatesByType[type].has(r.mr_code)) prescribedDatesByType[type].set(r.mr_code, []);
+                    prescribedDatesByType[type].get(r.mr_code).push(dayKey);
+                }
                 const srcSets = prescribedBySource[prescribingSource(r.clinic)];
                 srcSets.all.add(r.mr_code);
                 srcSets.byType[type].add(r.mr_code);
+                if (dayKey !== 'Unknown Date') {
+                    if (!srcSets.datesByType[type].has(r.mr_code)) srcSets.datesByType[type].set(r.mr_code, []);
+                    srcSets.datesByType[type].get(r.mr_code).push(dayKey);
+                }
             }
 
             // Documentation compliance — Scan/IR orders only, per the requirement that a
@@ -760,9 +809,9 @@
          * Department breakdown attributes each converted patient's revenue
          * to whichever department(s) it actually landed in. */
         const conversion = {
-            all:        computeConversion(prescribedPatients, prescribedByType),
-            daycare:    computeConversion(prescribedBySource.daycare.all, prescribedBySource.daycare.byType),
-            outpatient: computeConversion(prescribedBySource.outpatient.all, prescribedBySource.outpatient.byType),
+            all:        computeConversion(prescribedPatients, prescribedByType, prescribedDatesByType),
+            daycare:    computeConversion(prescribedBySource.daycare.all, prescribedBySource.daycare.byType, prescribedBySource.daycare.datesByType),
+            outpatient: computeConversion(prescribedBySource.outpatient.all, prescribedBySource.outpatient.byType, prescribedBySource.outpatient.datesByType),
         };
         // Billing-department rows merged across the two sources (only the 4 target departments can appear)
         const billMap = new Map();
@@ -800,7 +849,7 @@
             prescribedPatientCount: prescribedPatients.size,
             convertedPatientCount, conversionRate,
             unmatchedMrCount: unmatchedMrCount.total,
-            deptConversionList, serviceTypeConversion, prescribedByType,
+            deptConversionList, serviceTypeConversion, prescribedByType, prescribedDatesByType,
             conversion, prescribedBySource,
             docTotal, docDocumented, docRate: pct(docDocumented, docTotal), docByTypeList,
             rawList,
@@ -1089,7 +1138,7 @@ ${state.compareMode ? `
     <div class="pd-section-hdr-emerald flex items-center gap-2">
         <i class="ri-exchange-dollar-line text-white/80"></i>
         <span class="font-bold">Conversion by Department</span>
-        <span class="text-xs opacity-70">Prescribed → billed, split Daycare (Day care + Daycare Pharmacy) vs Outpatient · only direct revenue entries in Lab / Radiology / Interventional Radiology / Pathology count · click a row to see where its revenue landed</span>
+        <span class="text-xs opacity-70">Prescribed → billed, split Daycare (Day care + Daycare Pharmacy) vs Outpatient · only same-service direct revenue within the allowed window counts: Lab 0–7 days; Scan, Intervention Radiology, Pathology 0–20 days · click a row for detail</span>
     </div>
     <div id="pdConvNote" class="px-4 pt-3 text-xs text-amber-600 hidden"></div>
     <div class="overflow-x-auto p-4">
@@ -1469,7 +1518,8 @@ ${state.compareMode ? `
         const deptMap = new Map(); // deptId -> Set(mr_code)
         for (const mrCode of set) {
             const patientId = patientMrToId.get(mrCode);
-            const revs = patientId != null ? targetRevenue(patientId) : null;
+            const dates = m.prescribedDatesByType?.[type]?.get(mrCode) || [];
+            const revs = patientId != null ? targetRevenue(patientId, type, dates) : null;
             if (!revs || !revs.length) continue;
             for (const e of revs) {
                 if (e.department_id == null) continue;
@@ -1484,7 +1534,7 @@ ${state.compareMode ? `
 
         panel.classList.remove('hidden');
         panel.innerHTML = rows.length ? `
-            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">${esc(svcLabelBi(type))} — prescribed patients by department where they had direct revenue</p>
+            <p class="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">${esc(svcLabelBi(type))} — prescribed patients with same-service revenue within the allowed window</p>
             <div class="flex flex-wrap gap-2">
                 ${rows.map(r => `<span class="text-xs bg-white border border-gray-200 rounded-full px-3 py-1.5 shadow-sm">${esc(r.name)} <strong class="text-emerald-600">${fmt(r.patients)}</strong></span>`).join('')}
             </div>` :
@@ -1829,7 +1879,7 @@ ${state.compareMode ? `
             <div class="overflow-x-auto"><table class="w-full text-xs">
                 <thead><tr class="border-b text-gray-400 uppercase tracking-wide"><th class="py-2 px-3 text-left">Department</th><th class="py-2 text-right">A conv / presc</th><th class="py-2 text-right">A rate</th><th class="py-2 text-right">B conv / presc</th><th class="py-2 text-right">B rate</th><th class="py-2 px-3 text-right">Change</th></tr></thead>
                 <tbody>
-                    ${['LAB', 'PA', 'SCAN', 'IR'].map(code => conversionRowHtml(svcLabel(code), `revenue counted: ${CONV_REVENUE_DEPT[code]} only`, convOf(mA, src, code), convOf(mB, src, code), false)).join('')}
+                    ${['LAB', 'PA', 'SCAN', 'IR'].map(code => conversionRowHtml(svcLabel(code), `revenue: ${CONV_REVENUE_DEPT[code]} only, ${REVENUE_WINDOW_LABELS[code]}`, convOf(mA, src, code), convOf(mB, src, code), false)).join('')}
                     ${conversionRowHtml('Overall', 'any of the 4 departments', convOf(mA, src), convOf(mB, src), true)}
                 </tbody>
             </table></div>
@@ -1837,7 +1887,7 @@ ${state.compareMode ? `
         return `
     <div class="px-4 pb-4"><div class="border border-emerald-200 rounded-xl overflow-hidden">
         <div class="px-3 py-2 bg-emerald-600 text-white font-semibold text-sm flex items-center gap-2"><i class="ri-exchange-dollar-line"></i> Prescription → Revenue Conversion — by Department, Daycare vs Outpatient</div>
-        <div class="px-3 py-2 text-[11px] text-gray-500 bg-gray-50 border-b">Each row compares prescribed patients of that service with direct revenue booked in <strong>its own department only</strong> (Lab → Laboratory, Pathology → Pathology, Scan → Radiology, IR → Intervention Radiology). Change is the percentage-point difference (${A_IS_CURRENT ? 'A − B' : 'B − A'}); the relative % is shown underneath.</div>
+        <div class="px-3 py-2 text-[11px] text-gray-500 bg-gray-50 border-b">Each row requires direct revenue in <strong>its own department</strong> after the prescription: Lab 0–7 days; Pathology, Scan, and Intervention Radiology 0–20 days. Change is the percentage-point difference (${A_IS_CURRENT ? 'A − B' : 'B − A'}); the relative % is shown underneath.</div>
         <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 p-3">
             ${block('daycare', 'Daycare (Day care + Daycare Pharmacy clinics)', 'bg-fuchsia-50 text-fuchsia-800')}
             ${block('outpatient', 'Outpatient (all other clinics)', 'bg-pink-50 text-pink-800')}

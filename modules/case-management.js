@@ -273,12 +273,12 @@
     <div id="cmPatientSelected" class="text-sm text-green-700 mt-2"></div>
     <div class="grid md:grid-cols-2 gap-3 mt-3">
       ${input("pName", "Patient Name", "text", true, "readonly")}${input("pDms", "Patient DMS Number", "text", true, "readonly")}
-      ${input("pPhone", "Patient Phone Number", "tel", true)}
+      ${input("pPhone", "Patient Phone Number (optional)", "tel")}
       ${select("cmManager", "Case Manager", mgrs, true)}${select("cmSupervisor", "Case Manager Supervisor", sups, true)}
       ${select("cmCategory", "Case Category", CASE_CATEGORIES.map((x) => [x, x]), true)}
       ${select("cmFin", "Patient Financial Category", finCats, true)}
-      ${select("cmCancerGroup", "Cancer Group", LK("cancer_group"), true)}${input("cmCancer", "Cancer details (optional: subtype / site)")}${input("cmAge", "Age", "number", true, 'min="0" max="120"')}
-      ${select("cmGender", "Gender", GENDERS.map((x) => [x, x]), true)}${select("cmStage", "Cancer Stage (if known)", LK("cancer_stage"))}${input("cmDx", "Diagnosis Date (if known)", "date", false, `max="${today10()}"`)}
+      ${select("cmCancerGroup", "Cancer Group", LK("cancer_group"), true)}${input("cmCancer", "Cancer details (optional: subtype / site)")}${input("cmAge", "Age (optional)", "number", false, 'min="0" max="120"')}
+      ${select("cmGender", "Gender (optional)", GENDERS.map((x) => [x, x]))}${select("cmStage", "Cancer Stage (if known)", LK("cancer_stage"))}${input("cmDx", "Diagnosis Date (if known)", "date", false, `max="${today10()}"`)}
     </div><button id="saveCase" class="mt-5 bg-indigo-600 text-white px-5 py-2 rounded">Register Case</button></div>`;
     if (mgrs.some(([id]) => id === uid())) $("cmManager").value = uid();
     if (sups.some(([id]) => id === uid())) $("cmSupervisor").value = uid();
@@ -297,17 +297,17 @@
     try {
       const enc = encodeURIComponent(t);
       const r = await axios.get(
-        `${BASE}/rest/v1/patients?select=*&or=(name.ilike.%25${enc}%25,national_id.ilike.%25${enc}%25,patient_file_number.ilike.%25${enc}%25)&limit=50&order=name.asc`,
+        `${BASE}/rest/v1/patients?select=*&or=(name.ilike.%25${enc}%25,national_id.ilike.%25${enc}%25,mr_code.ilike.%25${enc}%25)&limit=50&order=name.asc`,
         { headers: headers() },
       );
       const ps = r.data || [];
-      box.innerHTML = ps.map((p) => `<div class="p-2 border-b cursor-pointer hover:bg-indigo-50" data-pid="${Number(p.id)}"><b>${esc(p.name)}</b><div class="text-xs">${esc(p.national_id || "-")} · DMS ${esc(p.patient_file_number || "—")}</div></div>`).join("") || '<div class="p-2">No patient found for this search</div>';
+      box.innerHTML = ps.map((p) => `<div class="p-2 border-b cursor-pointer hover:bg-indigo-50" data-pid="${Number(p.id)}"><b>${esc(p.name)}</b><div class="text-xs">${esc(p.national_id || "-")} · DMS ${esc(p.mr_code || "—")}</div></div>`).join("") || '<div class="p-2">No patient found for this search</div>';
       box.classList.remove("hidden");
       box.querySelectorAll("[data-pid]").forEach((x) => (x.onclick = () => {
         const p = ps.find((y) => Number(y.id) === Number(x.dataset.pid));
         selectedPatient = p;
         $("pName").value = p.name || "";
-        $("pDms").value = p.patient_file_number || "";
+        $("pDms").value = p.mr_code || "";
         // Pre-fill phone if the patients table has one; the case manager must confirm/enter it either way.
         $("pPhone").value = p.phone || p.phone_number || p.mobile || "";
         $("cmPatientSelected").textContent = `Selected patient: ${p.name} (${p.national_id || "-"})`;
@@ -323,22 +323,19 @@
     const v = { phone: val("pPhone"), mgr: val("cmManager"), sup: val("cmSupervisor"), cat: val("cmCategory"), fin: val("cmFin"), cancerGroup: val("cmCancerGroup"), cancer: val("cmCancer"), stage: val("cmStage"), dx: val("cmDx"), age: val("cmAge"), gender: val("cmGender") };
     const missing = [];
     if (!selectedPatient) missing.push("Patient (search and select from results)");
-    if (!v.phone) missing.push("Patient Phone Number");
     if (!v.mgr) missing.push("Case Manager");
     if (!v.sup) missing.push("Case Manager Supervisor");
     if (!v.cat) missing.push("Case Category");
     if (!v.fin) missing.push("Patient Financial Category");
     if (!v.cancerGroup) missing.push("Cancer Group");
-    if (v.age === null) missing.push("Age");
-    if (!v.gender) missing.push("Gender");
     if (missing.length) return toast(`Please complete: ${missing.join(", ")}`, "error");
     try {
       const r = await post("cm_cases", {
         patient_id: selectedPatient.id,
         patient_name: selectedPatient.name,
-        patient_dms_number: selectedPatient.patient_file_number || null,
+        patient_dms_number: selectedPatient.mr_code || null,
         patient_national_id: selectedPatient.national_id || null,
-        patient_phone: v.phone,
+        patient_phone: v.phone || null,
         case_manager_id: v.mgr,
         supervisor_id: v.sup,
         case_category: v.cat,
@@ -348,8 +345,8 @@
         cancer_group: v.cancerGroup,
         cancer_stage: v.stage,
         diagnosis_date: v.dx,
-        age: Number(v.age),
-        gender: v.gender,
+        age: v.age === null ? null : Number(v.age),
+        gender: v.gender || null,
       });
       toast(`Case ${r.data?.[0]?.case_number || ""} registered`);
       selectedPatient = null;
@@ -393,7 +390,8 @@
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to cases</button>
     <div class="bg-white rounded shadow p-5 mb-4"><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
       <span class="text-xs px-2 py-1 rounded ${edit ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-600"}">${edit ? "You can edit this case" : "View only"}</span></div>
-      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age} / ${c.gender}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", c.financial_category_name)}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}</div></div>
+      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", c.financial_category_name)}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}</div></div>
+    ${patientPanel(c, edit)}
     ${journeyPanel(c, stages, jlog, editOpen)}
     ${clinicalPanel(x, edit)}
     <div class="flex justify-between items-center mb-3"><h4 class="font-bold">Case Issues &amp; Follow-up (${issues.length})</h4>${editOpen ? '<button id="cmReportIssue" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Log Case Issue</button>' : closed ? '<span class="text-xs text-gray-500">Case is closed: reopen it to log new issues</span>' : ""}</div>
@@ -408,6 +406,34 @@
     bindActionForms(b);
     bindJourney(c, stages);
     bindExtras(c, x);
+    bindPatientEdit(c);
+  }
+
+  /* ---------------- Patient main data (editable by the case manager / supervisor) ---------------- */
+  function patientPanel(c, edit) {
+    if (!edit) return "";
+    const v = (x) => esc(x ?? "");
+    return `<details class="bg-white rounded shadow p-5 mb-4"><summary class="cursor-pointer font-bold">Edit patient main data</summary>
+      <p class="text-xs text-gray-500 my-2">Changes update the patient file itself and every case linked to this patient.</p>
+      <div class="grid md:grid-cols-3 gap-3">
+        ${input("peName", "Patient Name", "text", true, `value="${v(c.patient_name)}"`)}${input("peNid", "National ID", "text", false, `value="${v(c.patient_national_id)}"`)}${input("peDms", "DMS Number", "text", false, `value="${v(c.patient_dms_number)}"`)}
+        ${input("pePhone", "Phone", "tel", false, `value="${v(c.patient_phone)}"`)}${input("peAge", "Age", "number", false, `min="0" max="120" value="${v(c.age)}"`)}${select("peGender", "Gender", GENDERS.map((g) => [g, g]))}
+        ${input("peCancer", "Cancer Type", "text", false, `value="${v(c.cancer_type)}"`)}
+      </div><button id="peSave" class="mt-3 bg-indigo-600 text-white px-4 py-2 rounded">Save Patient Data</button></details>`;
+  }
+
+  function bindPatientEdit(c) {
+    if (!$("peSave")) return;
+    $("peGender").value = c.gender || "";
+    $("peSave").onclick = async () => {
+      if (!val("peName")) return toast("Patient name is required", "error");
+      try {
+        const r = await post("rpc/cm_update_patient_main", { p_case_id: c.id, p_name: val("peName"), p_national_id: val("peNid"), p_mr_code: val("peDms"), p_phone: val("pePhone"), p_age: val("peAge") === null ? null : Number(val("peAge")), p_gender: val("peGender"), p_cancer_type: val("peCancer") });
+        const w = r.data?.warning || r.data?.[0]?.warning;
+        toast(w || "Patient data saved", w ? "error" : "success");
+        render();
+      } catch (e) { toast(errMsg(e, "Failed to save patient data"), "error"); }
+    };
   }
 
   /* ---------------- v3: clinical milestones, closure, supervisor review ---------------- */
