@@ -284,6 +284,13 @@
                                 <input type="date" id="enhancedDecreeFilterTo" class="p-1.5 border rounded-lg text-sm">
                             </div>
                             <div class="flex items-center gap-1">
+                                <input type="text" id="enhancedDecreeSearch" dir="auto" autocomplete="off"
+                                    placeholder="بحث: رقم القرار / الرقم القومي / اسم المريض"
+                                    class="p-1.5 border rounded-lg text-sm w-64"
+                                    oninput="emOnSearchInput()" onkeydown="if(event.key==='Enter'){emRunSearchNow();}">
+                                <button onclick="emClearSearch()" title="مسح البحث" class="text-gray-400 hover:text-gray-600 px-1"><i class="ri-close-circle-line"></i></button>
+                            </div>
+                            <div class="flex items-center gap-1">
                                 <label class="text-xs text-gray-500 whitespace-nowrap">المستخدم:</label>
                                 <select id="enhancedDecreeUserFilter" class="p-1.5 border rounded-lg text-sm" onchange="renderEnhancedDecreesTable()">
                                     <option value="">كل المستخدمين</option>
@@ -1109,11 +1116,15 @@
             if (fromEl) fromEl.value = '';
             if (toEl)   toEl.value   = '';
             if (pageSizeEl) pageSizeEl.value = '10';
+            const searchEl = document.getElementById('enhancedDecreeSearch');
+            if (searchEl) searchEl.value = '';
         }
         const fromDate = document.getElementById('enhancedDecreeFilterFrom')?.value || '';
         const toDate   = document.getElementById('enhancedDecreeFilterTo')?.value   || '';
         const hasPeriodFilter = !!(fromDate || toDate);
         const pageSizeValue = document.getElementById('enhancedDecreePageSize')?.value || '10';
+        // Search term: strip characters that would break the PostgREST or=() / ilike syntax
+        const searchTerm = (document.getElementById('enhancedDecreeSearch')?.value || '').replace(/[,()*%\\]/g, ' ').trim();
 
         const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
@@ -1130,7 +1141,25 @@
             let orders = [];
             let ordersOffset = 0;
 
-            if (!hasPeriodFilter && pageSizeValue !== 'all') {
+            // Search (decree number / patient name / national id): runs on the whole
+            // table, ignoring the "last N" size; the date range still applies if set.
+            let searchFilter = '';
+            if (searchTerm) {
+                const pat = encodeURIComponent(searchTerm);
+                let patientIds = [];
+                try {
+                    const pr = await axios.get(
+                        `${SUPABASE_URL}/rest/v1/patients?select=id&or=(name.ilike.*${pat}*,national_id.ilike.*${pat}*)&limit=500`,
+                        { headers }
+                    );
+                    patientIds = (pr.data || []).map(p => p.id);
+                } catch (e) { console.warn('patient search failed', e); }
+                const parts = [`decree_number.ilike.*${pat}*`];
+                if (patientIds.length) parts.push(`patient_id.in.(${patientIds.join(',')})`);
+                searchFilter = `&or=(${parts.join(',')})`;
+            }
+
+            if (!hasPeriodFilter && !searchTerm && pageSizeValue !== 'all') {
                 // Simple "last N" view — single request, no need to paginate.
                 const q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${parseInt(pageSizeValue, 10)}`;
                 const chunk = await axios.get(q, { headers });
@@ -1138,6 +1167,7 @@
             } else {
                 while (true) {
                     let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
+                    q += searchFilter;
                     if (fromDate) q += `&created_at=gte.${fromDate}T00:00:00`;
                     if (toDate)   q += `&created_at=lte.${toDate}T23:59:59`;
                     const chunk = await axios.get(q, { headers });
@@ -1149,7 +1179,10 @@
             }
 
             if (orders.length === 0) {
-                document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
+                emAllOrders = [];
+                document.getElementById('pendingDecreesListEnhanced').innerHTML = searchTerm
+                    ? `<div class="text-center text-gray-400 py-8">لا توجد نتائج للبحث عن "${escapeHtml(searchTerm)}"</div>`
+                    : '<div class="text-center text-gray-400 py-8">لا توجد خدمات مسجلة لقرارات مغلقة</div>';
                 return;
             }
 
@@ -1205,7 +1238,9 @@
             emCurrentUserIdCached = userId;
             emSelectedIds.clear();
 
-            const scopeLabel = hasPeriodFilter
+            const scopeLabel = searchTerm
+                ? `نتائج البحث عن "${escapeHtml(searchTerm)}"`
+                : hasPeriodFilter
                 ? `كل النتائج ضمن الفترة المحددة`
                 : (pageSizeValue === 'all' ? 'كل النتائج' : `آخر ${pageSizeValue}`);
             emScopeLabel = scopeLabel;
@@ -1216,6 +1251,24 @@
             console.error('Error loading pending decrees:', e);
             document.getElementById('pendingDecreesListEnhanced').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
         }
+    }
+
+    // ============ SEARCH (decree number / patient name / national id) ============
+
+    let emSearchTimer = null;
+    function emOnSearchInput() {
+        clearTimeout(emSearchTimer);
+        emSearchTimer = setTimeout(() => loadPendingDecreesEnhanced(), 450);
+    }
+    function emRunSearchNow() {
+        clearTimeout(emSearchTimer);
+        loadPendingDecreesEnhanced();
+    }
+    function emClearSearch() {
+        const el = document.getElementById('enhancedDecreeSearch');
+        if (!el || !el.value) return;
+        el.value = '';
+        emRunSearchNow();
     }
 
     // ============ TABS ============
@@ -1898,6 +1951,9 @@
             window.switchEnhancedDecreeTab = switchEnhancedDecreeTab;
             window.renderEnhancedDecreesTable = renderEnhancedDecreesTable;
             window.emSortBy = emSortBy;
+            window.emOnSearchInput = emOnSearchInput;
+            window.emRunSearchNow = emRunSearchNow;
+            window.emClearSearch = emClearSearch;
             window.toggleEmSelectAll = toggleEmSelectAll;
             window.toggleEmRowSelect = toggleEmRowSelect;
             window.clearEmSelection = clearEmSelection;

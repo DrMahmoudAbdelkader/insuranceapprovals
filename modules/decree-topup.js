@@ -1,0 +1,1040 @@
+/**
+ * decree-topup.js  —  تجديد نهاية المدة (top-up) module
+ *
+ * Standalone, same pattern as decree-status-tracking.js. Reads the view
+ * decree_topup_overview + table decree_topup_invoices (migrations 01–04) and calls
+ * only the topup_* RPCs. Never writes tables directly.
+ *
+ * What a user does here, per declined request whose admin letter says
+ * "التجديد في نهاية المده":
+ *   1. enter cycles received / remaining              -> topup_set_counts
+ *   2. (if needed) pick the protocol, or type previous decree numbers / receipt ids by hand
+ *   3. wait for the nightly evidence job, or press «طلب الفواتير الآن»
+ *   4. open each signed invoice; approve the ones flagged REVIEW  -> topup_approve_invoice
+ *   5. press «إنشاء طلب التجديد»  -> creates the retry request through the SAME RPC the
+ *      entry module uses (create_decree_request_case_v2) and links it (topup_link_case).
+ *      Sending it then goes through the normal إرسال flow; the pipeline attaches the
+ *      invoices and refuses to send until the evidence is READY (topup_gate.py + edge gate).
+ *
+ * Needs: axios, shared getHeaders(), SUPABASE_URL below, edge functions
+ *        topup-invoice-url and submit-decree-requests (action: "topup_evidence").
+ *
+ * v2: lists ONLY requests whose plan has a top-up rule (view filter, migration 05); shows the
+ *     request date + admin-letter date; and lists the patient's LATER requests with their live status
+ *     and, for admin letters, the response text — same rule/colors as decree-request-entry.js and
+ *     smc-submissions.js ("طلبات سابقة لهذا المريض"), but looking FORWARD from this request.
+ *
+ * v4: THREE kinds of administrative letter, each with its own group of tabs (migration 07, topup_report_fetch.py, topup_gate.py):
+ *     TOPUP «التجديد في نهاية المده» (as before; also reads the previous decree number/date out of the letter),
+ *     PREV_REPORT «يفاد بقرار اللجنه السابقه» (the previous decree's printed report is fetched and attached automatically),
+ *     ID_CARD «نوافي بصورة بطاقة الرقم القومي…» (administrative: replace the card in the patient's documents, then press «تم تصحيح البطاقة»).
+ *     A letter classified wrongly can be moved to the right group (topup_set_kind). Needs migration 07.
+ *
+ * v3: multi-select + bulk actions (lookup / retry invoices / save counts / approve / create renewals / close / wait / dismiss / reopen / set protocol)
+ *     on everything ticked in the current view; sorting (protocol / request date / admin-letter date / patient / detected) + filters (date ranges, protocol,
+ *     search); candidates already resolved by a later FINAL request are flagged ⚑ with a close button (topup_resolve /
+ *     topup_resolve_many); tabs «تم التجديد — متابعة» and «تم الحل» track the linked request's live status
+ *     (accepted / rejected / pending) as stamped by the status checker; «فحص قرارات المريض» button runs the SMC lookup
+ *     (migration 06 + topup_decree_lookup.py) and shows the patient's decrees: dates, expiry, open/closed, real value left.
+ *     Needs migration 06.
+ *
+ * Wiring: see loader.js notes delivered with this file (module id: decreetopup,
+ *         section id: decreeTopupSection, loader fn: loadDecreeTopup).
+ */
+(function (global) {
+    'use strict';
+
+    const MODULE_ID = 'decreetopup';
+    const SECTION_ID = 'decreeTopupSection';
+    const READY_FLAG = 'decreeTopupReady';
+    const TITLE = 'متابعة الخطابات الإداريه';
+    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const FN_URL = `${SUPABASE_URL}/functions/v1`;
+
+    const isFlagged = r => !!r.resolved_by_case_id && !['SUBMITTED', 'DISMISSED', 'RESOLVED'].includes(r.status);
+    const COMMON_TABS = [
+        { key: 'submitted', label: 'تم إرسال الطلب — متابعة', test: r => r.status === 'SUBMITTED' },
+        { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' },
+        { key: 'flagged', label: '⚑ محلولة تلقائياً', test: isFlagged },
+        { key: 'parked', label: 'مؤجل / مستبعد', test: r => r.status === 'WAIT_FOR_EXPIRY' || r.status === 'DISMISSED' },
+        { key: 'all', label: 'الكل', test: () => true }
+    ];
+    // Invoice-run outcome tabs: after an invoice run an entry moves to "extracted OK" or "problem" (with a one-line hint on the card)
+    const EV_OPEN = r => !['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'].includes(r.status);
+    const EV_QUEUED = ['PENDING', 'FETCHING', 'REPORT_PENDING'];
+    const EV_PROBLEM = ['FAILED', 'NEEDS_REVIEW', 'NO_PREVIOUS_DECREE', 'NEEDS_PROTOCOL'];
+    const TOPUP_TABS = [
+                { key: 'needs_counts', label: 'بحاجة لعدد الدورات', test: r => r.status === 'NEEDS_COUNTS' },
+                { key: 'evidence', label: '⏳ بانتظار / جارٍ طلب الفواتير', test: r => EV_OPEN(r) && EV_QUEUED.includes(r.evidence_status) },
+                { key: 'ev_err', label: '⚠ تعذّر الاستخراج / يحتاج مراجعة', test: r => EV_OPEN(r) && EV_PROBLEM.includes(r.evidence_status) },
+                { key: 'ev_ok', label: '✓ تم استخراج الفواتير', test: r => EV_OPEN(r) && r.evidence_status === 'READY' },
+                { key: 'ready', label: 'جاهز للتجديد', test: r => r.status === 'READY' }, ...COMMON_TABS];
+    // kinds that run the SAME workflow (cycle counts + protocol + signed invoices + report sentence)
+    const TOPUP_LIKE = ['TOPUP', 'PREV_INCLUSIVE'];
+    const isTopupLike = k => TOPUP_LIKE.includes(k);
+    const KINDS = {
+        TOPUP: { label: 'التجديد في نهاية المدة', short: 'تجديد', intro: 'طلبات رُفضت بخطاب إداري يتضمن «التجديد في نهاية المده» (للخطط التي لها قاعدة تجديد فقط). أدخل عدد الدورات، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ طلب التجديد.',
+            tabs: TOPUP_TABS },
+        PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل» (نفقات القرار السابق تغطي المطلوب). نفس مسار التجديد: أدخل عدد الدورات المستلمة والمتبقية، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ الطلب من جديد. الخطط غير المرتبطة ببروتوكول (مثل العلاج التدعيمي) تظهر بحالة «يلزم تحديد البروتوكول».',
+            tabs: TOPUP_TABS },
+        PREV_REPORT: { label: 'طلب ارفاق القرار السابق', short: 'تقرير سابق', intro: 'خطابات تطلب «قرار اللجنة السابقة». يطلب النظام تلقائياً تقرير آخر قرار صدر لنفس الخطة (توصية المجلس الطبي المتخصص) ويُرفقه بالطلب الجديد. راجع التقرير ثم أنشئ الطلب.',
+            tabs: [
+                { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
+                { key: 'rp_err', label: '⚠ تعذّر طلب التقرير / يحتاج مراجعة', test: r => EV_OPEN(r) && EV_PROBLEM.includes(r.evidence_status) },
+                { key: 'rp_ready', label: 'جاهز لإنشاء الطلب', test: r => r.status === 'READY' }, ...COMMON_TABS] },
+        ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. هذه مشكلة إدارية: استبدل صورة البطاقة في مستندات المريض بصورة صحيحة، ثم اضغط «تم تصحيح البطاقة» ليصبح الطلب جاهزاً للإرسال من جديد.',
+            tabs: [
+                { key: 'id_open', label: 'بحاجة لتصحيح البطاقة', test: r => r.status === 'DETECTED' },
+                { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => r.status === 'READY' }, ...COMMON_TABS] }
+    };
+    const kindOf = r => (r && r.kind) || 'TOPUP';
+    let activeKind = 'TOPUP';
+    const curTabs = () => KINDS[activeKind].tabs;
+    const rowsOfKind = () => rows.filter(r => kindOf(r) === activeKind);
+    const TRACK_TABS = ['submitted', 'resolved'];
+    const TRACK_CHIPS = [['all', 'الكل'], ['pending', 'قيد المتابعة'], ['accepted', 'تم القبول'], ['rejected', 'رُفض']];
+    const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    const toMs = v => { if (!v) return 0; const t = new Date(v).getTime(); return isNaN(t) ? 0 : t; };
+    const SORTS = {
+        letter_desc: ['تاريخ الخطاب — الأحدث أولاً', (a, b) => toMs(letterDate(b)) - toMs(letterDate(a))],
+        letter_asc: ['تاريخ الخطاب — الأقدم أولاً', (a, b) => toMs(letterDate(a)) - toMs(letterDate(b))],
+        req_desc: ['تاريخ الطلب — الأحدث أولاً', (a, b) => toMs(reqDate(b)) - toMs(reqDate(a))],
+        req_asc: ['تاريخ الطلب — الأقدم أولاً', (a, b) => toMs(reqDate(a)) - toMs(reqDate(b))],
+        protocol: ['البروتوكول', (a, b) => String(a.protocol_label_ar || 'ي').localeCompare(String(b.protocol_label_ar || 'ي'), 'ar') || toMs(letterDate(b)) - toMs(letterDate(a))],
+        patient: ['اسم المريض', (a, b) => String(a.patient_name || '').localeCompare(String(b.patient_name || ''), 'ar')],
+        detected_desc: ['تاريخ الرصد — الأحدث أولاً', (a, b) => toMs(b.detected_at) - toMs(a.detected_at)]
+    };
+    const EVIDENCE_AR = {
+        PENDING: 'بانتظار الطلب', FETCHING: 'جارٍ الطلب', READY: 'جاهزة', NEEDS_REVIEW: 'تحتاج مراجعة',
+        NO_PREVIOUS_DECREE: 'لا يوجد قرار سابق', NEEDS_PROTOCOL: 'يلزم تحديد البروتوكول', FAILED: 'فشل الطلب', REPORT_PENDING: 'بانتظار طلب التقرير'
+    };
+    const INV_AR = { OK: 'معتمدة', REVIEW: 'تحتاج مراجعة', FAILED: 'فشلت' };
+
+    let rows = [];
+    let invoicesByCand = new Map();
+    let protocols = [];
+    let activeTab = 'needs_counts';   // key inside KINDS[activeKind].tabs
+    let followupsByCand = new Map();   // candidate id -> later requests of the same patient
+    let letterDateByCase = new Map();  // source case id -> committee date of the admin letter
+    let busy = false;
+    let sortKey = 'letter_desc';
+    const selected = new Set();        // candidate ids ticked for a bulk action
+    let visibleIds = [];               // ids shown in the current tab/filter view
+    let trackFilter = 'all';
+    const F = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' };
+    let lookupByCand = new Map();      // candidate id -> decrees read from SMC (decree_topup_lookup_view)
+    let pollTimer = null, pollUntil = 0, filterTimer = null;
+    const reqDate = r => r.request_submitted_at || r.request_created_at;
+    const letterDate = r => letterDateByCase.get(Number(r.source_case_id)) || r.detected_at;
+    const inRange = (v, from, to) => {
+        if (!from && !to) return true;
+        const t = toMs(v);
+        if (!t) return false;
+        if (from && t < toMs(from + 'T00:00:00')) return false;
+        if (to && t > toMs(to + 'T23:59:59')) return false;
+        return true;
+    };
+    function applyFilters(list) {
+        const q = F.q.trim().toLowerCase();
+        return list.filter(r =>
+            (!q || [r.patient_name, r.national_id, r.request_number, r.plan_text, r.patient_file_number]
+                .some(x => String(x ?? '').toLowerCase().includes(q)))
+            && (!isTopupLike(activeKind) || !F.protocol || (F.protocol === '__none' ? !r.protocol_key : r.protocol_key === F.protocol))
+            && inRange(reqDate(r), F.reqFrom, F.reqTo)
+            && inRange(letterDate(r), F.letFrom, F.letTo));
+    }
+    const sortRows = list => [...list].sort(SORTS[sortKey][1]);
+
+    global[READY_FLAG] = true;
+
+    // ─── helpers ─────────────────────────────────────────────────────────
+    const getHeaders = () => (global.getHeaders ? global.getHeaders() : {});
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    function toast(msg, type = 'info') {
+        if (typeof global.showToast === 'function') global.showToast(msg, type);
+        else console[type === 'error' ? 'error' : 'log'](msg);
+    }
+    function errText(e) {
+        return e?.response?.data?.message || e?.response?.data?.error || e?.response?.data?.hint || e?.message || 'خطأ غير معروف';
+    }
+    async function rpc(name, body) {
+        const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/${name}`, body,
+            { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+        return Array.isArray(res.data) ? res.data[0] : res.data;
+    }
+    const section = () => document.getElementById(SECTION_ID);
+    const byId = id => rows.find(r => String(r.id) === String(id));
+    function hasAccess() {
+        if (global.AccessControl) return global.AccessControl.canAccess(MODULE_ID);
+        return typeof global.isAppOwner === 'function' && global.isAppOwner();
+    }
+    function parseList(text) {
+        return String(text || '').split(/[\s,،;\n]+/).map(s => s.trim()).filter(Boolean);
+    }
+    function fmtDate(v) {
+        if (!v) return '';
+        const d = new Date(v);
+        return isNaN(d) ? '' : d.toLocaleDateString('en-GB');
+    }
+
+    // Same rules as decree-request-entry.js (dreCaseIsAdminLetter / dreCaseStatusLabel / dreRecentRequestColor)
+    function isLetter(o) {
+        return o.attempt_status === 'ADMIN_LETTER' || o.case_status === 'ADMIN_LETTER'
+            || o.case_status === 'FINAL_DECLINED' || o.smc_status_normalized === 'Admin_Letter';
+    }
+    function statusLabel(o) {
+        const raw = String(o.smc_status_raw || '').trim();
+        return raw || String(o.attempt_status || o.case_status || '-');
+    }
+    function statusColor(o) {
+        if (isLetter(o)) return '#be123c';                                              // rose — admin letter
+        if (o.case_status === 'FINAL_APPROVED') return '#15803d';                       // green — approved
+        if (o.case_status === 'CANCELLED' || o.case_status === 'CLOSED') return '#94a3b8'; // grey — inactive
+        return '#0369a1';                                                               // blue — in progress
+    }
+    function fmtAnyDate(v) {
+        if (!v) return '';
+        const d = new Date(v);
+        return isNaN(d) ? String(v) : d.toLocaleDateString('en-GB');
+    }
+    const chunks = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+
+    // ─── data ────────────────────────────────────────────────────────────
+    async function loadData() {
+        const headers = getHeaders();
+        const [ov, pr, inc] = await Promise.all([
+            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=*&order=id.desc&limit=1000`, { headers }),
+            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar&is_active=eq.true&order=priority.asc`, { headers }),
+            // «القرار السابق شامل» has its own view (migration 08, no plan filter); missing view => tab simply empty
+            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&order=id.desc&limit=1000`, { headers }).catch(() => ({ data: [] }))
+        ]);
+        const inclusiveRows = inc.data || [];
+        rows = (ov.data || []).filter(r => kindOf(r) !== 'PREV_INCLUSIVE').concat(inclusiveRows);
+        protocols = pr.data || [];
+        invoicesByCand = new Map();
+        const ids = rows.map(r => r.id);
+        for (let i = 0; i < ids.length; i += 150) {
+            const chunk = ids.slice(i, i + 150);
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/decree_topup_invoices?select=id,candidate_id,decree_number,receipt_id,status,signed_source,message,page_count,r2_key,doc_kind&candidate_id=in.(${chunk.join(',')})&order=decree_number.asc,receipt_id.asc`,
+                { headers });
+            for (const inv of res.data || []) {
+                if (!invoicesByCand.has(inv.candidate_id)) invoicesByCand.set(inv.candidate_id, []);
+                invoicesByCand.get(inv.candidate_id).push(inv);
+            }
+        }
+        // what the "فحص قرارات المريض" job read from SMC (migration 06 view; matching is computed live in the DB)
+        lookupByCand = new Map();
+        try {
+            const lids = rows.filter(r => r.lookup_finished_at || r.lookup_status).map(r => r.id);
+            for (let i = 0; i < lids.length; i += 150) {
+                const res = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/decree_topup_lookup_view?select=*&candidate_id=in.(${lids.slice(i, i + 150).join(',')})&order=decree_date.desc.nullslast`,
+                    { headers });
+                for (const d of res.data || []) {
+                    if (!lookupByCand.has(d.candidate_id)) lookupByCand.set(d.candidate_id, []);
+                    lookupByCand.get(d.candidate_id).push(d);
+                }
+            }
+        } catch (e) { console.warn('[decree-topup] lookup view not loaded (migration 06?)', e); }
+        try { await loadHistory(); }
+        catch (e) { followupsByCand = new Map(); console.warn('[decree-topup] request history not loaded', e); }
+    }
+
+    // Later requests for the same patient (everything created AFTER the declined request), each with its live
+    // SMC status and, for admin letters, the letter text. Built like the entry module: the cases table is the
+    // complete list, decree_request_case_export adds status/letter detail, and decree_smc_status_tracking is a
+    // best-effort source for plan wording and the letter's committee date. Never blocks the page if one fails.
+    async function loadHistory() {
+        followupsByCand = new Map();
+        letterDateByCase = new Map();
+        const headers = getHeaders();
+        const pids = [...new Set(rows.map(r => r.patient_id).filter(v => v != null))];
+        if (!pids.length) return;
+        const dates = rows.map(r => r.request_created_at || r.request_submitted_at || r.detected_at).filter(Boolean).sort();
+        const since = dates.length ? `&created_at=gte.${encodeURIComponent(dates[0])}` : '';
+
+        const cases = new Map();     // case_id -> merged row
+        for (const ch of chunks(pids, 40)) {
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,created_at,case_status&patient_id=in.(${ch.join(',')})${since}&order=created_at.asc&limit=1000`, { headers });
+            for (const c of res.data || []) cases.set(Number(c.id), { case_id: Number(c.id), patient_id: c.patient_id, created_at: c.created_at, case_status: c.case_status });
+        }
+        try {
+            for (const ch of chunks(pids, 40)) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_case_export?select=case_id,patient_id,created_at,case_status,attempt_status,smc_status_raw,smc_status_normalized,response_text,reception_display_name,website_request_id&patient_id=in.(${ch.join(',')})${since}&order=created_at.desc&limit=1000`, { headers });
+                const seen = new Set();
+                for (const e of res.data || []) {
+                    const id = Number(e.case_id);
+                    if (seen.has(id)) continue;                       // one row per case (latest first)
+                    seen.add(id);
+                    cases.set(id, { ...(cases.get(id) || {}), ...e, case_id: id });
+                }
+            }
+        } catch (e) { console.warn('[decree-topup] decree_request_case_export not available - status detail limited', e); }
+
+        // best effort: plan wording for requests without a saved plan + the admin letter's committee date
+        const wantTracking = new Set(rows.map(r => Number(r.source_case_id)));
+        for (const c of cases.values()) if (!(c.reception_display_name || '').trim()) wantTracking.add(c.case_id);
+        const rawPlan = new Map();
+        try {
+            for (const ch of chunks([...wantTracking], 100)) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_smc_status_tracking?select=case_id,treatment_plan_text,admin_letter_committee_date&case_id=in.(${ch.join(',')})`, { headers });
+                for (const t of res.data || []) {
+                    if (t.treatment_plan_text) rawPlan.set(Number(t.case_id), t.treatment_plan_text);
+                    if (t.admin_letter_committee_date) letterDateByCase.set(Number(t.case_id), t.admin_letter_committee_date);
+                }
+            }
+        } catch (e) { console.warn('[decree-topup] decree_smc_status_tracking not available - plan/letter dates limited', e); }
+
+        const all = [...cases.values()];
+        for (const r of rows) {
+            const from = new Date(r.request_created_at || r.request_submitted_at || r.detected_at || 0).getTime();
+            const later = all
+                .filter(o => Number(o.patient_id) === Number(r.patient_id)
+                    && o.case_id !== Number(r.source_case_id)
+                    && o.created_at && new Date(o.created_at).getTime() > from)
+                .map(o => ({ ...o, plan_name: (o.reception_display_name || '').trim() || rawPlan.get(o.case_id) || 'بلا خطة' }))
+                .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+            followupsByCand.set(r.id, later);
+        }
+    }
+
+    async function refresh(manual) {
+        try {
+            await loadData();
+            render();
+            if (anyLookupActive() && Date.now() > pollUntil) pollUntil = Date.now() + 12 * 60 * 1000;
+            schedulePoll();
+            if (manual) toast('تم تحديث البيانات', 'success');
+        } catch (e) {
+            const s = section();
+            if (s) s.innerHTML = `<div style="padding:16px;border-radius:8px;background:#fef3c7;color:#92400e">
+                لم يتم تحميل بيانات التجديد. تأكد من تشغيل ملفات SQL (01–07). ${esc(errText(e))}</div>`;
+            console.error('[decree-topup] load failed', e);
+        }
+    }
+
+    // ─── render ──────────────────────────────────────────────────────────
+    function render() {
+        const s = section();
+        if (!s) return;
+        const protoOpts = protocols.map(p => `<option value="${esc(p.protocol_key)}" ${F.protocol === p.protocol_key ? 'selected' : ''}>${esc(p.label_ar)}</option>`).join('');
+        const inp = 'border rounded px-2 py-1 text-sm bg-white';
+        s.innerHTML = `
+        <div dir="rtl" class="p-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-xl font-bold">${TITLE}</h2>
+            <div class="flex gap-2">
+              <button data-act="refresh" class="px-3 py-2 rounded-lg bg-gray-100 hover:bg-gray-200">تحديث</button>
+              <button data-act="fetch-now" class="px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700" title="يشغّل: فحص قرارات المريض ← طلب تقارير القرارات السابقة ← طلب الفواتير الموقّعة">تشغيل الطلب الآن</button>
+            </div>
+          </div>
+          <div id="tpKinds" class="flex flex-wrap gap-2"></div>
+          <p id="tpIntro" class="text-sm text-gray-600"></p>
+
+          <div class="border rounded-xl p-3 bg-slate-50 space-y-2">
+            <div class="flex flex-wrap items-end gap-3">
+              <label class="text-xs">ترتيب حسب
+                <select data-flt="sort" class="block ${inp}">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === sortKey ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></label>
+              <label class="text-xs" style="${isTopupLike(activeKind) ? '' : 'display:none'}">البروتوكول
+                <select data-flt="protocol" class="block ${inp}"><option value="">الكل</option>${protoOpts}<option value="__none" ${F.protocol === '__none' ? 'selected' : ''}>بدون بروتوكول</option></select></label>
+              <label class="text-xs">بحث (اسم / رقم قومي / رقم الطلب)
+                <input data-flt="q" type="search" value="${esc(F.q)}" class="block w-56 ${inp}"></label>
+            </div>
+            <div class="flex flex-wrap items-end gap-3">
+              <label class="text-xs">تاريخ الطلب من<input data-flt="reqFrom" type="date" value="${esc(F.reqFrom)}" class="block ${inp}"></label>
+              <label class="text-xs">إلى<input data-flt="reqTo" type="date" value="${esc(F.reqTo)}" class="block ${inp}"></label>
+              <label class="text-xs">تاريخ الخطاب من<input data-flt="letFrom" type="date" value="${esc(F.letFrom)}" class="block ${inp}"></label>
+              <label class="text-xs">إلى<input data-flt="letTo" type="date" value="${esc(F.letTo)}" class="block ${inp}"></label>
+              <button data-act="reset-filters" class="px-3 py-1.5 rounded bg-gray-200 hover:bg-gray-300 text-sm">مسح الفلاتر</button>
+            </div>
+          </div>
+
+          <div id="tpBulk"></div>
+          <div id="tpTabs" class="flex flex-wrap gap-2"></div>
+          <div id="tpTrack"></div>
+          <div id="tpSel"></div>
+          <div id="tpList" class="space-y-3"></div>
+        </div>`;
+        renderList();
+    }
+
+    // re-draws only the bulk bar, tabs and list (so typing in a filter box never loses focus)
+    function renderList() {
+        const s = section();
+        if (!s || !s.querySelector('#tpList')) return render();
+        if (!curTabs().some(t => t.key === activeTab)) activeTab = curTabs()[0].key;
+        const tab = curTabs().find(t => t.key === activeTab);
+        const kRows = rowsOfKind();
+        const inTab = applyFilters(kRows.filter(tab.test));
+
+        s.querySelector('#tpKinds').innerHTML = Object.entries(KINDS).map(([k, m]) => {
+            const open = rows.filter(r => kindOf(r) === k && isOpen(r)).length;
+            return `<button data-act="kind" data-kind="${k}" class="px-4 py-2 rounded-xl border-2 font-semibold ${k === activeKind ? 'bg-slate-800 text-white border-slate-800' : 'bg-white hover:bg-gray-50 border-gray-200'}">${m.label} <span class="px-2 py-0.5 rounded-full text-xs ${k === activeKind ? 'bg-white text-slate-800' : 'bg-gray-100 text-gray-700'}">${open}</span></button>`;
+        }).join('');
+        s.querySelector('#tpIntro').textContent = KINDS[activeKind].intro;
+
+        s.querySelector('#tpTabs').innerHTML = curTabs().map(t => `
+            <button data-act="tab" data-tab="${t.key}" class="px-3 py-1.5 rounded-lg ${t.key === activeTab ? 'bg-indigo-600 text-white' : 'bg-gray-100 hover:bg-gray-200'}">
+              ${t.label} (${applyFilters(kRows.filter(t.test)).length})</button>`).join('');
+
+        const flagged = kRows.filter(isFlagged);
+        s.querySelector('#tpBulk').innerHTML = flagged.length ? `
+            <div class="p-3 rounded-xl border border-emerald-300 bg-emerald-50 text-sm flex flex-wrap items-center justify-between gap-2">
+              <span>⚑ <b>${flagged.length}</b> حالة يبدو أنها حُلّت بالفعل (طلب لاحق لنفس المريض والبروتوكول وصل إلى «قرار نهائي»).</span>
+              <span class="flex gap-2">
+                ${activeTab !== 'flagged' ? '<button data-act="tab" data-tab="flagged" class="px-3 py-1 rounded bg-white border">عرضها</button>' : ''}
+                <button data-act="resolve-flagged" class="px-3 py-1 rounded bg-emerald-600 text-white">إغلاقها كلها</button>
+              </span></div>` : '';
+
+        let list = inTab, trackHtml = '';
+        if (TRACK_TABS.includes(activeTab)) {
+            const outcomeOf = r => trackOutcome(trackedCase(r), r).k;
+            const cnt = Object.fromEntries(TRACK_CHIPS.map(([k]) => [k, k === 'all' ? inTab.length : inTab.filter(r => outcomeOf(r) === k).length]));
+            trackHtml = `<div class="flex flex-wrap items-center gap-2 text-sm"><span class="text-gray-600">حالة الطلب المتابَع:</span>${TRACK_CHIPS.map(([k, l]) => `
+                <button data-act="track-filter" data-k="${k}" class="px-2.5 py-1 rounded-full border ${k === trackFilter ? 'bg-slate-800 text-white' : 'bg-white hover:bg-gray-100'}">${l} (${cnt[k]})</button>`).join('')}
+                <span class="text-xs text-gray-500">تُحدَّث الحالة تلقائياً من الفحص الليلي لحالة الطلبات.</span></div>`;
+            if (trackFilter !== 'all') list = inTab.filter(r => outcomeOf(r) === trackFilter);
+        }
+        s.querySelector('#tpTrack').innerHTML = trackHtml;
+        list = sortRows(list);
+        visibleIds = list.map(r => r.id);
+        for (const id of [...selected]) if (!visibleIds.includes(id)) selected.delete(id);   // only what is on screen stays selected
+        s.querySelector('#tpList').innerHTML = list.length
+            ? list.map(card).join('')
+            : '<div class="text-gray-500 p-6 text-center">لا توجد حالات في هذا التبويب بهذه الفلاتر</div>';
+        renderSelBar();
+    }
+
+    // request date + admin-letter date
+    function datesLine(r) {
+        const reqDate = r.request_submitted_at || r.request_created_at;
+        const committee = letterDateByCase.get(Number(r.source_case_id));
+        const letter = committee
+            ? `<b>${esc(fmtAnyDate(committee))}</b> <span class="text-gray-500">(تاريخ لجنة الخطاب)</span>`
+            : `<b>${esc(fmtDate(r.detected_at))}</b> <span class="text-gray-500">(تاريخ رصد النظام للخطاب)</span>`;
+        const seen = committee && r.detected_at ? `<span>رصدها النظام: <b>${esc(fmtDate(r.detected_at))}</b></span>` : '';
+        return `<div class="text-xs text-gray-700 flex flex-wrap gap-x-4 gap-y-0.5 mt-1">
+            <span>تاريخ الطلب: <b>${esc(fmtDate(reqDate) || '—')}</b></span>
+            <span>تاريخ استلام الخطاب: ${letter}</span>${seen}</div>`;
+    }
+
+    // later requests of the same patient: date · plan · live status · admin-letter text (toggle)
+    function followupsBox(r) {
+        const items = followupsByCand.get(r.id) || [];
+        if (!items.length) return `<div class="text-xs text-gray-500">لا توجد طلبات أخرى لهذا المريض بعد هذا الطلب.</div>`;
+        const lines = items.map(o => {
+            const tid = `tp-fu-${r.id}-${o.case_id}`;
+            const text = (o.response_text || '').trim();
+            const toggle = isLetter(o)
+                ? (text
+                    ? ` <span data-act="toggle-letter" data-target="${tid}" style="cursor:pointer;text-decoration:underline;color:#be123c;">عرض نص الخطاب</span>
+                       <div id="${tid}" style="display:none;white-space:pre-wrap;background:#fff7ed;border:1px solid #fed7aa;border-radius:4px;padding:4px 6px;margin-top:2px;color:#7c2d12;">${esc(text)}</div>`
+                    : ' <span style="opacity:.65;">— لا يوجد نص خطاب محفوظ بعد</span>')
+                : '';
+            const isRetry = Number(r.topup_case_id) === o.case_id;
+            return `<div style="line-height:1.7;">
+                <span class="text-gray-500">${esc(fmtAnyDate(o.created_at))}</span> ·
+                <span style="color:${statusColor(o)};"><strong>${esc(o.plan_name)}</strong>: ${esc(statusLabel(o))}</span>
+                ${isRetry ? '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">طلب التجديد</span>' : ''}${toggle}</div>`;
+        }).join('');
+        return `<div class="border rounded-lg p-2 bg-slate-50 text-xs">
+            <div class="font-semibold text-slate-700 mb-1">طلبات لاحقة لهذا المريض بعد هذا الطلب (${items.length})</div>${lines}</div>`;
+    }
+
+    // one-line "what went wrong" for entries whose invoice run did not end READY (text comes from topup_evidence_fetch.py)
+    function evidenceHint(r, invs) {
+        if (kindOf(r) === 'ID_CARD') return r.evidence_message ? `<div class="text-xs p-2 rounded bg-amber-50 text-amber-900">${esc(r.evidence_message)}</div>` : '';
+        const problem = EV_PROBLEM.includes(r.evidence_status);
+        const bad = (invs || []).filter(i => i.status && i.status !== 'OK');
+        const lines = bad.slice(0, 4).map(i => `<li>${esc(i.doc_kind === 'PREV_REPORT' ? 'تقرير' : 'إيصال')} <b>${esc(i.receipt_id || '')}</b>: ${esc((i.message || INV_AR[i.status] || i.status).split(' | ')[0])}</li>`).join('');
+        const more = bad.length > 4 ? `<li>… و${bad.length - 4} أخرى</li>` : '';
+        const msg = r.evidence_message ? `<div>${problem ? '⚠ ' : ''}${esc(r.evidence_message)}</div>` : '';
+        if (!msg && !lines) return '';
+        return `<div class="text-xs p-2 rounded ${problem ? 'bg-rose-50 text-rose-900 border border-rose-200' : 'bg-amber-50 text-amber-900'}">${msg}${problem && lines ? `<ul class="list-disc pr-5 mt-1">${lines}${more}</ul>` : ''}</div>`;
+    }
+
+    function card(r) {
+        const invs = invoicesByCand.get(r.id) || [];
+        const parked = r.status === 'WAIT_FOR_EXPIRY' || r.status === 'DISMISSED';
+        const done = r.status === 'SUBMITTED' || r.status === 'RESOLVED';
+        const unit = r.unit_word_ar || 'دورة';
+        const kind = kindOf(r);
+        const evWord = kind === 'PREV_REPORT' ? 'التقرير' : 'الفواتير';
+        const evBadge = kind === 'ID_CARD' ? `<span class="px-2 py-0.5 rounded text-xs ${r.id_fixed_at ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${r.id_fixed_at ? 'تم تصحيح البطاقة' : 'بحاجة لتصحيح البطاقة'}</span>`
+          : `<span class="px-2 py-0.5 rounded text-xs ${r.evidence_status === 'READY' ? 'bg-emerald-100 text-emerald-800' : ['FAILED', 'NO_PREVIOUS_DECREE', 'NEEDS_PROTOCOL', 'NEEDS_REVIEW'].includes(r.evidence_status) ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'}">
+            ${evWord}: ${esc(EVIDENCE_AR[r.evidence_status] || r.evidence_status)}</span>`;
+        const linked = r.topup_case_id
+            ? `<span class="text-xs text-indigo-700">طلب التجديد: #${esc(r.topup_case_id)} (${esc(r.topup_case_status || '')})</span>` : '';
+
+        const countsBox = !isTopupLike(kind) ? '' : done ? `<div class="text-sm">مستلم: <b>${esc(r.cycles_received ?? '-')}</b> — متبقي: <b>${esc(r.cycles_remaining ?? '-')}</b> ${esc(unit)}</div>` : `
+          <div class="flex flex-wrap items-end gap-2">
+            <label class="text-sm">${esc(unit)} مستلمة<input type="number" min="0" data-f="recv" data-id="${r.id}" value="${r.cycles_received ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
+            <label class="text-sm">${esc(unit)} متبقية<input type="number" min="0" data-f="rem" data-id="${r.id}" value="${r.cycles_remaining ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
+            <button data-act="save-counts" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-800 text-white">حفظ</button>
+          </div>`;
+
+        const protocolBox = (isTopupLike(kind) && !done && (r.evidence_status === 'NEEDS_PROTOCOL' || !r.protocol_key)) ? `
+          <div class="flex items-end gap-2">
+            <label class="text-sm">البروتوكول
+              <select data-f="proto" data-id="${r.id}" class="block border rounded px-2 py-1">
+                <option value="">اختر…</option>${protocols.map(p => `<option value="${esc(p.protocol_key)}" ${p.protocol_key === r.protocol_key ? 'selected' : ''}>${esc(p.label_ar)}</option>`).join('')}
+              </select></label>
+            <button data-act="save-proto" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-800 text-white">حفظ</button>
+          </div>` : '';
+
+        const reportManualBox = (kind === 'PREV_REPORT' && !done && !parked) ? `
+          <details class="text-sm"><summary class="cursor-pointer text-indigo-700">تحديد رقم القرار السابق يدوياً (بدل أحدث قرار لنفس الخطة)</summary>
+            <div class="mt-2"><label>رقم القرار (سطر لكل رقم — يُستخدم أحدثها)
+              <textarea data-f="mdec" data-id="${r.id}" rows="2" class="block w-full border rounded px-2 py-1">${esc((r.manual_decree_numbers || []).join('\n'))}</textarea>
+              <button data-act="save-mdec" data-id="${r.id}" class="mt-1 px-3 py-1 rounded bg-gray-800 text-white">حفظ وإعادة طلب التقرير</button></label></div></details>` : '';
+        const idBox = kind !== 'ID_CARD' ? '' : r.id_fixed_at ? `
+          <div class="p-3 rounded-lg border border-emerald-300 bg-emerald-50 text-sm flex flex-wrap items-center justify-between gap-2">
+            <span>✔ تم تصحيح البطاقة بتاريخ <b>${esc(fmtDate(r.id_fixed_at))}</b>${r.id_fixed_note ? ` — ${esc(r.id_fixed_note)}` : ''}</span>
+            ${done ? '' : `<button data-act="id-unfix" data-id="${r.id}" class="px-3 py-1 rounded bg-white border">تراجع عن التصحيح</button>`}</div>` : `
+          <div class="p-3 rounded-lg border border-amber-300 bg-amber-50 text-sm space-y-2">
+            <div>راجع ملف المريض واستبدل صورة بطاقة الرقم القومي (منتهية / غير واضحة / وجه واحد فقط) بصورة <b>واضحة وسارية على الوجهين</b>، ثم اضغط الزر.</div>
+            <div class="flex flex-wrap items-end gap-2">
+              <input data-f="idnote" data-id="${r.id}" placeholder="ملاحظة (اختياري)" class="border rounded px-2 py-1 bg-white w-64">
+              <button data-act="id-fix" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">✔ تم تصحيح البطاقة</button></div></div>`;
+        const letterPrev = (r.letter_prev_decree && kind !== 'ID_CARD') ? `<div class="text-xs p-2 rounded bg-sky-50 text-sky-900">القرار السابق المذكور في الخطاب: <b class="font-mono">${esc(r.letter_prev_decree)}</b>${r.letter_prev_decree_date ? ` · تاريخ إصداره ${esc(fmtAnyDate(r.letter_prev_decree_date))}` : ''}</div>` : '';
+        const manualBox = (isTopupLike(kind) && !done && ['NO_PREVIOUS_DECREE', 'FAILED', 'NEEDS_REVIEW'].includes(r.evidence_status)) ? `
+          <details class="text-sm"><summary class="cursor-pointer text-indigo-700">إدخال قرارات / إيصالات سابقة يدوياً</summary>
+            <div class="grid md:grid-cols-2 gap-2 mt-2">
+              <label>أرقام القرارات السابقة (سطر لكل رقم)
+                <textarea data-f="mdec" data-id="${r.id}" rows="2" class="block w-full border rounded px-2 py-1">${esc((r.manual_decree_numbers || []).join('\n'))}</textarea>
+                <button data-act="save-mdec" data-id="${r.id}" class="mt-1 px-3 py-1 rounded bg-gray-800 text-white">حفظ وإعادة الطلب</button></label>
+              <label>أرقام الإيصالات (ReceiptId)
+                <textarea data-f="mrec" data-id="${r.id}" rows="2" class="block w-full border rounded px-2 py-1">${esc((r.manual_receipt_ids || []).join('\n'))}</textarea>
+                <button data-act="save-mrec" data-id="${r.id}" class="mt-1 px-3 py-1 rounded bg-gray-800 text-white">حفظ وإعادة الطلب</button></label>
+            </div></details>` : '';
+
+        const invBox = (kind !== 'ID_CARD' && invs.length) ? `
+          <div class="border rounded divide-y text-sm">${invs.map(i => `
+            <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <div>${i.doc_kind === 'PREV_REPORT' ? 'ارفاق قرار' : 'قرار'} <b>${esc(i.decree_number)}</b>${i.doc_kind === 'PREV_REPORT' ? '' : ` · إيصال ${esc(i.receipt_id)}`} · ${esc(INV_AR[i.status] || i.status)}
+                ${i.signed_source === 'rendered_fallback' ? '<span class="text-amber-700">(موقّعة آلياً)</span>' : ''}
+                ${i.message ? `<div class="text-xs text-gray-500">${esc(i.message)}</div>` : ''}</div>
+              <div class="flex gap-2">
+                ${i.r2_key ? `<button data-act="open-inv" data-inv="${i.id}" class="px-2 py-1 rounded bg-gray-100 hover:bg-gray-200">عرض</button>` : ''}
+                ${i.status === 'REVIEW' && i.r2_key && !done ? `<button data-act="approve-inv" data-inv="${i.id}" class="px-2 py-1 rounded bg-emerald-600 text-white">اعتماد</button>` : ''}
+              </div></div>`).join('')}</div>` : '';
+
+        const actions = [];
+        if (!done && !parked) {
+            if (kind !== 'ID_CARD' && r.evidence_status !== 'FETCHING') actions.push(`<button data-act="retry-ev" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">${kind === 'PREV_REPORT' ? 'إعادة طلب التقرير' : 'إعادة طلب الفواتير (استبدال القديمة)'}</button>`);
+            if (r.status === 'READY' && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
+            if (replacesInvoices(r) && invs.some(i => i.doc_kind !== 'PREV_REPORT')) actions.push(`<button data-act="clear-inv" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-50 text-rose-800 hover:bg-rose-100" title="يحذف الفواتير المخزنة (ملفات + سجلات) لهذه الحالة">حذف الفواتير</button>`);
+            if (r.topup_case_id) actions.push(`<button data-act="unlink" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">فك الربط</button>`);
+            actions.push(`<button data-act="resolve" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-100 text-emerald-900">إغلاق (تم الحل)</button>`);
+            actions.push(`<span class="inline-flex items-center gap-1"><select data-f="kind" data-id="${r.id}" class="border rounded px-2 py-1 text-sm bg-white">${Object.entries(KINDS).filter(([k]) => k !== 'PREV_INCLUSIVE' || k === kind).map(([k, m]) => `<option value="${k}" ${k === kind ? 'selected' : ''}>${m.short}</option>`).join('')}</select><button data-act="set-kind" data-id="${r.id}" class="px-2 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-sm" title="الخطاب صُنّف خطأً؟ انقله إلى المجموعة الصحيحة">نقل</button></span>`);
+            actions.push(`<button data-act="wait" data-id="${r.id}" class="px-3 py-1.5 rounded bg-amber-100 text-amber-900">انتظار انتهاء المدة</button>`);
+            actions.push(`<button data-act="dismiss" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-100 text-rose-800">استبعاد</button>`);
+        }
+        const lkBusy = r.lookup_status === 'RUNNING';
+        if (kind !== 'ID_CARD') actions.unshift(`<button data-act="lookup" data-id="${r.id}" ${lkBusy ? 'disabled' : ''} class="px-3 py-1.5 rounded bg-sky-100 text-sky-900 ${lkBusy ? 'opacity-50' : 'hover:bg-sky-200'}">${lkBusy ? 'جارٍ فحص القرارات…' : 'فحص قرارات المريض'}</button>`);
+        if (parked || r.status === 'RESOLVED') actions.push(`<button data-act="reopen" data-id="${r.id}" class="px-3 py-1.5 rounded bg-indigo-600 text-white">إعادة فتح</button>`);
+
+        return `
+        <div class="border rounded-xl p-4 space-y-3 bg-white ${selected.has(r.id) ? 'ring-2 ring-indigo-400' : ''}">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <label class="inline-flex items-center gap-1 text-xs text-indigo-700 mb-1 cursor-pointer"><input type="checkbox" data-act="sel" data-id="${r.id}" ${selected.has(r.id) ? 'checked' : ''}> تحديد</label>
+              <div class="font-bold">${esc(r.patient_name || '—')} <span class="text-gray-500 font-normal text-sm">${esc(r.national_id || '')}</span></div>
+              <div class="text-xs text-gray-600">طلب مرفوض #${esc(r.request_number || '')} · ${isTopupLike(kind) ? esc((kind === 'PREV_INCLUSIVE' ? 'سابق شامل · ' : '') + (r.protocol_label_ar || 'بدون بروتوكول')) : esc(KINDS[kind].label)}</div>
+              <div class="text-xs text-gray-500">${esc(r.plan_text || '')}</div>
+              ${datesLine(r)}
+            </div>
+            <div class="flex flex-col items-end gap-1">${evBadge}${linked}
+              ${r.wait_until ? `<span class="text-xs text-amber-700">انتظار حتى ${fmtDate(r.wait_until)}</span>` : ''}</div>
+          </div>
+          ${evidenceHint(r, invs)}
+          ${resolvedBanner(r)}${r.status === 'RESOLVED' ? '<span class="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">مغلقة — تم الحل</span>' : ''}
+          ${letterPrev}${idBox}${countsBox}${protocolBox}${manualBox}${reportManualBox}${invBox}
+          <details class="text-xs text-gray-600"><summary class="cursor-pointer">نص الخطاب الإداري</summary><div class="mt-1 whitespace-pre-wrap">${esc(r.letter_text || '')}</div></details>
+          ${followupsBox(r)}
+          ${trackingBox(r)}
+          ${kind === 'ID_CARD' ? '' : lookupBox(r)}
+          ${r.notes ? `<div class="text-xs text-gray-500">ملاحظات: ${esc(r.notes)}</div>` : ''}
+          <div class="flex flex-wrap gap-2">${actions.join('')}</div>
+        </div>`;
+    }
+
+    // ─── tracking of the request that renewed / resolved a case ───────────
+    const trackedCaseId = r => Number(r.topup_case_id || r.resolved_by_case_id) || 0;
+    function trackedCase(r) {
+        const cid = trackedCaseId(r);
+        return (followupsByCand.get(r.id) || []).find(x => x.case_id === cid) || null;
+    }
+    function trackOutcome(o, r) {
+        const x = o || { case_status: r?.topup_case_status };
+        if (x.case_status === 'FINAL_APPROVED' || x.smc_status_normalized === 'Approved')
+            return { k: 'accepted', label: '✓ تم القبول — قرار نهائي', color: '#15803d', bg: '#f0fdf4' };
+        if (isLetter(x)) return { k: 'rejected', label: '✗ رُفض (خطاب إداري)', color: '#be123c', bg: '#fff1f2' };
+        if (x.case_status === 'CANCELLED' || x.case_status === 'CLOSED') return { k: 'cancelled', label: 'أُلغي / أُغلق', color: '#64748b', bg: '#f8fafc' };
+        return { k: 'pending', label: '⏳ قيد المتابعة', color: '#0369a1', bg: '#eff6ff' };
+    }
+    function trackingBox(r) {
+        if (!['SUBMITTED', 'RESOLVED'].includes(r.status)) return '';
+        const cid = trackedCaseId(r);
+        if (!cid) return '<div class="text-xs text-gray-500">لا يوجد طلب مرتبط للمتابعة.</div>';
+        const o = trackedCase(r);
+        const t = trackOutcome(o, r);
+        const text = (o?.response_text || '').trim();
+        return `<div class="border rounded-lg p-2 text-sm" style="background:${t.bg};border-color:${t.color}55">
+            <div><b style="color:${t.color}">${t.label}</b>
+              <span class="text-xs text-gray-600"> · الطلب #${cid}${o?.website_request_id ? ` (موقع: ${esc(o.website_request_id)})` : ''}
+              ${o ? ` · ${esc(statusLabel(o))}` : ''}${o?.created_at ? ` · ${esc(fmtAnyDate(o.created_at))}` : ''}</span></div>
+            ${t.k === 'rejected' && text ? `<div class="mt-1 text-xs whitespace-pre-wrap" style="color:#7c2d12">${esc(text)}</div>` : ''}
+            ${t.k === 'rejected' ? '<div class="mt-1 text-xs text-gray-600">رُفض الطلب المتابَع — راجع نص الخطاب ثم قرّر الخطوة التالية.</div>' : ''}</div>`;
+    }
+    function resolvedBanner(r) {
+        if (!isFlagged(r)) return '';
+        return `<div class="p-2 rounded-lg border border-emerald-300 bg-emerald-50 text-sm flex flex-wrap items-center justify-between gap-2">
+            <span>⚑ يبدو أن هذه الحالة حُلّت: طلب لاحق (#${esc(r.resolved_by_case_id)}${r.resolved_by_created_at ? ` بتاريخ ${esc(fmtDate(r.resolved_by_created_at))}` : ''}) لنفس البروتوكول وصل إلى «قرار نهائي».</span>
+            <button data-act="resolve" data-id="${r.id}" class="px-3 py-1 rounded bg-emerald-600 text-white">إغلاق (تم الحل)</button></div>`;
+    }
+
+    // ─── the patient's decrees as read from SMC ───────────────────────────
+    const money = v => (v === null || v === undefined || v === '') ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    function lookupRow(d) {
+        const today = new Date().toISOString().slice(0, 10);
+        const expired = d.expiry_date && d.expiry_date < today;
+        const badge = d.match_kind === 'PLAN' ? '<span class="px-1.5 rounded bg-emerald-100 text-emerald-800">نفس الخطة</span>'
+            : d.match_kind === 'PROTOCOL' ? '<span class="px-1.5 rounded bg-indigo-100 text-indigo-800">نفس البروتوكول</span>' : '';
+        const flag = d.flag === 'expired' ? '<span class="px-1.5 rounded bg-orange-100 text-orange-800">تجاوز المدة</span>'
+            : d.flag === 'stopped' ? '<span class="px-1.5 rounded bg-sky-100 text-sky-800">موقوف</span>' : '';
+        const real = Number(d.real_value_left);
+        return `<tr class="border-t ${d.match_kind ? 'bg-emerald-50/40' : ''}">
+            <td class="p-1.5 font-mono">${esc(d.decree_number)}</td>
+            <td class="p-1.5">${esc(d.description || '—')} ${badge}</td>
+            <td class="p-1.5">${esc(fmtAnyDate(d.decree_date) || '—')}</td>
+            <td class="p-1.5 ${expired ? 'text-rose-700 font-semibold' : ''}">${esc(fmtAnyDate(d.expiry_date) || '—')}${d.due_days ? ` <span class="text-gray-500">(${d.due_days} يوم)</span>` : ''}</td>
+            <td class="p-1.5"><b style="color:${d.is_open ? '#15803d' : '#64748b'}">${esc(d.open_text || (d.is_open ? 'مفتوح' : 'مغلق'))}</b> ${flag}</td>
+            <td class="p-1.5">${money(d.decree_value)}</td>
+            <td class="p-1.5">${money(d.value_left_website)}</td>
+            <td class="p-1.5 text-amber-700">${money(d.pending_unsubmitted_value)}</td>
+            <td class="p-1.5 font-bold ${isNaN(real) ? '' : real <= 0 ? 'text-rose-600' : 'text-emerald-700'}">${money(d.real_value_left)}</td></tr>`;
+    }
+    function lookupBox(r) {
+        const st = r.lookup_status;
+        if (!st) return '';
+        const ds = lookupByCand.get(r.id) || [];
+        let head;
+        if (st === 'PENDING' || st === 'RUNNING') head = '<span class="text-amber-700">⏳ جارٍ فحص قرارات المريض على SMC… (تتحدث الصفحة تلقائياً)</span>';
+        else if (st === 'ERROR') head = `<span class="text-rose-700">فشل الفحص: ${esc(r.lookup_message || '')}</span>`;
+        else head = `<span class="text-gray-600">آخر فحص: ${esc(fmtAnyDate(r.lookup_finished_at))} · ${esc(r.lookup_message || '')}</span>`;
+        if (st !== 'DONE' || !ds.length) return `<div class="border rounded-lg p-2 text-xs bg-white">${head}${st === 'DONE' ? ' — لا توجد قرارات.' : ''}</div>`;
+        const mine = ds.filter(d => d.match_kind), others = ds.filter(d => !d.match_kind);
+        const th = '<thead class="bg-gray-50 text-gray-600"><tr><th class="p-1.5 text-right">القرار</th><th class="p-1.5 text-right">الإجراء</th><th class="p-1.5 text-right">الإصدار</th><th class="p-1.5 text-right">الانتهاء</th><th class="p-1.5 text-right">الحالة</th><th class="p-1.5 text-right">القيمة</th><th class="p-1.5 text-right">المتبقي بالموقع</th><th class="p-1.5 text-right">معلّق للتسجيل</th><th class="p-1.5 text-right">المتبقي الحقيقي</th></tr></thead>';
+        return `<div class="border rounded-lg p-2 text-xs bg-white space-y-1">
+            <div class="flex flex-wrap justify-between gap-2"><b>قرارات المريض على SMC</b>${head}</div>
+            ${mine.length ? `<div class="font-semibold text-emerald-800">قرارات سابقة لنفس الخطة / البروتوكول (${mine.length})</div>
+              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${mine.map(lookupRow).join('')}</tbody></table></div>`
+                : '<div class="text-amber-800">لا يوجد بين قرارات المريض قرار بنفس الخطة أو البروتوكول.</div>'}
+            ${others.length ? `<details><summary class="cursor-pointer text-gray-600">قرارات أخرى (${others.length})</summary>
+              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${others.map(lookupRow).join('')}</tbody></table></div></details>` : ''}
+            <div class="text-gray-500">«المتبقي الحقيقي» = المتبقي بالموقع − فواتير المراقب المحسَّن التي لم تُسجَّل بعد.</div></div>`;
+    }
+
+    // refresh the page while a lookup is running (every 15 s, for at most 12 min)
+    const anyLookupActive = () => rows.some(r => r.lookup_status === 'PENDING' || r.lookup_status === 'RUNNING');
+    function schedulePoll() {
+        clearTimeout(pollTimer);
+        if (!anyLookupActive() || Date.now() > pollUntil) return;
+        pollTimer = setTimeout(async () => {
+            const s = section();
+            if (!s || s.classList.contains('hidden')) return;
+            const a = document.activeElement;
+            const typing = a && s.contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName);
+            try { await loadData(); if (!typing) renderList(); } catch (e) { console.warn('[decree-topup] poll', e); }
+            schedulePoll();
+        }, 15000);
+    }
+    // starts the workflow for exactly these entries (no ids = the whole queue)
+    async function startWorkflow(ids, mode) {
+        const body = { action: 'topup_evidence' };
+        if (ids && ids.length) { body.candidate_ids = ids.map(Number); if (mode) body.mode = mode; }
+        return axios.post(`${FN_URL}/submit-decree-requests`, body, { headers: getHeaders() });
+    }
+    // invoice kinds: the job first DELETES the entry's stored invoices, then rebuilds them (so wrong old files are replaced)
+    const replacesInvoices = r => !!r && kindOf(r) !== 'PREV_REPORT' && kindOf(r) !== 'ID_CARD';
+    async function retryEvidenceNow(id) {
+        await rpc('topup_retry_evidence', { p_id: Number(id) });
+        try {
+            await startWorkflow([id], replacesInvoices(byId(id)) ? 'refetch' : '');
+            toast('بدأ الطلب لهذه الحالة — حدّث الصفحة بعد دقائق', 'success');
+        } catch (e) {
+            toast(`أُعيدت للانتظار لكن تعذر بدء التشغيل الآن (${errText(e)}) — سيُنفَّذ في التشغيل الليلي`, 'error');
+        }
+        pollUntil = Date.now() + 12 * 60 * 1000;
+    }
+    async function clearInvoices(id) {
+        const r = byId(id);
+        if (!global.confirm('حذف كل الفواتير المخزنة لهذه الحالة نهائياً؟ (لا يمسّ تقرير القرار السابق). يمكنك بعدها تصحيح أرقام القرارات/الإيصالات وإعادة الطلب.')) return;
+        await startWorkflow([id], 'clear');
+        toast('بدأ حذف الفواتير — حدّث الصفحة بعد دقيقة', 'success');
+        pollUntil = Date.now() + 5 * 60 * 1000;
+    }
+    async function lookupPatient(id) {
+        await rpc('topup_request_lookup', { p_id: Number(id) });
+        try {
+            await startWorkflow([id]);
+            toast('بدأ فحص قرارات المريض — ستظهر النتيجة هنا خلال دقائق', 'success');
+        } catch (e) {
+            toast(`سُجّل الطلب لكن تعذر بدء التشغيل الآن (${errText(e)}) — سيُنفَّذ في التشغيل الليلي`, 'error');
+        }
+        pollUntil = Date.now() + 12 * 60 * 1000;
+    }
+    async function resolveFlagged() {
+        const ids = rowsOfKind().filter(isFlagged).map(r => Number(r.id));
+        if (!ids.length) return;
+        if (!global.confirm(`إغلاق ${ids.length} حالة محلولة؟ ستنتقل إلى تبويب «تم الحل» ويمكن إعادة فتحها.`)) return;
+        const n = await rpc('topup_resolve_many', { p_ids: ids, p_note: 'تم الحل تلقائياً — طلب لاحق بقرار نهائي' });
+        toast(`تم إغلاق ${typeof n === 'number' ? n : ids.length} حالة`, 'success');
+    }
+
+// ─── multi-select + bulk actions ──────────────────────────────────────
+    const isOpen = r => !['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'].includes(r.status);
+    const isClosedish = r => ['WAIT_FOR_EXPIRY', 'DISMISSED', 'RESOLVED'].includes(r.status);
+    const BULKS = [
+        { k: 'id-fixed', label: '✔ تم تصحيح البطاقة', ok: r => kindOf(r) === 'ID_CARD' && isOpen(r) && !r.id_fixed_at },
+        { k: 'lookup', label: '🔎 فحص قرارات المريض', ok: r => kindOf(r) !== 'ID_CARD' && r.lookup_status !== 'RUNNING' },   // PENDING ones are already queued: pressing just starts the run
+        { k: 'retry-ev', label: 'إعادة طلب الفواتير / التقرير', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && r.evidence_status !== 'FETCHING' },
+        { k: 'save-counts', label: 'حفظ الدورات المُدخلة', ok: r => isTopupLike(kindOf(r)) && isOpen(r) },
+        { k: 'approve-inv', label: 'اعتماد فواتير المراجعة', ok: r => isOpen(r) && (invoicesByCand.get(r.id) || []).some(i => i.status === 'REVIEW' && i.r2_key) },
+        { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => r.status === 'READY' && !r.topup_case_id && !!r.plan_id },
+        { k: 'resolve', label: 'إغلاق (تم الحل)', ok: r => !['SUBMITTED', 'RESOLVED'].includes(r.status) },
+        { k: 'wait', label: 'انتظار انتهاء المدة', ok: isOpen },
+        { k: 'dismiss', label: 'استبعاد', ok: isOpen },
+        { k: 'reopen', label: 'إعادة فتح', ok: isClosedish }
+    ];
+
+    function renderSelBar() {
+        const el = section()?.querySelector('#tpSel');
+        if (!el) return;
+        const keep = el.querySelector('[data-bp]')?.value || '';
+        const items = [...selected].map(byId).filter(Boolean);
+        const flaggedVisible = visibleIds.map(byId).filter(r => r && isFlagged(r)).length;
+        const btn = 'px-3 py-1 rounded border bg-white hover:bg-gray-100';
+        let html = `<div class="flex flex-wrap items-center gap-2 text-sm">
+            <label class="inline-flex items-center gap-2 px-2 py-1 rounded border bg-white cursor-pointer font-semibold" title="يحدد كل الحالات المعروضة حالياً في الجدول (بحسب الفلاتر والتبويب)">
+              <input type="checkbox" id="tpMaster" data-act="sel-master" style="width:18px;height:18px;" ${visibleIds.length ? '' : 'disabled'}>
+              تحديد الكل (${visibleIds.length})</label>
+            ${flaggedVisible ? `<button data-act="sel-flagged" class="${btn}">تحديد المحلولة تلقائياً (${flaggedVisible})</button>` : ''}
+            ${items.length ? `<button data-act="sel-none" class="${btn}">إلغاء التحديد</button><b class="text-indigo-700">المحدد: ${items.length}</b>` : '<span class="text-xs text-gray-500">علّم الحالات (☑) لتنفيذ إجراء واحد عليها كلها</span>'}</div>`;
+        if (items.length) {
+            const acts = BULKS.map(b => [b, items.filter(b.ok).length]).filter(([, n]) => n > 0)
+                .map(([b, n]) => `<button data-act="bulk" data-b="${b.k}" class="px-3 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700">${b.label} (${n})</button>`).join('');
+            const nProto = items.filter(r => isOpen(r) && isTopupLike(kindOf(r))).length;
+            const proto = nProto ? `<span class="inline-flex items-center gap-1"><select data-bp class="border rounded px-2 py-1 bg-white"><option value="">البروتوكول…</option>${protocols.map(p => `<option value="${esc(p.protocol_key)}" ${p.protocol_key === keep ? 'selected' : ''}>${esc(p.label_ar)}</option>`).join('')}</select>
+                <button data-act="bulk" data-b="proto" class="px-3 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700">تعيين (${nProto})</button></span>` : '';
+            html += `<div class="flex flex-wrap items-center gap-2 mt-2">${acts}${proto}</div>`;
+        }
+        el.innerHTML = `<div class="p-2 rounded-xl border bg-white ${items.length ? 'border-indigo-300 shadow' : ''}" style="position:sticky;top:0;z-index:20;">${html}</div>`;
+        const m = el.querySelector('#tpMaster');
+        if (m) {
+            const nSel = visibleIds.filter(i => selected.has(i)).length;
+            m.checked = visibleIds.length > 0 && nSel === visibleIds.length;
+            m.indeterminate = nSel > 0 && nSel < visibleIds.length;
+        }
+    }
+
+    async function bulkEach(items, fn) {
+        let ok = 0, skip = 0;
+        const errs = [];
+        for (const r of items) {
+            try { (await fn(r)) === 'skip' ? skip++ : ok++; }
+            catch (e) { errs.push(`${r.patient_name || r.id}: ${errText(e)}`); }
+        }
+        if (errs.length) console.warn('[decree-topup] bulk errors', errs);
+        return { ok, skip, errs };
+    }
+
+    async function doBulk(k) {
+        if (busy) return;
+        const def = BULKS.find(b => b.k === k) || { label: 'تعيين البروتوكول', ok: r => isOpen(r) && isTopupLike(kindOf(r)) };
+        const items = [...selected].map(byId).filter(r => r && def.ok(r));
+        if (!items.length) return toast('لا توجد حالات مناسبة لهذا الإجراء ضمن المحدد', 'error');
+        const notFit = selected.size - items.length;
+        let arg = null;
+        if (k === 'proto') {
+            arg = section().querySelector('[data-bp]')?.value;
+            if (!arg) return toast('اختر البروتوكول أولاً', 'error');
+        } else if (k === 'wait') {
+            arg = global.prompt('انتظار حتى تاريخ (YYYY-MM-DD) — اتركه فارغاً بلا تاريخ:', '');
+            if (arg === null) return;
+            if (arg && !/^\d{4}-\d{2}-\d{2}$/.test(arg.trim())) return toast('صيغة التاريخ غير صحيحة', 'error');
+            arg = arg.trim() || null;
+        } else if (k === 'id-fixed') {
+            arg = global.prompt('ملاحظة (اختياري) — مثال: تم استبدال البطاقة بصورة واضحة:', '');
+            if (arg === null) return;
+        } else if (k === 'dismiss' || k === 'resolve') {
+            arg = global.prompt(k === 'dismiss' ? 'سبب الاستبعاد (اختياري):' : 'ملاحظة الإغلاق (اختياري):', '');
+            if (arg === null) return;
+        }
+        const queuedN = k === 'lookup' ? items.filter(r => r.lookup_status === 'PENDING').length : 0;
+        const warn = k === 'lookup' && queuedN ? `\n\n${queuedN} منها مسجّلة بالانتظار بالفعل — سيبدأ التشغيل لمعالجة الجميع (سيُشغَّل للحالات المحددة فقط).`
+            : k === 'approve-inv' ? '\n\nتنبيه: الاعتماد يعني أنك راجعت الفواتير / التقارير فعلاً.'
+            : k === 'id-fixed' ? '\n\nتنبيه: اضغط فقط بعد استبدال صورة البطاقة فعلاً في مستندات المريض.'
+            : k === 'create-retry' ? '\n\nسيتم إنشاء طلب جديد لكل حالة، وتُتخطى الحالات التي لها طلب مكرر.' : '';
+        if (!global.confirm(`${def.label}: ${items.length} حالة${notFit ? ` (تخطّي ${notFit} غير مناسبة لهذا الإجراء)` : ''}. متابعة؟${warn}`)) return;
+
+        busy = true;
+        try {
+            let res;
+            if (k === 'resolve') {
+                const n = await rpc('topup_resolve_many', { p_ids: items.map(r => Number(r.id)), p_note: arg || null });
+                res = { ok: typeof n === 'number' ? n : items.length, skip: 0, errs: [] };
+            } else if (k === 'lookup') {
+                res = await bulkEach(items, r => (r.lookup_status === 'PENDING' ? 'ok' : rpc('topup_request_lookup', { p_id: Number(r.id) })));   // already queued -> no new request needed
+                if (res.ok) {
+                    try { await startWorkflow(items.map(r => Number(r.id))); pollUntil = Date.now() + 12 * 60 * 1000; }
+                    catch (e) { toast(`سُجّلت الطلبات لكن تعذر بدء التشغيل الآن (${errText(e)}) — سيُنفَّذ في التشغيل الليلي`, 'error'); }
+                }
+            } else if (k === 'id-fixed') {
+                res = await bulkEach(items, r => rpc('topup_mark_id_fixed', { p_id: Number(r.id), p_note: arg || null }));
+            } else if (k === 'retry-ev') {
+                res = await bulkEach(items, r => rpc('topup_retry_evidence', { p_id: Number(r.id) }));
+                if (res.ok) {
+                    try {
+                        const inv = items.filter(replacesInvoices).map(r => Number(r.id));
+                        const rest = items.filter(r => !replacesInvoices(r)).map(r => Number(r.id));
+                        if (inv.length) await startWorkflow(inv, 'refetch');
+                        if (rest.length) await startWorkflow(rest);
+                    } catch (e) { toast('أُعيدت للانتظار — اضغط «تشغيل الطلب الآن»', 'info'); }
+                }
+            } else if (k === 'approve-inv') {
+                res = await bulkEach(items, async r => {
+                    for (const i of (invoicesByCand.get(r.id) || []).filter(x => x.status === 'REVIEW' && x.r2_key))
+                        await rpc('topup_approve_invoice', { p_invoice_id: Number(i.id) });
+                });
+            } else if (k === 'create-retry') {
+                res = await bulkEach(items, async r => ((await createRetry(r.id, true)) === 'created' ? 'ok' : 'skip'));
+            } else if (k === 'wait') {
+                res = await bulkEach(items, r => rpc('topup_wait_for_expiry', { p_id: Number(r.id), p_until: arg }));
+            } else if (k === 'dismiss') {
+                res = await bulkEach(items, r => rpc('topup_dismiss', { p_id: Number(r.id), p_reason: arg || null }));
+            } else if (k === 'reopen') {
+                res = await bulkEach(items, r => rpc('topup_reopen', { p_id: Number(r.id) }));
+            } else if (k === 'proto') {
+                res = await bulkEach(items, r => rpc('topup_set_protocol', { p_id: Number(r.id), p_protocol: arg }));
+            } else if (k === 'save-counts') {
+                res = await bulkEach(items, async r => {
+                    const recv = field(r.id, 'recv')?.value, rem = field(r.id, 'rem')?.value;
+                    if (recv === undefined || recv === '' || rem === '' || Number(recv) < 0 || Number(rem) < 0) return 'skip';
+                    await rpc('topup_set_counts', { p_id: Number(r.id), p_received: Number(recv), p_remaining: Number(rem) });
+                });
+            }
+            toast(`${def.label}: تم ${res.ok}${res.skip ? ` · تخطّي ${res.skip}` : ''}${res.errs.length ? ` · فشل ${res.errs.length}` : ''}`, res.errs.length ? 'error' : 'success');
+            if (res.errs.length) toast(res.errs[0], 'error');
+            selected.clear();
+        } catch (e) {
+            toast(`${def.label}: ${errText(e)}`, 'error');
+        } finally {
+            busy = false;
+        }
+        await refresh(false);
+    }
+
+    // ─── actions ─────────────────────────────────────────────────────────
+    const field = (id, f) => section()?.querySelector(`[data-f="${f}"][data-id="${id}"]`);
+
+    async function run(label, fn, okMsg) {
+        if (busy) return;
+        busy = true;
+        try {
+            await fn();
+            if (okMsg) toast(okMsg, 'success');
+            await refresh(false);
+        } catch (e) {
+            toast(`${label}: ${errText(e)}`, 'error');
+        } finally {
+            busy = false;
+        }
+    }
+
+    async function openInvoice(invId) {
+        try {
+            const res = await axios.post(`${FN_URL}/topup-invoice-url`, { invoice_id: Number(invId) }, { headers: getHeaders() });
+            if (res.data?.url) global.open(res.data.url, '_blank', 'noopener');
+            else toast('تعذر الحصول على رابط الفاتورة', 'error');
+        } catch (e) { toast(`تعذر فتح الفاتورة: ${errText(e)}`, 'error'); }
+    }
+
+    async function createRetry(id, bulk) {
+        const r = byId(id);
+        if (!r || r.status !== 'READY') return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (!r.plan_id) return bulk ? 'skip' : toast('الطلب الأصلي بخطة مخصصة — أنشئ طلب التجديد يدوياً من وحدة تسجيل الطلبات ثم اربطه', 'error');
+        if (!bulk && !global.confirm(`سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
+
+        const src = (await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=eq.${r.source_case_id}&limit=1`,
+            { headers: getHeaders() })).data?.[0];
+        if (!src) throw new Error('تعذر قراءة بيانات الطلب الأصلي');
+        const unit = r.unit_word_ar || 'دورة';
+        const kind = kindOf(r);
+        const notes = kind === 'PREV_REPORT' ? `استيفاء خطاب إداري: إرفاق القرار السابق (الطلب المرفوض #${r.request_number})`
+            : kind === 'ID_CARD' ? `استيفاء خطاب إداري: تم تصحيح صورة بطاقة الرقم القومي (الطلب المرفوض #${r.request_number})`
+            : kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`
+            : `تجديد في نهاية المدة — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`;
+        let body = {
+            p_patient_id: Number(r.patient_id),
+            p_treatment_plan_id: Number(r.plan_id),
+            p_tumor_type: src.tumor_type ?? null,
+            p_tumor_type_custom: src.tumor_type_custom ?? null,
+            p_diagnosis_code: src.diagnosis_code ?? null,
+            p_notes: notes,
+            p_website_request_id: null,
+            p_custom_plan_name: null, p_custom_website_plan_name: null, p_custom_website_protocol_code: null,
+            p_custom_full_value: null, p_custom_cycle_category: null,
+            p_needs_document_update: false,
+            p_submitted_by: global.currentUsername || null
+        };
+        let res = await rpc('create_decree_request_case_v2', body);
+        if (res?.duplicate) {
+            if (bulk) return 'duplicate';
+            if (!global.confirm(`يوجد طلب سابق لنفس المريض والخطة (حالة #${res.case_id}). إنشاء طلب جديد رغم ذلك؟`)) return;
+            res = await rpc('create_decree_request_case_v2', { ...body, p_force_duplicate: true });
+        }
+        if (!res?.case_id || res?.duplicate) throw new Error('لم يتم إنشاء طلب التجديد (مكرر)');
+        await rpc('topup_link_case', { p_id: Number(id), p_case_id: Number(res.case_id) });
+        if (bulk) return 'created';
+        toast(`تم إنشاء الطلب #${res.case_id} وربطه. أرسله من وحدة إرسال طلبات SMC.`, 'success');
+    }
+
+    async function fetchNow() {
+        try {
+            const res = await axios.post(`${FN_URL}/submit-decree-requests`, { action: 'topup_evidence' }, { headers: getHeaders() });
+            toast(res.data?.message || 'تم بدء الطلب', 'success');
+        } catch (e) { toast(`تعذر بدء الطلب: ${errText(e)}`, 'error'); }
+    }
+
+    function onClick(ev) {
+        const el = ev.target.closest('[data-act]');
+        if (!el) return;
+        const act = el.dataset.act, id = el.dataset.id;
+        switch (act) {
+            case 'kind': activeKind = el.dataset.kind; selected.clear(); activeTab = curTabs()[0].key; trackFilter = 'all'; return render();
+            case 'tab': activeTab = el.dataset.tab; return renderList();
+            case 'id-fix': return run('تصحيح البطاقة', () => rpc('topup_mark_id_fixed', { p_id: Number(id), p_note: (field(id, 'idnote')?.value || '').trim() || null }), 'تم — الطلب جاهز للإرسال من جديد');
+            case 'id-unfix': return run('التراجع', () => rpc('topup_unmark_id_fixed', { p_id: Number(id) }), 'تم التراجع عن التصحيح');
+            case 'set-kind': {
+                const k = field(id, 'kind')?.value;
+                if (!k || k === kindOf(byId(id))) return toast('اختر مجموعة مختلفة', 'error');
+                if (!global.confirm(`نقل هذا الخطاب إلى «${KINDS[k].label}»؟ سيُعاد حساب حالته.`)) return;
+                return run('النقل', () => rpc('topup_set_kind', { p_id: Number(id), p_kind: k }), 'تم النقل');
+            }
+            case 'refresh': return refresh(true);
+            case 'fetch-now': return fetchNow();
+            case 'toggle-letter': {
+                const t = document.getElementById(el.dataset.target);
+                if (t) t.style.display = t.style.display === 'none' ? 'block' : 'none';
+                return;
+            }
+            case 'open-inv': return openInvoice(el.dataset.inv);
+            case 'approve-inv':
+                if (!global.confirm('اعتماد هذه الفاتورة بعد مراجعتها؟')) return;
+                return run('الاعتماد', () => rpc('topup_approve_invoice', { p_invoice_id: Number(el.dataset.inv) }), 'تم اعتماد الفاتورة');
+            case 'save-counts': {
+                const recv = field(id, 'recv')?.value, rem = field(id, 'rem')?.value;
+                if (recv === '' || rem === '' || Number(recv) < 0 || Number(rem) < 0) return toast('أدخل رقمين صحيحين (٠ أو أكثر)', 'error');
+                return run('حفظ الدورات', () => rpc('topup_set_counts', { p_id: Number(id), p_received: Number(recv), p_remaining: Number(rem) }), 'تم حفظ عدد الدورات');
+            }
+            case 'save-proto': {
+                const p = field(id, 'proto')?.value;
+                if (!p) return toast('اختر البروتوكول', 'error');
+                return run('حفظ البروتوكول', () => rpc('topup_set_protocol', { p_id: Number(id), p_protocol: p }), 'تم حفظ البروتوكول');
+            }
+            case 'save-mdec':
+                return run('حفظ القرارات', () => rpc('topup_set_manual_decrees', { p_id: Number(id), p_numbers: parseList(field(id, 'mdec')?.value) }), 'تم الحفظ — سيُعاد الطلب');
+            case 'save-mrec':
+                return run('حفظ الإيصالات', () => rpc('topup_set_manual_receipts', { p_id: Number(id), p_receipts: parseList(field(id, 'mrec')?.value) }), 'تم الحفظ — سيُعاد الطلب');
+            case 'clear-inv':
+                return run('حذف الفواتير', () => clearInvoices(id));
+            case 'retry-ev':
+                return run('إعادة الطلب', () => retryEvidenceNow(id));
+            case 'create-retry': return run('إنشاء الطلب', () => createRetry(id));
+            case 'unlink':
+                if (!global.confirm('فك ربط طلب التجديد بهذه الحالة؟')) return;
+                return run('فك الربط', () => rpc('topup_unlink_case', { p_id: Number(id) }), 'تم فك الربط');
+            case 'wait': {
+                const d = global.prompt('انتظار حتى تاريخ (YYYY-MM-DD) — اتركه فارغاً بلا تاريخ:', '');
+                if (d === null) return;
+                if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d.trim())) return toast('صيغة التاريخ غير صحيحة', 'error');
+                return run('الانتظار', () => rpc('topup_wait_for_expiry', { p_id: Number(id), p_until: d.trim() || null }), 'تم النقل إلى المؤجل');
+            }
+            case 'dismiss': {
+                const reason = global.prompt('سبب الاستبعاد (اختياري):', '');
+                if (reason === null) return;
+                return run('الاستبعاد', () => rpc('topup_dismiss', { p_id: Number(id), p_reason: reason || null }), 'تم الاستبعاد');
+            }
+            case 'sel': {
+                const n = Number(id);
+                el.checked ? selected.add(n) : selected.delete(n);
+                el.closest('.border.rounded-xl')?.classList.toggle('ring-2', el.checked);
+                el.closest('.border.rounded-xl')?.classList.toggle('ring-indigo-400', el.checked);
+                return renderSelBar();
+            }
+            case 'sel-master':
+                el.checked ? visibleIds.forEach(i => selected.add(i)) : visibleIds.forEach(i => selected.delete(i));
+                return renderList();
+            case 'sel-all': visibleIds.forEach(i => selected.add(i)); return renderList();
+            case 'sel-flagged': visibleIds.map(byId).filter(r => r && isFlagged(r)).forEach(r => selected.add(r.id)); return renderList();
+            case 'sel-none': selected.clear(); return renderList();
+            case 'bulk': return doBulk(el.dataset.b);
+            case 'reset-filters':
+                Object.assign(F, { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' });
+                return render();
+            case 'track-filter': trackFilter = el.dataset.k; return renderList();
+            case 'lookup': return run('فحص القرارات', () => lookupPatient(id));
+            case 'resolve': {
+                const note = global.prompt('ملاحظة الإغلاق (اختياري):', '');
+                if (note === null) return;
+                return run('الإغلاق', () => rpc('topup_resolve', { p_id: Number(id), p_note: note || null }), 'تم الإغلاق — انتقلت إلى تبويب «تم الحل»');
+            }
+            case 'resolve-flagged': return run('الإغلاق', resolveFlagged);
+            case 'reopen': return run('إعادة الفتح', () => rpc('topup_reopen', { p_id: Number(id) }), 'تمت إعادة الفتح');
+        }
+    }
+
+    // ─── entry point ─────────────────────────────────────────────────────
+    global.loadDecreeTopup = async function () {
+        if (global.AccessControl) {
+            if (!global.AccessControl.guard(SECTION_ID, MODULE_ID, TITLE)) return;
+        } else if (!hasAccess()) {
+            if (typeof global.renderOwnerLockedNotice === 'function') global.renderOwnerLockedNotice(SECTION_ID, TITLE);
+            return;
+        }
+        const s = section();
+        if (!s) return;
+        s.classList.remove('hidden');
+        if (!s.dataset.topupBound) {
+            s.addEventListener('click', onClick);
+            const onFilter = ev => {
+                const k = ev.target?.dataset?.flt;
+                if (!k) return;
+                if (k === 'sort') sortKey = ev.target.value; else F[k] = ev.target.value;
+                clearTimeout(filterTimer);
+                filterTimer = setTimeout(renderList, k === 'q' ? 250 : 0);
+            };
+            s.addEventListener('input', onFilter);
+            s.addEventListener('change', onFilter);
+            s.dataset.topupBound = '1';
+        }
+        s.innerHTML = '<div class="p-6 text-gray-500" dir="rtl">جارٍ التحميل…</div>';
+        activeKind = 'TOPUP';
+        activeTab = KINDS.TOPUP.tabs[0].key;
+        await refresh(false);
+        // open on the first kind / tab that actually has work (tabs 1-3 of each kind are the work queues)
+        const hasWork = k => KINDS[k].tabs.slice(0, isTopupLike(k) ? 3 : k === 'PREV_REPORT' ? 2 : 2).some(t => rows.some(r => kindOf(r) === k && t.test(r)));
+        const kind0 = ['TOPUP', 'PREV_INCLUSIVE', 'PREV_REPORT', 'ID_CARD'].find(hasWork);
+        if (kind0) {
+            activeKind = kind0;
+            const t0 = KINDS[kind0].tabs.find(t => rows.some(r => kindOf(r) === kind0 && t.test(r)));
+            activeTab = (t0 || KINDS[kind0].tabs[0]).key;
+            render();
+        }
+    };
+
+    console.log('✅ Decree administrative-letters module loaded (v5 — invoice-run outcome tabs + error hints)');
+})(window);

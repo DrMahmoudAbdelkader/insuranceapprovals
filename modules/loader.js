@@ -47,6 +47,7 @@
         decreeDailyScan: false,
         decreeOpenTracker: false,
         decreeStatusTracking: false,
+        decreeTopup: false,
         accessControl: false,
         caseManagement: false,
         caseManagementAnalytics: false,
@@ -406,6 +407,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // Owner-only for now: visibility comes from AccessControl grants (owner always; others only if you tick it
         // in إدارة المستخدمين). allowedRoles is deliberately empty so a failed access-control.js load fails CLOSED.
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: [] },
+        // Owner-only like the status tracker (AccessControl grants widen it); allowedRoles [] fails CLOSED.
+        { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
         { id: 'casemanagement', title: 'Case Mnagement', icon: 'ri-clipboard-line', allowedRoles: ['admin','manager','supervisor','staff'] },
         // Statistics + daily tracking + performance scoring for the case-management project managers.
         // Visibility is NOT decided by role: every role is listed here on purpose, and the item is then shown
@@ -450,7 +453,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','decreestatustracking','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','decreestatustracking','decreetopup','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -548,6 +551,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreedailyscan: 'decreeDailyScanSection',
             decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
+            decreetopup: 'decreeTopupSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -670,6 +674,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
+        if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
         if (id === 'decreeopentracker' && window.loadDecreeOpenTracker) window.loadDecreeOpenTracker();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
         if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
@@ -976,6 +981,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
+            ['decreeTopup',            'modules/decree-topup.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
         ];
@@ -1050,6 +1056,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'متابعة حجز المرضي بالداي كير');
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
+            if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
 
             await renderSidebar();
 

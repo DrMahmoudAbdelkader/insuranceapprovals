@@ -291,6 +291,16 @@
     $("saveCase").onclick = saveCase;
   }
 
+  // Returns { [patient_id]: {id, case_number, case_manager_id} } for patients that already have a case.
+  async function existingCasesByPatient(ids) {
+    const list = [...new Set((ids || []).map(Number).filter(Boolean))];
+    if (!list.length) return {};
+    const r = await get("cm_cases", { select: "id,case_number,patient_id,case_manager_id", patient_id: `in.(${list.join(",")})` });
+    const map = {};
+    (r.data || []).forEach((c) => { if (!map[Number(c.patient_id)]) map[Number(c.patient_id)] = c; });
+    return map;
+  }
+
   async function searchPatients(t) {
     const box = $("cmPatientResults");
     if (!box) return;
@@ -301,8 +311,16 @@
         { headers: headers() },
       );
       const ps = r.data || [];
-      box.innerHTML = ps.map((p) => `<div class="p-2 border-b cursor-pointer hover:bg-indigo-50" data-pid="${Number(p.id)}"><b>${esc(p.name)}</b><div class="text-xs">${esc(p.national_id || "-")} · DMS ${esc(p.mr_code || "—")}</div></div>`).join("") || '<div class="p-2">No patient found for this search</div>';
+      // Patients that already have a registered case (any case manager, any status) cannot be registered again.
+      const existing = await existingCasesByPatient(ps.map((p) => p.id));
+      box.innerHTML = ps.map((p) => {
+        const ex = existing[Number(p.id)];
+        return ex
+          ? `<div class="p-2 border-b bg-gray-50 text-gray-500 cursor-not-allowed" data-blocked="${Number(p.id)}"><b>${esc(p.name)}</b><div class="text-xs">${esc(p.national_id || "-")} · DMS ${esc(p.mr_code || "—")}</div><div class="text-xs text-red-600">Already registered — case ${esc(ex.case_number || ex.id)}${ex.case_manager_id ? ` (${esc(pname(ex.case_manager_id))})` : ""}</div></div>`
+          : `<div class="p-2 border-b cursor-pointer hover:bg-indigo-50" data-pid="${Number(p.id)}"><b>${esc(p.name)}</b><div class="text-xs">${esc(p.national_id || "-")} · DMS ${esc(p.mr_code || "—")}</div></div>`;
+      }).join("") || '<div class="p-2">No patient found for this search</div>';
       box.classList.remove("hidden");
+      box.querySelectorAll("[data-blocked]").forEach((x) => (x.onclick = () => toast("This patient already has a registered case and cannot be added again.", "error")));
       box.querySelectorAll("[data-pid]").forEach((x) => (x.onclick = () => {
         const p = ps.find((y) => Number(y.id) === Number(x.dataset.pid));
         selectedPatient = p;
@@ -330,6 +348,12 @@
     if (!v.cancerGroup) missing.push("Cancer Group");
     if (missing.length) return toast(`Please complete: ${missing.join(", ")}`, "error");
     try {
+      // Re-check at save time (another user may have registered this patient meanwhile).
+      const dup = (await existingCasesByPatient([selectedPatient.id]))[Number(selectedPatient.id)];
+      if (dup) {
+        selectedPatient = null;
+        return toast(`This patient is already registered (case ${dup.case_number || dup.id}). A patient cannot be registered twice.`, "error");
+      }
       const r = await post("cm_cases", {
         patient_id: selectedPatient.id,
         patient_name: selectedPatient.name,

@@ -374,7 +374,7 @@
         const orders = [];
         for (let b = 0; b < decrees.length; b += 100) {
             const list = decrees.slice(b, b + 100).map(encodeURIComponent).join(',');
-            orders.push(...await fetchAll(`pending_decree_orders?select=id,decree_number,created_at,notes&status=neq.completed&decree_number=in.(${list})`));
+            orders.push(...await fetchAll(`pending_decree_orders?select=id,decree_number,created_at,notes,created_by&status=neq.completed&decree_number=in.(${list})`));
         }
         const lines = [];
         for (let b = 0; b < orders.length; b += 150) {
@@ -384,14 +384,109 @@
         return { orders, lines };
     }
 
+    // ---------------- department routing (for exports) ----------------
+    // labs -> المعمل | scans -> قسم الاشعه | medications -> pharmacy decided by the user who entered it
+    const DEPT_LAB = 'المعمل';
+    const DEPT_SCAN = 'الاشعه';
+    const DEPT_OUTPATIENT = 'صيدلية الخارجي';
+    const DEPT_DAYCARE = 'صيدليه الداي كير';
+    const DEPT_UNKNOWN_PHARMACY = 'صيدلية (مستخدم غير محدد)';
+    const DEPT_OTHER = 'غير محدد';
+    // username -> pharmacy. Add / change users here only.
+    const PHARMACY_BY_USER = {
+        'samira_khaled': DEPT_OUTPATIENT,
+        'ibrahim_kamel': DEPT_OUTPATIENT,
+        'nourhan_ramadan': DEPT_DAYCARE
+    };
+    // "Samira.Khaled", "samira khaled", "samira_khaled@x.com" -> "samira_khaled"
+    const normUser = (v) => String(v || '').trim().toLowerCase().split('@')[0].replace(/[\s.\-]+/g, '_');
+
+    async function fetchUserProfiles(ids) {
+        const uniq = [...new Set(ids.filter(Boolean))];
+        const out = {};
+        for (let b = 0; b < uniq.length; b += 100) {
+            const list = uniq.slice(b, b + 100).join(',');
+            try {
+                const rows = await fetchAll(`profiles?select=*&id=in.(${list})`);
+                rows.forEach(p => {
+                    const keys = [p.username, p.user_name, p.email, p.full_name].filter(Boolean).map(normUser);
+                    out[p.id] = { display: p.full_name || p.username || p.user_name || p.email || '', keys };
+                });
+            } catch (e) { console.warn('profiles lookup failed', e); }
+        }
+        return out;
+    }
+
+    // lowercase + unify Arabic spellings (أ/إ/آ->ا, ة->ه, ى->ي) so "أشعة" / "اشعه" / "Scans" all compare equal
+    const normTxt = (v) => String(v || '').trim().toLowerCase()
+        .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+    const hasAny = (t, words) => words.some(w => t.includes(w));
+    const LAB_WORDS = ['lab', 'تحاليل', 'تحليل', 'معمل', 'مختبر'];
+    const SCAN_WORDS = ['scan', 'radiol', 'x-ray', 'xray', 'imaging', 'اشعه', 'اشعات', 'سونار', 'رنين', 'مقطعي'];
+    const MED_WORDS = ['medic', 'drug', 'pharm', 'ادويه', 'دواء', 'ادوية', 'علاج'];
+
+    // Type decides first. Labs / scans NEVER depend on the user; only medications use the user-name rule.
+    function deptFor(typeNames, profile) {
+        const ts = (Array.isArray(typeNames) ? typeNames : [typeNames]).map(normTxt).filter(Boolean);
+        const is = (words) => ts.some(t => hasAny(t, words));
+        if (is(LAB_WORDS)) return DEPT_LAB;
+        if (is(SCAN_WORDS)) return DEPT_SCAN;
+        if (is(MED_WORDS)) {
+            const hit = profile && profile.keys.find(k => PHARMACY_BY_USER[k]);
+            if (hit) return PHARMACY_BY_USER[hit];
+            console.warn('Medication entry by user not mapped to a pharmacy:', profile && profile.display);
+            return DEPT_UNKNOWN_PHARMACY;
+        }
+        console.warn('Unrecognised service type:', ts);
+        return DEPT_OTHER;
+    }
+
+    // pending orders + lines for the decrees, each line tagged with its department + entering user
+    async function loadDeptBreakdown(decrees) {
+        const { orders, lines } = await fetchPendingLines(decrees);
+        const profiles = await fetchUserProfiles(orders.map(o => o.created_by));
+        let typeById = {};
+        try { (await fetchAll('service_types?select=id,type_name')).forEach(t => { typeById[t.id] = t.type_name; }); } catch (e) { console.warn('service_types lookup failed', e); }
+        const orderById = Object.fromEntries(orders.map(o => [o.id, o]));
+        const byDecree = {}; // decree -> { dept -> { users:Set, count, value } }
+        const tagged = lines.map(l => {
+            const o = orderById[l.order_id] || {};
+            const prof = profiles[o.created_by];
+            const dept = deptFor([typeById[l.service_type_id], l.service_type_name], prof);
+            const user = prof ? prof.display : '';
+            const d = (byDecree[String(o.decree_number)] = byDecree[String(o.decree_number)] || {});
+            const e = (d[dept] = d[dept] || { users: new Set(), count: 0, value: 0 });
+            if (user) e.users.add(user);
+            e.count += 1; e.value += Number(l.total_value) || 0;
+            return { ...l, _order: o, _dept: dept, _user: user };
+        });
+        return { orders, lines: tagged, byDecree };
+    }
+
+    // one row per decree x department, so filtering/sorting by department shows the decree under each of its departments
+    function expandByDept(rows, byDecree, build) {
+        const out = [];
+        rows.forEach(x => {
+            const depts = byDecree[String(x.decree_number)] || {};
+            const names = Object.keys(depts).sort((a, b) => a.localeCompare(b, 'ar'));
+            const all = names.join(' + ');
+            if (!names.length) { out.push(build(x, '', all, null)); return; }
+            names.forEach(n => out.push(build(x, n, all, depts[n])));
+        });
+        return out.sort((a, b) => String(a['القسم']).localeCompare(String(b['القسم']), 'ar') ||
+            String(a['رقم القرار']).localeCompare(String(b['رقم القرار'])));
+    }
+
     async function exportReady(onlySelected) {
         let rows = onlySelected && selected.size ? live.filter(x => selected.has(x.decree_number)) : live.filter(isReady);
         if (!rows.length) { window.showToast && window.showToast('لا توجد قرارات للتصدير', 'error'); return; }
         try {
-            const { orders, lines } = await fetchPendingLines(rows.map(r => r.decree_number));
-            const orderById = Object.fromEntries(orders.map(o => [o.id, o]));
-            const summary = rows.map(x => ({
-                'رقم القرار': x.decree_number, 'المريض': x.patient_name || '', 'الرقم القومي': x.national_id || '',
+            const { lines, byDecree } = await loadDeptBreakdown(rows.map(r => r.decree_number));
+            const summary = expandByDept(rows, byDecree, (x, dept, allDepts, dd) => ({
+                'رقم القرار': x.decree_number, 'القسم': dept, 'كل أقسام القرار': allDepts,
+                'تم بواسطة (القسم)': dd ? [...dd.users].join('، ') : '',
+                'عدد بنود القسم': dd ? dd.count : 0, 'قيمة بنود القسم': dd ? dd.value : 0,
+                'المريض': x.patient_name || '', 'الرقم القومي': x.national_id || '',
                 'حالة SMC': x.smc_status === 'open' ? 'مفتوح' : x.smc_status === 'closed' ? 'مغلق' : 'غير معروف',
                 'قيمة القرار': x.decree_value, 'المتبقي لدى SMC': x.value_left,
                 'القيمة المعلقة': x.pending_value, 'عدد التسجيلات': x.pending_orders,
@@ -400,14 +495,16 @@
                 'مدة الانتظار': ago(x.first_opened_at),
                 'آخر فحص': x.last_checked_at ? new Date(x.last_checked_at).toLocaleString('en-GB') : ''
             }));
-            const wanted = new Set(rows.map(r => r.decree_number));
+            const wanted = new Set(rows.map(r => String(r.decree_number)));
             const details = lines.map(l => {
-                const o = orderById[l.order_id] || {};
-                return { 'رقم القرار': o.decree_number, 'الخدمة': l.service_item_name, 'النوع': l.service_type_name,
+                const o = l._order;
+                return { 'رقم القرار': o.decree_number, 'القسم': l._dept, 'تم بواسطة': l._user,
+                         'الخدمة': l.service_item_name, 'النوع': l.service_type_name,
                          'الكمية': l.quantity, 'سعر الوحدة': l.unit_price, 'الإجمالي': l.total_value,
                          'تاريخ التسجيل': o.created_at ? new Date(o.created_at).toLocaleDateString('en-GB') : '', 'ملاحظات': o.notes || '' };
             }).filter(d => wanted.has(String(d['رقم القرار'])))
-              .sort((a, b) => String(a['رقم القرار']).localeCompare(String(b['رقم القرار'])));
+              .sort((a, b) => String(a['القسم']).localeCompare(String(b['القسم']), 'ar') ||
+                              String(a['رقم القرار']).localeCompare(String(b['رقم القرار'])));
 
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'القرارات');
@@ -420,17 +517,26 @@
         }
     }
 
-    function exportTab() {
+    async function exportTab() {
         const rows = rowsForTab();
-        const data = tab === 'history'
-            ? rows.map(x => ({ 'رقم القرار': x.decree_number, 'المريض': x.patient_name, 'بدء الانتظار': x.pending_since, 'أول فتح': x.first_opened_at,
+        if (!rows.length) return;
+        let data;
+        if (tab === 'history') {
+            data = rows.map(x => ({ 'رقم القرار': x.decree_number, 'المريض': x.patient_name, 'بدء الانتظار': x.pending_since, 'أول فتح': x.first_opened_at,
                 'تاريخ التسجيل': x.cleared_at, 'زمن التسجيل بعد الفتح (ساعة)': x.time_to_submit !== null ? +(x.time_to_submit / 36e5).toFixed(2) : '',
-                'القيمة المسجلة': x.cleared_value, 'النتيجة': x.cleared_reason, 'مرات الإغلاق بعد الفتح': x.flap_count }))
-            : rows.map(x => ({ 'رقم القرار': x.decree_number, 'المريض': x.patient_name, 'الرقم القومي': x.national_id, 'حالة SMC': x.smc_status,
+                'القيمة المسجلة': x.cleared_value, 'النتيجة': x.cleared_reason, 'مرات الإغلاق بعد الفتح': x.flap_count }));
+        } else {
+            let byDecree = {};
+            try { byDecree = (await loadDeptBreakdown(rows.map(r => r.decree_number))).byDecree; }
+            catch (e) { console.error(e); window.showToast && window.showToast('تعذر تحديد الأقسام: ' + e.message, 'error'); }
+            data = expandByDept(rows, byDecree, (x, dept, allDepts, dd) => ({
+                'رقم القرار': x.decree_number, 'القسم': dept, 'كل أقسام القرار': allDepts,
+                'تم بواسطة (القسم)': dd ? [...dd.users].join('، ') : '',
+                'المريض': x.patient_name, 'الرقم القومي': x.national_id, 'حالة SMC': x.smc_status,
                 'قيمة القرار': x.decree_value, 'المتبقي لدى SMC': x.value_left, 'القيمة المعلقة': x.pending_value, 'التجاوز': x.overage_amount,
                 'عدد التسجيلات': x.pending_orders, 'بدأ الانتظار': x.pending_since, 'أول فتح': x.first_opened_at,
                 'آخر مرة مغلق': x.last_closed_seen_at, 'آخر فحص': x.last_checked_at, 'خطأ': x.last_error }));
-        if (!data.length) return;
+        }
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), tab);
         XLSX.writeFile(wb, `decree_tracker_${tab}_${new Date().toISOString().slice(0, 10)}.xlsx`);

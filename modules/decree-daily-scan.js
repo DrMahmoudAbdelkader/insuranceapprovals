@@ -135,7 +135,8 @@
         value_unknown:            { label: '؟ تعذر حساب الرصيد',                  css: 'bg-gray-200 text-gray-800',     flag: true },
         no_cutoff_value:          { label: '؟ لا توجد قيمة جرعة بالكتالوج',       css: 'bg-gray-200 text-gray-800',     flag: true },
         unmapped:                 { label: '؟ قرار غير مصنف بالكتالوج',           css: 'bg-red-100 text-red-800',       flag: true },
-        ok:                       { label: '✓ جاهز',                               css: 'bg-green-100 text-green-800' },
+        no_decree:                { label: '⚠ لا يوجد قرار',                       css: 'bg-red-100 text-red-800',       flag: true },
+        ok:                      { label: '✓ جاهز',                               css: 'bg-green-100 text-green-800' },
         non_current:              { label: 'قرار سابق / مستبدل',                   css: 'bg-gray-100 text-gray-600' },
         exempt_supportive:        { label: '✓ علاج تدعيمي — بلا فحص مالي',         css: 'bg-green-50 text-green-700' },
         exempt_out_of_scope:      { label: '✓ خارج نطاق المراجعة المالية',         css: 'bg-green-50 text-green-700' },
@@ -146,7 +147,7 @@
     // expiry-only, then data gaps; anything not flagged sorts last.
     const ATTENTION_REASON_ORDER = {
         insufficient_value: 0, expired_and_insufficient: 1, expired: 2,
-        value_unknown: 3, no_cutoff_value: 4, unmapped: 5,
+        value_unknown: 3, no_cutoff_value: 4, unmapped: 5, no_decree: 6,
     };
 
     // decree_category.py's categorize_decree() now reads the catalog's
