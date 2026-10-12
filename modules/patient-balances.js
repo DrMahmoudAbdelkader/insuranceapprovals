@@ -16,7 +16,7 @@
 
     window.patientBalancesModuleReady = false;
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
 
     // Keep this list in sync with CROSS_REVENUE_DEPT_KEYWORDS in revenue.js
     const CROSS_REVENUE_DEPT_KEYWORDS = [

@@ -120,7 +120,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     function headers() { return window.getHeaders ? window.getHeaders() : {}; }
 
     // loader.js checks this flag (after all module scripts load) to decide

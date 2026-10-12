@@ -7,7 +7,7 @@
  */
 (function () {
   "use strict";
-  const BASE = "https://qayhkvtgkflxvlhstiuz.supabase.co";
+  const BASE = "https://rwvxhoubyztyeeyhamrn.supabase.co";
   const SECTION_ID = "casemanagementanalyticsSection";
   const TZ = "Africa/Cairo";
 

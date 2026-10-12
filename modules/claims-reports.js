@@ -7,7 +7,7 @@
     console.log('📊 Claims Reports Module loading...');
     
     window.claimsReportsReady = false;
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     
     function createReportsSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');

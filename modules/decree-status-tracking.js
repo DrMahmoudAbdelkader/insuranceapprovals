@@ -114,7 +114,7 @@
     'use strict';
 
     const MODULE_ID = 'decreestatustracking';
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const VIEW_NAME = 'decree_smc_status_tracking';
     // Full-month backfill table: every decree request the SMC website shows
     // as submitted this month, used to cover requests that never got an

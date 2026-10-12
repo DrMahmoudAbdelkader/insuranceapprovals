@@ -391,7 +391,7 @@
 
     // ── Load reference data ───────────────────────────────────────────────────
     async function loadStatsData() {
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const [dR, cR] = await Promise.all([
@@ -416,7 +416,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers  = window.getHeaders ? window.getHeaders() : {};
         const viewAll  = await canViewAllData();
         const userId   = getCurrentUserId();
@@ -432,7 +432,7 @@
 
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries`
-                      + `?select=*,patients(name,national_id),financial_categories(category_name)`
+                      + `?select=department_id,sub_department_id,economy_actual_department_id,patient_id,revenue_date,total_value,decree_number,notes,service_type,patients(name,national_id),financial_categories(category_name)`
                       + `&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}`
                       + `&order=revenue_date.asc`;
             if (!viewAll) query += `&created_by=eq.${userId}`;

@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
 
     // FIX: replaced 3 parallel axios.get calls with window.searchPatients()
     async function searchPatientsForMonitoring() {

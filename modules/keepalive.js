@@ -3,7 +3,7 @@ let _keepAliveTimer = null;
 function startKeepAlive() {
   stopKeepAlive();
   const FOUR_MINUTES = 4 * 60 * 1000;
-  const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+  const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
 
   async function ping() {
     try {
@@ -12,7 +12,7 @@ function startKeepAlive() {
 
       await fetch(`${SUPABASE_URL}/rest/v1/system_settings?select=id&limit=1`, {
         headers: {
-          'apikey': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFheWhrdnRna2ZseHZsaHN0aXV6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxMDYzODQsImV4cCI6MjEwNTY4MjM4NH0.pGpJFXFmMCfKv1ROeEIHRvOiCt_PJau0m35YFQGd6DY',
+          'apikey': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ3dnhob3VieXp0eWVleWhhbXJuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE4MTQwNjgsImV4cCI6MjEwNzM5MDA2OH0.V7VpbN42bmYAsvJXwpVWCZO-xAl2vH2RheR3JFQ3zT0',
           'Authorization': `Bearer ${token}`
         }
       });

@@ -9,7 +9,7 @@
     
     window.financialClaimsReady = false;
     
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     
     // Store current claim data
     let currentApprovals = [];
@@ -650,7 +650,7 @@
             return;
         }
         
-        const logoUrl = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
         const currentUser = window.currentUser;
         const supervisorName = currentUser?.user?.email?.split('@')[0] || currentUser?.user?.id || 'المشرف';
         const now = new Date().toLocaleDateString('ar-EG');

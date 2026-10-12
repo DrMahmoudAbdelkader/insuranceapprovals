@@ -19,7 +19,7 @@
     let currentUserRole = null;
     
     async function loadUserPermissions() {
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const currentUser = window.currentUser;
         
@@ -199,7 +199,7 @@
     }
     
     async function logActivity(action, page, details = {}) {
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const currentUser = window.currentUser;
         

@@ -12,7 +12,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const ITEM_TABLE = window.PRESCRIPTION_ITEM_TABLE || 'service_items';
     const HIS_API_BASE = window.PRESCRIPTION_HIS_API_BASE || `${SUPABASE_URL}/functions/v1/import-his-prescription`;
     // The live service_items schema contains only his_code for HIS mapping.

@@ -586,7 +586,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         const stored = localStorage.getItem('_cachedUserRole');
         if (stored) { cachedUserRole = stored; cachedUserRoleTime = Date.now(); window.currentUserRole = stored; return stored; }
 
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         let uid = null;
         try { const p = JSON.parse(atob((localStorage.getItem('access_token') || '').split('.')[1])); uid = p.sub || p.user_id; } catch (_) {}
@@ -613,7 +613,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (!uid && window.currentUser?.user?.id) uid = window.currentUser.user.id;
             if (!uid) return false;
             const headers = window.getHeaders ? window.getHeaders() : {};
-            const r = await axios.get(`https://qayhkvtgkflxvlhstiuz.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${uid}`, { headers });
+            const r = await axios.get(`https://rwvxhoubyztyeeyhamrn.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${uid}`, { headers });
             _cmPmCache = r.data?.[0]?.is_case_management_pm === true;
         } catch (_) { return false; } // fail closed, but don't cache the failure — retry on next render
         return _cmPmCache;

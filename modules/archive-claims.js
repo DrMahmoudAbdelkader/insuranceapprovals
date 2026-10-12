@@ -80,7 +80,7 @@
         const dateTo = document.getElementById('archiveClaimDateTo').value;
         const claimNumber = document.getElementById('archiveClaimNumber').value.trim();
         
-        const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         
         try {

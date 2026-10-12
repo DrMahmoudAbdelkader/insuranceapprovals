@@ -19,8 +19,8 @@
     console.log('🏥 ICU Bill Module loading...');
     window.icuBillReady = false;
 
-    const LOGO_URL    = 'https://qayhkvtgkflxvlhstiuz.supabase.co/storage/v1/object/public/logos/logo.png';
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const LOGO_URL    = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const _SIG_BASE   = `${SUPABASE_URL}/storage/v1/object/public/logos/signatures`;
 
     const _sigStore = {

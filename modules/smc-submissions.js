@@ -41,7 +41,7 @@
     'use strict';
 
     const SECTION_ID = 'smcSubmissionsSection';
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const ALLOWED_ROLES = ['admin'];
 
     // Supabase/PostgREST enforces its OWN server-side row cap (project

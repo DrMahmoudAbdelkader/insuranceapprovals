@@ -64,7 +64,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
 
     // Verbatim from app.py's CATEGORIES.
     const CATEGORIES = [

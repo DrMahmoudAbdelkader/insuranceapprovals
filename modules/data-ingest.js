@@ -29,7 +29,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const CHUNK = 500;
     const ALLOWED_ROLES = ['admin', 'manager', 'owner'];
 

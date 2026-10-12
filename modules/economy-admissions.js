@@ -215,7 +215,7 @@
   /* ============================================================
    * CONFIG
    * ============================================================ */
-  const SUPABASE_URL = window.SUPABASE_URL || 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+  const SUPABASE_URL = window.SUPABASE_URL || 'https://rwvxhoubyztyeeyhamrn.supabase.co';
   const EDGE_URL = window.ECONOMY_HIS_SYNC_URL || `${SUPABASE_URL}/functions/v1/import-sync-economy-patient`;
 
   const T_ADMISSIONS    = 'economy_daily_admissions';

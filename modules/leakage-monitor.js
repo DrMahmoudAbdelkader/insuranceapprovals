@@ -27,7 +27,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const SECTION_ID = 'leakageMonitorSection';
     const RUN_FN_TIMEOUT_MS = 150000;
     const POLL_EVERY_MS = 5000;

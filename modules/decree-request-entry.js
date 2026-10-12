@@ -92,7 +92,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const SECTION_ID = 'decreeRequestEntrySection';
     const READY_FLAG = 'decreeRequestEntryReady';
     const ALLOWED_ROLES = ['admin', 'manager', 'staff', 'rcm_authorizer'];
@@ -1747,6 +1747,30 @@
     // search while confirmed present and active in the DB. Paginating
     // with the Range header fetches every page regardless of that
     // project setting, so the catalog is never silently short.
+    // EGRESS FIX: fetch AT MOST `maxRows` rows (newest first, as ordered by the
+    // url). CASE_LIMIT / DUP_LIMIT are row CAPS, but they used to be handed to
+    // fetchAllPages() as its *page size*, which then walked the WHOLE table
+    // (plus a count(*) over the heavy view) on every load/refresh. This pages
+    // with ?limit=&offset= (gzip stays on), advances by the rows actually
+    // received (so a server max-rows cap can't truncate silently), makes no
+    // count request, and stops at maxRows.
+    async function fetchUpTo(url, maxRows, pageSize = 500) {
+        const clean = String(url)
+            .replace(/([?&])(limit|offset)=\d+/g, '$1')
+            .replace(/&&+/g, '&').replace('?&', '?').replace(/[?&]+$/, '');
+        const sep = clean.includes('?') ? '&' : '?';
+        let offset = 0, rows = [];
+        while (rows.length < maxRows) {
+            const want = Math.min(pageSize, maxRows - rows.length);
+            const res = await axios.get(`${clean}${sep}limit=${want}&offset=${offset}`, { headers: getHeaders() });
+            const page = res.data || [];
+            rows = rows.concat(page);
+            if (page.length < want) break;   // short page = end of data (pageSize 500 is below Supabase's default 1000 max-rows cap)
+            offset += page.length;
+        }
+        return rows;
+    }
+
     async function fetchAllRows(url, chunkSize = 1000) {
         // EGRESS FIX: pages with ?limit=&offset= QUERY PARAMS, not a `Range`
         // header. Any request carrying a Range header makes the browser send
@@ -3578,8 +3602,7 @@
         try {
             const canReuse = opts && opts.cached && caseRows && caseRows.length && (Date.now() - _casesFetchedAt) < CASES_OPEN_CACHE_MS;
             if (!canReuse) {
-                if (typeof global.fetchAllPages === 'function') caseRows = await global.fetchAllPages(base, getHeaders(), CASE_LIMIT);
-                else caseRows = (await axios.get(`${base}&limit=${CASE_LIMIT}`, { headers: getHeaders() })).data || [];
+                caseRows = await fetchUpTo(base, CASE_LIMIT);
                 _casesFetchedAt = Date.now();
             }
             await loadRevenueCaseLinks();
@@ -3656,19 +3679,10 @@
                 }
             };
             let rows, realRevenueIdRows;
-            if (typeof global.fetchAllPages === 'function') {
-                [rows, realRevenueIdRows] = await Promise.all([
-                    global.fetchAllPages(base, getHeaders(), CASE_LIMIT + DUP_LIMIT),
-                    fetchIdRows(),
-                ]);
-            } else {
-                const [rowsRes, idRows] = await Promise.all([
-                    axios.get(`${base}&limit=${CASE_LIMIT + DUP_LIMIT}`, { headers: getHeaders() }),
-                    fetchIdRows(),
-                ]);
-                rows = rowsRes.data || [];
-                realRevenueIdRows = idRows;
-            }
+            [rows, realRevenueIdRows] = await Promise.all([
+                fetchUpTo(base, CASE_LIMIT + DUP_LIMIT),
+                fetchIdRows(),
+            ]);
             // Task 2 (kept) + Task 4 (extended): the authoritative
             // REVENUE-row id set is now DIRECT rows only
             // (department_id === sub_department_id) that do NOT already

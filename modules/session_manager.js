@@ -49,8 +49,8 @@
 const SessionManager = (() => {
   // Same public anon key already hardcoded in keepalive.js — safe to
   // duplicate, it's the anon key, not a secret.
-  const SUPABASE_URL = 'https://qayhkvtgkflxvlhstiuz.supabase.co';
-  const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFheWhrdnRna2ZseHZsaHN0aXV6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxMDYzODQsImV4cCI6MjEwNTY4MjM4NH0.pGpJFXFmMCfKv1ROeEIHRvOiCt_PJau0m35YFQGd6DY';
+  const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+  const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ3dnhob3VieXp0eWVleWhhbXJuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE4MTQwNjgsImV4cCI6MjEwNzM5MDA2OH0.V7VpbN42bmYAsvJXwpVWCZO-xAl2vH2RheR3JFQ3zT0';
 
   let _idleTimer = null;
   let _warnTimer = null;
