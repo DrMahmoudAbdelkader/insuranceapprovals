@@ -84,12 +84,22 @@
         order_service_window_days: 'المدة التي يُبحث فيها عن تنفيذ للطلب (أيام)',
         lab_done_statuses:         'حالات المعمل التي تعني أن التحليل تم',
         ris_done_statuses:         'أكواد حالة الأشعة التي تعني أن الفحص تم',
+        lab_direct_visit_depts:    'أقسام الزيارة التي يُطابق معملها مباشرةً مع إيراد قسم المعمل (الباقي يُعتبر داخليًا ويُطابق مع أي قسم بنوع خدمة معمل)',
+        lab_inpatient_include_lab_dept: 'هل يُقبل إيراد قسم المعمل نفسه لمرضى الداخلي أيضًا (true/false)',
+        scan_any_dept_service_type: 'الأشعة تُطابق مع قسم الأشعة ومع أي قسم آخر بنوع خدمة أشعة (true/false)',
         lab_dept_id: 'رقم قسم المعمل', scan_dept_id: 'رقم قسم الأشعة', ir_dept_id: 'رقم قسم الأشعة التداخلية',
         pa_dept_id: 'رقم قسم الباثولوجي', icu_dept_id: 'رقم قسم الرعاية المركزة',
         pharm_outpatient_dept_id: 'رقم صيدلية الخارجي', pharm_daycare_dept_id: 'رقم صيدلية الداي كير',
         pharm_inpatient_dept_id: 'رقم صيدلية الداخلي',
     };
 
+    // How the engine matched a lab / scan event to revenue (lab_visits.match_route + scan rule)
+    const ROUTE_AR = {
+        LAB_DEPT:     'معمل (خارجي / أورام / داي كير) ← إيراد قسم المعمل مباشرةً',
+        ANY_DEPT_LAB: 'معمل (داخلي) ← أي قسم بنوع خدمة معمل',
+        PA_DEPT:      'باثولوجي ← إيراد قسم الباثولوجي',
+        SCAN_ANY:     'أشعة ← قسم الأشعة + أي قسم آخر بنوع خدمة أشعة',
+    };
     const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
     const PHARMACY_LABELS = { OUTPATIENT: 'الخارجي', DAYCARE: 'الداي كير', INPATIENT: 'الداخلي' };
 
@@ -607,6 +617,9 @@
         const part = [];
         const kv = (k, v) => v == null || v === '' ? '' : `<div><span class="text-gray-400">${k}:</span> ${v}</div>`;
         const list = (a) => Array.isArray(a) ? a.map(esc).join('، ') : esc(a);
+        part.push(kv('قسم الزيارة', ev.visit_dept ? esc(ev.visit_dept) : ''));
+        part.push(kv('مسار المطابقة', ev.match_route ? esc(ROUTE_AR[ev.match_route] || ev.match_route) : ''));
+        part.push(kv('الأقسام المقبول فيها الإيراد', ev.accepted_depts ? list(ev.accepted_depts) : ''));
         part.push(kv('الخدمات', ev.tests ? list(ev.tests) : ''));
         part.push(kv('عدد البنود', ev.lines != null ? `${ev.lines}${ev.unpriced_lines ? ` (منها ${ev.unpriced_lines} بلا سعر)` : ''}` : ''));
         part.push(kv('الجهة (RIS)', ev.payers ? list(ev.payers) : ''));

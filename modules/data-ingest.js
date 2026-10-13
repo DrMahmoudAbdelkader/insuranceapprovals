@@ -2,16 +2,29 @@
  * data-ingest.js — Departments data upload (Lab + Pathology, Scan/RIS, Pharmacy bills)
  * ─────────────────────────────────────────────────────────────────────────────
  * Stop-gap until the repo extraction scripts exist, and permanent for pharmacy
- * dispensing (no automatic extraction yet). Requires ingest_schema.sql.
+ * dispensing (no automatic extraction yet). Requires ingest_schema.sql and 03_patient_identifiers.sql.
  *
  * Needs on the page: axios, XLSX (SheetJS), window.getHeaders(), an element
  * with id="dataIngestSection". Entry point: window.loadDataIngest().
  *
  * WHAT EACH FILE BECOMES
- *   Lab_Visits_*.xlsx  → lab_visits (one row per request) + lab_visit_tests (one
- *                        row per test). Lab vs Pathology comes from the file's
- *                        own "Department" column.
- *   RIS_Orders_*.xlsx  → ris_order_lines (one row per ordered service)
+ *   glab_*.xlsx        → lab_visits (one row per request) + lab_visit_tests (one
+ *   (or Lab_Visits_*)    row per test). Two columns of the G-Lab analysis file drive
+ *                        how the leakage engine matches revenue:
+ *                          "Lab Department (Lab/Pathology)" → LAB or PA section.
+ *                          "Department(VisitDoctor)"        → the patient's hospital
+ *                                                             department (visit_dept).
+ *                        MATCH ROUTE (stored in lab_visits.match_route):
+ *                          PA_DEPT       pathology → revenue saved under the PATHOLOGY dept
+ *                          LAB_DEPT      lab + visit dept Out Patient / Oncology / Day Care
+ *                                        → revenue saved under the LAB department
+ *                          ANY_DEPT_LAB  lab + any other visit dept (inpatient) → revenue in
+ *                                        ANY department whose service type is LAB
+ *                        The older Lab_Visits layout (no visit dept) is still read; its
+ *                        match_route stays empty so the engine keeps its old behaviour.
+ *   RIS_Orders_*.xlsx  → ris_order_lines (one row per ordered service). Scan revenue is
+ *                        matched in the engine against the SCAN department plus any other
+ *                        department whose service type is SCAN (no per-row route needed).
  *   Sales Bills *.xlsx → pharmacy_bills (one row per bill). The pharmacy is
  *                        CHOSEN BY YOU in the dropdown, not read from the file:
  *                        in the September exports the Pharamacy_Name column said
@@ -39,6 +52,15 @@
         { key: 'INPATIENT',  label: 'Inpatient pharmacy · صيدلية الداخلي',  hint: /inpatient|داخلي/i },
     ];
     const LAB_DEPT = { 'lab': 'LAB', 'pathology lab': 'PA', 'pathology': 'PA' };
+    // Visit departments whose lab revenue is saved directly under the Lab department.
+    // Every other visit department is inpatient: its lab revenue can sit under any
+    // department with service type LAB. Compared case-insensitively, spaces collapsed.
+    const LAB_DIRECT_VISIT_DEPTS = new Set(['out patient', 'outpatient', 'oncology', 'day care', 'daycare']);
+    const normDept = (v) => clean(v).toLowerCase();
+    function labRoute(section, visitDept) {
+        if (section === 'PA') return 'PA_DEPT';
+        return LAB_DIRECT_VISIT_DEPTS.has(normDept(visitDept)) ? 'LAB_DEPT' : 'ANY_DEPT_LAB';
+    }
     // How the lab export obtained the national ID (its Match_Method column).
     // ID-based methods are trustworthy; name-based ones link the row but never
     // create a permanent code mapping.
@@ -75,6 +97,14 @@
         const s = String(v).trim();
         let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/);
         if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4] || '00'}:${m[5] || '00'}:${m[6] || '00'}`;
+        // G-Lab RegistrationTime: month/day/year with AM/PM, e.g. "5/2/2026 9:49:44AM" = 2 May 2026
+        m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)$/i);
+        if (m) {
+            let h = Number(m[4]) % 12; if (/^p/i.test(m[7])) h += 12;
+            return `${m[3]}-${pad(m[1])}-${pad(m[2])}T${pad(h)}:${m[5]}:${m[6] || '00'}`;
+        }
+        m = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);                                  // dd-mm-yyyy (Lab_Test_Date)
+        if (m) return `${m[3]}-${pad(m[2])}-${pad(m[1])}T00:00:00`;
         m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);   // dd/mm/yyyy
         if (m) return `${m[3]}-${pad(m[2])}-${pad(m[1])}T${pad(m[4] || 0)}:${m[5] || '00'}:00`;
         return null;
@@ -106,34 +136,53 @@
 
     // ── Parsers (pure: rows in, rows + summary out) ─────────────────────────
     function parseLab(rows) {
-        const visits = [], tests = [], seen = new Set(), issues = [];
-        let skipped = 0;
+        const visits = [], tests = [], seen = new Map(), seenTest = new Set(), issues = [];
+        let skipped = 0, noVisitDept = 0, hasVisitDeptCol = false;
         for (const r of rows) {
             const id = toNum(pick(r, ['Request ID', 'RequestID']));
-            const ts = toTs(pick(r, ['Request Date', 'RequestDate']));
-            const deptRaw = clean(pick(r, ['Department']));
+            // New G-Lab analysis file: RegistrationTime (+ Lab_Test_Date as fallback). Old file: Request Date.
+            const ts = toTs(pick(r, ['RegistrationTime', 'Request Date', 'RequestDate'])) || toTs(pick(r, ['Lab_Test_Date']));
+            const deptRaw = clean(pick(r, ['Lab Department (Lab/Pathology)', 'Department']));
             const dept = LAB_DEPT[deptRaw.toLowerCase()];
             const code = clean(pick(r, ['Patient ID', 'PatientID']));
             if (id == null || !ts || !code) { skipped++; continue; }
-            if (!dept) { issues.push(`Request ${id}: unknown department "${deptRaw}"`); skipped++; continue; }
-            if (seen.has(id)) { skipped++; continue; }
-            seen.add(id);
-            const mm = clean(pick(r, ['Match_Method', 'MatchMethod']));
-            const nid = cleanNid(pick(r, ['National_id', 'National ID', 'NationalID']));
-            visits.push({
-                request_id: id, glab_patient_id: code,
-                patient_name: clean(pick(r, ['Patient Name'])) || null,
-                national_id_raw: nid,
-                nid_source: !nid ? null : (NID_FROM_NAME.test(mm) && !NID_FROM_ID.test(mm) ? 'name' : 'id'),
-                match_method: mm || null,
-                referring_doctor: clean(pick(r, ['Referring Doctor Name'])) || null,
-                request_ts: ts, status: clean(pick(r, ['Status'])) || null,
-                service_dept: dept, branch: clean(pick(r, ['Branch'])) || null,
-            });
-            const names = new Set(splitTests(pick(r, ['Analyses'])).map(clean));
-            names.forEach(n => tests.push({ request_id: id, test_name: n, service_dept: dept }));
+            if (!dept) { issues.push(`Request ${id}: unknown lab department "${deptRaw}"`); skipped++; continue; }
+
+            if (!seen.has(id)) {
+                const vdRaw = pick(r, ['Department(VisitDoctor)', 'Visit Department']);
+                const visitDept = vdRaw === undefined ? null : (clean(vdRaw) || null);
+                if (vdRaw !== undefined) hasVisitDeptCol = true;
+                if (vdRaw !== undefined && !visitDept && dept === 'LAB') noVisitDept++;
+                const mm = clean(pick(r, ['Match_Method', 'MatchMethod']));
+                const nid = cleanNid(pick(r, ['National_id', 'National ID', 'NationalID']));
+                const v = {
+                    request_id: id, glab_patient_id: code,
+                    patient_name: clean(pick(r, ['Patient Name (clean)', 'Patient Name'])) || null,
+                    national_id_raw: nid,
+                    // New file has no Match_Method: its national_id is parsed from the LIS identity field → ID-based.
+                    nid_source: !nid ? null : (NID_FROM_NAME.test(mm) && !NID_FROM_ID.test(mm) ? 'name' : 'id'),
+                    match_method: mm || null,
+                    referring_doctor: clean(pick(r, ['Referring Doctor Name'])) || null,
+                    request_ts: ts, status: clean(pick(r, ['Status'])) || null,
+                    service_dept: dept, branch: clean(pick(r, ['Branch'])) || null,
+                    visit_dept: visitDept,
+                    // Old layout (no visit dept column) → null route = engine keeps its previous behaviour.
+                    match_route: vdRaw === undefined ? null : labRoute(dept, visitDept),
+                };
+                seen.set(id, v); visits.push(v);
+            }
+            // One row per analysis in the new file (several rows per request); old file lists them in one cell.
+            const single = clean(pick(r, ['Analysis Name']));
+            const names = single ? [single] : splitTests(pick(r, ['Analyses'])).map(clean);
+            for (const n of names) {
+                if (!n) continue;
+                const k = id + '|' + n;
+                if (seenTest.has(k)) continue;
+                seenTest.add(k);
+                tests.push({ request_id: id, test_name: n, service_dept: seen.get(id).service_dept });
+            }
         }
-        return { visits, tests, skipped, issues };
+        return { visits, tests, skipped, issues, noVisitDept, hasVisitDeptCol };
     }
 
     function parseRis(rows) {
@@ -203,6 +252,9 @@
             out.rows = parsed.visits.length; out.detail = `${fmt(parsed.tests.length)} test lines`;
             out.noId = parsed.visits.filter(v => !v.national_id_raw).length;
             out.byDept = { LAB: parsed.visits.filter(v => v.service_dept === 'LAB').length, PA: parsed.visits.filter(v => v.service_dept === 'PA').length };
+            out.byRoute = { LAB_DEPT: 0, ANY_DEPT_LAB: 0, PA_DEPT: 0, NONE: 0 };
+            parsed.visits.forEach(v => { out.byRoute[v.match_route || 'NONE']++; });
+            out.noVisitDept = parsed.noVisitDept || 0;
         } else if (source === 'RIS') {
             parsed.lines.forEach(v => dates.push(dateOf(v.order_ts)));
             out.rows = parsed.lines.length;
@@ -239,8 +291,16 @@
 
     function guessSource(name) {
         if (/^ris|ris_orders/i.test(name)) return 'RIS';
-        if (/lab_visits|lab visits/i.test(name)) return 'LAB';
+        if (/lab_visits|lab visits|glab|lab_analyses/i.test(name)) return 'LAB';
         if (/sales bills|daycare|outpatient|inpatient|pharm|صيدل/i.test(name)) return 'PHARM';
+        return null;
+    }
+    /** Decide the source from the column headers, so a file dropped on the wrong tab is still read correctly. */
+    function sniffSource(rows) {
+        const h = new Set(Object.keys(rows[0] || {}).map(normHeader));
+        if (h.has('analysisname') || h.has('requestid')) return 'LAB';
+        if (h.has('orderid') && h.has('service')) return 'RIS';
+        if (h.has('totalbllvalue') || h.has('totalbillvalue')) return 'PHARM';
         return null;
     }
     function guessPharmacy(name) { const p = PHARMACIES.find(p => p.hint.test(name)); return p ? p.key : null; }
@@ -250,10 +310,10 @@
         _msg = null; _parsed = null; _summary = null; _busy = true; _fileName = file.name; render();
         try {
             const wb = await readWorkbook(file);
-            const g = guessSource(file.name);
+            const rows = sheetRows(wb);
+            const g = sniffSource(rows) || guessSource(file.name);
             if (g) _source = g;
             if (_source === 'PHARM' && !_pharmacy) _pharmacy = guessPharmacy(file.name);
-            const rows = sheetRows(wb);
             if (_source === 'LAB') _parsed = parseLab(rows);
             else if (_source === 'RIS') _parsed = parseRis(rows);
             else { _parsed = { rows, pending: true }; if (_pharmacy) _parsed = parsePharmacy(rows, _pharmacy); _parsed._rows = rows; }
@@ -302,7 +362,7 @@
                 await upsert('pharmacy_bills', 'bill_key', tag(_parsed.bills));
             }
 
-            const rl = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ingest_relink`, { p_source: _source }, { headers: headers({ 'Content-Type': 'application/json' }) });
+            const rl = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_autolink`, { p_source: _source }, { headers: headers({ 'Content-Type': 'application/json' }) });
             const res = (rl.data && rl.data[_source]) || {};
             await axios.patch(`${SUPABASE_URL}/rest/v1/ingest_batches?id=eq.${batchId}`,
                 { rows_linked: res.linked ?? null, rows_unlinked: res.unlinked ?? null },
@@ -318,7 +378,7 @@
     function uniqueBy(arr, keyFn) { const m = new Map(); arr.forEach(x => { const k = keyFn(x); if (!m.has(k)) m.set(k, x); }); return [...m.values()]; }
 
     async function loadUnlinked() {
-        const r = await axios.get(`${SUPABASE_URL}/rest/v1/v_ingest_unlinked?select=*&order=rows.desc&limit=300`, { headers: headers() });
+        const r = await axios.get(`${SUPABASE_URL}/rest/v1/v_external_id_review?select=*&order=n_rows.desc&limit=1000`, { headers: headers() });
         _unlinked = r.data || [];
     }
     async function loadBatches() {
@@ -331,8 +391,8 @@
         const nid = inp && inp.value.trim();
         if (!nid) { _msg = { type: 'error', text: 'Type the national ID or passport number first.' }; return render(); }
         try {
-            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ingest_link_manual`, { p_source: u.source, p_code: u.code, p_national_id: nid }, { headers: headers({ 'Content-Type': 'application/json' }) });
-            _msg = { type: 'ok', text: `Linked ${fmt(r.data.rows_linked)} rows of ${u.name || u.code} to patient #${r.data.patient_id}.` };
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_link_code_by_nid`, { p_source: u.source, p_code: u.code, p_national_id: nid }, { headers: headers({ 'Content-Type': 'application/json' }) });
+            _msg = { type: 'ok', text: `Linked ${fmt(r.data.rows_linked)} rows of ${u.patient_name || u.code} to patient #${r.data.patient_id}.` };
             await loadUnlinked();
         } catch (e) {
             const d = e.response && e.response.data;
@@ -343,7 +403,7 @@
     window._ingRelink = async function () {
         _busy = true; render();
         try {
-            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ingest_relink`, {}, { headers: headers({ 'Content-Type': 'application/json' }) });
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_autolink`, {}, { headers: headers({ 'Content-Type': 'application/json' }) });
             const d = r.data || {};
             _msg = { type: 'ok', text: 'Re-link finished. Still unlinked: ' + Object.keys(d).map(k => `${k} ${fmt(d[k].unlinked)}`).join(' · ') };
             await loadUnlinked();
@@ -455,6 +515,8 @@
                 ${s.total != null ? card('Total value (EGP)', fmt2(s.total)) : card('Without ID', fmt(s.noId), 'rows with no national ID / passport')}
                 ${s.byDept ? card('Lab · Pathology', `${fmt(s.byDept.LAB)} · ${fmt(s.byDept.PA)}`, 'visits') : card('Skipped', fmt(s.skipped), 'blank or duplicate rows')}
             </div>
+            ${s.byRoute ? `<div class="text-xs text-gray-600 mt-3">Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
+            ${s.noVisitDept ? `<div class="text-xs text-amber-700 mt-1">${fmt(s.noVisitDept)} lab visits have a blank Department(VisitDoctor); they are treated as inpatient (matched against any department with service type Lab).</div>` : ''}
             ${s.issues.length ? `<div class="text-xs text-amber-700 mt-2">${s.issues.slice(0, 5).map(esc).join('<br>')}</div>` : ''}
             <div class="mt-4 flex gap-2">
                 <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy ? 'disabled' : ''}>${_busy ? 'Saving…' : 'Save to database'}</button>
@@ -469,21 +531,46 @@
             ${phSel}${drop}${_busy && !_summary ? '<div class="text-sm text-gray-500 mt-3">Reading file…</div>' : ''}${preview}</div>`;
     }
 
+    const REASONS = {
+        no_national_id: ['No national ID in the file', 'text-red-700'],
+        multiple_national_ids: ['Several national IDs under this code', 'text-red-700'],
+        nid_not_in_patients: ['ID not in patients: add the patient or fix the ID', 'text-amber-700'],
+        pending_relink: ['ID matches a patient: press Re-link all', 'text-emerald-700'],
+    };
+    let _revFilter = 'ALL';
+    window._ingRevFilter = function (v) { _revFilter = v; render(); };
+    window._ingRevExport = function () {
+        const rows = (_unlinked || []).filter(u => _revFilter === 'ALL' || u.reason === _revFilter).map(u => ({
+            System: u.source, Code: u.code, Name: u.patient_name || '', 'National ID in file': u.national_id || '',
+            Rows: u.n_rows, 'Value EGP': u.total_value ?? '', 'First seen': (u.first_seen || '').slice(0, 10),
+            'Last seen': (u.last_seen || '').slice(0, 10), Reason: (REASONS[u.reason] || [u.reason])[0],
+            'Patient with that ID': u.cand_name || ''
+        }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Review');
+        XLSX.writeFile(wb, 'ids_to_review.xlsx');
+    };
     function unlinkedView() {
         if (!_unlinked) return `<div class="bg-white rounded-xl shadow p-5 text-sm text-gray-500">Loading…</div>`;
-        const by = (s) => _unlinked.filter(u => u.source === s);
-        const rowHtml = (u) => { const i = _unlinked.indexOf(u); return `<tr class="border-t">
-            <td class="px-2 py-1.5">${esc(u.name || '—')}<div class="text-xs text-gray-400">${esc(u.code)}</div></td>
-            <td class="px-2 py-1.5 text-xs">${esc(u.national_id_raw || '—')}${u.why === 'ambiguous' ? '<div class="text-amber-600">ID on 2+ patient records</div>' : ''}</td>
-            <td class="px-2 py-1.5 text-center">${fmt(u.rows)}</td>
+        const SYS = { GLAB: 'Lab + Pathology (G-Lab)', RIS: 'Scan (RIS)', BCONNECT: 'Pharmacy (B-Connect)' };
+        const list = _unlinked.filter(u => _revFilter === 'ALL' || u.reason === _revFilter);
+        const rowHtml = (u) => { const i = _unlinked.indexOf(u); const rs = REASONS[u.reason] || [u.reason, ''];
+            return `<tr class="border-t">
+            <td class="px-2 py-1.5">${esc(u.patient_name || '—')}<div class="text-xs text-gray-400">code ${esc(u.code)}</div></td>
+            <td class="px-2 py-1.5 text-xs">${esc(u.national_id || '—')}</td>
+            <td class="px-2 py-1.5 text-xs ${rs[1]}">${esc(rs[0])}${u.cand_name ? `<div class="text-gray-500">Patient with this ID: ${esc(u.cand_name)}</div>` : ''}</td>
+            <td class="px-2 py-1.5 text-center">${fmt(u.n_rows)}</td>
             <td class="px-2 py-1.5 text-right">${u.total_value != null ? fmt(u.total_value) : ''}</td>
-            <td class="px-2 py-1.5"><input id="ingNid${i}" class="border rounded px-2 py-1 text-xs w-40" placeholder="National ID / passport"> <button class="px-2 py-1 rounded bg-indigo-600 text-white text-xs" onclick="_ingLink(${i})">Link</button></td></tr>`; };
-        const block = (s, title) => { const rows = by(s); return `<div class="mb-6"><div class="font-semibold mb-2">${title} <span class="text-gray-400 font-normal">· ${fmt(rows.length)} codes</span></div>
-            ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-xs text-gray-500 text-left"><tr><th class="px-2 py-1">Patient</th><th class="px-2 py-1">ID in file</th><th class="px-2 py-1 text-center">Rows</th><th class="px-2 py-1 text-right">EGP</th><th class="px-2 py-1">Add ID</th></tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table></div>` : '<div class="text-sm text-emerald-700">Everything is linked.</div>'}</div>`; };
+            <td class="px-2 py-1.5"><input id="ingNid${i}" class="border rounded px-2 py-1 text-xs w-40" placeholder="Correct national ID"> <button class="px-2 py-1 rounded bg-indigo-600 text-white text-xs" onclick="_ingLink(${i})" ${canWrite() ? '' : 'disabled'}>Link</button></td></tr>`; };
+        const block = (s) => { const rows = list.filter(u => u.source === s);
+            return `<div class="mb-6"><div class="font-semibold mb-2">${SYS[s]} <span class="text-gray-400 font-normal">· ${fmt(rows.length)} codes</span></div>
+            ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-xs text-gray-500 text-left"><tr><th class="px-2 py-1">Patient (as in file)</th><th class="px-2 py-1">National ID in file</th><th class="px-2 py-1">Why it waits</th><th class="px-2 py-1 text-center">Rows</th><th class="px-2 py-1 text-right">EGP</th><th class="px-2 py-1">Link by national ID</th></tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table></div>` : '<div class="text-sm text-emerald-700">Nothing to review.</div>'}</div>`; };
+        const opt = (v, l) => `<option value="${v}" ${_revFilter === v ? 'selected' : ''}>${l}</option>`;
         return `<div class="bg-white rounded-xl shadow p-5">
-            <div class="flex items-center justify-between mb-3"><div class="text-sm text-gray-600">Type the national ID behind a code and every entry under it is linked. Use Re-link after adding patients to the patients table.</div>
-            <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRelink()" ${_busy ? 'disabled' : ''}>Re-link all</button></div>
-            ${block('PHARM', 'Pharmacy')}${block('LAB', 'Lab + Pathology')}${block('RIS', 'Scan (RIS)')}</div>`;
+            <div class="flex items-start justify-between mb-3 gap-3 flex-wrap"><div class="text-sm text-gray-600 max-w-2xl">Codes are linked automatically only when the national ID in the file is identical to a patient's. Everything else waits here. Add the missing patient or correct the typo in the patients table, then press <b>Re-link all</b>; or type the correct national ID of an existing patient and press Link.</div>
+            <div class="flex gap-2 items-center"><select class="border rounded px-2 py-1.5 text-sm" onchange="_ingRevFilter(this.value)">${opt('ALL', 'All reasons')}${Object.keys(REASONS).map(k => opt(k, REASONS[k][0])).join('')}</select>
+            <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRevExport()">Download Excel</button>
+            <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRelink()" ${_busy || !canWrite() ? 'disabled' : ''}>Re-link all</button></div></div>
+            ${block('BCONNECT')}${block('GLAB')}${block('RIS')}</div>`;
     }
 
     function historyView() {
@@ -511,12 +598,12 @@
             <div class="mb-3"><div class="text-lg font-bold">Department data uploads</div>
             <div class="text-sm text-gray-500">Lab and pathology, scan and pharmacy files go into the database here, linked to patients by ID.</div></div>
             ${canWrite() ? '' : '<div class="rounded-lg px-4 py-3 text-sm mb-4 bg-amber-50 text-amber-800 border border-amber-200">You can view this page, but only admin, manager or owner can upload.</div>'}
-            <div class="flex gap-1 border-b mb-4">${tab('upload', 'Upload')}${tab('unlinked', 'Unlinked')}${tab('history', 'History')}${tab('prices', 'Price lists')}</div>
+            <div class="flex gap-1 border-b mb-4">${tab('upload', 'Upload')}${tab('unlinked', 'Review')}${tab('history', 'History')}${tab('prices', 'Price lists')}</div>
             ${_tab !== 'prices' ? banner(_msg) : ''}${body}</div>`;
     }
 
     window.loadDataIngest = async function () { render(); };
     window.dataIngestReady = true;
-    window.DataIngest = { _t: { toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize } };
+    window.DataIngest = { _t: { toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource } };
     console.log('✅ data-ingest.js loaded');
 })();
