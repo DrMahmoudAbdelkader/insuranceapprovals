@@ -402,12 +402,26 @@
     async function saveSetting(key) {
         const inp = $('lkSet_' + key); if (!inp) return;
         let val;
-        try { val = JSON.parse(inp.value); } catch (e) { alert('القيمة ليست JSON صحيحًا.\nالأرقام تُكتب كما هي، والنصوص بين علامتي تنصيص، والقوائم بين أقواس مربعة.'); return; }
+        const raw = inp.value.trim();
+        try { val = JSON.parse(raw); }
+        catch (e) {
+            // Forgiving input: a date or a word typed without quotes (2026-09-01, completed) is saved as text.
+            // Lists and objects must still be valid JSON, so a typo there is reported instead of saved wrong.
+            if (/^[\[{"]/.test(raw) || !raw) { alert('القيمة ليست JSON صحيحًا.\nالأرقام تُكتب كما هي، والنصوص بين علامتي تنصيص، والقوائم بين أقواس مربعة.'); return; }
+            val = raw;
+        }
+        const btn = inp.closest('tr') && inp.closest('tr').querySelector('button');
+        if (btn) { btn.disabled = true; btn.textContent = '…'; }
         try {
             await rpc('leakage_set_setting', { p_key: key, p_value: val });
             const s = S.settings.find(x => x.key === key); if (s) s.value = val;
+            inp.value = JSON.stringify(val);
             alert('تم الحفظ. التغيير يسري عند التشغيل القادم للفحص.');
-        } catch (e) { alert('تعذّر الحفظ:\n' + errMsg(e)); }
+        } catch (e) {
+            const st = e && e.response && e.response.status;
+            alert('تعذّر الحفظ (' + key + '):\n' + errMsg(e) +
+                (st === 401 || st === 403 ? '\n\nانتهت الجلسة أو لا تملك الصلاحية. سجّل الخروج ثم الدخول وأعد المحاولة.' : ''));
+        } finally { if (btn) { btn.disabled = false; btn.textContent = 'حفظ'; } }
     }
 
     // ── Duplicates ───────────────────────────────────────────────────────

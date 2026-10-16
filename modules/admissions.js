@@ -2621,6 +2621,7 @@ alter table patient_admissions
             { key: 'IR_MAHURKAR',         label: 'تركيب ماهوكر' },
             { key: 'IR_PORTCATH_REMOVAL', label: 'ازاله بورتكاث' },
             { key: 'IR_CLIP_INSERTION',   label: 'تركيب كلبس Clip - Insertion' },
+            { key: 'IR_RADIOFREQUENCY',   label: 'تردد حراري' },
         ]},
         { key: 'BMT', label: 'قسم زرع النخاع', icon: 'ri-drop-line', tone: 'rose', services: [
             { key: 'BMT_TRANSPLANT',      label: 'زرع نخاع' },
@@ -2633,6 +2634,19 @@ alter table patient_admissions
             { key: 'PRV_BMT',             label: 'دخول زرع نخاع' },
             { key: 'PRV_CELL_SEPARATION', label: 'دخول فصل خلايا' },
             { key: 'PRV_INPATIENT_BOOK',  label: 'حجز بالقسم الداخلي' },
+            { key: 'PRV_INTERVENTIONAL_RADIOLOGY', label: 'اشعه تداخليه', subServices: [
+                { key: 'IR_PLEURAL_TAP', label: 'بزل بللوري' },
+                { key: 'IR_PERITONEAL_TAP', label: 'بزل بريتوني' },
+                { key: 'IR_SPINAL_INJECTION', label: 'حقنة ظهر' },
+                { key: 'IR_PORTCATH', label: 'بورتكاث' },
+                { key: 'IR_PIGTAIL', label: 'بيج تيل' },
+                { key: 'IR_NEPHROSTOMY', label: 'انبوبه كلويه' },
+                { key: 'IR_BIOPSY', label: 'اخذ عينه' },
+                { key: 'IR_MAHURKAR', label: 'تركيب ماهوكر' },
+                { key: 'IR_PORTCATH_REMOVAL', label: 'ازاله بورتكاث' },
+                { key: 'IR_CLIP_INSERTION', label: 'تركيب كلبس Clip - Insertion' },
+                { key: 'IR_RADIOFREQUENCY', label: 'تردد حراري' },
+            ]},
         ]},
         { key: 'ICU', label: 'قسم الرعاية', icon: 'ri-heart-pulse-line', tone: 'emerald', services: [
             { key: 'ICU_ADMISSION', label: 'دخول رعاية مركزة (ICU)' },
@@ -2646,9 +2660,13 @@ alter table patient_admissions
     ];
     const CASE_GROUP_BY_KEY = {};
     const CASE_SERVICE_BY_KEY = {};
+    const CASE_SUBSERVICE_BY_KEY = {};
     CASE_GROUPS.forEach(g => {
         CASE_GROUP_BY_KEY[g.key] = g;
-        g.services.forEach(s => { CASE_SERVICE_BY_KEY[s.key] = Object.assign({ groupKey: g.key }, s); });
+        g.services.forEach(s => {
+            CASE_SERVICE_BY_KEY[s.key] = Object.assign({ groupKey: g.key }, s);
+            (s.subServices || []).forEach(ss => { CASE_SUBSERVICE_BY_KEY[ss.key] = Object.assign({ parentKey: s.key }, ss); });
+        });
     });
     // English names — used ONLY in the stats strip / Excel export.
     const CASE_GROUP_LABELS_EN = {
@@ -2663,8 +2681,10 @@ alter table patient_admissions
   id                    bigint generated always as identity primary key,
   patient_id            bigint not null references patients(id),
   case_group            text   not null,
-  service_key           text   not null,
-  service_label         text   not null,
+  service_key           text,
+  service_label         text,
+  sub_category_key      text,
+  sub_category_label    text,
   admission_date        date   not null,
   financial_category_id bigint references financial_categories(id),
   notes                 text,
@@ -2714,14 +2734,28 @@ alter table patient_admissions
     }
 
     // ── data access ──────────────────────────────────────────────────
-    const CASES_SELECT = 'id,patient_id,case_group,service_key,service_label,admission_date,financial_category_id,notes,created_by,created_by_name,created_at,patients!inner(name,national_id,patient_file_number)';
+    const CASES_SELECT = 'id,patient_id,case_group,service_key,service_label,sub_category_key,sub_category_label,admission_date,financial_category_id,notes,created_by,created_by_name,created_at,patients!inner(name,national_id,patient_file_number)';
+
+    const CASE_SORT_FIELDS = {
+        date: 'admission_date', department: 'case_group', reason: 'service_label',
+        subreason: 'sub_category_label', creator: 'created_by_name',
+    };
 
     function casesFilterQuery(f) {
         let q = '';
-        if (f.group)   q += `&case_group=eq.${encodeURIComponent(f.group)}`;
-        if (f.service) q += `&service_key=eq.${encodeURIComponent(f.service)}`;
-        if (f.from)    q += `&admission_date=gte.${f.from}`;
-        if (f.to)      q += `&admission_date=lte.${f.to}`;
+        if (f.group)       q += `&case_group=eq.${encodeURIComponent(f.group)}`;
+        if (f.service)     q += `&service_key=eq.${encodeURIComponent(f.service)}`;
+        if (f.subcategory) q += `&sub_category_key=eq.${encodeURIComponent(f.subcategory)}`;
+        if (f.creator) {
+            const creator = encodeURIComponent(f.creator.replace(/[,()*]/g, ' ').trim());
+            if (creator) q += `&created_by_name=ilike.*${creator}*`;
+        }
+        if (f.from) q += `&admission_date=gte.${f.from}`;
+        if (f.to)   q += `&admission_date=lte.${f.to}`;
+        if (f.nationalId) {
+            const nid = encodeURIComponent(f.nationalId.replace(/[,()*]/g, ' ').trim());
+            if (nid) q += `&patients.national_id=ilike.*${nid}*`;
+        }
         if (f.text) {
             const t = encodeURIComponent(f.text.replace(/[,()*]/g, ' ').trim());
             if (t) q += `&patients.or=(name.ilike.*${t}*,national_id.ilike.*${t}*,patient_file_number.ilike.*${t}*)`;
@@ -2729,10 +2763,16 @@ alter table patient_admissions
         return q;
     }
 
+    function casesOrderQuery(f) {
+        const field = CASE_SORT_FIELDS[f.sort] || CASE_SORT_FIELDS.date;
+        const direction = f.direction === 'asc' ? 'asc' : 'desc';
+        return `&order=${field}.${direction},id.desc`;
+    }
+
     async function fetchCasesPage(f, limit, offset) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const url = `${SUPABASE_URL}/rest/v1/${CASES_TABLE}?select=${CASES_SELECT}${casesFilterQuery(f)}` +
-            `&order=admission_date.desc,id.desc&limit=${limit}&offset=${offset}`;
+            `${casesOrderQuery(f)}&limit=${limit}&offset=${offset}`;
         const r = await axios.get(url, { headers: { ...headers, Prefer: 'count=exact' } });
         const range = r.headers && (r.headers['content-range'] || r.headers['Content-Range']);
         const total = range && range.includes('/') ? parseInt(range.split('/')[1], 10) : null;
@@ -2893,8 +2933,8 @@ alter table patient_admissions
                         <button onclick="window._admPanel.shiftStatsMonth('${ctx}', 1)" class="w-8 h-8 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 transition-colors" title="Next month"><i class="ri-arrow-right-s-line"></i></button>
                         <button onclick="window._admPanel.resetStatsMonth('${ctx}')" class="text-xs font-bold text-indigo-600 hover:text-indigo-800 px-2 py-1 rounded-lg hover:bg-indigo-50 transition-colors">This Month</button>
                         <div class="w-px h-6 bg-gray-200 mx-1"></div>
-                        <button onclick="window._admCases.exportExcel()" class="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 rounded-lg transition-colors" title="Export the filtered log below">
-                            <i class="ri-file-excel-2-line"></i> Export Cases
+                        <button onclick="window._admCases.exportExcel()" class="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 rounded-lg transition-colors" title="Export exactly the rows currently visible in the filtered table">
+                            <i class="ri-file-excel-2-line"></i> Export Visible Cases
                         </button>
                     </div>
                 </div>
@@ -2921,8 +2961,11 @@ alter table patient_admissions
     }
 
     // ── entry form ───────────────────────────────────────────────────
-    const casesForm = { groupKey: null, serviceKey: null };
-    const casesHist = { group: '', service: '', text: '', from: '', to: '', offset: 0, rows: [], total: null, icu: {} };
+    const casesForm = { groupKey: null, serviceKey: null, subCategoryKey: null };
+    const casesHist = {
+        group: '', service: '', subcategory: '', text: '', nationalId: '', creator: '', from: '', to: '',
+        pageSize: '50', sort: 'date', direction: 'desc', offset: 0, rows: [], total: null, icu: {}
+    };
     const CASE_TONES = {
         indigo: 'border-indigo-200 bg-indigo-50 text-indigo-700', sky: 'border-sky-200 bg-sky-50 text-sky-700',
         rose: 'border-rose-200 bg-rose-50 text-rose-700', amber: 'border-amber-200 bg-amber-50 text-amber-700',
@@ -2941,12 +2984,19 @@ alter table patient_admissions
     function servicePickerHTML() {
         const g = CASE_GROUP_BY_KEY[casesForm.groupKey];
         if (!g) return '<p class="text-xs text-gray-400">اختر القسم أولاً لعرض الإجراءات.</p>';
-        return g.services.map(s => {
+        if (!g.services.length) return '<p class="text-xs text-gray-400">لا يوجد سبب دخول محدد لهذا القسم — ستُحفظ التفاصيل في الملاحظات.</p>';
+        const buttons = g.services.map(s => {
             const sel = casesForm.serviceKey === s.key;
             return `<button type="button" onclick="window._admCases.pickService('${s.key}')"
                 class="px-3.5 py-2 rounded-xl border text-sm font-semibold transition-all
                 ${sel ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm' : 'border-gray-200 bg-white text-gray-700 hover:border-indigo-300 hover:bg-indigo-50/50'}">${s.label}</button>`;
         }).join('');
+        const selected = CASE_SERVICE_BY_KEY[casesForm.serviceKey];
+        const sub = selected?.subServices?.length ? `<div class="w-full pt-2"><p class="text-xs font-semibold text-gray-500 mb-2">السبب الفرعي</p><div class="flex flex-wrap gap-2">${selected.subServices.map(ss => {
+            const subSel = casesForm.subCategoryKey === ss.key;
+            return `<button type="button" onclick="window._admCases.pickSubCategory('${ss.key}')" class="px-3 py-2 rounded-xl border text-sm font-semibold transition-all ${subSel ? 'bg-sky-600 border-sky-600 text-white shadow-sm' : 'border-gray-200 bg-white text-gray-700 hover:border-sky-300 hover:bg-sky-50/50'}">${ss.label}</button>`;
+        }).join('')}</div></div>` : '';
+        return buttons + sub;
     }
 
     function casesMigrationBanner() {
@@ -3032,6 +3082,8 @@ alter table patient_admissions
         const h = casesHist;
         const inp = 'p-2 border border-gray-200 rounded-lg text-sm bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40';
         const svcs = h.group && CASE_GROUP_BY_KEY[h.group] ? CASE_GROUP_BY_KEY[h.group].services : [];
+        const selectedSvc = h.service ? CASE_SERVICE_BY_KEY[h.service] : null;
+        const subSvcs = selectedSvc?.subServices || [];
         return `
             <div class="flex flex-wrap items-end gap-3 mb-4 bg-gray-50/80 border border-gray-100 rounded-2xl p-3.5">
                 <div><label class="block text-xs font-semibold mb-1 text-gray-500">القسم</label>
@@ -3039,18 +3091,46 @@ alter table patient_admissions
                         <option value="">الكل</option>
                         ${CASE_GROUPS.map(g => `<option value="${g.key}" ${h.group === g.key ? 'selected' : ''}>${g.label}</option>`).join('')}
                     </select></div>
-                <div><label class="block text-xs font-semibold mb-1 text-gray-500">الإجراء</label>
-                    <select id="adm_cases_f_service" class="${inp}">
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">الإجراء / سبب الدخول</label>
+                    <select id="adm_cases_f_service" class="${inp}" onchange="window._admCases.filterServiceChange()">
                         <option value="">الكل</option>
                         ${svcs.map(s => `<option value="${s.key}" ${h.service === s.key ? 'selected' : ''}>${s.label}</option>`).join('')}
                     </select></div>
-                <div><label class="block text-xs font-semibold mb-1 text-gray-500">مريض (اسم / رقم قومي)</label>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">السبب الفرعي</label>
+                    <select id="adm_cases_f_subcategory" class="${inp}">
+                        <option value="">الكل</option>
+                        ${subSvcs.map(s => `<option value="${s.key}" ${h.subcategory === s.key ? 'selected' : ''}>${s.label}</option>`).join('')}
+                    </select></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">اسم منشئ السجل</label>
+                    <input type="text" id="adm_cases_f_creator" value="${esc(h.creator)}" class="${inp} w-44" placeholder="بحث بالاسم"></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">اسم المريض / الملف</label>
                     <input type="text" id="adm_cases_f_text" value="${esc(h.text)}" class="${inp} w-44" placeholder="بحث"></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">الرقم القومي</label>
+                    <input type="text" id="adm_cases_f_nationalId" value="${esc(h.nationalId)}" class="${inp} w-40" placeholder="الرقم القومي"></div>
                 <div><label class="block text-xs font-semibold mb-1 text-gray-500">من تاريخ</label>
                     <input type="date" id="adm_cases_f_from" value="${h.from}" class="${inp}"></div>
                 <div><label class="block text-xs font-semibold mb-1 text-gray-500">إلى تاريخ</label>
                     <input type="date" id="adm_cases_f_to" value="${h.to}" class="${inp}"></div>
-                <button onclick="window._admCases.applyFilters()" class="inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-lg text-sm font-semibold shadow-sm"><i class="ri-filter-3-line"></i> تطبيق</button>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">ترتيب حسب</label>
+                    <select id="adm_cases_f_sort" class="${inp}">
+                        <option value="date" ${h.sort === 'date' ? 'selected' : ''}>تاريخ الدخول</option>
+                        <option value="department" ${h.sort === 'department' ? 'selected' : ''}>القسم</option>
+                        <option value="reason" ${h.sort === 'reason' ? 'selected' : ''}>سبب الدخول</option>
+                        <option value="subreason" ${h.sort === 'subreason' ? 'selected' : ''}>السبب الفرعي</option>
+                        <option value="creator" ${h.sort === 'creator' ? 'selected' : ''}>منشئ السجل</option>
+                    </select></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">الاتجاه</label>
+                    <select id="adm_cases_f_direction" class="${inp}">
+                        <option value="desc" ${h.direction === 'desc' ? 'selected' : ''}>تنازلي</option>
+                        <option value="asc" ${h.direction === 'asc' ? 'selected' : ''}>تصاعدي</option>
+                    </select></div>
+                <div><label class="block text-xs font-semibold mb-1 text-gray-500">عدد الصفوف</label>
+                    <select id="adm_cases_f_pageSize" class="${inp}">
+                        <option value="50" ${h.pageSize === '50' ? 'selected' : ''}>50</option>
+                        <option value="100" ${h.pageSize === '100' ? 'selected' : ''}>100</option>
+                        <option value="all" ${h.pageSize === 'all' ? 'selected' : ''}>الكل</option>
+                    </select></div>
+                <button onclick="window._admCases.applyFilters()" class="inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-lg text-sm font-semibold shadow-sm"><i class="ri-search-line"></i> بحث وعرض</button>
                 <button onclick="window._admCases.clearFilters()" class="text-sm text-gray-500 hover:text-gray-800 px-2 py-2">مسح</button>
             </div>`;
     }
@@ -3069,7 +3149,7 @@ alter table patient_admissions
                 <td class="px-3 py-2.5"><div class="font-semibold text-gray-800">${esc(r.patients?.name || 'غير معروف')}</div>
                     <div class="text-xs text-gray-500">${esc(r.patients?.national_id || '-')}</div></td>
                 <td class="px-3 py-2.5 whitespace-nowrap"><span class="text-[11px] font-bold px-2 py-0.5 rounded-full border ${CASE_TONES[g?.tone || 'gray']}">${g ? g.label : esc(r.case_group)}</span></td>
-                <td class="px-3 py-2.5 text-gray-800">${esc(r.service_label)} ${icu}</td>
+                <td class="px-3 py-2.5 text-gray-800">${esc([r.service_label, r.sub_category_label].filter(Boolean).join(' — ')) || '-'} ${icu}</td>
                 <td class="px-3 py-2.5 text-xs text-indigo-700">${esc(financialCategoryName(r.financial_category_id) || '-')}</td>
                 <td class="px-3 py-2.5 text-xs text-gray-600"><div>${esc(r.created_by_name || '-')}</div><div class="text-gray-400">${fmtStamp(r.created_at)}</div></td>
                 <td class="px-3 py-2.5 text-xs text-gray-500 max-w-[12rem] truncate" title="${esc(r.notes || '')}">${esc(r.notes || '')}</td>
@@ -3078,14 +3158,13 @@ alter table patient_admissions
                     <button onclick="window._admCases.remove(${r.id})" class="text-gray-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50" title="حذف السجل"><i class="ri-delete-bin-line"></i></button>
                 </td></tr>`;
         }).join('');
-        const more = h.total != null && h.rows.length < h.total
-            ? `<div class="text-center mt-3"><button onclick="window._admCases.loadMore()" class="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 text-sm font-medium"><i class="ri-arrow-down-line"></i> عرض المزيد (${h.rows.length} / ${h.total})</button></div>` : '';
+        const summary = `<div class="flex flex-wrap items-center justify-between gap-2 mt-3 text-xs text-gray-500"><span>المعروض: <b class="text-gray-700">${h.rows.length}</b> من <b class="text-gray-700">${h.total == null ? h.rows.length : h.total}</b></span><span>التصدير يطابق الصفوف المعروضة بعد تطبيق البحث والترتيب.</span></div>`;
         return `<div class="overflow-x-auto border border-gray-100 rounded-2xl">
             <table class="w-full text-sm text-right"><thead class="bg-gray-50 text-xs text-gray-500">
                 <tr><th class="px-3 py-2.5 font-semibold">التاريخ</th><th class="px-3 py-2.5 font-semibold">المريض</th><th class="px-3 py-2.5 font-semibold">القسم</th>
                 <th class="px-3 py-2.5 font-semibold">الإجراء</th><th class="px-3 py-2.5 font-semibold">الفئة المالية</th><th class="px-3 py-2.5 font-semibold">سُجّل بواسطة</th>
                 <th class="px-3 py-2.5 font-semibold">ملاحظات</th><th class="px-3 py-2.5"></th></tr></thead>
-            <tbody>${body}</tbody></table></div>${more}`;
+            <tbody>${body}</tbody></table></div>${summary}`;
     }
 
     async function loadCasesHistory(reset) {
@@ -3095,10 +3174,11 @@ alter table patient_admissions
         if (reset) { h.offset = 0; h.rows = []; }
         const title = '<p class="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2"><i class="ri-history-line text-indigo-500"></i>سجل حالات الدخول</p>';
         try {
-            const { rows, total } = await fetchCasesPage(h, HISTORY_PAGE_SIZE, h.offset);
-            h.rows = reset ? rows : h.rows.concat(rows);
+            const limit = h.pageSize === 'all' ? 20000 : Math.max(1, Math.min(100, Number(h.pageSize) || 50));
+            const { rows, total } = await fetchCasesPage(h, limit, 0);
+            h.rows = rows;
             h.total = total;
-            h.icu = Object.assign(reset ? {} : h.icu, await icuVerificationMap(rows));
+            h.icu = Object.assign({}, await icuVerificationMap(rows));
             root.innerHTML = `${title}${casesFiltersHTML()}<div id="adm_cases_table">${casesTableHTML()}</div>`;
         } catch (e) {
             console.error('Admission cases history failed:', e);
@@ -3260,7 +3340,7 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
     // ── public handlers ──────────────────────────────────────────────
     window._admCases = {
         pickGroup(key) {
-            casesForm.groupKey = key; casesForm.serviceKey = null;
+            casesForm.groupKey = key; casesForm.serviceKey = null; casesForm.subCategoryKey = null;
             // a department with exactly one service is selected automatically
             const g = CASE_GROUP_BY_KEY[key];
             if (g && g.services.length === 1) casesForm.serviceKey = g.services[0].key;
@@ -3268,7 +3348,11 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
             document.getElementById('adm_cases_services').innerHTML = servicePickerHTML();
         },
         pickService(key) {
-            casesForm.serviceKey = key;
+            casesForm.serviceKey = key; casesForm.subCategoryKey = null;
+            document.getElementById('adm_cases_services').innerHTML = servicePickerHTML();
+        },
+        pickSubCategory(key) {
+            casesForm.subCategoryKey = key;
             document.getElementById('adm_cases_services').innerHTML = servicePickerHTML();
         },
         async save(andPrint) {
@@ -3276,10 +3360,13 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
             const date = document.getElementById('adm_cases_date')?.value;
             const finCat = document.getElementById('adm_cases_finCat')?.value;
             const notes = (document.getElementById('adm_cases_notes')?.value || '').trim();
+            const group = CASE_GROUP_BY_KEY[casesForm.groupKey];
             const svc = CASE_SERVICE_BY_KEY[casesForm.serviceKey];
+            const sub = svc?.subServices?.length ? CASE_SUBSERVICE_BY_KEY[casesForm.subCategoryKey] : null;
             if (!patientId) { admToast('ابحث واختر مريضاً أولاً.', 'error'); return; }
-            if (!casesForm.groupKey) { admToast('اختر القسم / التصنيف.', 'error'); return; }
-            if (!svc) { admToast('اختر الإجراء / سبب الدخول.', 'error'); return; }
+            if (!group) { admToast('اختر القسم / التصنيف.', 'error'); return; }
+            if (group.services.length && !svc) { admToast('اختر الإجراء / سبب الدخول.', 'error'); return; }
+            if (svc?.subServices?.length && !sub) { admToast('اختر السبب الفرعي.', 'error'); return; }
             if (!date) { admToast('اختر تاريخ الدخول.', 'error'); return; }
             if (!finCat) { admToast('اختر فئة التحصيل المالية.', 'error'); return; }
             // open the print window NOW (inside the click) so popup blockers allow it
@@ -3287,7 +3374,9 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
             try {
                 const uid = global.currentUser?.user?.id || null;
                 const row = await insertCase({
-                    patient_id: patientId, case_group: svc.groupKey, service_key: svc.key, service_label: svc.label,
+                    patient_id: patientId, case_group: group.key,
+                    service_key: svc?.key || null, service_label: svc?.label || null,
+                    sub_category_key: sub?.key || null, sub_category_label: sub?.label || null,
                     admission_date: date, financial_category_id: finCat, notes: notes || null,
                     created_by: uid, created_by_name: await currentUserDisplayName(),
                 });
@@ -3297,7 +3386,7 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
                 admToast('تم حفظ حالة الدخول بنجاح.', 'success');
                 renderCasesStats('page');
                 loadCasesHistory(true);
-                if (svc.groupKey === 'ICU') {
+                if (group.key === 'ICU') {
                     const m = await icuVerificationMap([{ id: row.id, patient_id: row.patient_id, case_group: 'ICU', admission_date: row.admission_date }]);
                     if (!m[row.id]) setTimeout(() => admToast('تنبيه: لا يوجد دخول ICU مسجل لهذا المريض في تاب العناية المركزة.', 'error'), 2600);
                 }
@@ -3326,38 +3415,44 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
         },
         filterGroupChange() {
             casesHist.group = document.getElementById('adm_cases_f_group').value;
-            casesHist.service = '';
+            casesHist.service = ''; casesHist.subcategory = '';
             const svcs = CASE_GROUP_BY_KEY[casesHist.group]?.services || [];
-            document.getElementById('adm_cases_f_service').innerHTML = '<option value="">الكل</option>' +
-                svcs.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
+            const serviceEl = document.getElementById('adm_cases_f_service');
+            const subEl = document.getElementById('adm_cases_f_subcategory');
+            serviceEl.innerHTML = '<option value="">الكل</option>' + svcs.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
+            subEl.innerHTML = '<option value="">الكل</option>';
+        },
+        filterServiceChange() {
+            casesHist.service = document.getElementById('adm_cases_f_service').value;
+            casesHist.subcategory = '';
+            const subEl = document.getElementById('adm_cases_f_subcategory');
+            const subSvcs = CASE_SERVICE_BY_KEY[casesHist.service]?.subServices || [];
+            subEl.innerHTML = '<option value="">الكل</option>' + subSvcs.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
         },
         async applyFilters() {
             casesHist.group = document.getElementById('adm_cases_f_group').value;
             casesHist.service = document.getElementById('adm_cases_f_service').value;
+            casesHist.subcategory = document.getElementById('adm_cases_f_subcategory').value;
+            casesHist.creator = document.getElementById('adm_cases_f_creator').value.trim();
             casesHist.text = document.getElementById('adm_cases_f_text').value.trim();
+            casesHist.nationalId = document.getElementById('adm_cases_f_nationalId').value.trim();
             casesHist.from = document.getElementById('adm_cases_f_from').value;
             casesHist.to = document.getElementById('adm_cases_f_to').value;
+            casesHist.sort = document.getElementById('adm_cases_f_sort').value;
+            casesHist.direction = document.getElementById('adm_cases_f_direction').value;
+            casesHist.pageSize = document.getElementById('adm_cases_f_pageSize').value;
             await loadCasesHistory(true);
         },
         async clearFilters() {
-            Object.assign(casesHist, { group: '', service: '', text: '', from: '', to: '' });
+            Object.assign(casesHist, { group: '', service: '', subcategory: '', text: '', nationalId: '', creator: '', from: '', to: '', sort: 'date', direction: 'desc', pageSize: '50' });
             await loadCasesHistory(true);
         },
-        async loadMore() {
-            casesHist.offset = casesHist.rows.length;
-            await loadCasesHistory(false);
-        },
-        // Exports EVERYTHING matching the current log filters (not just the visible page).
+        // Export exactly the rows currently visible after the chosen filters and sorting.
         async exportExcel() {
             if (!ensureExcelJsLoaded()) return;
             try {
                 await fetchFinancialCategories();
-                let rows = [], offset = 0, total = null;
-                do {
-                    const page = await fetchCasesPage(casesHist, 1000, offset);
-                    rows = rows.concat(page.rows); total = page.total; offset = rows.length;
-                    if (!page.rows.length) break;
-                } while (total != null && rows.length < total && rows.length < 20000);
+                const rows = casesHist.rows.slice();
                 const columns = [
                     { header: '#', key: 'idx', width: 6 }, { header: 'Patient Name', key: 'name', width: 28 },
                     { header: 'National ID', key: 'nid', width: 18 }, { header: 'Department', key: 'dept', width: 24 },
@@ -3368,14 +3463,14 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
                 const data = rows.map((r, i) => ({
                     idx: i + 1, name: r.patients?.name || 'Unknown', nid: r.patients?.national_id || '-',
                     dept: `${CASE_GROUP_LABELS_EN[r.case_group] || r.case_group} — ${CASE_GROUP_BY_KEY[r.case_group]?.label || ''}`,
-                    svc: r.service_label, date: r.admission_date, cat: financialCategoryName(r.financial_category_id) || '-',
+                    svc: [r.service_label, r.sub_category_label].filter(Boolean).join(' — ') || '-', date: r.admission_date, cat: financialCategoryName(r.financial_category_id) || '-',
                     by: r.created_by_name || '-', at: fmtStamp(r.created_at), notes: r.notes || '',
                 }));
                 const wb = await buildReportWorkbook({
                     deptKey: 'CASES', columns, rows: data, sheetName: 'Admission Cases',
-                    subtitle: `Admission cases report — Records: ${data.length}`,
+                    subtitle: `Admission cases — visible filtered rows: ${data.length}`,
                 });
-                triggerXlsxDownload(await wb.xlsx.writeBuffer(), `Admission_Cases_${localISODate()}.xlsx`);
+                triggerXlsxDownload(await wb.xlsx.writeBuffer(), `Admission_Cases_Filtered_${localISODate()}.xlsx`);
             } catch (e) {
                 console.error('Cases export failed:', e);
                 admToast('Failed to export report: ' + (e.message || e), 'error');

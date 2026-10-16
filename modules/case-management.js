@@ -108,7 +108,8 @@
   const headers = () => (window.getHeaders ? window.getHeaders() : {});
   const url = (p) => `${BASE}/rest/v1/${p}`;
   const uid = () => window.currentUser?.user?.id || window.currentUser?.id || null;
-  const toast = (m, t = "success") => (window.showToast ? window.showToast(m, t) : alert(m));
+  const toast = (m, t = "success") => { const x = trMsg(m); return window.showToast ? window.showToast(x, t) : alert(x); };
+  const confirm = (m) => window.confirm(trMsg(m));
   const get = (p, params = {}) => axios.get(url(p), { headers: headers(), params });
   const post = (p, b) => axios.post(url(p), b, { headers: { ...headers(), Prefer: "return=representation" } });
   const val = (id) => document.getElementById(id)?.value?.trim() || null;
@@ -130,8 +131,9 @@
   const catLabel = (k) => OVR.find((c) => c.key === k)?.label || k;
   const isSupervisor = () => !!me()?.is_case_manager_supervisor;
   // Dropdown lists live in cm_lookups (editable in the database without touching this file)
-  const LK = (list, parent) => lk.filter((r) => r.active && r.list_key === list && (parent === undefined || r.parent_code === parent)).map((r) => [r.code, r.label]);
-  const lkLabel = (list, code) => lk.find((r) => r.list_key === list && r.code === code)?.label || code || "—";
+  const lkText = (r) => (uiLang === "ar" && r.label_ar ? r.label_ar : r.label);
+  const LK = (list, parent) => lk.filter((r) => r.active && r.list_key === list && (parent === undefined || r.parent_code === parent)).map((r) => [r.code, lkText(r)]);
+  const lkLabel = (list, code) => { const r = lk.find((x) => x.list_key === list && x.code === code); return (r && lkText(r)) || code || "—"; };
   const hoursSince = (d) => (Date.now() - new Date(d).getTime()) / 36e5;
   const dur = (h) => (h == null || isNaN(h) ? "—" : h < 48 ? `${Number(h).toFixed(1)} h` : `${(h / 24).toFixed(1)} d`);
   const pct = (a, n) => (n ? `${Math.round((a / n) * 100)}%` : "—");
@@ -180,15 +182,18 @@
       } catch (e) { /* try next table name */ }
     }
     if (!found) toast(`Could not load financial categories (tried: ${FIN_TABLES.join(", ")}). Edit FIN_TABLES at the top of the file.`, "error");
+    await loadV4Targets();
     loaded = true;
   }
 
   function renderTabs() {
-    const t = [["cases", "Cases"], ["new", "+ Register Case"], ["pending", "My Pending Actions"]];
+    const t = [["cases", "Cases"], ["actions", "Action Log"], ["contacts", outreachDue ? `Patient Contacts (${outreachDue})` : "Patient Contacts"], ["new", "+ Register Case"], ["pending", "My Pending Actions"]];
+    if (isSupervisor()) t.push(["import", "Import Patients"]);
     if (isSupervisor()) t.push(["perf", "Performance"]);
     $("cmTabs").innerHTML = t
       .map(([k, l]) => `<button class="report-tab px-4 py-2 ${tab === k ? "active" : ""}" data-tab="${k}">${l}</button>`)
-      .join("");
+      .join("") + `<button id="cmLangToggle" class="report-tab px-4 py-2" type="button">${uiLang === "ar" ? "English" : "العربية"}</button>`;
+    $("cmLangToggle").onclick = toggleUiLanguage;
     document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { tab = b.dataset.tab; openCase = null; reporting = null; render(); }));
   }
 
@@ -198,17 +203,183 @@
     const b = $("cmBody");
     b.innerHTML = '<div class="text-center p-8 text-gray-400">Loading...</div>';
     await lookups();
+    hydrateV4Lists();
     renderTabs(); // profile flags are known now
     try {
-      if (openCase) return reporting === "issue" ? await issueForm(b) : reporting === "ovr" ? await incidentForm(b) : await caseDetail(b);
+      if (reporting === "supinc_search") return supIncSearch(b);
+      if (openCase) return reporting === "issue" ? await issueForm(b) : reporting === "ovr" ? await incidentForm(b) : reporting === "action" ? await actionForm4(b) : reporting === "claim" ? await claimForm(b) : reporting === "supinc" ? await supIncForm(b) : reporting === "outreach" ? await outreachForm(b) : await caseDetail(b);
+      if (tab === "contacts") return await contactsTab(b);
+      if (tab === "import" && isSupervisor()) return await importTab(b);
+      if (tab === "actions") return await actionLogTab(b);
       if (tab === "new") return newCase(b);
       if (tab === "pending") return await pending(b);
       if (tab === "perf" && isSupervisor()) return await performance(b);
       return await casesList(b);
     } catch (e) {
       b.innerHTML = `<div class="text-red-600 p-5">${esc(errMsg(e, "Failed to load. Make sure case_management_v2.sql, patch2 and patch3 have been applied."))}</div>`;
+    } finally {
+      await refreshOutreachBanner(b);
+      applyUiLanguage();
     }
   }
+
+
+  /* ---------------- interface language (display only) ---------------- */
+  let uiLang = localStorage.getItem("cm_ui_lang") || "en";
+  const UI_AR = {"← Back": "→ رجوع", "Action Log": "سجل الإجراءات", "What to do here": "ماذا تفعل هنا", "+ Record Action": "+ تسجيل إجراء", "+ Patient Claim": "+ شكوى / صعوبة من المريض", "+ Record Incident (supervisor)": "+ تسجيل حادثة (للمشرف)", "+ Record Incident": "+ تسجيل حادثة", "Record Action": "تسجيل إجراء", "Patient Claim": "شكوى / صعوبة من المريض", "Record Incident (supervisors only)": "تسجيل حادثة (للمشرفين فقط)", "Use this form when NO incident happened: the patient was admitted for a service, you gave instructions, or the patient asked for something you fulfilled.": "استخدم هذا النموذج عندما لا تكون هناك حادثة: دخل المريض لتلقي خدمة، أو أعطيته تعليمات، أو طلب شيئًا وتمت تلبيته.", "Describe what happened and what you did or instructed. The date and time you save are recorded automatically.": "اكتب ما حدث وما قمت به أو وجّهت به. يُسجَّل تاريخ ووقت الحفظ تلقائيًا.", "If the matter is already finished, choose Yes and close it now. Otherwise choose No and close it later from the case page.": "إذا انتهى الأمر اختر «نعم» وأغلقه الآن، وإلا اختر «لا» وأغلقه لاحقًا من صفحة الحالة.", "If something went wrong, use Log Case Issue or Patient Claim instead.": "إذا حدث خلل ما فاستخدم «تسجيل مشكلة حالة» أو «شكوى / صعوبة من المريض» بدلًا من ذلك.", "Record Type": "نوع السجل", "Service (X)": "الخدمة (X)", "Date & Time of the event": "تاريخ ووقت الحدث", "What happened (admitted for which service / what the patient asked or explained)": "ماذا حدث (دخل لأي خدمة / ما الذي طلبه المريض أو شرحه)", "What the case manager did or instructed": "ما قام به مدير الحالة أو وجّه به", "Is the matter already finished? *": "هل انتهى الأمر؟ *", "Yes, close it now": "نعم، أغلقه الآن", "No, keep it open": "لا، أبقه مفتوحًا", "Closing action": "إجراء الإغلاق", "Closing note (optional)": "ملاحظة الإغلاق (اختياري)", "Save Action": "حفظ الإجراء", "Service actions": "الإجراءات الخدمية", "Patient claims": "شكاوى وصعوبات المريض", "Supervisor incidents": "حوادث المشرفين", "Record non-incident actions, difficulties raised by the patient (claims), and supervisor incidents here. Every entry is time-stamped automatically.": "سجّل هنا الإجراءات التي ليست حوادث، والصعوبات التي يطرحها المريض (الشكاوى)، وحوادث المشرفين. كل إدخال يُختم بالوقت تلقائيًا.", "No service actions recorded on this case": "لا توجد إجراءات خدمية مسجلة على هذه الحالة", "No patient claims recorded on this case": "لا توجد شكاوى مسجلة على هذه الحالة", "No supervisor incidents on this case": "لا توجد حوادث مشرفين على هذه الحالة", "Service open": "إجراء مفتوح", "Claim open": "شكوى مفتوحة", "Awaiting case manager": "بانتظار مدير الحالة", "Awaiting supervisor closure": "بانتظار إغلاق المشرف", "Meets standard": "يستوفي المعيار", "Partially meets standard": "يستوفي المعيار جزئيًا", "Does not meet standard": "لا يستوفي المعيار", "Close this action": "إغلاق هذا الإجراء", "Close Action": "إغلاق الإجراء", "closed after": "أُغلق بعد", "Waiting for the case manager to close this action": "بانتظار إغلاق مدير الحالة لهذا الإجراء", "Closing target exceeded": "تجاوز زمن الإغلاق المستهدف", "What was done": "ما تم تنفيذه", "Event": "الحدث", "Recorded": "سُجّل", "Claim category": "فئة الشكوى", "Claim Category": "فئة الشكوى", "Claim details": "تفاصيل الشكوى", "Claim details (what the patient is facing, in the patient's words)": "تفاصيل الشكوى (ما يواجهه المريض، بكلمات المريض)", "Save Claim": "حفظ الشكوى", "Use this form when the patient raised a difficulty or complaint. Choose the closest category and describe it in free text.": "استخدم هذا النموذج عندما يطرح المريض صعوبة أو شكوى. اختر أقرب فئة واشرحها بنص حر.", "The date and time are recorded automatically and the claim appears in your Pending Actions until you document what you did.": "يُسجَّل التاريخ والوقت تلقائيًا، وتظهر الشكوى في إجراءاتك المعلّقة إلى أن توثّق ما قمت به.", "Document what you did about this claim; resolve it when the patient's difficulty is settled.": "وثّق ما قمت به بشأن هذه الشكوى، وأغلقها عند حل صعوبة المريض.", "Claim logged: now pending your action": "تم تسجيل الشكوى: بانتظار إجرائك", "Failed to save claim": "تعذّر حفظ الشكوى", "Document what you did about this claim": "وثّق ما قمت به بشأن هذه الشكوى", "Action taken regarding this claim": "الإجراء المتخذ بخصوص هذه الشكوى", "Standards check": "فحص مطابقة المعايير", "Standards: in progress": "المعايير: قيد التقييم", "Meets standards": "يستوفي المعايير", "Below standards": "دون المعايير", "First action within {0}": "أول إجراء خلال {0}", "Resolved within {0}": "الحل خلال {0}", "Supervisor review": "مراجعة المشرف", "Not reviewed yet": "لم تتم المراجعة بعد", "Review result": "نتيجة المراجعة", "Review this claim against the standard": "راجع هذه الشكوى وفق المعيار", "Review note (optional)": "ملاحظة المراجعة (اختياري)", "Save Claim Review": "حفظ مراجعة الشكوى", "next follow-up": "المتابعة التالية", "Logged by": "سُجّلت بواسطة", "Raised": "سُجّلت في", "Recorded by": "سجّلها", "Occurred": "وقت الحدوث", "Case manager responsible": "مدير الحالة المسؤول", "Case supervisor": "مشرف الحالة", "Patient and case": "المريض والحالة", "Change patient": "تغيير المريض", "Search the patient by name, national ID, or DMS number *": "ابحث عن المريض بالاسم أو الرقم القومي أو رقم DMS *", "Search a patient to see their registered data and responsible case manager, then record the incident.": "ابحث عن المريض لتظهر بياناته المسجلة ومدير الحالة المسؤول، ثم سجّل الحادثة.", "The incident is attached to the case manager responsible and appears in their Pending Actions.": "تُسجَّل الحادثة على مدير الحالة المسؤول وتظهر في إجراءاته المعلّقة.", "The case manager can add actions until you close the incident. You close it from the case page once it is settled.": "يستطيع مدير الحالة إضافة إجراءات إلى أن تغلق أنت الحادثة. تغلقها من صفحة الحالة بعد حلها.", "No registered case: an incident can only be recorded on a registered case": "لا توجد حالة مسجلة: يمكن تسجيل الحادثة على حالة مسجلة فقط", "Incident Category": "فئة الحادثة", "Date & Time of the incident": "تاريخ ووقت الحادثة", "What happened": "ماذا حدث", "Incident description (at least 15 characters)": "وصف الحادثة (15 حرفًا على الأقل)", "Save Incident": "حفظ الحادثة", "You manage this case yourself. Ask another supervisor to record the incident.": "أنت تدير هذه الحالة بنفسك. اطلب من مشرف آخر تسجيل الحادثة.", "Incident recorded: the case manager can now see it and respond": "تم تسجيل الحادثة: يستطيع مدير الحالة رؤيتها والرد عليها", "Failed to record incident": "تعذّر تسجيل الحادثة", "Awaiting the case manager's response": "بانتظار استجابة مدير الحالة", "Closed by the supervisor": "أغلقها المشرف", "Closed by": "أغلقها", "Closed by the supervisor: no further action is required from the case manager.": "أغلقها المشرف: لا يلزم أي إجراء إضافي من مدير الحالة.", "Record your action": "سجّل إجراءك", "Action taken on this incident": "الإجراء المتخذ بشأن هذه الحادثة", "This action closes the incident": "هذا الإجراء يغلق الحادثة", "Save Incident Action": "حفظ إجراء الحادثة", "Close this incident? The case manager will no longer be able to add actions.": "إغلاق هذه الحادثة؟ لن يستطيع مدير الحالة إضافة إجراءات بعد ذلك.", "Response target missed": "تجاوز زمن الاستجابة المستهدف", "Closure target exceeded": "تجاوز زمن الإغلاق المستهدف", "View only: you cannot act on this incident": "للعرض فقط: لا يمكنك اتخاذ إجراء على هذه الحادثة", "Supervisor": "المشرف", "Closing the incident": "إغلاق الحادثة", "Response target": "زمن الاستجابة المستهدف", "Closure target": "زمن الإغلاق المستهدف", "Incident action saved": "تم حفظ إجراء الحادثة", "Failed to save incident action": "تعذّر حفظ إجراء الحادثة", "Record Action: choose the case": "تسجيل إجراء: اختر الحالة", "Patient Claim: choose the case": "شكوى المريض: اختر الحالة", "Pick the active case you manage or supervise. Type to filter by patient name, DMS number or case number.": "اختر الحالة النشطة التي تديرها أو تشرف عليها. اكتب للتصفية باسم المريض أو رقم DMS أو رقم الحالة.", "Filter by name, DMS number or case number": "صفِّ بالاسم أو رقم DMS أو رقم الحالة", "No active case matches": "لا توجد حالة نشطة مطابقة", "Choose": "اختيار", "Open a case to see its details and to document actions.": "افتح الحالة لعرض تفاصيلها وتوثيق الإجراءات.", "Use + Record Action for routine non-incident work (admissions, instructions, fulfilled requests).": "استخدم «+ تسجيل إجراء» للأعمال الروتينية التي ليست حوادث (دخول، تعليمات، طلبات تمت تلبيتها).", "Use + Patient Claim when the patient raises a difficulty; then document what you did about it.": "استخدم «+ شكوى / صعوبة من المريض» عندما يطرح المريض صعوبة، ثم وثّق ما قمت به.", "Supervisors: use + Record Incident to record an incident against a patient's case manager.": "المشرفون: استخدموا «+ تسجيل حادثة» لتسجيل حادثة على مدير حالة المريض.", "Rows marked in red are late against their target. Click Open to act on them.": "الصفوف الحمراء متأخرة عن المستهدف. اضغط «فتح» لاتخاذ إجراء.", "Include closed / resolved records": "تضمين السجلات المغلقة / المحلولة", "Service action": "إجراء خدمي", "Patient claim": "شكوى مريض", "Supervisor incident": "حادثة مشرف", "Awaiting your review": "بانتظار مراجعتك", "Nothing to show": "لا شيء للعرض", "Follow-up {0}": "المتابعة {0}", "The Action Log is not available yet. Ask the administrator to run case_management_v4_actions.sql in the database.": "سجل الإجراءات غير متاح بعد. اطلب من مسؤول النظام تشغيل ملف case_management_v4_actions.sql في قاعدة البيانات.", "What to do next on this case": "ماذا تفعل لاحقًا في هذه الحالة", "Nothing is waiting on this case. Record new work with the buttons below.": "لا شيء ينتظر في هذه الحالة. سجّل عملًا جديدًا بالأزرار أدناه.", "This case is closed. To record new work, reopen it (Closed Case section at the bottom).": "هذه الحالة مغلقة. لتسجيل عمل جديد أعد فتحها (قسم «حالة مغلقة» بالأسفل).", "Define the patient's current journey stage (Patient Journey section).": "حدّد المرحلة الحالية لرحلة المريض (قسم «رحلة المريض»).", "{0} case issue(s) are open: document an action on each (Case Issues section).": "{0} مشكلة مفتوحة: وثّق إجراءً على كل منها (قسم مشكلات الحالة).", "{0} patient claim(s) are waiting for an action (Action Log section).": "{0} شكوى مريض بانتظار إجراء (قسم سجل الإجراءات).", "{0} service action(s) are still open: close them once the matter is finished (Action Log section).": "{0} إجراء خدمي ما زال مفتوحًا: أغلقه عند انتهاء الأمر (قسم سجل الإجراءات).", "{0} supervisor incident(s) need your response (Action Log section).": "{0} حادثة مشرف تحتاج استجابتك (قسم سجل الإجراءات).", "{0} supervisor incident(s) you recorded are not closed yet (Action Log section).": "{0} حادثة سجّلتها لم تُغلق بعد (قسم سجل الإجراءات).", "{0} resolved claim(s) are waiting for your standards review (Action Log section).": "{0} شكوى محلولة بانتظار مراجعتك للمعايير (قسم سجل الإجراءات).", "Before closing, finish these open Action Log items: {0} service action(s), {1} claim(s), {2} incident(s).": "قبل الإغلاق أنهِ هذه البنود المفتوحة في سجل الإجراءات: {0} إجراء خدمي، {1} شكوى، {2} حادثة.", "Close the open Action Log items first (service actions, claims, incidents)": "أغلق أولًا بنود سجل الإجراءات المفتوحة (إجراءات خدمية، شكاوى، حوادث)", "Action Log: team overview": "سجل الإجراءات: نظرة على الفريق", "Service actions, patient claims and supervisor incidents of your team. A claim meets the standard when its first action and its resolution are within target, unless you review it yourself.": "الإجراءات الخدمية وشكاوى المرضى وحوادث المشرفين لفريقك. تستوفي الشكوى المعيار عندما يكون أول إجراء وحلها ضمن المستهدف، ما لم تراجعها أنت بنفسك.", "Claims meeting standards (team)": "الشكاوى المستوفية للمعايير (الفريق)", "Resolved claims awaiting your review": "شكاوى محلولة بانتظار مراجعتك", "Incidents you recorded": "الحوادث التي سجّلتها", "Your incidents closed on target": "حوادثك المغلقة ضمن المستهدف", "{0} of {1}": "{0} من {1}", "Service actions logged": "إجراءات خدمية مسجلة", "Service closed on target": "مغلقة ضمن المستهدف", "Claims": "الشكاوى", "Open claims": "شكاوى مفتوحة", "Claims meeting standards": "شكاوى مستوفية للمعايير", "Incidents received": "حوادث مستلمة", "Open incidents": "حوادث مفتوحة", "Incident response on target": "الاستجابة للحوادث ضمن المستهدف", "Open claims needing review": "شكاوى بانتظار المراجعة", "No team data in this period": "لا توجد بيانات للفريق في هذه الفترة", "Logged": "المسجلة", "Closed on target": "مغلقة ضمن المستهدف", "Pick the active case": "اختر الحالة النشطة", "Only the case manager or supervisor of this case can record actions": "فقط مدير الحالة أو مشرفها يمكنه تسجيل الإجراءات", "This case is closed. Reopen it before recording new actions": "هذه الحالة مغلقة. أعد فتحها قبل تسجيل إجراءات جديدة", "Record type is required": "نوع السجل مطلوب", "What happened is required": "وصف ما حدث مطلوب", "The action or instruction given is required": "الإجراء أو التعليمات المقدمة مطلوبة", "The date and time cannot be in the future": "لا يمكن أن يكون التاريخ والوقت في المستقبل", "Select the closing action": "اختر إجراء الإغلاق", "Only the case manager or supervisor of this case can close this action": "فقط مدير الحالة أو مشرفها يمكنه إغلاق هذا الإجراء", "This action is already closed": "هذا الإجراء مغلق بالفعل", "Only the case manager or supervisor of this case can record a claim": "فقط مدير الحالة أو مشرفها يمكنه تسجيل شكوى", "This case is closed. Reopen it before recording new claims": "هذه الحالة مغلقة. أعد فتحها قبل تسجيل شكاوى جديدة", "Claim category is required": "فئة الشكوى مطلوبة", "Describe the claim (at least 10 characters)": "اكتب وصف الشكوى (10 أحرف على الأقل)", "Only the case manager or supervisor of this case can act on this claim": "فقط مدير الحالة أو مشرفها يمكنه اتخاذ إجراء على هذه الشكوى", "This claim is already resolved": "هذه الشكوى محلولة بالفعل", "Select a valid outcome": "اختر نتيجة صحيحة", "Method is required": "الوسيلة مطلوبة", "Describe the action taken (at least 10 characters)": "اكتب الإجراء المتخذ (10 أحرف على الأقل)", "Next follow-up date is required": "تاريخ المتابعة التالية مطلوب", "Only the case supervisor (who is not the case manager) can review this claim": "فقط مشرف الحالة (الذي ليس مدير الحالة) يمكنه مراجعة هذه الشكوى", "A claim can be reviewed once it is resolved": "يمكن مراجعة الشكوى بعد حلها", "Select the review result": "اختر نتيجة المراجعة", "Only case management supervisors can record incidents": "فقط مشرفو إدارة الحالات يمكنهم تسجيل الحوادث", "You manage this case yourself. Ask another supervisor to record the incident": "أنت تدير هذه الحالة بنفسك. اطلب من مشرف آخر تسجيل الحادثة", "Incident category is required": "فئة الحادثة مطلوبة", "Select the priority": "اختر الأولوية", "Describe the incident (at least 15 characters)": "اكتب وصف الحادثة (15 حرفًا على الأقل)", "This incident is already closed": "هذه الحادثة مغلقة بالفعل", "You are not allowed to act on this incident": "غير مسموح لك باتخاذ إجراء على هذه الحادثة", "Only the supervisor can close an incident": "فقط المشرف يمكنه إغلاق الحادثة", "Case not found": "الحالة غير موجودة", "Not signed in": "لم يتم تسجيل الدخول", "Action recorded": "تم تسجيل الإجراء", "Action recorded and closed": "تم تسجيل الإجراء وإغلاقه", "Action closed": "تم إغلاق الإجراء", "Claim action saved": "تم حفظ إجراء الشكوى", "Claim review saved": "تم حفظ مراجعة الشكوى", "Failed to save action": "تعذّر حفظ الإجراء", "Failed to close action": "تعذّر إغلاق الإجراء", "Failed to save review": "تعذّر حفظ المراجعة", "Only case management supervisors can record incidents.": "فقط مشرفو إدارة الحالات يمكنهم تسجيل الحوادث.", "Describe the action taken (at least 10 characters).": "اكتب الإجراء المتخذ (10 أحرف على الأقل).", "Done": "تم", "Days": "أيام", "days": "يومًا", "Diagnosis to first treatment": "من التشخيص إلى أول علاج", "Selected patient": "المريض المختار", "Already registered — case": "مسجّل مسبقًا — الحالة", "Case Issues": "مشكلات الحالة", "Case No.:": "رقم الحالة:", "Cases": "الحالات", "My Pending Actions": "إجراءاتي المعلقة", "+ Register Case": "+ تسجيل حالة", "Performance": "الأداء", "English": "الإنجليزية", "Arabic": "العربية"};
+  const UI_EN = {"→ رجوع": "← Back", "سجل الإجراءات": "Action Log", "ماذا تفعل هنا": "What to do here", "+ تسجيل إجراء": "+ Record Action", "+ شكوى / صعوبة من المريض": "+ Patient Claim", "+ تسجيل حادثة (للمشرف)": "+ Record Incident (supervisor)", "+ تسجيل حادثة": "+ Record Incident", "تسجيل إجراء": "Record Action", "شكوى / صعوبة من المريض": "Patient Claim", "تسجيل حادثة (للمشرفين فقط)": "Record Incident (supervisors only)", "استخدم هذا النموذج عندما لا تكون هناك حادثة: دخل المريض لتلقي خدمة، أو أعطيته تعليمات، أو طلب شيئًا وتمت تلبيته.": "Use this form when NO incident happened: the patient was admitted for a service, you gave instructions, or the patient asked for something you fulfilled.", "اكتب ما حدث وما قمت به أو وجّهت به. يُسجَّل تاريخ ووقت الحفظ تلقائيًا.": "Describe what happened and what you did or instructed. The date and time you save are recorded automatically.", "إذا انتهى الأمر اختر «نعم» وأغلقه الآن، وإلا اختر «لا» وأغلقه لاحقًا من صفحة الحالة.": "If the matter is already finished, choose Yes and close it now. Otherwise choose No and close it later from the case page.", "إذا حدث خلل ما فاستخدم «تسجيل مشكلة حالة» أو «شكوى / صعوبة من المريض» بدلًا من ذلك.": "If something went wrong, use Log Case Issue or Patient Claim instead.", "نوع السجل": "Record Type", "الخدمة (X)": "Service (X)", "تاريخ ووقت الحدث": "Date & Time of the event", "ماذا حدث (دخل لأي خدمة / ما الذي طلبه المريض أو شرحه)": "What happened (admitted for which service / what the patient asked or explained)", "ما قام به مدير الحالة أو وجّه به": "What the case manager did or instructed", "هل انتهى الأمر؟ *": "Is the matter already finished? *", "نعم، أغلقه الآن": "Yes, close it now", "لا، أبقه مفتوحًا": "No, keep it open", "إجراء الإغلاق": "Closing action", "ملاحظة الإغلاق (اختياري)": "Closing note (optional)", "حفظ الإجراء": "Save Action", "الإجراءات الخدمية": "Service actions", "شكاوى وصعوبات المريض": "Patient claims", "حوادث المشرفين": "Supervisor incidents", "سجّل هنا الإجراءات التي ليست حوادث، والصعوبات التي يطرحها المريض (الشكاوى)، وحوادث المشرفين. كل إدخال يُختم بالوقت تلقائيًا.": "Record non-incident actions, difficulties raised by the patient (claims), and supervisor incidents here. Every entry is time-stamped automatically.", "لا توجد إجراءات خدمية مسجلة على هذه الحالة": "No service actions recorded on this case", "لا توجد شكاوى مسجلة على هذه الحالة": "No patient claims recorded on this case", "لا توجد حوادث مشرفين على هذه الحالة": "No supervisor incidents on this case", "إجراء مفتوح": "Service open", "شكوى مفتوحة": "Claim open", "بانتظار مدير الحالة": "Awaiting case manager", "بانتظار إغلاق المشرف": "Awaiting supervisor closure", "يستوفي المعيار": "Meets standard", "يستوفي المعيار جزئيًا": "Partially meets standard", "لا يستوفي المعيار": "Does not meet standard", "إغلاق هذا الإجراء": "Close this action", "إغلاق الإجراء": "Close Action", "أُغلق بعد": "closed after", "بانتظار إغلاق مدير الحالة لهذا الإجراء": "Waiting for the case manager to close this action", "تجاوز زمن الإغلاق المستهدف": "Closure target exceeded", "ما تم تنفيذه": "What was done", "الحدث": "Event", "سُجّل": "Recorded", "فئة الشكوى": "Claim Category", "تفاصيل الشكوى": "Claim details", "تفاصيل الشكوى (ما يواجهه المريض، بكلمات المريض)": "Claim details (what the patient is facing, in the patient's words)", "حفظ الشكوى": "Save Claim", "استخدم هذا النموذج عندما يطرح المريض صعوبة أو شكوى. اختر أقرب فئة واشرحها بنص حر.": "Use this form when the patient raised a difficulty or complaint. Choose the closest category and describe it in free text.", "يُسجَّل التاريخ والوقت تلقائيًا، وتظهر الشكوى في إجراءاتك المعلّقة إلى أن توثّق ما قمت به.": "The date and time are recorded automatically and the claim appears in your Pending Actions until you document what you did.", "وثّق ما قمت به بشأن هذه الشكوى، وأغلقها عند حل صعوبة المريض.": "Document what you did about this claim; resolve it when the patient's difficulty is settled.", "تم تسجيل الشكوى: بانتظار إجرائك": "Claim logged: now pending your action", "تعذّر حفظ الشكوى": "Failed to save claim", "وثّق ما قمت به بشأن هذه الشكوى": "Document what you did about this claim", "الإجراء المتخذ بخصوص هذه الشكوى": "Action taken regarding this claim", "فحص مطابقة المعايير": "Standards check", "المعايير: قيد التقييم": "Standards: in progress", "يستوفي المعايير": "Meets standards", "دون المعايير": "Below standards", "أول إجراء خلال {0}": "First action within {0}", "الحل خلال {0}": "Resolved within {0}", "مراجعة المشرف": "Supervisor review", "لم تتم المراجعة بعد": "Not reviewed yet", "نتيجة المراجعة": "Review result", "راجع هذه الشكوى وفق المعيار": "Review this claim against the standard", "ملاحظة المراجعة (اختياري)": "Review note (optional)", "حفظ مراجعة الشكوى": "Save Claim Review", "المتابعة التالية": "next follow-up", "سُجّلت بواسطة": "Logged by", "سُجّلت في": "Raised", "سجّلها": "Recorded by", "وقت الحدوث": "Occurred", "مدير الحالة المسؤول": "Case manager responsible", "مشرف الحالة": "Case supervisor", "المريض والحالة": "Patient and case", "تغيير المريض": "Change patient", "ابحث عن المريض بالاسم أو الرقم القومي أو رقم DMS *": "Search the patient by name, national ID, or DMS number *", "ابحث عن المريض لتظهر بياناته المسجلة ومدير الحالة المسؤول، ثم سجّل الحادثة.": "Search a patient to see their registered data and responsible case manager, then record the incident.", "تُسجَّل الحادثة على مدير الحالة المسؤول وتظهر في إجراءاته المعلّقة.": "The incident is attached to the case manager responsible and appears in their Pending Actions.", "يستطيع مدير الحالة إضافة إجراءات إلى أن تغلق أنت الحادثة. تغلقها من صفحة الحالة بعد حلها.": "The case manager can add actions until you close the incident. You close it from the case page once it is settled.", "لا توجد حالة مسجلة: يمكن تسجيل الحادثة على حالة مسجلة فقط": "No registered case: an incident can only be recorded on a registered case", "فئة الحادثة": "Incident Category", "تاريخ ووقت الحادثة": "Date & Time of the incident", "ماذا حدث": "What happened", "وصف الحادثة (15 حرفًا على الأقل)": "Incident description (at least 15 characters)", "حفظ الحادثة": "Save Incident", "أنت تدير هذه الحالة بنفسك. اطلب من مشرف آخر تسجيل الحادثة.": "You manage this case yourself. Ask another supervisor to record the incident.", "تم تسجيل الحادثة: يستطيع مدير الحالة رؤيتها والرد عليها": "Incident recorded: the case manager can now see it and respond", "تعذّر تسجيل الحادثة": "Failed to record incident", "بانتظار استجابة مدير الحالة": "Awaiting the case manager's response", "أغلقها المشرف": "Closed by the supervisor", "أغلقها": "Closed by", "أغلقها المشرف: لا يلزم أي إجراء إضافي من مدير الحالة.": "Closed by the supervisor: no further action is required from the case manager.", "سجّل إجراءك": "Record your action", "الإجراء المتخذ بشأن هذه الحادثة": "Action taken on this incident", "هذا الإجراء يغلق الحادثة": "This action closes the incident", "حفظ إجراء الحادثة": "Save Incident Action", "إغلاق هذه الحادثة؟ لن يستطيع مدير الحالة إضافة إجراءات بعد ذلك.": "Close this incident? The case manager will no longer be able to add actions.", "تجاوز زمن الاستجابة المستهدف": "Response target missed", "للعرض فقط: لا يمكنك اتخاذ إجراء على هذه الحادثة": "View only: you cannot act on this incident", "المشرف": "Supervisor", "إغلاق الحادثة": "Closing the incident", "زمن الاستجابة المستهدف": "Response target", "زمن الإغلاق المستهدف": "Closure target", "تم حفظ إجراء الحادثة": "Incident action saved", "تعذّر حفظ إجراء الحادثة": "Failed to save incident action", "تسجيل إجراء: اختر الحالة": "Record Action: choose the case", "شكوى المريض: اختر الحالة": "Patient Claim: choose the case", "اختر الحالة النشطة التي تديرها أو تشرف عليها. اكتب للتصفية باسم المريض أو رقم DMS أو رقم الحالة.": "Pick the active case you manage or supervise. Type to filter by patient name, DMS number or case number.", "صفِّ بالاسم أو رقم DMS أو رقم الحالة": "Filter by name, DMS number or case number", "لا توجد حالة نشطة مطابقة": "No active case matches", "اختيار": "Choose", "افتح الحالة لعرض تفاصيلها وتوثيق الإجراءات.": "Open a case to see its details and to document actions.", "استخدم «+ تسجيل إجراء» للأعمال الروتينية التي ليست حوادث (دخول، تعليمات، طلبات تمت تلبيتها).": "Use + Record Action for routine non-incident work (admissions, instructions, fulfilled requests).", "استخدم «+ شكوى / صعوبة من المريض» عندما يطرح المريض صعوبة، ثم وثّق ما قمت به.": "Use + Patient Claim when the patient raises a difficulty; then document what you did about it.", "المشرفون: استخدموا «+ تسجيل حادثة» لتسجيل حادثة على مدير حالة المريض.": "Supervisors: use + Record Incident to record an incident against a patient's case manager.", "الصفوف الحمراء متأخرة عن المستهدف. اضغط «فتح» لاتخاذ إجراء.": "Rows marked in red are late against their target. Click Open to act on them.", "تضمين السجلات المغلقة / المحلولة": "Include closed / resolved records", "إجراء خدمي": "Service action", "شكوى مريض": "Patient claim", "حادثة مشرف": "Supervisor incident", "بانتظار مراجعتك": "Awaiting your review", "لا شيء للعرض": "Nothing to show", "المتابعة {0}": "Follow-up {0}", "سجل الإجراءات غير متاح بعد. اطلب من مسؤول النظام تشغيل ملف case_management_v4_actions.sql في قاعدة البيانات.": "The Action Log is not available yet. Ask the administrator to run case_management_v4_actions.sql in the database.", "ماذا تفعل لاحقًا في هذه الحالة": "What to do next on this case", "لا شيء ينتظر في هذه الحالة. سجّل عملًا جديدًا بالأزرار أدناه.": "Nothing is waiting on this case. Record new work with the buttons below.", "هذه الحالة مغلقة. لتسجيل عمل جديد أعد فتحها (قسم «حالة مغلقة» بالأسفل).": "This case is closed. To record new work, reopen it (Closed Case section at the bottom).", "حدّد المرحلة الحالية لرحلة المريض (قسم «رحلة المريض»).": "Define the patient's current journey stage (Patient Journey section).", "{0} مشكلة مفتوحة: وثّق إجراءً على كل منها (قسم مشكلات الحالة).": "{0} case issue(s) are open: document an action on each (Case Issues section).", "{0} شكوى مريض بانتظار إجراء (قسم سجل الإجراءات).": "{0} patient claim(s) are waiting for an action (Action Log section).", "{0} إجراء خدمي ما زال مفتوحًا: أغلقه عند انتهاء الأمر (قسم سجل الإجراءات).": "{0} service action(s) are still open: close them once the matter is finished (Action Log section).", "{0} حادثة مشرف تحتاج استجابتك (قسم سجل الإجراءات).": "{0} supervisor incident(s) need your response (Action Log section).", "{0} حادثة سجّلتها لم تُغلق بعد (قسم سجل الإجراءات).": "{0} supervisor incident(s) you recorded are not closed yet (Action Log section).", "{0} شكوى محلولة بانتظار مراجعتك للمعايير (قسم سجل الإجراءات).": "{0} resolved claim(s) are waiting for your standards review (Action Log section).", "قبل الإغلاق أنهِ هذه البنود المفتوحة في سجل الإجراءات: {0} إجراء خدمي، {1} شكوى، {2} حادثة.": "Before closing, finish these open Action Log items: {0} service action(s), {1} claim(s), {2} incident(s).", "أغلق أولًا بنود سجل الإجراءات المفتوحة (إجراءات خدمية، شكاوى، حوادث)": "Close the open Action Log items first (service actions, claims, incidents)", "سجل الإجراءات: نظرة على الفريق": "Action Log: team overview", "الإجراءات الخدمية وشكاوى المرضى وحوادث المشرفين لفريقك. تستوفي الشكوى المعيار عندما يكون أول إجراء وحلها ضمن المستهدف، ما لم تراجعها أنت بنفسك.": "Service actions, patient claims and supervisor incidents of your team. A claim meets the standard when its first action and its resolution are within target, unless you review it yourself.", "الشكاوى المستوفية للمعايير (الفريق)": "Claims meeting standards (team)", "شكاوى محلولة بانتظار مراجعتك": "Resolved claims awaiting your review", "الحوادث التي سجّلتها": "Incidents you recorded", "حوادثك المغلقة ضمن المستهدف": "Your incidents closed on target", "{0} من {1}": "{0} of {1}", "إجراءات خدمية مسجلة": "Service actions logged", "مغلقة ضمن المستهدف": "Closed on target", "الشكاوى": "Claims", "شكاوى مفتوحة": "Open claims", "شكاوى مستوفية للمعايير": "Claims meeting standards", "حوادث مستلمة": "Incidents received", "حوادث مفتوحة": "Open incidents", "الاستجابة للحوادث ضمن المستهدف": "Incident response on target", "شكاوى بانتظار المراجعة": "Open claims needing review", "لا توجد بيانات للفريق في هذه الفترة": "No team data in this period", "المسجلة": "Logged", "اختر الحالة النشطة": "Pick the active case", "فقط مدير الحالة أو مشرفها يمكنه تسجيل الإجراءات": "Only the case manager or supervisor of this case can record actions", "هذه الحالة مغلقة. أعد فتحها قبل تسجيل إجراءات جديدة": "This case is closed. Reopen it before recording new actions", "نوع السجل مطلوب": "Record type is required", "وصف ما حدث مطلوب": "What happened is required", "الإجراء أو التعليمات المقدمة مطلوبة": "The action or instruction given is required", "لا يمكن أن يكون التاريخ والوقت في المستقبل": "The date and time cannot be in the future", "اختر إجراء الإغلاق": "Select the closing action", "فقط مدير الحالة أو مشرفها يمكنه إغلاق هذا الإجراء": "Only the case manager or supervisor of this case can close this action", "هذا الإجراء مغلق بالفعل": "This action is already closed", "فقط مدير الحالة أو مشرفها يمكنه تسجيل شكوى": "Only the case manager or supervisor of this case can record a claim", "هذه الحالة مغلقة. أعد فتحها قبل تسجيل شكاوى جديدة": "This case is closed. Reopen it before recording new claims", "فئة الشكوى مطلوبة": "Claim category is required", "اكتب وصف الشكوى (10 أحرف على الأقل)": "Describe the claim (at least 10 characters)", "فقط مدير الحالة أو مشرفها يمكنه اتخاذ إجراء على هذه الشكوى": "Only the case manager or supervisor of this case can act on this claim", "هذه الشكوى محلولة بالفعل": "This claim is already resolved", "اختر نتيجة صحيحة": "Select a valid outcome", "الوسيلة مطلوبة": "Method is required", "اكتب الإجراء المتخذ (10 أحرف على الأقل)": "Describe the action taken (at least 10 characters)", "تاريخ المتابعة التالية مطلوب": "Next follow-up date is required", "فقط مشرف الحالة (الذي ليس مدير الحالة) يمكنه مراجعة هذه الشكوى": "Only the case supervisor (who is not the case manager) can review this claim", "يمكن مراجعة الشكوى بعد حلها": "A claim can be reviewed once it is resolved", "اختر نتيجة المراجعة": "Select the review result", "فقط مشرفو إدارة الحالات يمكنهم تسجيل الحوادث": "Only case management supervisors can record incidents", "أنت تدير هذه الحالة بنفسك. اطلب من مشرف آخر تسجيل الحادثة": "You manage this case yourself. Ask another supervisor to record the incident", "فئة الحادثة مطلوبة": "Incident category is required", "اختر الأولوية": "Select the priority", "اكتب وصف الحادثة (15 حرفًا على الأقل)": "Describe the incident (at least 15 characters)", "هذه الحادثة مغلقة بالفعل": "This incident is already closed", "غير مسموح لك باتخاذ إجراء على هذه الحادثة": "You are not allowed to act on this incident", "فقط المشرف يمكنه إغلاق الحادثة": "Only the supervisor can close an incident", "الحالة غير موجودة": "Case not found", "لم يتم تسجيل الدخول": "Not signed in", "تم تسجيل الإجراء": "Action recorded", "تم تسجيل الإجراء وإغلاقه": "Action recorded and closed", "تم إغلاق الإجراء": "Action closed", "تم حفظ إجراء الشكوى": "Claim action saved", "تم حفظ مراجعة الشكوى": "Claim review saved", "تعذّر حفظ الإجراء": "Failed to save action", "تعذّر إغلاق الإجراء": "Failed to close action", "تعذّر حفظ المراجعة": "Failed to save review", "فقط مشرفو إدارة الحالات يمكنهم تسجيل الحوادث.": "Only case management supervisors can record incidents.", "اكتب الإجراء المتخذ (10 أحرف على الأقل).": "Describe the action taken (at least 10 characters).", "تم": "Done", "أيام": "Days", "يومًا": "days", "من التشخيص إلى أول علاج": "Diagnosis to first treatment", "المريض المختار": "Selected patient", "مسجّل مسبقًا — الحالة": "Already registered — case", "مشكلات الحالة": "Case Issues", "رقم الحالة:": "Case No.:", "الحالات": "Cases", "إجراءاتي المعلقة": "My Pending Actions", "+ تسجيل حالة": "+ Register Case", "الأداء": "Performance", "الإنجليزية": "English", "العربية": "Arabic"};
+  /* ---------------- interface language engine (display only: stored values, patient names and reports stay as they are) ---------------- */
+  // These two were used by the Action Log targets but never declared / loaded (ReferenceError). Targets now come from cm_v4_targets().
+  let cfgRows = [], slaRows = [], v4Tg = null;
+  const UI_AR_X = {"The date and time is required": "التاريخ والوقت مطلوبان", "Service (X) is required": "الخدمة (X) مطلوبة", "Invalid record type": "نوع السجل غير صالح", "Invalid closing action": "إجراء الإغلاق غير صالح", "Invalid claim category": "فئة الشكوى غير صالحة", "Invalid incident category": "فئة الحادثة غير صالحة", "This claim has already been reviewed": "تمت مراجعة هذه الشكوى بالفعل", "Admitted for a service": "دخول لتلقي خدمة", "Instruction / general guidance given": "تعليمات / إرشاد عام", "Patient explanation (not an incident)": "شرح من المريض (ليس حادثة)", "Patient request fulfilled": "تمت تلبية طلب المريض", "Follow-up call": "مكالمة متابعة", "Other (not an incident)": "أخرى (ليست حادثة)", "Patient informed": "تم إبلاغ المريض", "Request fulfilled": "تمت تلبية الطلب", "Service delivered / confirmed": "تم تقديم الخدمة / تأكيدها", "No further action needed": "لا حاجة لإجراء إضافي", "Handed over to another party": "تمت الإحالة إلى جهة أخرى", "Financial coverage / approval": "التغطية المالية / الموافقة", "Appointment delay": "تأخر موعد", "Medication access": "الحصول على الدواء", "Investigation / scan / lab": "فحص / أشعة / معمل", "Documents / reports": "مستندات / تقارير", "Transport / accommodation": "مواصلات / إقامة", "Staff behaviour": "سلوك العاملين", "Billing / payment": "الفواتير / السداد", "Information / guidance needed": "معلومات / إرشاد مطلوب", "Other": "أخرى", "Delay in handling the case": "تأخر في التعامل مع الحالة", "No follow-up": "عدم المتابعة", "Documentation problem": "مشكلة في التوثيق", "Communication problem": "مشكلة في التواصل", "Wrong information given": "معلومات خاطئة", "Policy non-compliance": "عدم الالتزام بالسياسة", "Patient complaint about the case": "شكوى المريض بخصوص الحالة", "Resolved": "تم الحل", "In progress": "قيد التنفيذ", "Awaiting response": "بانتظار الرد", "Unable to reach": "تعذر الوصول", "Declined / rejected": "مرفوض", "Escalated to supervisor": "تم التصعيد للمشرف", "Critical": "حرجة", "High": "عالية", "Medium": "متوسطة", "Low": "منخفضة", "Pending Action": "بانتظار إجراء", "In Progress": "قيد التنفيذ", "Escalated": "تم التصعيد", "Action Submitted": "تم تسجيل الإجراء", "Closed": "مغلق", "Active": "نشطة", "Case No.": "رقم الحالة", "Status": "الحالة", "Patient": "المريض", "DMS No.": "رقم DMS", "Category": "الفئة", "Financial Category": "الفئة المالية", "Cancer Type": "نوع السرطان", "Journey Stage": "مرحلة الرحلة", "Open Issues": "مشكلات مفتوحة", "Case Manager": "مدير الحالة", "Registered": "تاريخ التسجيل", "Type": "النوع", "No.": "الرقم", "Case": "الحالة", "Subject": "الموضوع", "Priority": "الأولوية", "Reported": "تاريخ البلاغ", "Waiting": "مدة الانتظار", "Flag": "تنبيه", "Open": "فتح", "Open / Edit": "فتح / تعديل", "View": "عرض", "Issue": "مشكلة", "Patient Name": "اسم المريض", "National ID": "الرقم القومي", "Method": "الوسيلة", "Outcome": "النتيجة", "Next follow-up date": "تاريخ المتابعة التالية", "Close Incident": "إغلاق الحادثة", "Incident closed": "تم إغلاق الحادثة", "Failed to close incident": "تعذّر إغلاق الحادثة", "Patient search failed": "تعذّر البحث عن المريض", "You cannot edit this case": "لا يمكنك تعديل هذه الحالة", "Select...": "اختر...", "Type at least 2 characters...": "اكتب حرفين على الأقل...", "Follow-up overdue": "المتابعة متأخرة", "Nothing is waiting for an action": "لا شيء بانتظار إجراء", "No cases": "لا توجد حالات", "Not defined": "غير محدد", "Show only cases I manage or supervise": "عرض الحالات التي أديرها أو أشرف عليها فقط", "Include closed cases": "تضمين الحالات المغلقة", "+ Register New Case": "+ تسجيل حالة جديدة", "Register New Case": "تسجيل حالة جديدة"};
+  const UI_AR_X2 = {
+    "Register Case": "تسجيل الحالة", "Search by name, national ID, or DMS number": "ابحث بالاسم أو الرقم القومي أو رقم DMS", "Patient DMS Number": "رقم DMS للمريض", "Patient Phone Number (optional)": "رقم هاتف المريض (اختياري)",
+    "Case Manager Supervisor": "مشرف مدير الحالة", "Case Category": "فئة الحالة", "Patient Financial Category": "الفئة المالية للمريض", "Cancer Group": "مجموعة السرطان", "Cancer Group (optional)": "مجموعة السرطان (اختياري)",
+    "Cancer details (optional: subtype / site)": "تفاصيل السرطان (اختياري: النوع الفرعي / الموضع)", "Age (optional)": "العمر (اختياري)", "Gender (optional)": "الجنس (اختياري)", "Cancer Stage (if known)": "مرحلة السرطان (إن عُرفت)", "Diagnosis Date (if known)": "تاريخ التشخيص (إن عُرف)",
+    "No patient found for this search": "لم يُعثر على مريض لهذا البحث", "Patient (search and select from results)": "المريض (ابحث واختر من النتائج)", "This patient already has a registered case and cannot be added again.": "لهذا المريض حالة مسجلة بالفعل ولا يمكن إضافته مرة أخرى.", "Failed to save case": "تعذّر حفظ الحالة",
+    "New Case - Referral": "حالة جديدة - إحالة", "Pediatric&Hematology": "الأطفال وأمراض الدم", "Private - Patient": "مريض خاص", "Bone Marrow Transplantation (BMT) - Patient": "مريض زراعة نخاع العظام (BMT)", "Male": "ذكر", "Female": "أنثى",
+    "Yes": "نعم", "No": "لا", "Not applicable": "لا ينطبق", "Preventable": "يمكن منعه", "Possibly preventable": "ربما يمكن منعه", "Not preventable": "لا يمكن منعه", "Unknown": "غير معروف",
+    "Last 30 days": "آخر 30 يومًا", "Last 90 days": "آخر 90 يومًا", "Last 12 months": "آخر 12 شهرًا", "All time": "كل الفترات",
+    "Intake data and journey stage are complete and accurate": "بيانات الاستقبال ومرحلة الرحلة مكتملة ودقيقة", "Journey stage and next step are current (no unexplained stall)": "مرحلة الرحلة والخطوة التالية محدّثة (لا توقف غير مفسَّر)",
+    "Issues are classified correctly (domain, priority, barrier source)": "المشكلات مصنفة بشكل صحيح (المجال، الأولوية، مصدر العائق)", "Actions are documented with outcome and clear notes": "الإجراءات موثقة بالنتيجة وملاحظات واضحة",
+    "Follow-up commitments were met": "تم الوفاء بالتزامات المتابعة", "Patient / funder communication is documented": "التواصل مع المريض / الجهة الممولة موثق",
+    "No injury (Near Miss)": "لا إصابة (حادث وشيك)", "Minor Injury": "إصابة طفيفة", "Moderate Injury": "إصابة متوسطة", "Severe Injury": "إصابة شديدة", "Death or permanent injury / loss of function (Sentinel Event)": "وفاة أو إصابة دائمة / فقدان وظيفة (حدث جسيم)",
+    "A — No error, capacity to cause error": "A — لا يوجد خطأ، لكن هناك قابلية لحدوث خطأ", "B — Error that did not reach the patient": "B — خطأ لم يصل إلى المريض", "C — Error that did not reach the patient but unlikely to cause harm": "C — خطأ لم يصل إلى المريض ومن غير المرجح أن يسبب ضررًا",
+    "D — Error reached the patient and could have necessitated monitoring and/or intervention": "D — خطأ وصل إلى المريض وقد يستلزم المراقبة و/أو التدخل", "E — Error that could have caused temporary harm": "E — خطأ قد يسبب ضررًا مؤقتًا",
+    "F — Error that could have caused temporary harm requiring initial or prolonged hospitalization": "F — خطأ قد يسبب ضررًا مؤقتًا يستلزم دخول المستشفى أو إطالة الإقامة", "G — Error that could have resulted in permanent harm": "G — خطأ قد يؤدي إلى ضرر دائم",
+    "H — Error that could have necessitated intervention to sustain life": "H — خطأ قد يستلزم تدخلًا للحفاظ على الحياة", "I — Error that could have resulted in death": "I — خطأ قد يؤدي إلى الوفاة",
+    "Patient Identification": "تحديد هوية المريض", "Missing Label/ID/Barcode": "ملصق/هوية/باركود مفقود", "Wrong Label/ID/Barcode": "ملصق/هوية/باركود خاطئ", "Wrong Patient": "مريض خاطئ",
+    "Medication Error": "خطأ دوائي", "Medication's Name": "اسم الدواء", "Prescription": "وصف الدواء", "Preparation & dispensing": "التحضير والصرف", "Drug administration error": "خطأ في إعطاء الدواء", "Drug condition": "حالة الدواء", "Drug monitoring": "مراقبة الدواء", "Drug availability": "توافر الدواء", "Chemotherapy": "العلاج الكيميائي",
+    "Documentation": "التوثيق", "Document's Name": "اسم المستند", "Missing Documentation": "توثيق مفقود", "Incomplete Documentation": "توثيق ناقص", "Wrong Documentation": "توثيق خاطئ", "Consent missing/incomplete": "إقرار/موافقة مفقودة أو ناقصة", "Use of unapproved abbreviations": "استخدام اختصارات غير معتمدة",
+    "Unauthorized entry": "إدخال غير مصرح به", "Unauthorized release of information": "إفشاء معلومات غير مصرح به", "Missed/wrong assessment": "تقييم مفقود/خاطئ", "Handover": "تسليم المناوبة",
+    "Laboratory Related": "متعلق بالمعمل", "Name of Test": "اسم التحليل", "Critical Value Reporting": "الإبلاغ عن القيم الحرجة", "Delayed Test/Delayed Report": "تأخر التحليل/التقرير", "Test Results": "نتائج التحليل", "Preanalytical error": "خطأ ما قبل التحليل", "Lost sample": "عينة مفقودة", "Wrong order": "طلب خاطئ", "Lost specimen": "عينة ضائعة", "Specimen transfer": "نقل العينات", "Specimen integrity": "سلامة العينة", "Blood samples not collected": "عدم سحب عينات الدم",
+    "Procedure Related": "متعلق بالإجراءات", "Name of Procedure": "اسم الإجراء", "Wrong side, wrong procedure, wrong patient": "جانب خاطئ أو إجراء خاطئ أو مريض خاطئ", "Anesthesia/procedural sedation related": "متعلق بالتخدير/التسكين الإجرائي", "Surgical count": "عدّ الأدوات الجراحية", "Foreign body retention": "احتباس جسم غريب",
+    "Return to OR in the same day": "العودة لغرفة العمليات في نفس اليوم", "Discrepancy between preoperative and postoperative diagnosis": "اختلاف بين التشخيص قبل الجراحة وبعدها", "Surgical complication": "مضاعفات جراحية", "Incorrect preoperative patient preparation": "تحضير غير صحيح للمريض قبل الجراحة", "Surgical specimen handling": "التعامل مع العينات الجراحية", "Blood/blood product error": "خطأ في الدم/مشتقاته", "Delayed/cancelled": "تأخير/إلغاء",
+    "Radiology Related": "متعلق بالأشعة", "Contrast reaction": "تفاعل مع المادة الصبغية", "Incorrect patient preparation": "تحضير غير صحيح للمريض", "Delayed/wrong result": "نتيجة متأخرة/خاطئة",
+    "Infection Control Related": "متعلق بمكافحة العدوى", "Needle stick injury": "وخز إبرة", "Blood/body fluid splashing": "تناثر الدم/سوائل الجسم", "Break in sterile technique": "كسر في التقنية المعقمة", "Infectious disease exposure": "التعرض لمرض معدٍ", "Hospital acquired infection": "عدوى مكتسبة من المستشفى", "Disease outbreak": "تفشي مرض",
+    "Hospital Acquired Pressure Ulcer": "قرحة ضغط مكتسبة من المستشفى", "Inaccurate assessment": "تقييم غير دقيق", "No assessment": "لا يوجد تقييم", "Patient Fall": "سقوط المريض", "With injury": "مع إصابة", "Without injury": "بدون إصابة",
+    "Clinical Communication": "التواصل الإكلينيكي", "Details": "التفاصيل", "Suicidal Attempt": "محاولة انتحار", "Use of Blood/Blood Products": "استخدام الدم/مشتقاته", "Transfusion reaction": "رد فعل نقل الدم", "Delayed/Wrong administration time": "تأخر/خطأ في وقت الإعطاء", "Inappropriate storage of blood": "تخزين غير مناسب للدم",
+    "Admission / Discharge": "الدخول / الخروج", "Early discharge from ICU/Inpatient": "خروج مبكر من العناية المركزة/التنويم", "Delayed discharge": "تأخر الخروج", "Incomplete process for admission": "إجراءات دخول غير مكتملة",
+    "Referral / Consultation": "التحويل / الاستشارة", "Delayed response": "تأخر الاستجابة", "No documentation for referral/consultation": "لا يوجد توثيق للتحويل/الاستشارة", "Critical Result": "نتيجة حرجة", "Delay in reporting": "تأخر في الإبلاغ", "Missed reporting": "إبلاغ مفقود", "Reporting inaccurate data": "إبلاغ ببيانات غير دقيقة",
+    "Oncology Treatment Related": "متعلق بعلاج الأورام", "Regimen / Treatment": "البروتوكول / العلاج", "Chemotherapy cycle delayed or missed": "تأخر أو فوات دورة العلاج الكيميائي", "Extravasation": "تسرّب الدواء خارج الوريد", "Infusion hypersensitivity reaction": "تفاعل فرط حساسية أثناء التسريب", "Febrile neutropenia not escalated": "نقص العدلات الحموي دون تصعيد",
+    "Radiotherapy planning / delivery issue": "مشكلة في تخطيط/إعطاء العلاج الإشعاعي", "MDT recommendation not implemented": "عدم تنفيذ توصية الفريق متعدد التخصصات", "Treatment started beyond target interval": "بدء العلاج بعد المدة المستهدفة",
+    "Transplant / Cellular Therapy Related (post-BMT)": "متعلق بالزراعة / العلاج الخلوي (بعد زراعة النخاع)", "Post-transplant monitoring missed": "فوات المتابعة بعد الزراعة", "Protective isolation breach": "خرق العزل الوقائي", "Cell product handling / labeling": "التعامل مع المنتج الخلوي / ترقيمه", "Delay in product delivery or infusion": "تأخر في تسليم أو تسريب المنتج", "Conditioning regimen discrepancy": "اختلاف في بروتوكول التهيئة",
+    "Non-Clinical Incident": "حادث غير إكلينيكي", "Expired supply": "مستلزمات منتهية الصلاحية", "Equipment misuse": "سوء استخدام المعدات", "Fire hazard": "خطر حريق", "Ethical concern": "مخاوف أخلاقية", "Staff/Visitor safety/injury": "سلامة/إصابة الموظف أو الزائر", "Workplace violence": "عنف في مكان العمل",
+    "Medical equipment not available": "معدات طبية غير متوفرة", "Medical equipment misuse": "سوء استخدام معدات طبية", "Medical equipment malfunction": "عطل في معدات طبية", "Chemical spill": "انسكاب كيميائي", "Gas/water leak": "تسرب غاز/مياه", "Property damage": "تلف ممتلكات", "Improper disposal of waste": "تخلص غير سليم من النفايات", "Staff injury": "إصابة موظف",
+    "Non-Compliance with Policy": "عدم الالتزام بالسياسة", "Policy's Name": "اسم السياسة",
+    "Patient Contacts": "التواصل مع المرضى", "Import Patients": "استيراد المرضى",
+    "⏰ {0} patient(s) need a contact (call or WhatsApp) to stay within the 21-day cycle.": "⏰ {0} مريض بحاجة إلى تواصل (اتصال أو واتساب) للالتزام بدورة الـ 21 يومًا.", "{0} of them are already overdue.": "{0} منهم تجاوزوا الموعد بالفعل.", "Open Patient Contacts": "فتح التواصل مع المرضى",
+    "Every active patient must be contacted (outbound call or WhatsApp) at least once every 21 days.": "يجب التواصل مع كل مريض نشط (اتصال صادر أو رسالة واتساب) مرة واحدة على الأقل كل 21 يومًا.",
+    "From day 20 the patient is shown as Contact now and a reminder appears at the top of every page.": "ابتداءً من اليوم 20 يظهر المريض بحالة «تواصل الآن» ويظهر تنبيه أعلى كل صفحة.",
+    "After contacting the patient press Log contact and record the result: no claim or request, a claim or request raised (it is recorded for you), or could not reach the patient.": "بعد التواصل مع المريض اضغط «تسجيل تواصل» وسجّل النتيجة: لا شكوى ولا طلب، أو طرح المريض شكوى أو طلبًا (يُسجَّل لك تلقائيًا)، أو تعذّر الوصول إلى المريض.",
+    "A contact where the patient could not be reached does not stop the clock: try again.": "التواصل الذي تعذّر فيه الوصول إلى المريض لا يوقف العدّاد: حاول مرة أخرى.",
+    "Show only patients who need a contact": "عرض المرضى الذين يحتاجون إلى تواصل فقط", "Show my team's patients (supervisor)": "عرض مرضى فريقي (للمشرف)",
+    "Overdue": "متأخر", "Contact now (day 20+)": "تواصل الآن (اليوم 20 فأكثر)", "Up to date": "محدّث", "Phone": "الهاتف", "Last contact": "آخر تواصل", "Days since": "الأيام منذ ذلك", "Due by": "الموعد النهائي",
+    "No contact yet": "لا يوجد تواصل بعد", "WhatsApp": "واتساب", "Contact now": "تواصل الآن", "Log contact": "تسجيل تواصل", "No patients to show": "لا يوجد مرضى للعرض",
+    "Log patient contact": "تسجيل تواصل مع المريض", "Contact channel": "قناة التواصل", "Result of the contact": "نتيجة التواصل", "Outbound call": "اتصال صادر", "WhatsApp message": "رسالة واتساب",
+    "Reached: the patient has no claim or request": "تم الوصول: لا توجد شكوى أو طلب", "Reached: the patient raised a claim / difficulty": "تم الوصول: طرح المريض شكوى / صعوبة", "Reached: the patient asked for something (request)": "تم الوصول: طلب المريض شيئًا (طلب)", "Could not reach the patient": "تعذّر الوصول إلى المريض",
+    "What the patient asked for": "ما طلبه المريض", "Notes (required when the patient could not be reached)": "ملاحظات (مطلوبة عند تعذّر الوصول إلى المريض)", "Save contact": "حفظ التواصل", "Contact recorded": "تم تسجيل التواصل", "Failed to record contact": "تعذّر تسجيل التواصل",
+    "Choose how you contacted the patient and what the result was.": "اختر كيف تواصلت مع المريض وما كانت النتيجة.", "If the patient raised a claim, choose the category and describe it: the claim is created for you and appears in your Pending Actions.": "إذا طرح المريض شكوى فاختر فئتها واشرحها: تُنشأ الشكوى لك وتظهر في إجراءاتك المعلقة.",
+    "If the patient asked for something, describe it: it is recorded as an open service action that you close when it is fulfilled.": "إذا طلب المريض شيئًا فاشرحه: يُسجَّل كإجراء خدمي مفتوح تغلقه عند تلبيته.",
+    "Only the case manager or supervisor of this case can record a contact": "فقط مدير الحالة أو مشرفها يمكنه تسجيل تواصل", "This case is closed. Reopen it before recording a contact": "هذه الحالة مغلقة. أعد فتحها قبل تسجيل تواصل", "Select the contact channel": "اختر قناة التواصل", "Select the contact result": "اختر نتيجة التواصل",
+    "Describe the attempt (no answer, number unavailable, ...)": "اكتب وصف المحاولة (لا يوجد رد، الرقم غير متاح، ...)", "Describe the patient request (at least 10 characters)": "اكتب وصف طلب المريض (10 أحرف على الأقل)",
+    "Paste the patient rows copied from Excel, or choose a CSV file. Columns: Patient_DMS_Number, Patient_Name, National_ID, Gender, Phone_Number.": "الصق صفوف المرضى المنسوخة من Excel أو اختر ملف CSV. الأعمدة: Patient_DMS_Number وPatient_Name وNational_ID والجنس وPhone_Number.",
+    "Format the National ID and phone columns as Text in Excel so no digits are lost.": "اجعل عمودي الرقم القومي والهاتف من نوع نص (Text) في Excel حتى لا تضيع أي أرقام.",
+    "Tick the case managers who will receive patients: the patients are distributed evenly between them.": "حدّد مديري الحالات الذين سيستلمون المرضى: يتم توزيع المرضى بينهم بالتساوي.",
+    "Press Check file first: nothing is saved until you press Import now.": "اضغط «فحص الملف» أولًا: لا يُحفظ شيء حتى تضغط «استيراد الآن».",
+    "Paste the rows here": "الصق الصفوف هنا", "or choose a CSV file": "أو اختر ملف CSV", "Case managers who receive patients": "مديرو الحالات المستلمون للمرضى", "Supervisor of the imported cases": "مشرف الحالات المستوردة",
+    "Check file (no changes)": "فحص الملف (بدون تغييرات)", "Import now": "استيراد الآن", "Rows in the file": "الصفوف في الملف", "Will be imported": "سيتم استيرادها", "Imported": "تم استيرادها", "Skipped": "تم تخطيها", "Rejected": "مرفوضة",
+    "Cases per case manager": "الحالات لكل مدير حالة", "Rows that need attention": "صفوف تحتاج انتباهًا", "Row": "الصف", "Result": "النتيجة", "Reason": "السبب", "Download these rows (CSV)": "تنزيل هذه الصفوف (CSV)", "Check the file first": "افحص الملف أولًا",
+    "Checking...": "جارٍ الفحص...", "Importing...": "جارٍ الاستيراد...", "Import complete": "اكتمل الاستيراد", "Check complete: nothing was saved": "اكتمل الفحص: لم يُحفظ أي شيء",
+    "Import {0} patients and assign them evenly to {1} case manager(s)?": "استيراد {0} مريض وتوزيعهم بالتساوي على {1} من مديري الحالات؟", "No rows found in the pasted text": "لم يتم العثور على صفوف في النص الملصق",
+    "Save the sheet as CSV (or copy the cells and paste them in the box)": "احفظ الورقة بصيغة CSV (أو انسخ الخلايا والصقها في المربع)", "National ID looks like scientific notation (format the column as Text in Excel)": "الرقم القومي بصيغة علمية (اجعل العمود نصًّا في Excel)",
+    "Patient name is missing": "اسم المريض مفقود", "Duplicate inside the file": "مكرر داخل الملف", "will_import": "سيتم استيراده", "imported": "تم الاستيراد", "skipped": "تم التخطي", "rejected": "مرفوض",
+    "Only supervisors can import patients": "فقط المشرفون يمكنهم استيراد المرضى", "Send between 1 and 500 rows at a time": "أرسل من 1 إلى 500 صف في المرة", "Select at least one case manager": "اختر مدير حالة واحدًا على الأقل",
+    "Every selected user must be an active case manager": "يجب أن يكون كل مستخدم مختار مدير حالة نشطًا", "Select a valid supervisor": "اختر مشرفًا صحيحًا", "Case category is required": "فئة الحالة مطلوبة", "Financial category is required": "الفئة المالية مطلوبة", "Import failed": "تعذّر الاستيراد", "{0} row(s) read from the file.": "تمت قراءة {0} صف من الملف."
+  };
+  const UI_ALL = Object.assign(Object.create(null), UI_AR, UI_AR_X, UI_AR_X2);
+  // keys that contain {0}, {1}: match the text with the numbers filled in (digits / dates / hours only, so free text is never touched)
+  const TR_TEMPLATES = Object.keys(UI_ALL).filter((k) => /\{\d\}/.test(k)).map((k) => ({
+    re: new RegExp("^" + k.replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\{(\d)\}/g, "(\\d[\\w.:/%-]*(?: [hd])?)") + "$"),
+    ar: UI_ALL[k],
+  }));
+  const TR_PREFIX = [["Selected patient: ", "المريض المختار: "], ["Already registered — case ", "مسجّل مسبقًا — الحالة "], ["Already has a case (", "لديه حالة بالفعل ("]];
+  function trText(s) {
+    const str = String(s), key = str.trim();
+    if (!key) return s;
+    const hit = (o) => str.replace(key, () => o);
+    if (UI_ALL[key] !== undefined) return hit(UI_ALL[key]);
+    // required fields add " *" to the label text: translate the label and keep the star
+    if (key.endsWith(" *") && UI_ALL[key.slice(0, -2)] !== undefined) return hit(UI_ALL[key.slice(0, -2)] + " *");
+    for (const pf of TR_PREFIX) if (key.startsWith(pf[0]) && key.length > pf[0].length) return hit(pf[1] + key.slice(pf[0].length));
+    for (const t of TR_TEMPLATES) {
+      const mt = key.match(t.re);
+      if (mt) return hit(t.ar.replace(/\{(\d)\}/g, (_, n) => mt[Number(n) + 1]));
+    }
+    let m;
+    if ((m = key.match(/^(.*\S)\s+\((\d+)\)$/)) && UI_ALL[m[1]] !== undefined) return hit(`${UI_ALL[m[1]]} (${m[2]})`);
+    if ((m = key.match(/^← Back to case (.+)$/))) return hit(`→ رجوع إلى الحالة ${m[1]}`);
+    if ((m = key.match(/^Case (.+) registered$/))) return hit(`تم تسجيل الحالة ${m[1]}`);
+    if ((m = key.match(/^This patient is already registered \(case (.+)\)\. A patient cannot be registered twice\.$/))) return hit(`هذا المريض مسجل بالفعل (الحالة ${m[1]}). لا يمكن تسجيل المريض مرتين.`);
+    if ((m = key.match(/^Please complete: (.+)$/))) return hit("يرجى استكمال: " + m[1].split(", ").map((p) => (UI_ALL[p] !== undefined ? UI_ALL[p] : p)).join("، "));
+    return s;
+  }
+  function trMsg(m) { return uiLang === "ar" ? trText(m) : m; }
+  // the four Action Log lists come from cm_lookups (English label + label_ar) when the rows exist; otherwise the built-in English list is kept
+  function hydrateV4Lists() {
+    [["action_record_type", REC_TYPES, REC_L], ["action_closing", CLOSE_ACTS, CLOSE_L], ["claim_category", CLAIM_CATS, CLAIM_L], ["sup_incident_category", SUP_CATS, SUP_L]].forEach(([list, arr, map]) => {
+      const rows = lk.filter((r) => r.active !== false && r.list_key === list);
+      if (!rows.length) return;
+      arr.splice(0, arr.length, ...rows.map((r) => [r.code, lkText(r)]));
+      Object.keys(map).forEach((k) => delete map[k]);
+      rows.forEach((r) => { map[r.code] = lkText(r); });
+    });
+  }
+  async function loadV4Targets() {
+    try {
+      const t = (await post("rpc/cm_v4_targets", {})).data;
+      v4Tg = t && typeof t === "object" ? t : null;
+      if (v4Tg && Array.isArray(v4Tg.sla) && v4Tg.sla.length) slaRows = v4Tg.sla;
+    } catch (e) { v4Tg = null; }
+  }
+  let trObserver = null, trTimer = null;
+  function translateTree(root) {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (n) => (n.parentElement && n.parentElement.closest("[data-notr],script,style,textarea") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+    const nodes = [];
+    while (w.nextNode()) nodes.push(w.currentNode);
+    nodes.forEach((n) => { const t = trText(n.nodeValue); if (t !== n.nodeValue) n.nodeValue = t; });
+    root.querySelectorAll("input[placeholder], textarea[placeholder]").forEach((x) => { const p = x.getAttribute("placeholder"), t = trText(p); if (t !== p) x.setAttribute("placeholder", t); });
+  }
+  function applyUiLanguage() {
+    const root = $(SECTION_ID); if (!root) return;
+    if (trObserver) trObserver.disconnect();
+    root.dir = uiLang === "ar" ? "rtl" : "ltr"; root.lang = uiLang === "ar" ? "ar" : "en";
+    const btn = $("cmLangToggle"); if (btn) { btn.setAttribute("data-notr", "1"); btn.textContent = uiLang === "ar" ? "English" : "العربية"; }
+    if (uiLang !== "ar") return;
+    translateTree(root);
+    // anything drawn later (case picker, patient search, filtered tables) is translated too
+    if (!trObserver) trObserver = new MutationObserver(() => { clearTimeout(trTimer); trTimer = setTimeout(applyUiLanguage, 40); });
+    trObserver.observe(root, { childList: true, subtree: true, characterData: true });
+  }
+  // Diagnostic: run cmUntranslated() in the browser console while in Arabic mode to list English phrases still on screen (patient names will appear too; ignore them)
+  window.cmUntranslated = () => {
+    const root = $(SECTION_ID), out = new Set();
+    if (!root) return [];
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) { const n = w.currentNode, t = n.nodeValue.trim(); if (/[A-Za-z]{3,}/.test(t) && !(n.parentElement && n.parentElement.closest("textarea,script,style,[data-notr]"))) out.add(t); }
+    return [...out];
+  };
+  function applyUiLanguageLegacy() {
+    const root = $(SECTION_ID); if (!root) return;
+    root.dir = uiLang === "ar" ? "rtl" : "ltr"; root.lang = uiLang === "ar" ? "ar" : "en";
+    const map = uiLang === "ar" ? UI_AR : UI_EN;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), nodes = [];
+    while (w.nextNode()) nodes.push(w.currentNode);
+    nodes.forEach((n) => { const t = n.nodeValue.trim(); if (map[t]) n.nodeValue = n.nodeValue.replace(t, map[t]); });
+    root.querySelectorAll("input[placeholder], textarea[placeholder]").forEach((x) => { const t = x.getAttribute("placeholder"); if (map[t]) x.setAttribute("placeholder", map[t]); });
+    const btn = $("cmLangToggle"); if (btn) btn.textContent = uiLang === "ar" ? "English" : "العربية";
+  }
+  function toggleUiLanguage() { uiLang = uiLang === "ar" ? "en" : "ar"; localStorage.setItem("cm_ui_lang", uiLang); render(); }
 
   /* ---------------- Cases list ---------------- */
   async function casesList(b) {
@@ -241,7 +412,9 @@
       get(`cm_ovr_incidents_computed?select=*&status=eq.pending_action&${who}&order=submitted_at.asc`),
     ]);
     const today = new Date().toISOString().slice(0, 10);
+    const v4rows = await v4PendingRows();
     const rows = [
+      ...v4rows,
       ...(ir.data || []).map((i) => {
         const late = !i.first_action_at && hoursSince(i.logged_at) > i.sla_response_hours;
         const fu = i.next_follow_up_due && i.next_follow_up_due < today;
@@ -365,7 +538,7 @@
         case_category: v.cat,
         financial_category_id: v.fin,
         financial_category_name: finCats.find(([id]) => String(id) === v.fin)?.[1] || null,
-        cancer_type: v.cancer || lkLabel("cancer_group", v.cancerGroup),
+        cancer_type: v.cancer || (lk.find((r) => r.list_key === "cancer_group" && r.code === v.cancerGroup)?.label || v.cancerGroup),
         cancer_group: v.cancerGroup,
         cancer_stage: v.stage,
         diagnosis_date: v.dx,
@@ -410,6 +583,7 @@
       issues.length ? get("cm_issue_actions", { select: "*", issue_id: `in.(${issues.map((i) => i.id).join(",")})`, order: "action_at.asc" }) : Promise.resolve({ data: [] }),
     ]);
     const stages = js.data || [], jlog = jl.data || [], acts = ac.data || [];
+    const v4 = await loadCaseV4(c.id);
     const row = (l, v) => `<div><span class="text-gray-500">${l}:</span> ${esc(v ?? "—")}</div>`;
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to cases</button>
     <div class="bg-white rounded shadow p-5 mb-4"><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
@@ -423,11 +597,13 @@
     <div class="flex justify-between items-center mb-1 mt-6"><h4 class="font-bold">Formal OVR Reports (${ovrs.length})</h4>${edit ? '<button id="cmReportOvr" class="border border-indigo-600 text-indigo-700 px-4 py-2 rounded">+ File OVR (optional)</button>' : ""}</div>
     <p class="text-xs text-gray-500 mb-3">Use an OVR only when the event must be reported as a formal Occurrence Variance Report. Everyday case problems are logged as Case Issues above.</p>
     ${ovrs.map((i) => incidentCard(i, edit)).join("") || '<div class="bg-white rounded shadow p-6 text-center text-gray-400">No OVR reports filed on this case</div>'}
+    ${v4Panel(c, v4, closed, edit)}
     ${reviewPanel(c, reviews)}${lifecyclePanel(x, edit)}`;
     $("cmBack").onclick = () => { openCase = null; render(); };
     if (editOpen) $("cmReportIssue").onclick = () => { reporting = "issue"; render(); };
     if (edit) $("cmReportOvr").onclick = () => { reporting = "ovr"; render(); };
     bindActionForms(b);
+    bindV4(c);
     bindJourney(c, stages);
     bindExtras(c, x);
     bindPatientEdit(c);
@@ -533,6 +709,717 @@
       try { await post("cm_case_reviews", body); toast("Review saved"); render(); }
       catch (e) { toast(errMsg(e, "Failed to save review"), "error"); }
     });
+  }
+
+ /* =====================================================================================
+   * v4: ACTION LOG  (requires case_management_v4_actions.sql)
+   *   - Service actions (non-incident work: admissions, instructions, fulfilled requests), closed with a closing action
+   *   - Patient claims (categorised difficulties raised by the patient) with time-stamped actions + supervisor review
+   *   - Supervisor incidents (recorded by a supervisor against the case manager responsible, answered by the case manager)
+   * All timestamps are written by the database. Targets come from cm_priority_sla / cm_perf_config.
+   * ===================================================================================== */
+  const REC_TYPES = [
+    ["admitted_service", "Admitted for a service"], ["instruction", "Instruction / general guidance given"],
+    ["patient_explanation", "Patient explanation (not an incident)"], ["request_fulfilled", "Patient request fulfilled"],
+    ["follow_up_call", "Follow-up call"], ["other", "Other (not an incident)"],
+  ];
+  const CLOSE_ACTS = [
+    ["patient_informed", "Patient informed"], ["request_fulfilled", "Request fulfilled"], ["service_confirmed", "Service delivered / confirmed"],
+    ["no_further", "No further action needed"], ["handed_over", "Handed over to another party"],
+  ];
+  const CLAIM_CATS = [
+    ["financial_coverage", "Financial coverage / approval"], ["appointment_delay", "Appointment delay"], ["medication_access", "Medication access"],
+    ["investigation", "Investigation / scan / lab"], ["documents", "Documents / reports"], ["transport_accom", "Transport / accommodation"],
+    ["staff_behavior", "Staff behaviour"], ["billing", "Billing / payment"], ["information", "Information / guidance needed"], ["other", "Other"],
+  ];
+  const SUP_CATS = [
+    ["handling_delay", "Delay in handling the case"], ["no_followup", "No follow-up"], ["documentation", "Documentation problem"],
+    ["communication", "Communication problem"], ["wrong_info", "Wrong information given"], ["policy", "Policy non-compliance"],
+    ["patient_complaint", "Patient complaint about the case"], ["other", "Other"],
+  ];
+  const REVIEW_RES = [["meets", "Meets standard"], ["partial", "Partially meets standard"], ["not", "Does not meet standard"]];
+  const CLAIM_OUT = OUTCOMES.filter(([k]) => k !== "declined");
+  const CLAIM_FU = ["in_progress", "awaiting_response", "unable_to_reach"];
+  const REC_L = Object.fromEntries(REC_TYPES), CLOSE_L = Object.fromEntries(CLOSE_ACTS), CLAIM_L = Object.fromEntries(CLAIM_CATS), SUP_L = Object.fromEntries(SUP_CATS);
+  const STD_B = {
+    meets: ["Meets standards", "bg-emerald-100 text-emerald-800"], partial: ["Partially meets standard", "bg-amber-100 text-amber-800"],
+    not: ["Below standards", "bg-red-100 text-red-800"], progress: ["Standards: in progress", "bg-gray-100 text-gray-700"],
+  };
+  let alogMine = true, alogClosed = false;
+
+  const nowLocal = () => new Date(Date.now() - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const guide = (title, lines) =>
+    `<div class="mb-4 p-3 rounded bg-indigo-50 border border-indigo-100 text-sm text-indigo-900"><div class="font-semibold mb-1">${title}</div><ul class="list-disc" style="margin-inline-start:1.25rem">${lines.map((l) => `<li>${l}</li>`).join("")}</ul></div>`;
+  const notice = (txt, cls = "bg-amber-50 text-amber-800") => `<div class="mb-4 p-3 rounded text-sm ${cls}">${txt}</div>`;
+  const NOT_READY = "The Action Log is not available yet. Ask the administrator to run case_management_v4_actions.sql in the database.";
+  const hb = (a, b) => (new Date(b) - new Date(a)) / 36e5;
+  const pcT = (m, d) => (d ? `${Math.round((m / d) * 100)}%` : "—");
+  const chip = (ok, txt) => `<span class="inline-flex gap-1 items-center px-2 py-0.5 rounded text-xs ${ok ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-gray-600"}"><span>${ok ? "✓" : "○"}</span><span>${txt}</span></span>`;
+
+  /* ---- targets: cm_perf_config keys are discovered by name; cm_priority_sla is the fallback ---- */
+  const slaFor = (p) => slaRows.find((x) => x.priority === p) || { response_hours: 24, resolution_hours: 72 };
+  const cfNum = (res, d) => {
+    const r = cfgRows.find((x) => res.some((re) => re.test(x.key)));
+    return r && !isNaN(Number(r.value)) ? Number(r.value) : d;
+  };
+  const T4 = () => {
+    const m = slaFor("medium");
+    return {
+      claimFirst: v4Tg?.claim_first ?? cfNum([/claim.*(first|resp)/i], m.response_hours),
+      claimRes: v4Tg?.claim_resolve ?? cfNum([/claim.*(resol|clos)/i], m.resolution_hours),
+      svcClose: v4Tg?.svc_close ?? cfNum([/^t_action_close_hours$/i], 48),
+    };
+  };
+
+  /* ---- data loading (every call is wrapped: if the SQL is not applied the UI explains it instead of failing) ---- */
+  async function loadCaseV4(id) {
+    const empty = { ok: false, acts: [], claims: [], cacts: [], incs: [], iacts: [] };
+    try {
+      const eq = `eq.${id}`;
+      const [a, c, s] = await Promise.all([
+        get("cm_action_log", { select: "*", case_id: eq, order: "recorded_at.desc" }),
+        get("cm_patient_claims", { select: "*", case_id: eq, order: "raised_at.desc" }),
+        get("cm_sup_incidents", { select: "*", case_id: eq, order: "recorded_at.desc" }),
+      ]);
+      const claims = c.data || [], incs = s.data || [];
+      const [ca, sa] = await Promise.all([
+        claims.length ? get("cm_claim_actions", { select: "*", claim_id: `in.(${claims.map((x) => x.id).join(",")})`, order: "action_at.asc" }) : { data: [] },
+        incs.length ? get("cm_sup_incident_actions", { select: "*", incident_id: `in.(${incs.map((x) => x.id).join(",")})`, order: "action_at.asc" }) : { data: [] },
+      ]);
+      return { ok: true, acts: a.data || [], claims, cacts: ca.data || [], incs, iacts: sa.data || [] };
+    } catch (e) { return empty; }
+  }
+
+  async function loadAllV4() {
+    try {
+      const [a, c, ca, s, sa, cs] = await Promise.all([
+        get("cm_action_log", { select: "*", order: "recorded_at.desc", limit: 5000 }),
+        get("cm_patient_claims", { select: "*", order: "raised_at.desc", limit: 5000 }),
+        get("cm_claim_actions", { select: "*", order: "action_at.asc", limit: 10000 }),
+        get("cm_sup_incidents", { select: "*", order: "recorded_at.desc", limit: 5000 }),
+        get("cm_sup_incident_actions", { select: "*", order: "action_at.asc", limit: 10000 }),
+        get("cm_cases", { select: "id,case_number,patient_name,patient_dms_number,case_manager_id,supervisor_id,case_status", limit: 10000 }),
+      ]);
+      const cases = {};
+      (cs.data || []).forEach((x) => (cases[x.id] = x));
+      return { ok: true, acts: a.data || [], claims: c.data || [], cacts: ca.data || [], incs: s.data || [], iacts: sa.data || [], cases };
+    } catch (e) { return { ok: false, acts: [], claims: [], cacts: [], incs: [], iacts: [], cases: {} }; }
+  }
+
+  /* ---- standards and statistics (the same rules are used by the Analytics module) ---- */
+  function claimStd(cl, T) {
+    const firstH = cl.first_action_at ? hb(cl.raised_at, cl.first_action_at) : null;
+    const resH = cl.resolved_at ? hb(cl.raised_at, cl.resolved_at) : null;
+    const firstOk = firstH != null && firstH <= T.claimFirst, resOk = resH != null && resH <= T.claimRes;
+    let state = "progress";
+    if (cl.review_result) state = cl.review_result;
+    else if (cl.status === "resolved") state = firstOk && resOk ? "meets" : firstOk || resOk ? "partial" : "not";
+    // same as cm_v4_claims_v in the database: an open claim already past the resolve target counts as below standard
+    else if (cl.status === "open" && hoursSince(cl.raised_at) > T.claimRes) state = "not";
+    return { state, firstOk, resOk, firstH, resH, reviewed: !!cl.review_result };
+  }
+
+  function v4Stats(acts, claims, incs, T) {
+    const s = {}, sla = (i) => slaFor(i.priority);
+    const sc = acts.filter((a) => a.status === "closed"), so = acts.filter((a) => a.status === "open" && hoursSince(a.recorded_at) > T.svcClose);
+    Object.assign(s, {
+      svcN: acts.length, svcOpen: acts.filter((a) => a.status === "open").length, svcOverdue: so.length,
+      svcMet: sc.filter((a) => hb(a.recorded_at, a.closed_at) <= T.svcClose).length, svcDue: sc.length + so.length,
+    });
+    const res = claims.filter((c) => c.status === "resolved"), opn = claims.filter((c) => c.status === "open");
+    const std = [...res, ...opn.filter((c) => hoursSince(c.raised_at) > T.claimRes)].map((c) => claimStd(c, T).state);
+    Object.assign(s, {
+      clN: claims.length, clOpen: opn.length, clResolved: res.length, clEval: std.length,
+      firstDue: claims.filter((c) => c.first_action_at || hoursSince(c.raised_at) > T.claimFirst).length,
+      firstMet: claims.filter((c) => c.first_action_at && hb(c.raised_at, c.first_action_at) <= T.claimFirst).length,
+      resMet: res.filter((c) => hb(c.raised_at, c.resolved_at) <= T.claimRes).length,
+      resDue: res.length + opn.filter((c) => hoursSince(c.raised_at) > T.claimRes).length,
+      clMeets: std.filter((x) => x === "meets").length, clPartial: std.filter((x) => x === "partial").length, clNot: std.filter((x) => x === "not").length,
+      needReview: res.filter((c) => !c.review_result).length, reviewed: res.filter((c) => c.review_result).length,
+    });
+    const ic = incs.filter((i) => i.status === "closed"), io = incs.filter((i) => i.status === "open");
+    const iover = io.filter((i) => hoursSince(i.recorded_at) > sla(i).resolution_hours);
+    Object.assign(s, {
+      inN: incs.length, inOpen: io.length,
+      respDue: incs.filter((i) => i.first_response_at || hoursSince(i.recorded_at) > sla(i).response_hours).length,
+      respMet: incs.filter((i) => i.first_response_at && hb(i.recorded_at, i.first_response_at) <= sla(i).response_hours).length,
+      closeMet: ic.filter((i) => hb(i.recorded_at, i.closed_at) <= sla(i).resolution_hours).length, closeDue: ic.length + iover.length,
+    });
+    return s;
+  }
+
+  // 0-100, equal weight on every component that has something to measure
+  function v4Score(s, role) {
+    const comps = role === "sup"
+      ? [[s.closeMet, s.closeDue], [s.reviewed, s.clResolved], [s.clMeets + 0.5 * s.clPartial, s.clEval]]
+      : [[s.svcMet, s.svcDue], [s.clMeets + 0.5 * s.clPartial, s.clEval], [s.respMet, s.respDue]]; // same three components and the same partial = 0.5 rule as cm_v4_kpis() in the database
+    const v = comps.filter(([, d]) => d > 0).map(([m, d]) => (m / d) * 100);
+    return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+  }
+
+  const v4Open = (v4) => ({ svc: v4.acts.filter((a) => a.status === "open").length, claims: v4.claims.filter((c) => c.status === "open").length, incs: v4.incs.filter((i) => i.status === "open").length });
+  const relMe = (me, ...ids) => ids.includes(me);
+
+  /* ---- "what to do next" box on a case ---- */
+  function nextStepsBox(c, closed, issues, v4, edit) {
+    const me = uid(), canInc = isSupervisor() && me !== c.case_manager_id;
+    if (!edit && !canInc) return "";
+    const steps = [];
+    if (closed) steps.push("This case is closed. To record new work, reopen it (Closed Case section at the bottom).");
+    else {
+      if (!c.current_stage_no && edit) steps.push("Define the patient's current journey stage (Patient Journey section).");
+      const oi = issues.filter((i) => i.status !== "resolved").length;
+      if (oi) steps.push(`${oi} case issue(s) are open: document an action on each (Case Issues section).`);
+      if (v4.ok) {
+        const o = v4Open(v4), isCM = me === c.case_manager_id;
+        if (edit && o.claims) steps.push(`${o.claims} patient claim(s) are waiting for an action (Action Log section).`);
+        if (edit && o.svc) steps.push(`${o.svc} service action(s) are still open: close them once the matter is finished (Action Log section).`);
+        if (isCM && o.incs) steps.push(`${o.incs} supervisor incident(s) need your response (Action Log section).`);
+        const mine = v4.incs.filter((i) => i.status === "open" && i.recorded_by === me).length;
+        if (!isCM && mine) steps.push(`${mine} supervisor incident(s) you recorded are not closed yet (Action Log section).`);
+        const rev = v4.claims.filter((x) => x.status === "resolved" && !x.review_result).length;
+        if (rev && me === c.supervisor_id && me !== c.case_manager_id) steps.push(`${rev} resolved claim(s) are waiting for your standards review (Action Log section).`);
+      }
+      if (!steps.length) steps.push("Nothing is waiting on this case. Record new work with the buttons below.");
+    }
+    return `<div class="bg-indigo-50 border border-indigo-100 rounded p-4 mb-4"><div class="font-semibold text-indigo-900 mb-1">What to do next on this case</div><ul class="list-disc text-sm text-indigo-900" style="margin-inline-start:1.25rem">${steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`;
+  }
+
+  /* ---- cards ---- */
+  const kv = (l, v) => `<span class="text-gray-500">${l}:</span> ${esc(v ?? "—")}`;
+
+  function svcCard(a, edit) {
+    const T = T4(), open = a.status === "open", late = open && hoursSince(a.recorded_at) > T.svcClose;
+    const done = !open ? `<div class="mt-3 p-3 rounded bg-emerald-50 text-sm"><b>${esc(CLOSE_L[a.closing_action] || a.closing_action || "—")}</b> <span class="text-xs text-gray-600">· <span>Closed by</span> ${esc(pname(a.closed_by))} · ${fmt(a.closed_at)} · <span>closed after</span> ${dur(hb(a.recorded_at, a.closed_at))}</span>${a.closing_note ? `<div class="mt-1 whitespace-pre-wrap">${esc(a.closing_note)}</div>` : ""}</div>` : "";
+    const form = open && edit ? `<div class="mt-3 p-3 border rounded-lg bg-gray-50"><div class="font-medium text-sm mb-2">Close this action</div>
+      <div class="grid md:grid-cols-2 gap-3">${select(`v4sc_${a.id}`, "Closing action", CLOSE_ACTS, true)}${area(`v4sn_${a.id}`, "Closing note (optional)", false, 2)}</div>
+      <button class="mt-2 bg-gray-700 text-white px-4 py-2 rounded" data-close-svc="${a.id}">Close Action</button></div>`
+      : open ? '<div class="mt-3 text-sm text-amber-700">Waiting for the case manager to close this action</div>' : "";
+    return `<div class="bg-white rounded shadow p-4 mb-3"><div class="flex justify-between items-start"><div class="flex flex-wrap gap-2 items-center"><b>${esc(a.action_number)}</b>${badge(esc(REC_L[a.record_type] || a.record_type), "bg-indigo-100 text-indigo-800")}${badge(open ? "Service open" : "Closed", open ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800")}${late ? badge("Closing target exceeded", "bg-red-100 text-red-800") : ""}</div>
+      <div class="text-xs text-gray-500 text-right"><span>Recorded</span> ${fmt(a.recorded_at)} · ${esc(pname(a.recorded_by))}</div></div>
+      <div class="text-sm mt-2 grid md:grid-cols-2 gap-1">${a.service_name ? `<div>${kv("Service (X)", a.service_name)}</div>` : ""}<div>${kv("Event", fmt(a.occurred_at))}</div></div>
+      <div class="text-sm mt-2"><b>What happened</b><div class="whitespace-pre-wrap">${esc(a.what_happened)}</div></div>
+      <div class="text-sm mt-2"><b>What was done</b><div class="whitespace-pre-wrap">${esc(a.action_given)}</div></div>${done}${form}</div>`;
+  }
+
+  function claimCard(cl, acts, edit, c) {
+    const T = T4(), st = claimStd(cl, T), open = cl.status === "open";
+    const [sl, scls] = STD_B[st.state] || STD_B.progress;
+    const noFirst = !cl.first_action_at, lateFirst = noFirst && hoursSince(cl.raised_at) > T.claimFirst;
+    const tl = acts.map((a) => `<div class="text-sm border-l-2 border-indigo-200 pl-3 py-1 mb-1"><span class="text-xs text-gray-500">${fmt(a.action_at)} · ${esc(pname(a.action_by))}</span>
+      <div><b>${esc(lkLabel("contact_method", a.method))}</b> → <b>${esc(OUTCOME_LBL[a.outcome] || a.outcome)}</b>${a.follow_up_due ? ` · <span>next follow-up</span> ${esc(a.follow_up_due)}` : ""}</div><div class="whitespace-pre-wrap text-gray-700">${esc(a.notes)}</div></div>`).join("");
+    const standards = `<div class="mt-2 flex flex-wrap gap-2 items-center">${badge(sl, scls)}${chip(st.firstOk, `First action within ${dur(T.claimFirst)}`)}${chip(st.resOk, `Resolved within ${dur(T.claimRes)}`)}</div>`;
+    const reviewBox = cl.review_result
+      ? `<div class="mt-3 p-3 rounded bg-purple-50 text-sm"><b>Supervisor review</b>: ${esc((REVIEW_RES.find(([k]) => k === cl.review_result) || [])[1] || cl.review_result)} <span class="text-xs text-gray-500">· ${esc(pname(cl.reviewed_by))} · ${fmt(cl.reviewed_at)}</span>${cl.review_note ? `<div class="mt-1 whitespace-pre-wrap">${esc(cl.review_note)}</div>` : ""}</div>`
+      : !open ? '<div class="mt-3 text-xs text-gray-500">Not reviewed yet</div>' : "";
+    const canAct = open && edit;
+    const form = canAct ? `<div class="mt-3 p-3 border rounded-lg bg-gray-50"><div class="font-medium text-sm mb-1">Action taken regarding this claim</div><div class="text-xs text-gray-500 mb-2">Document what you did about this claim; resolve it when the patient's difficulty is settled.</div>
+      <div class="grid md:grid-cols-3 gap-3">${select(`v4cm_${cl.id}`, "Method", LK("contact_method"), true)}${select(`v4co_${cl.id}`, "Outcome", CLAIM_OUT, true)}<div id="v4cfw_${cl.id}" class="hidden">${input(`v4cf_${cl.id}`, "Next follow-up date", "date", true)}</div></div>
+      <div class="mt-3">${area(`v4cn_${cl.id}`, "Describe the action taken (at least 10 characters)", true, 3)}</div>
+      <button class="mt-2 bg-indigo-600 text-white px-4 py-2 rounded" data-claim-act="${cl.id}">Save Claim Action</button></div>` : "";
+    const canRev = cl.status === "resolved" && !cl.review_result && !!uid() && uid() === cl.supervisor_id && uid() !== cl.case_manager_id;
+    const rform = canRev ? `<div class="mt-3 p-3 border rounded-lg bg-purple-50"><div class="font-medium text-sm mb-2">Review this claim against the standard</div>
+      <div class="grid md:grid-cols-2 gap-3">${select(`v4rr_${cl.id}`, "Review result", REVIEW_RES, true)}${area(`v4rn_${cl.id}`, "Review note (optional)", false, 2)}</div>
+      <button class="mt-2 bg-purple-700 text-white px-4 py-2 rounded" data-claim-review="${cl.id}">Save Claim Review</button></div>` : "";
+    return `<div class="bg-white rounded shadow p-4 mb-3"><div class="flex justify-between items-start"><div class="flex flex-wrap gap-2 items-center"><b>${esc(cl.claim_number)}</b>${badge(open ? "Claim open" : "Resolved", open ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800")}${badge(esc(CLAIM_L[cl.category] || cl.category), "bg-rose-100 text-rose-800")}${lateFirst ? badge("Response target missed", "bg-red-100 text-red-800") : ""}</div>
+      <div class="text-xs text-gray-500 text-right"><span>Raised</span> ${fmt(cl.raised_at)} · <span>Logged by</span> ${esc(pname(cl.logged_by))}</div></div>
+      <div class="text-sm mt-2 whitespace-pre-wrap">${esc(cl.details)}</div>${standards}
+      ${tl ? `<div class="mt-3"><div class="text-xs font-semibold text-gray-500 mb-1">Actions (${acts.length})</div>${tl}</div>` : ""}${form}${reviewBox}${rform}</div>`;
+  }
+
+  function incCard(i, acts, c) {
+    const me = uid(), sla = slaFor(i.priority), open = i.status === "open";
+    const respLate = !i.first_response_at && open && hoursSince(i.recorded_at) > sla.response_hours;
+    const closeLate = open && hoursSince(i.recorded_at) > sla.resolution_hours;
+    const recActive = profiles.some((p) => p.id === i.recorded_by && p.is_case_manager_supervisor);
+    // same rule as the database: the supervisor who recorded it; the case supervisor only when the recorder is no longer an active supervisor
+    const isSupSide = isSupervisor() && (me === i.recorded_by || (me === i.case_supervisor_id && !recActive));
+    const canAct = open && (me === i.case_manager_id || isSupSide);
+    const status = !open ? badge("Closed by the supervisor", "bg-gray-200 text-gray-700") : i.first_response_at ? badge("Awaiting supervisor closure", "bg-blue-100 text-blue-800") : badge("Awaiting the case manager's response", "bg-amber-100 text-amber-800");
+    const tl = acts.map((a) => `<div class="text-sm border-l-2 border-rose-200 pl-3 py-1 mb-1"><span class="text-xs text-gray-500">${fmt(a.action_at)} · ${esc(pname(a.action_by))} · <span>${a.by_role === "supervisor" ? "Supervisor" : "Case Manager"}</span></span>${a.closes ? ` ${badge("Closing the incident", "bg-gray-200 text-gray-700")}` : ""}<div class="whitespace-pre-wrap">${esc(a.action_text)}</div></div>`).join("");
+    const closedBox = !open ? `<div class="mt-3 p-3 rounded bg-gray-50 text-sm"><b>Closed by</b> ${esc(pname(i.closed_by))} · ${fmt(i.closed_at)}${i.closing_note ? `<div class="mt-1 whitespace-pre-wrap">${esc(i.closing_note)}</div>` : ""}<div class="text-xs text-gray-500 mt-1">Closed by the supervisor: no further action is required from the case manager.</div></div>` : "";
+    const form = canAct ? `<div class="mt-3 p-3 border rounded-lg bg-gray-50"><div class="font-medium text-sm mb-2">Record your action</div>
+      ${area(`v4it_${i.id}`, "Action taken on this incident", true, 3)}
+      ${isSupSide ? `<label class="block text-sm mt-2"><input type="checkbox" id="v4ic_${i.id}"> <span>This action closes the incident</span></label>` : ""}
+      <button class="mt-2 bg-indigo-600 text-white px-4 py-2 rounded" data-inc-act="${i.id}">Save Incident Action</button>
+      ${isSupSide ? `<div class="mt-3 pt-3 border-t"><div class="font-medium text-sm mb-1">Close this incident</div>${input(`v4in_${i.id}`, "Closing note (optional)")}<button class="mt-2 bg-gray-700 text-white px-4 py-2 rounded" data-inc-close="${i.id}">Close Incident</button></div>` : ""}</div>`
+      : open ? '<div class="mt-3 text-sm text-gray-500">View only: you cannot act on this incident</div>' : "";
+    return `<div class="bg-white rounded shadow p-4 mb-3"><div class="flex justify-between items-start"><div class="flex flex-wrap gap-2 items-center"><b>${esc(i.incident_number)}</b>${status}${badge(PRIORITIES.find(([k]) => k === i.priority)?.[1] || i.priority, PRIO_CLS[i.priority] || "")}${badge(esc(SUP_L[i.category] || i.category), "bg-rose-100 text-rose-800")}${respLate ? badge("Response target missed", "bg-red-100 text-red-800") : ""}${closeLate ? badge("Closure target exceeded", "bg-red-100 text-red-800") : ""}</div>
+      <div class="text-xs text-gray-500 text-right"><span>Recorded</span> ${fmt(i.recorded_at)}</div></div>
+      <div class="text-sm mt-2 grid md:grid-cols-2 gap-1"><div>${kv("Recorded by", pname(i.recorded_by))}</div><div>${kv("Occurred", fmt(i.occurred_at))}</div><div>${kv("Case manager responsible", pname(i.case_manager_id))}</div><div>${kv("Case supervisor", pname(i.case_supervisor_id))}</div></div>
+      <div class="text-sm mt-2 whitespace-pre-wrap">${esc(i.description)}</div>
+      ${tl ? `<div class="mt-3">${tl}</div>` : ""}${closedBox}${form}</div>`;
+  }
+
+  function v4Panel(c, v4, closed, edit) {
+    if (!v4.ok) return notice(NOT_READY);
+    const editOpen = edit && !closed, canInc = isSupervisor() && uid() !== c.case_manager_id && !closed;
+    const head = `<div class="flex justify-between items-center mb-1 mt-6"><h4 class="font-bold">Action Log</h4><div class="flex gap-2">${editOpen ? '<button id="v4NewAct" class="border border-indigo-600 text-indigo-700 px-3 py-2 rounded">+ Record Action</button><button id="v4NewClaim" class="border border-rose-600 text-rose-700 px-3 py-2 rounded">+ Patient Claim</button>' : ""}${canInc ? '<button id="v4NewInc" class="border border-gray-700 text-gray-800 px-3 py-2 rounded">+ Record Incident</button>' : ""}</div></div>
+      <p class="text-xs text-gray-500 mb-2">Record non-incident actions, difficulties raised by the patient (claims), and supervisor incidents here. Every entry is time-stamped automatically.</p>`;
+    const sec = (title, n, html, empty) => `<h5 class="font-semibold text-sm mt-4 mb-2">${title} (${n})</h5>${html || `<div class="bg-white rounded shadow p-4 text-center text-gray-400 text-sm mb-3">${empty}</div>`}`;
+    return head
+      + sec("Service actions", v4.acts.length, v4.acts.map((a) => svcCard(a, editOpen)).join(""), "No service actions recorded on this case")
+      + sec("Patient claims", v4.claims.length, v4.claims.map((x) => claimCard(x, v4.cacts.filter((a) => a.claim_id === x.id), editOpen, c)).join(""), "No patient claims recorded on this case")
+      + sec("Supervisor incidents", v4.incs.length, v4.incs.map((x) => incCard(x, v4.iacts.filter((a) => a.incident_id === x.id), c)).join(""), "No supervisor incidents on this case");
+  }
+
+  async function v4Call(fn, body, okMsg, failMsg, after) {
+    try { await post(`rpc/${fn}`, body); toast(okMsg); if (after) after(); render(); }
+    catch (e) { toast(errMsg(e, failMsg), "error"); }
+  }
+
+  function bindV4(c) {
+    const on = (id, fn) => { const x = $(id); if (x) x.onclick = fn; };
+    on("v4NewAct", () => { reporting = "action"; render(); });
+    on("v4NewClaim", () => { reporting = "claim"; render(); });
+    on("v4NewInc", () => { reporting = "supinc"; render(); });
+    document.querySelectorAll("[id^=v4co_]").forEach((sel) => (sel.onchange = () => $(`v4cfw_${sel.id.slice(5)}`)?.classList.toggle("hidden", !CLAIM_FU.includes(sel.value))));
+    document.querySelectorAll("[data-close-svc]").forEach((x) => (x.onclick = () => {
+      const id = Number(x.dataset.closeSvc), act = val(`v4sc_${id}`);
+      if (!act) return toast("Select the closing action", "error");
+      v4Call("cm_v4_close_action", { p_id: id, p_closing_action: act, p_note: val(`v4sn_${id}`) }, "Action closed", "Failed to close action");
+    }));
+    document.querySelectorAll("[data-claim-act]").forEach((x) => (x.onclick = () => {
+      const id = Number(x.dataset.claimAct), m = val(`v4cm_${id}`), o = val(`v4co_${id}`), n = val(`v4cn_${id}`), fu = val(`v4cf_${id}`);
+      const miss = [];
+      if (!m) miss.push("Method");
+      if (!o) miss.push("Outcome");
+      if (!n || n.length < 10) miss.push("Describe the action taken (at least 10 characters)");
+      if (CLAIM_FU.includes(o) && !fu) miss.push("Next follow-up date");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      v4Call("cm_v4_claim_action", { p_claim_id: id, p_method: m, p_outcome: o, p_notes: n, p_follow_up_due: CLAIM_FU.includes(o) ? fu : null }, "Claim action saved", "Failed to save claim action");
+    }));
+    document.querySelectorAll("[data-claim-review]").forEach((x) => (x.onclick = () => {
+      const id = Number(x.dataset.claimReview), r = val(`v4rr_${id}`);
+      if (!r) return toast("Select the review result", "error");
+      v4Call("cm_v4_review_claim", { p_claim_id: id, p_result: r, p_note: val(`v4rn_${id}`) }, "Claim review saved", "Failed to save review");
+    }));
+    document.querySelectorAll("[data-inc-act]").forEach((x) => (x.onclick = () => {
+      const id = Number(x.dataset.incAct), t = val(`v4it_${id}`);
+      if (!t || t.length < 10) return toast("Describe the action taken (at least 10 characters)", "error");
+      v4Call("cm_v4_incident_action", { p_incident_id: id, p_text: t, p_closes: !!$(`v4ic_${id}`)?.checked }, "Incident action saved", "Failed to save incident action");
+    }));
+    document.querySelectorAll("[data-inc-close]").forEach((x) => (x.onclick = () => {
+      const id = Number(x.dataset.incClose);
+      if (!confirm("Close this incident? The case manager will no longer be able to add actions.")) return;
+      v4Call("cm_v4_close_incident", { p_incident_id: id, p_note: val(`v4in_${id}`) }, "Incident closed", "Failed to close incident");
+    }));
+  }
+
+  /* ---- forms ---- */
+  async function loadCase(id) { return (await get("cm_cases_computed", { select: "*", id: `eq.${id}` })).data?.[0]; }
+
+  async function actionForm4(b) {
+    const c = await loadCase(openCase);
+    if (!c || !canEdit(c)) { reporting = null; return toast("You cannot edit this case", "error"); }
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to case ${esc(c.case_number)}</button>
+    <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Record Action</h3><p class="text-sm text-gray-600 mb-3">${esc(c.patient_name)}</p>
+    ${guide("What to do here", ["Use this form when NO incident happened: the patient was admitted for a service, you gave instructions, or the patient asked for something you fulfilled.", "Describe what happened and what you did or instructed. The date and time you save are recorded automatically.", "If the matter is already finished, choose Yes and close it now. Otherwise choose No and close it later from the case page.", "If something went wrong, use Log Case Issue or Patient Claim instead."])}
+    <div class="grid md:grid-cols-2 gap-3">${select("v4Type", "Record Type", REC_TYPES, true)}${input("v4Service", "Service (X)")}${input("v4At", "Date & Time of the event", "datetime-local", true, `max="${nowLocal()}" value="${nowLocal()}"`)}${select("v4Finished", "Is the matter already finished?", [["no", "No, keep it open"], ["yes", "Yes, close it now"]], true)}</div>
+    <div class="mt-3">${area("v4What", "What happened (admitted for which service / what the patient asked or explained)", true, 3)}</div>
+    <div class="mt-3">${area("v4Given", "What the case manager did or instructed", true, 3)}</div>
+    <div id="v4CloseWrap" class="hidden grid md:grid-cols-2 gap-3 mt-3">${select("v4CloseAct", "Closing action", CLOSE_ACTS, true)}${area("v4CloseNote", "Closing note (optional)", false, 2)}</div>
+    <button id="v4Save" class="mt-5 bg-indigo-600 text-white px-5 py-2 rounded">Save Action</button></div>`;
+    $("v4Finished").value = "no";
+    $("v4Finished").onchange = () => $("v4CloseWrap").classList.toggle("hidden", $("v4Finished").value !== "yes");
+    $("cmBack").onclick = () => { reporting = null; render(); };
+    $("v4Save").onclick = () => {
+      const type = val("v4Type"), svc = val("v4Service"), at = val("v4At"), what = val("v4What"), given = val("v4Given"), fin = val("v4Finished") === "yes", ca = val("v4CloseAct");
+      const miss = [];
+      if (!type) miss.push("Record Type");
+      if (type === "admitted_service" && !svc) miss.push("Service (X)");
+      if (!what) miss.push("What happened");
+      if (!given) miss.push("What the case manager did or instructed");
+      if (fin && !ca) miss.push("Closing action");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      if (at && new Date(at) > new Date()) return toast("The date and time cannot be in the future", "error");
+      v4Call("cm_v4_record_action", { p_case_id: c.id, p_record_type: type, p_service_name: svc, p_occurred_at: at ? new Date(at).toISOString() : null, p_what: what, p_given: given, p_close_now: fin, p_closing_action: fin ? ca : null, p_closing_note: fin ? val("v4CloseNote") : null },
+        fin ? "Action recorded and closed" : "Action recorded", "Failed to save action", () => { reporting = null; });
+    };
+  }
+
+  async function claimForm(b) {
+    const c = await loadCase(openCase);
+    if (!c || !canEdit(c)) { reporting = null; return toast("You cannot edit this case", "error"); }
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to case ${esc(c.case_number)}</button>
+    <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Patient Claim</h3><p class="text-sm text-gray-600 mb-3">${esc(c.patient_name)}</p>
+    ${guide("What to do here", ["Use this form when the patient raised a difficulty or complaint. Choose the closest category and describe it in free text.", "The date and time are recorded automatically and the claim appears in your Pending Actions until you document what you did."])}
+    ${select("v4Cat", "Claim category", CLAIM_CATS, true)}
+    <div class="mt-3">${area("v4Det", "Claim details (what the patient is facing, in the patient's words)", true, 4)}</div>
+    <button id="v4Save" class="mt-5 bg-rose-700 text-white px-5 py-2 rounded">Save Claim</button></div>`;
+    $("cmBack").onclick = () => { reporting = null; render(); };
+    $("v4Save").onclick = () => {
+      const cat = val("v4Cat"), det = val("v4Det"), miss = [];
+      if (!cat) miss.push("Claim category");
+      if (!det || det.length < 10) miss.push("Describe the claim (at least 10 characters)");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      v4Call("cm_v4_log_claim", { p_case_id: c.id, p_category: cat, p_details: det }, "Claim logged: now pending your action", "Failed to save claim", () => { reporting = null; });
+    };
+  }
+
+  async function supIncForm(b) {
+    const c = await loadCase(openCase);
+    if (!c) { reporting = null; return toast("Case not found", "error"); }
+    if (!isSupervisor()) { reporting = null; return toast("Only case management supervisors can record incidents.", "error"); }
+    const own = uid() === c.case_manager_id;
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to case ${esc(c.case_number)}</button>
+    <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Record Incident (supervisors only)</h3>
+    ${guide("What to do here", ["The incident is attached to the case manager responsible and appears in their Pending Actions.", "The case manager can add actions until you close the incident. You close it from the case page once it is settled."])}
+    <div class="p-3 border rounded-lg bg-gray-50 mb-3"><div class="font-medium text-sm mb-2">Patient and case</div><div class="grid md:grid-cols-3 gap-2 text-sm">
+      <div>${kv("Patient Name", c.patient_name)}</div><div>${kv("DMS No.", c.patient_dms_number)}</div><div>${kv("National ID", c.patient_national_id)}</div>
+      <div>${kv("Case No.", c.case_number)}</div><div>${kv("Case manager responsible", pname(c.case_manager_id))}</div><div>${kv("Case supervisor", pname(c.supervisor_id))}</div></div>
+      <button class="text-indigo-600 text-sm mt-2" id="v4Change">Change patient</button></div>
+    ${own ? notice("You manage this case yourself. Ask another supervisor to record the incident.", "bg-red-50 text-red-700") : `
+    <div class="grid md:grid-cols-2 gap-3">${select("v4SCat", "Incident Category", SUP_CATS, true)}${select("v4SPrio", "Priority", PRIORITIES, true)}${input("v4SAt", "Date & Time of the incident", "datetime-local", true, `max="${nowLocal()}" value="${nowLocal()}"`)}</div>
+    <div class="mt-3">${area("v4SDesc", "Incident description (at least 15 characters)", true, 4)}</div>
+    <button id="v4Save" class="mt-5 bg-gray-800 text-white px-5 py-2 rounded">Save Incident</button>`}</div>`;
+    $("cmBack").onclick = () => { reporting = null; render(); };
+    $("v4Change").onclick = () => { openCase = null; reporting = "supinc_search"; render(); };
+    if (own) return;
+    $("v4Save").onclick = () => {
+      const cat = val("v4SCat"), pr = val("v4SPrio"), at = val("v4SAt"), d = val("v4SDesc"), miss = [];
+      if (!cat) miss.push("Incident Category");
+      if (!pr) miss.push("Priority");
+      if (!d || d.length < 15) miss.push("Describe the incident (at least 15 characters)");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      if (at && new Date(at) > new Date()) return toast("The date and time cannot be in the future", "error");
+      v4Call("cm_v4_record_incident", { p_case_id: c.id, p_category: cat, p_priority: pr, p_occurred_at: at ? new Date(at).toISOString() : null, p_description: d },
+        "Incident recorded: the case manager can now see it and respond", "Failed to record incident", () => { reporting = null; });
+    };
+  }
+
+  /* ---- supervisor: search a patient's registered case, then record the incident ---- */
+  function supIncSearch(b) {
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back</button>
+    <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Record Incident (supervisors only)</h3>
+    ${guide("What to do here", ["Search a patient to see their registered data and responsible case manager, then record the incident."])}
+    ${input("v4Q", "Search the patient by name, national ID, or DMS number", "text", true, 'autocomplete="off" placeholder="Type at least 2 characters..."')}<div id="v4Res" class="mt-3"></div></div>`;
+    $("cmBack").onclick = () => { reporting = null; tab = "actions"; render(); };
+    let tm;
+    $("v4Q").oninput = (e) => {
+      clearTimeout(tm);
+      const t = e.target.value.trim();
+      if (t.length < 2) { $("v4Res").innerHTML = ""; return; }
+      tm = setTimeout(async () => {
+        try {
+          const enc = encodeURIComponent(t);
+          const r = await axios.get(`${BASE}/rest/v1/cm_cases?select=id,case_number,patient_name,patient_dms_number,patient_national_id,case_manager_id,supervisor_id,case_status&or=(patient_name.ilike.%25${enc}%25,patient_national_id.ilike.%25${enc}%25,patient_dms_number.ilike.%25${enc}%25)&limit=30&order=patient_name.asc`, { headers: headers() });
+          const rs = r.data || [];
+          $("v4Res").innerHTML = rs.length ? `<div class="border rounded overflow-hidden">${rs.map((x) => `<div class="p-3 border-b hover:bg-indigo-50 cursor-pointer" data-pick="${x.id}"><b>${esc(x.patient_name)}</b> <span class="text-xs text-gray-500">${esc(x.patient_national_id || "-")} · DMS ${esc(x.patient_dms_number || "—")}</span>
+            <div class="text-xs mt-1">${esc(x.case_number)} · ${kv("Case manager responsible", pname(x.case_manager_id))} · ${x.case_status === "closed" ? "Closed" : "Active"}</div></div>`).join("")}</div>`
+            : `<div class="text-sm text-amber-700">No registered case: an incident can only be recorded on a registered case</div>`;
+          $("v4Res").querySelectorAll("[data-pick]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.pick); reporting = "supinc"; render(); }));
+        } catch (e) { $("v4Res").innerHTML = '<div class="text-red-600 text-sm">Patient search failed</div>'; }
+      }, 250);
+    };
+  }
+
+  /* ---- pick an active case before recording an action / claim from the Action Log tab ---- */
+  async function pickCase(b) {
+    const [r, sr] = await Promise.all([get("cm_cases_computed", { select: "id,case_number,patient_name,patient_dms_number,case_manager_id,supervisor_id", order: "created_at.desc" }), get("cm_cases", { select: "id,case_status" })]);
+    const st = {};
+    (sr.data || []).forEach((x) => (st[x.id] = x.case_status));
+    const all = (r.data || []).filter((c) => canEdit(c) && st[c.id] !== "closed");
+    const claim = reporting === "pick_claim";
+    const draw = (q) => {
+      const f = all.filter((c) => !q || `${c.patient_name} ${c.patient_dms_number || ""} ${c.case_number || ""}`.toLowerCase().includes(q.toLowerCase()));
+      $("v4Pick").innerHTML = f.length ? `<table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Patient", "DMS No.", "Case Manager", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${f.slice(0, 100).map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2"><button class="text-indigo-600" data-choose="${c.id}">Choose</button></td></tr>`).join("")}</tbody></table>` : '<div class="p-4 text-center text-gray-400">No active case matches</div>';
+      $("v4Pick").querySelectorAll("[data-choose]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.choose); reporting = claim ? "claim" : "action"; render(); }));
+    };
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back</button><div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">${claim ? "Patient Claim: choose the case" : "Record Action: choose the case"}</h3>
+      ${guide("What to do here", ["Pick the active case you manage or supervise. Type to filter by patient name, DMS number or case number."])}
+      ${input("v4F", "Filter by name, DMS number or case number")}<div id="v4Pick" class="mt-3 overflow-auto"></div></div>`;
+    $("cmBack").onclick = () => { reporting = null; tab = "actions"; render(); };
+    $("v4F").oninput = (e) => draw(e.target.value.trim());
+    draw("");
+  }
+
+  /* ---- Action Log tab ---- */
+  /* ================= Patient contacts: every active patient is contacted at least every 21 days ================= */
+  const OUT_CHANNELS = [["call", "Outbound call"], ["whatsapp", "WhatsApp message"]];
+  const OUT_RESULTS = [["no_issue", "Reached: the patient has no claim or request"], ["claim_raised", "Reached: the patient raised a claim / difficulty"], ["request_raised", "Reached: the patient asked for something (request)"], ["unable_to_reach", "Could not reach the patient"]];
+  let outreachDue = 0, outreachOver = 0, ctOnlyDue = true, ctTeam = false;
+  const waLink = (ph) => {
+    let d = String(ph || "").replace(/[^0-9]/g, "");
+    if (!d) return "";
+    if (d.startsWith("00")) d = d.slice(2); else if (d.startsWith("0")) d = "20" + d.slice(1);
+    return `https://wa.me/${d}`;
+  };
+
+  // number of MY active patients that are in day 20+ of the cycle: shown on the tab and as a banner at the top of every page
+  async function refreshOutreachBanner(b) {
+    try {
+      const r = await get("cm_v4_outreach_v", { select: "case_id,state", case_manager_id: `eq.${uid()}`, state: "in.(due_soon,overdue)", limit: 5000 });
+      outreachDue = (r.data || []).length;
+      outreachOver = (r.data || []).filter((x) => x.state === "overdue").length;
+    } catch (e) { outreachDue = 0; outreachOver = 0; }
+    renderTabs();
+    if (!outreachDue || tab === "contacts" || reporting === "outreach" || !b) return;
+    b.insertAdjacentHTML("afterbegin", `<div id="cmOutAlert" class="mb-4 p-3 rounded border border-amber-300 bg-amber-50 text-amber-900 text-sm flex flex-wrap gap-3 justify-between items-center"><div><div>⏰ ${outreachDue} patient(s) need a contact (call or WhatsApp) to stay within the 21-day cycle.</div>${outreachOver ? `<div class="text-red-700">${outreachOver} of them are already overdue.</div>` : ""}</div><button id="cmOutGo" class="bg-amber-600 text-white px-3 py-2 rounded">Open Patient Contacts</button></div>`);
+    const go = $("cmOutGo");
+    if (go) go.onclick = () => { tab = "contacts"; openCase = null; reporting = null; render(); };
+  }
+
+  async function contactsTab(b) {
+    const team = ctTeam && isSupervisor();
+    const r = await get("cm_v4_outreach_v", { select: "*", [team ? "supervisor_id" : "case_manager_id"]: `eq.${uid()}`, order: "days_since.desc", limit: 5000 });
+    const all = r.data || [];
+    const rows = ctOnlyDue ? all.filter((x) => x.state !== "ok") : all;
+    const cnt = (s) => all.filter((x) => x.state === s).length;
+    const box = (cls, n, l) => `<div class="p-3 rounded border ${cls}"><div class="text-2xl font-bold">${n}</div><div class="text-xs">${l}</div></div>`;
+    const stBadge = (s) => (s === "overdue" ? badge("Overdue", "bg-red-100 text-red-800") : s === "due_soon" ? badge("Contact now", "bg-amber-100 text-amber-800") : badge("Up to date", "bg-emerald-100 text-emerald-800"));
+    const head = ["Patient", "Phone", "Case No.", ...(team ? ["Case Manager"] : []), "Last contact", "Days since", "Due by", "Status", ""];
+    b.innerHTML = `${guide("What to do here", ["Every active patient must be contacted (outbound call or WhatsApp) at least once every 21 days.", "From day 20 the patient is shown as Contact now and a reminder appears at the top of every page.", "After contacting the patient press Log contact and record the result: no claim or request, a claim or request raised (it is recorded for you), or could not reach the patient.", "A contact where the patient could not be reached does not stop the clock: try again."])}
+    <div class="grid md:grid-cols-3 gap-3 mb-3">${box("bg-red-50 border-red-200", cnt("overdue"), "Overdue")}${box("bg-amber-50 border-amber-200", cnt("due_soon"), "Contact now (day 20+)")}${box("bg-emerald-50 border-emerald-200", cnt("ok"), "Up to date")}</div>
+    <div class="flex gap-5 flex-wrap mb-3"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="ctDue" ${ctOnlyDue ? "checked" : ""}> <span>Show only patients who need a contact</span></label>${isSupervisor() ? `<label class="flex items-center gap-2 text-sm"><input type="checkbox" id="ctTeam" ${ctTeam ? "checked" : ""}> <span>Show my team's patients (supervisor)</span></label>` : ""}</div>
+    <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${head.map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
+      rows.map((x) => {
+        const ph = x.patient_phone, wa = waLink(ph);
+        return `<tr class="border-b ${x.state === "overdue" ? "bg-red-50" : ""}"><td class="p-2">${esc(x.patient_name)}</td><td class="p-2">${ph ? `<a class="text-indigo-600" href="tel:${esc(ph)}">${esc(ph)}</a>${wa ? ` · <a class="text-emerald-700" target="_blank" rel="noopener" href="${esc(wa)}">WhatsApp</a>` : ""}` : "—"}</td><td class="p-2">${esc(x.case_number)}</td>${team ? `<td class="p-2">${esc(pname(x.case_manager_id))}</td>` : ""}<td class="p-2">${x.last_contact_at ? fmt(x.last_contact_at) : "No contact yet"}</td><td class="p-2">${Math.floor(Number(x.days_since))}</td><td class="p-2">${new Date(x.due_at).toLocaleDateString("en-GB")}</td><td class="p-2">${stBadge(x.state)}</td><td class="p-2"><button class="text-indigo-600" data-log="${x.case_id}">Log contact</button></td></tr>`;
+      }).join("") || `<tr><td colspan="${head.length}" class="p-6 text-center text-gray-400">No patients to show</td></tr>`}</tbody></table></div>`;
+    $("ctDue").onchange = (e) => { ctOnlyDue = e.target.checked; render(); };
+    if ($("ctTeam")) $("ctTeam").onchange = (e) => { ctTeam = e.target.checked; render(); };
+    b.querySelectorAll("[data-log]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.log); reporting = "outreach"; render(); }));
+  }
+
+  async function outreachForm(b) {
+    const c = await loadCase(openCase);
+    if (!c || !canEdit(c)) { reporting = null; return toast("You cannot edit this case", "error"); }
+    b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back</button>
+    <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Log patient contact</h3><p class="text-sm text-gray-600 mb-3">${esc(c.patient_name)} · ${esc(c.patient_phone || "—")}</p>
+    ${guide("What to do here", ["Choose how you contacted the patient and what the result was.", "If the patient raised a claim, choose the category and describe it: the claim is created for you and appears in your Pending Actions.", "If the patient asked for something, describe it: it is recorded as an open service action that you close when it is fulfilled."])}
+    <div class="grid md:grid-cols-2 gap-3">${select("ocChannel", "Contact channel", OUT_CHANNELS, true)}${select("ocResult", "Result of the contact", OUT_RESULTS, true)}</div>
+    <div id="ocClaim" class="hidden mt-3">${select("ocCat", "Claim category", CLAIM_CATS, true)}<div class="mt-3">${area("ocDet", "Claim details (what the patient is facing, in the patient's words)", true, 3)}</div></div>
+    <div id="ocReq" class="hidden mt-3">${area("ocReqText", "What the patient asked for", true, 3)}</div>
+    <div class="mt-3">${area("ocNotes", "Notes (required when the patient could not be reached)", false, 2)}</div>
+    <button id="ocSave" class="mt-5 bg-indigo-600 text-white px-5 py-2 rounded">Save contact</button></div>`;
+    $("cmBack").onclick = () => { reporting = null; openCase = null; tab = "contacts"; render(); };
+    $("ocResult").onchange = () => { const v = $("ocResult").value; $("ocClaim").classList.toggle("hidden", v !== "claim_raised"); $("ocReq").classList.toggle("hidden", v !== "request_raised"); };
+    $("ocSave").onclick = () => {
+      const ch = val("ocChannel"), res = val("ocResult"), notes = val("ocNotes"), cat = val("ocCat"), det = val("ocDet"), req = val("ocReqText"), miss = [];
+      if (!ch) miss.push("Contact channel");
+      if (!res) miss.push("Result of the contact");
+      if (res === "claim_raised") { if (!cat) miss.push("Claim category"); if (!det || det.length < 10) miss.push("Describe the claim (at least 10 characters)"); }
+      if (res === "request_raised" && (!req || req.length < 10)) miss.push("Describe the patient request (at least 10 characters)");
+      if (res === "unable_to_reach" && (!notes || notes.length < 3)) miss.push("Notes (required when the patient could not be reached)");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      v4Call("cm_v4_log_outreach", { p_case_id: c.id, p_channel: ch, p_outcome: res, p_notes: notes, p_claim_category: res === "claim_raised" ? cat : null, p_claim_details: res === "claim_raised" ? det : null, p_request_details: res === "request_raised" ? req : null },
+        "Contact recorded", "Failed to record contact", () => { reporting = null; openCase = null; tab = "contacts"; });
+    };
+  }
+
+  /* ================= Import patients (supervisors): even distribution over the selected case managers ================= */
+  let impRows = [], impChecked = false;
+  const IMP_KEYS = { dms: ["patient_dms_number", "dms", "dms_number", "dms_no", "mr_code", "mrcode"], name: ["patient_name", "name", "full_name"], nid: ["national_id", "nationalid", "national_no", "nid"], gender: ["الجنس", "gender", "sex"], phone: ["phone_number", "phone", "mobile", "tel"] };
+  function splitLine(line, d) {
+    const out = [];
+    let cur = "", q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+      else if (ch === '"') q = true;
+      else if (ch === d) { out.push(cur); cur = ""; }
+      else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  }
+  // columns by header name (Patient_DMS_Number, Patient_Name, National_ID, الجنس, Phone_Number); without a header row the order is DMS, name, national ID, gender, phone
+  function parseImport(text) {
+    const t = String(text || "").replace(/^\uFEFF/, "").replace(/\r/g, "");
+    const lines = t.split("\n").filter((l) => l.trim());
+    if (!lines.length) return [];
+    const first = lines[0];
+    const d = first.includes("\t") ? "\t" : (first.split(";").length > first.split(",").length ? ";" : ",");
+    const norm = (s) => String(s || "").trim().toLowerCase().replace(/[\s\-]+/g, "_");
+    const head = splitLine(first, d).map(norm);
+    const idx = { dms: 0, name: 1, nid: 2, gender: 3, phone: 4 };
+    const find = (k) => head.findIndex((h) => IMP_KEYS[k].includes(h));
+    let start = 0;
+    if (find("name") >= 0 || find("nid") >= 0) { Object.keys(idx).forEach((k) => { const i = find(k); if (i >= 0) idx[k] = i; }); start = 1; }
+    return lines.slice(start).map((l, i) => {
+      const c = splitLine(l, d), g = (k) => String(c[idx[k]] ?? "").trim();
+      return { row: start + i + 1, dms: g("dms"), name: g("name"), nid: g("nid"), gender: g("gender"), phone: g("phone") };
+    }).filter((r) => r.dms || r.name || r.nid || r.phone);
+  }
+  // rows that can never be imported (scientific-notation IDs, duplicates inside the file) are split off before anything is sent
+  function prepImport(rows) {
+    const ar = "٠١٢٣٤٥٦٧٨٩", dig = (s) => String(s || "").replace(/[٠-٩]/g, (c) => ar.indexOf(c));
+    const seen = new Set(), ok = [], bad = [];
+    rows.forEach((r) => {
+      const nid = dig(r.nid).replace(/\D/g, ""), dms = dig(r.dms).trim();
+      if (/e\+/i.test(r.nid)) return bad.push({ row: r.row, name: r.name, status: "rejected", reason: "National ID looks like scientific notation (format the column as Text in Excel)" });
+      if ((nid && seen.has("n" + nid)) || (dms && seen.has("d" + dms))) return bad.push({ row: r.row, name: r.name, status: "skipped", reason: "Duplicate inside the file" });
+      if (nid) seen.add("n" + nid);
+      if (dms) seen.add("d" + dms);
+      ok.push(r);
+    });
+    return { ok, bad };
+  }
+
+  function importTab(b) {
+    const mgrs = profiles.filter((p) => p.is_case_manager);
+    const sups = profiles.filter((p) => p.is_case_manager_supervisor).map((p) => [p.id, p.full_name]);
+    impRows = []; impChecked = false;
+    b.innerHTML = `${guide("What to do here", ["Paste the patient rows copied from Excel, or choose a CSV file. Columns: Patient_DMS_Number, Patient_Name, National_ID, Gender, Phone_Number.", "Format the National ID and phone columns as Text in Excel so no digits are lost.", "Tick the case managers who will receive patients: the patients are distributed evenly between them.", "Press Check file first: nothing is saved until you press Import now."])}
+    <div class="bg-white rounded shadow p-5">
+      <label class="block text-sm font-medium">Paste the rows here<textarea id="impText" rows="6" class="w-full p-2 border rounded-lg mt-1 font-mono text-xs" dir="ltr"></textarea></label>
+      <div class="mt-2 text-sm"><label>or choose a CSV file <input id="impFile" type="file" accept=".csv,.tsv,.txt,text/csv"></label></div>
+      <div id="impPreview" class="mt-2 text-sm text-gray-600"></div>
+      <div class="grid md:grid-cols-2 gap-3 mt-4">${select("impCat", "Case Category", CASE_CATEGORIES.map((x) => [x, x]), true)}${select("impFin", "Patient Financial Category", finCats, true)}${select("impCg", "Cancer Group (optional)", LK("cancer_group"))}${select("impSup", "Supervisor of the imported cases", sups, true)}</div>
+      <div class="mt-4"><div class="text-sm font-medium mb-1">Case managers who receive patients</div><div class="flex flex-wrap gap-4">${mgrs.map((p) => `<label class="flex items-center gap-2 text-sm"><input type="checkbox" data-impcm value="${esc(p.id)}" checked> <span>${esc(p.full_name)}</span></label>`).join("")}</div></div>
+      <div class="mt-4 flex gap-3"><button id="impCheck" class="border border-indigo-600 text-indigo-700 px-4 py-2 rounded">Check file (no changes)</button><button id="impGo" class="bg-indigo-600 text-white px-4 py-2 rounded opacity-50" disabled>Import now</button></div>
+      <div id="impOut" class="mt-4"></div></div>`;
+    if (sups.some(([id]) => id === uid())) $("impSup").value = uid();
+    const refresh = () => {
+      impRows = parseImport($("impText").value); impChecked = false;
+      $("impGo").disabled = true; $("impGo").classList.add("opacity-50"); $("impOut").innerHTML = "";
+      $("impPreview").innerHTML = impRows.length ? `<span>${impRows.length} row(s) read from the file.</span>` : "";
+    };
+    $("impText").oninput = refresh;
+    $("impFile").onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      if (/\.xlsx?$/i.test(f.name)) { e.target.value = ""; return toast("Save the sheet as CSV (or copy the cells and paste them in the box)", "error"); }
+      const buf = await f.arrayBuffer();
+      let t = new TextDecoder("utf-8").decode(buf);
+      if (t.includes("\uFFFD")) t = new TextDecoder("windows-1256").decode(buf);
+      $("impText").value = t;
+      refresh();
+    };
+    const run = async (dry) => {
+      const cms = [...document.querySelectorAll("[data-impcm]:checked")].map((x) => x.value);
+      const v = { cat: val("impCat"), fin: val("impFin"), cg: val("impCg"), sup: val("impSup") }, miss = [];
+      if (!impRows.length) return toast("No rows found in the pasted text", "error");
+      if (!cms.length) miss.push("Case managers who receive patients");
+      if (!v.cat) miss.push("Case Category");
+      if (!v.fin) miss.push("Patient Financial Category");
+      if (!v.sup) miss.push("Supervisor of the imported cases");
+      if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
+      const { ok, bad } = prepImport(impRows);
+      if (!dry && !confirm(`Import ${ok.length} patients and assign them evenly to ${cms.length} case manager(s)?`)) return;
+      $("impCheck").disabled = true; $("impGo").disabled = true;
+      const sum = { total: impRows.length, imported: 0, skipped: bad.filter((x) => x.status === "skipped").length, rejected: bad.filter((x) => x.status === "rejected").length, per: {}, issues: [...bad] };
+      const base = {}, batch = `IMP-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}`;
+      const cgLabel = v.cg ? (lk.find((r) => r.list_key === "cancer_group" && r.code === v.cg)?.label || v.cg) : null;
+      try {
+        for (let i = 0; i < ok.length; i += 150) {
+          $("impOut").innerHTML = `<div class="text-sm text-gray-600"><span>${dry ? "Checking..." : "Importing..."}</span> <span>${Math.min(i + 150, ok.length)} / ${ok.length}</span></div>`;
+          const r = await post("rpc/cm_v4_bulk_import", {
+            p_rows: ok.slice(i, i + 150), p_case_manager_ids: cms, p_supervisor_id: v.sup, p_case_category: v.cat, p_financial_category_id: v.fin,
+            p_financial_category_name: finCats.find(([id]) => String(id) === v.fin)?.[1] || null, p_cancer_group: v.cg, p_cancer_type: cgLabel,
+            p_dry_run: dry, p_batch: batch, p_base_load: dry ? base : {},
+          });
+          const d = r.data || {};
+          sum.imported += d.imported || 0; sum.skipped += d.skipped || 0; sum.rejected += d.rejected || 0;
+          Object.entries(d.per_manager || {}).forEach(([id, n]) => { sum.per[id] = (sum.per[id] || 0) + n; if (dry) base[id] = (base[id] || 0) + n; });
+          (d.issues || []).forEach((x) => sum.issues.push(x));
+        }
+      } catch (e) {
+        $("impCheck").disabled = false; $("impOut").innerHTML = "";
+        return toast(errMsg(e, "Import failed"), "error");
+      }
+      impChecked = dry;
+      $("impCheck").disabled = false; $("impGo").disabled = !dry; $("impGo").classList.toggle("opacity-50", !dry);
+      const cellBox = (l, n, cls) => `<div class="p-3 rounded border ${cls || ""}"><div class="text-2xl font-bold">${n}</div><div class="text-xs">${l}</div></div>`;
+      $("impOut").innerHTML = `<div class="font-semibold mb-2">${dry ? "Check complete: nothing was saved" : "Import complete"}</div>
+        <div class="grid md:grid-cols-4 gap-3 mb-3">${cellBox("Rows in the file", sum.total)}${cellBox(dry ? "Will be imported" : "Imported", sum.imported, "bg-emerald-50 border-emerald-200")}${cellBox("Skipped", sum.skipped, "bg-amber-50 border-amber-200")}${cellBox("Rejected", sum.rejected, "bg-red-50 border-red-200")}</div>
+        <div class="font-medium text-sm mb-1">Cases per case manager</div><div class="flex flex-wrap gap-3 mb-3">${Object.entries(sum.per).map(([id, n]) => `<span class="px-3 py-1 rounded bg-indigo-50 text-indigo-800 text-sm">${esc(pname(id))}: ${n}</span>`).join("")}</div>
+        ${sum.issues.length ? `<div class="font-medium text-sm mb-1">Rows that need attention</div><div class="bg-white rounded shadow overflow-auto mb-2"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Row", "Patient", "Result", "Reason"].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${sum.issues.slice(0, 200).map((x) => `<tr class="border-b"><td class="p-2">${esc(x.row)}</td><td class="p-2">${esc(x.name || "—")}</td><td class="p-2">${esc(x.status)}</td><td class="p-2">${esc(x.reason || "")}</td></tr>`).join("")}</tbody></table></div><button id="impDl" class="text-indigo-600 text-sm">Download these rows (CSV)</button>` : ""}`;
+      if ($("impDl")) $("impDl").onclick = () => {
+        const q = (s) => `"${String(s ?? "").replace(/"/g, '""')}"`;
+        const csv = ["row,patient,result,reason", ...sum.issues.map((x) => [x.row, x.name, x.status, x.reason].map(q).join(","))].join("\r\n");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
+        a.download = "import_issues.csv";
+        document.body.appendChild(a); a.click(); a.remove();
+      };
+      applyUiLanguage();
+    };
+    $("impCheck").onclick = () => run(true);
+    $("impGo").onclick = () => { if (!impChecked) return toast("Check the file first", "error"); run(false); };
+  }
+
+  const typeBadge = (t, cls) => badge(t, cls);
+
+  function v4Rows(d, T) {
+    const me = uid(), cs = (id) => d.cases[id] || {}, rows = [];
+    d.acts.forEach((a) => {
+      const open = a.status === "open", late = open && hoursSince(a.recorded_at) > T.svcClose;
+      rows.push({ k: "Service action", cls: "bg-indigo-100 text-indigo-800", no: a.action_number, case_id: a.case_id, subj: `${REC_L[a.record_type] || a.record_type}${a.service_name ? ` · ${a.service_name}` : ""}`,
+        status: open ? badge("Service open", "bg-amber-100 text-amber-800") : badge("Closed", "bg-emerald-100 text-emerald-800"), at: a.recorded_at, open, late, flag: late ? "Closing target exceeded" : "",
+        mine: relMe(me, a.case_manager_id, a.supervisor_id, a.recorded_by) });
+    });
+    d.claims.forEach((cl) => {
+      const st = claimStd(cl, T), open = cl.status === "open", lateF = open && !cl.first_action_at && hoursSince(cl.raised_at) > T.claimFirst;
+      const needs = cl.status === "resolved" && !cl.review_result && me === cl.supervisor_id && me !== cl.case_manager_id;
+      rows.push({ k: "Patient claim", cls: "bg-rose-100 text-rose-800", no: cl.claim_number, case_id: cl.case_id, subj: CLAIM_L[cl.category] || cl.category,
+        status: badge(...STD_B[st.state]), at: cl.raised_at, open: open || needs, late: lateF, flag: needs ? "Awaiting your review" : lateF ? "Response target missed" : open ? "Claim open" : "",
+        mine: relMe(me, cl.case_manager_id, cl.supervisor_id, cl.logged_by) });
+    });
+    d.incs.forEach((i) => {
+      const open = i.status === "open", sla = slaFor(i.priority), lateR = open && !i.first_response_at && hoursSince(i.recorded_at) > sla.response_hours, lateC = open && hoursSince(i.recorded_at) > sla.resolution_hours;
+      rows.push({ k: "Supervisor incident", cls: "bg-gray-200 text-gray-800", no: i.incident_number, case_id: i.case_id, subj: SUP_L[i.category] || i.category,
+        status: !open ? badge("Closed by the supervisor", "bg-gray-200 text-gray-700") : i.first_response_at ? badge("Awaiting supervisor closure", "bg-blue-100 text-blue-800") : badge("Awaiting the case manager's response", "bg-amber-100 text-amber-800"),
+        at: i.recorded_at, open, late: lateR || lateC, flag: lateR ? "Response target missed" : lateC ? "Closure target exceeded" : "",
+        mine: relMe(me, i.case_manager_id, i.case_supervisor_id, i.recorded_by) });
+    });
+    return rows.map((r) => ({ ...r, c: cs(r.case_id) }));
+  }
+
+  async function actionLogTab(b) {
+    const d = await loadAllV4();
+    if (!d.ok) { b.innerHTML = notice(NOT_READY); return; }
+    const T = T4();
+    let rows = v4Rows(d, T).filter((r) => (!alogMine || r.mine) && (alogClosed || r.open));
+    rows.sort((x, y) => Number(y.late) - Number(x.late) || new Date(x.at) - new Date(y.at));
+    b.innerHTML = `${guide("What to do here", ["Open a case to see its details and to document actions.", "Use + Record Action for routine non-incident work (admissions, instructions, fulfilled requests).", "Use + Patient Claim when the patient raises a difficulty; then document what you did about it.", ...(isSupervisor() ? ["Supervisors: use + Record Incident to record an incident against a patient's case manager."] : []), "Rows marked in red are late against their target. Click Open to act on them."])}
+    <div class="flex justify-between items-center mb-3 flex-wrap gap-2"><div class="flex gap-5 flex-wrap"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="alMine" ${alogMine ? "checked" : ""}> <span>Show only cases I manage or supervise</span></label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="alClosed" ${alogClosed ? "checked" : ""}> <span>Include closed / resolved records</span></label></div>
+      <div class="flex gap-2"><button id="alAct" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Record Action</button><button id="alClaim" class="bg-rose-700 text-white px-4 py-2 rounded">+ Patient Claim</button>${isSupervisor() ? '<button id="alInc" class="bg-gray-800 text-white px-4 py-2 rounded">+ Record Incident (supervisor)</button>' : ""}</div></div>
+    <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Type", "No.", "Case", "Patient", "Subject", "Status", "Recorded", "Waiting", "Flag", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
+      rows.map((r) => `<tr class="border-b ${r.late ? "bg-red-50" : ""}"><td class="p-2">${typeBadge(r.k, r.cls)}</td><td class="p-2">${esc(r.no)}</td><td class="p-2">${esc(r.c.case_number)}</td><td class="p-2">${esc(r.c.patient_name)}</td><td class="p-2">${esc(r.subj)}</td><td class="p-2">${r.status}</td><td class="p-2">${fmt(r.at)}</td><td class="p-2">${dur(hoursSince(r.at))}</td><td class="p-2 text-red-700">${r.flag ? `<span>${r.flag}</span>` : ""}</td><td class="p-2"><button class="text-indigo-600" data-open="${r.case_id}">Open</button></td></tr>`).join("") ||
+      '<tr><td colspan="10" class="p-6 text-center text-gray-400">Nothing to show</td></tr>'}</tbody></table></div>`;
+    $("alMine").onchange = (e) => { alogMine = e.target.checked; render(); };
+    $("alClosed").onchange = (e) => { alogClosed = e.target.checked; render(); };
+    $("alAct").onclick = () => { reporting = "pick_action"; render(); };
+    $("alClaim").onclick = () => { reporting = "pick_claim"; render(); };
+    if ($("alInc")) $("alInc").onclick = () => { reporting = "supinc_search"; render(); };
+    b.querySelectorAll("[data-open]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.open); tab = "cases"; reporting = null; render(); }));
+  }
+
+  /* ---- rows added to "My Pending Actions" ---- */
+  async function v4PendingRows() {
+    const d = await loadAllV4();
+    if (!d.ok) return [];
+    const T = T4(), me = uid();
+    return v4Rows(d, T).filter((r) => r.open && r.mine && (r.k !== "Supervisor incident" || true)).map((r) => ({
+      kind: r.k, no: r.no, case_id: r.case_id, case_no: r.c.case_number, patient: r.c.patient_name, subject: r.subj, prio: "—", at: r.at, status: r.status,
+      flag: r.flag ? `<span class="text-red-700">${r.flag}</span>` : "",
+    }));
+  }
+
+  /* ---- supervisor Performance tab: Action Log team overview ---- */
+  async function appendTeamOverview(b) {
+    const d = await loadAllV4();
+    if (!d.ok) { b.insertAdjacentHTML("beforeend", notice(NOT_READY)); return; }
+    const me = uid(), T = T4(), since = perfDays ? Date.now() - perfDays * 864e5 : 0, inP = (t) => new Date(t).getTime() >= since;
+    const teamCases = Object.values(d.cases).filter((c) => c.supervisor_id === me);
+    const ids = new Set(teamCases.map((c) => c.id));
+    const acts = d.acts.filter((a) => ids.has(a.case_id) && inP(a.recorded_at)), claims = d.claims.filter((x) => ids.has(x.case_id) && inP(x.raised_at));
+    const incsT = d.incs.filter((i) => ids.has(i.case_id) && inP(i.recorded_at)), mineInc = d.incs.filter((i) => i.recorded_by === me && inP(i.recorded_at));
+    const team = v4Stats(acts, claims, incsT, T), my = v4Stats([], [], mineInc, T);
+    const cms = [...new Set(teamCases.map((c) => c.case_manager_id))];
+    const rows = cms.map((id) => {
+      const cc = new Set(teamCases.filter((c) => c.case_manager_id === id).map((c) => c.id));
+      return { id, s: v4Stats(acts.filter((a) => cc.has(a.case_id)), claims.filter((x) => cc.has(x.case_id)), incsT.filter((i) => cc.has(i.case_id)), T) };
+    });
+    const kp = (l, v, s) => `<div class="bg-white rounded shadow p-3"><div class="text-2xl font-bold">${v}</div><div class="text-sm font-medium">${l}</div><div class="text-xs text-gray-500">${s || ""}</div></div>`;
+    b.insertAdjacentHTML("beforeend", `<h4 class="font-bold mt-8 mb-1">Action Log: team overview</h4>
+      <p class="text-xs text-gray-500 mb-3">Service actions, patient claims and supervisor incidents of your team. A claim meets the standard when its first action and its resolution are within target, unless you review it yourself.</p>
+      <div class="grid md:grid-cols-4 gap-3 mb-4">${kp("Claims meeting standards (team)", pcT(team.clMeets, team.clResolved), `${team.clMeets} of ${team.clResolved}`)}${kp("Resolved claims awaiting your review", team.needReview, "")}${kp("Incidents you recorded", my.inN, `${my.inOpen} open`)}${kp("Your incidents closed on target", pcT(my.closeMet, my.closeDue), `${my.closeMet} of ${my.closeDue}`)}</div>
+      <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case Manager", "Service actions logged", "Service open", "Service closed on target", "Claims", "Open claims", "Claims meeting standards", "Open claims needing review", "Incidents received", "Open incidents", "Incident response on target"].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
+        rows.map(({ id, s }) => `<tr class="border-b"><td class="p-2 font-medium">${esc(pname(id))}</td><td class="p-2">${s.svcN}</td><td class="p-2">${s.svcOpen}</td><td class="p-2">${pcT(s.svcMet, s.svcDue)}</td><td class="p-2">${s.clN}</td><td class="p-2">${s.clOpen}</td><td class="p-2">${pcT(s.clMeets, s.clResolved)}</td><td class="p-2">${s.needReview}</td><td class="p-2">${s.inN}</td><td class="p-2">${s.inOpen}</td><td class="p-2">${pcT(s.respMet, s.respDue)}</td></tr>`).join("") ||
+        '<tr><td colspan="11" class="p-6 text-center text-gray-400">No team data in this period</td></tr>'}</tbody></table></div>`);
   }
 
   /* ---------------- Patient journey (forward-only stage tracking) ---------------- */

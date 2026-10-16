@@ -26,13 +26,15 @@
     issue_resolved: ["Issue resolved", "#059669"], issue_escalated: ["Escalated", "#dc2626"], ovr_filed: ["OVR filed", "#be123c"],
     ovr_action: ["OVR action", "#be123c"], case_closed: ["Case closed", "#475569"], case_reopened: ["Case reopened", "#7c3aed"],
     case_review: ["Supervisor review", "#9333ea"],
+    action_logged: ["Service action recorded", "#4f46e5"], action_closed: ["Service action closed", "#059669"], claim_logged: ["Patient claim logged", "#d97706"],
+    claim_action: ["Claim action", "#2563eb"], claim_review: ["Claim standards review", "#9333ea"], sup_incident: ["Supervisor incident", "#be123c"], sup_incident_action: ["Incident action", "#be123c"], outreach_contact: ["Patient contact", "#0d9488"],
   };
   const PERIODS = [
     ["this_month", "This month"], ["last_month", "Last month"], ["last_30", "Last 30 days"], ["last_90", "Last 90 days"],
     ["quarter", "This quarter"], ["ytd", "Year to date"], ["last_12m", "Last 12 months"], ["all", "All time"], ["custom", "Custom range"],
   ];
   const TABS = [
-    ["overview", "Overview"], ["daily", "Daily Tracker"], ["attention", "Needs Attention"], ["managers", "Case Managers"],
+    ["overview", "Overview"], ["actionlog", "Action Log"], ["daily", "Daily Tracker"], ["attention", "Needs Attention"], ["managers", "Case Managers"],
     ["supervisors", "Supervisors"], ["settings", "Settings"], ["method", "Method & Standards"],
   ];
 
@@ -259,7 +261,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (loadErr) { b.innerHTML = `<div class="cma-err">${esc(loadErr)}</div>`; return; }
     if (!access) { b.innerHTML = '<div class="cma-err">You do not have access to Case Management Analytics. Ask the application owner to grant you the <b>View Case Management Analytics</b> permission.</div>'; return; }
     try {
-      const html = await ({ overview, daily, attention, managers, supervisors, settings, method }[tab] || overview)();
+      const html = await ({ overview, actionlog, daily, attention, managers, supervisors, settings, method }[tab] || overview)();
       if (tok !== renderTok) return;
       b.innerHTML = html;
       afterRender();
@@ -315,6 +317,50 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (window.cmOpenCase) window.cmOpenCase(id);
     if (window._rcmNavigate) window._rcmNavigate("casemanagement");
     else if (window.loadCaseManagement) window.loadCaseManagement();
+  }
+
+  /* =========================================================================================
+   * ACTION LOG — service actions, patient claims and supervisor incidents
+   * ========================================================================================= */
+  async function actionlog() {
+    let data;
+    try {
+      const r = await rpc("cm_v4_overview", { p_from: period.from, p_to: period.to });
+      data = r.data;
+    } catch (e) {
+      return `<div class="cma-err">The Action Log analytics are not available. Run <b>case_management_v4_actions.sql</b> and <b>case_management_v4_patch1.sql</b>, then reload.</div>`;
+    }
+    if (!data) return '<div class="cma-err">You do not have access to Action Log analytics.</div>';
+    const a = data.actions || {}, c = data.claims || {}, i = data.incidents || {};
+    const pct2 = (m, d) => pcTxt(d ? (100 * m) / d : null, 1);
+    const by = (rows, label, list, map) => table([
+      { h: label, f: (r) => esc(catLbl(list, map, r.key)) },
+      { h: "Count", cls: "n", f: (r) => num(r.n) },
+      { h: "Share", cls: "n", f: (r) => pct2(r.n, (rows || []).reduce((x, y) => x + Number(y.n || 0), 0)) },
+    ], rows || [], "No data in this period");
+    const blocks = [
+      { title: `Action Log ${period.from} to ${period.to}`, headers: ["Area", "Measure", "Value"], rows: [
+        ["Service actions", "Logged", a.logged], ["Service actions", "Closed", a.closed], ["Service actions", "Open", a.open], ["Service actions", "Overdue open", a.overdue_open], ["Service actions", "Closed on target", pct2(a.met, a.due)],
+        ["Patient claims", "Logged", c.logged], ["Patient claims", "Open", c.open], ["Patient claims", "Resolved", c.resolved], ["Patient claims", "Meeting standards", c.meets], ["Patient claims", "Awaiting review", c.awaiting_review],
+        ["Supervisor incidents", "Logged", i.logged], ["Supervisor incidents", "Open", i.open], ["Supervisor incidents", "Response on target", pct2(i.resp_met, i.resp_due)], ["Supervisor incidents", "Closed on target", pct2(i.close_met, i.close_due)],
+      ]},
+    ];
+    store.exports.case_management_actionlog = blocks;
+    return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Case Management — Action Log">Print / Save PDF</button>${exportBtn("case_management_actionlog")}`)}
+    <div id="cmaPrint">
+      ${sec("Action Log headline figures")}
+      <div class="cma-g6">${kpi("Service actions logged", num(a.logged), `${num(a.closed)} closed`)}${kpi("Service actions open", num(a.open), `${num(a.overdue_open)} overdue`, a.overdue_open ? "warn" : "ok")}${kpi("Patient claims", num(c.logged), `${num(c.open)} open`)}${kpi("Claims meeting standards", num(c.meets), `${num(c.evaluated || 0)} evaluated`)}${kpi("Supervisor incidents", num(i.logged), `${num(i.open)} open`)}${kpi("Incident response on target", pct2(i.resp_met, i.resp_due), `${num(i.resp_met || 0)} of ${num(i.resp_due || 0)} due`, slaTone(i.resp_due ? (100 * i.resp_met) / i.resp_due : null))}</div>
+      <div class="cma-g3">
+        ${card("Service actions", table([{h:"Measure",f:r=>esc(r[0])},{h:"Value",cls:"n",f:r=>esc(r[1])}], [["Logged",a.logged],["Closed",a.closed],["Open",a.open],["Overdue open",a.overdue_open],["Closed on target",pct2(a.met,a.due)],["Average close time",hrs(a.avg_close_h)]]))}
+        ${card("Patient claims", table([{h:"Measure",f:r=>esc(r[0])},{h:"Value",cls:"n",f:r=>esc(r[1])}], [["Logged",c.logged],["Open",c.open],["Resolved",c.resolved],["Meets",c.meets],["Partial",c.partial],["Below standards",c.not],["Awaiting review",c.awaiting_review],["Average resolution",hrs(c.avg_resolve_h)]]))}
+        ${card("Supervisor incidents", table([{h:"Measure",f:r=>esc(r[0])},{h:"Value",cls:"n",f:r=>esc(r[1])}], [["Logged",i.logged],["Open",i.open],["Closed",i.closed],["Response on target",pct2(i.resp_met,i.resp_due)],["Closure on target",pct2(i.close_met,i.close_due)],["Average response",hrs(i.avg_resp_h)],["Average closure",hrs(i.avg_close_h)]]))}
+      </div>
+      ${card("Claims by category", by(c.by_category, "Category", "claim_category", CLAIM_L_EN))}
+      ${card("Incidents by category", by(i.by_category, "Category", "sup_incident_category", SUP_L_EN))}
+      ${card("Incidents by priority", table([{h:"Priority",f:r=>esc(PRIORITY_L[r.key]||pretty(r.key))},{h:"Count",cls:"n",f:r=>num(r.n)}], i.by_priority || [], "No data in this period"))}
+      ${v4PeopleCard(await v4Kpis())}
+      <div class="cma-info">Standards rule: a resolved claim meets the standard when the first action and resolution are both within target, unless a supervisor review records a result. Stored patient names and database/report labels remain in English; the user-interface language switch belongs to the data-entry module.</div>
+    </div>`;
   }
 
   /* =========================================================================================
@@ -439,14 +485,18 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
    * ========================================================================================= */
   async function daily() {
     const d = dailyDate;
-    const [br, fr] = await Promise.all([
+    const [br, fr, vr, orr] = await Promise.all([
       rpc("cm_daily_board", { p_date: d }),
       get("cm_activity_feed", { select: "*", activity_date: `eq.${d}`, ...(dailyUser ? { actor_id: `eq.${dailyUser}` } : {}), order: "occurred_at.asc", limit: 1000 }),
+      get("cm_v4_activity_feed", { select: "*", activity_date: `eq.${d}`, order: "occurred_at.asc", limit: 1000 }).catch(() => ({ data: [] })),
+      get("cm_v4_outreach_feed", { select: "*", activity_date: `eq.${d}`, order: "occurred_at.asc", limit: 1000 }).catch(() => ({ data: [] })),
     ]);
-    const rows = br.data || [], feed = fr.data || [];
+    const rows = br.data || [], v4feed = [...(vr.data || []), ...(orr.data || [])];
+    const feed = [...(fr.data || []), ...(dailyUser ? v4feed.filter((f) => f.actor_id === dailyUser) : v4feed)].sort((x, y) => new Date(x.occurred_at) - new Date(y.occurred_at));
     const dow = parseD(d).getUTCDay(), weekend = dow === 5 || dow === 6;
     const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
-    const idle = rows.filter((r) => !r.first_activity_at);
+    const v4Actors = new Set(v4feed.map((f) => f.actor_id));
+    const idle = rows.filter((r) => !r.first_activity_at && !v4Actors.has(r.user_id));
     store.exports["case_management_daily_board_" + d] = [{ title: `Daily board ${d}`, headers: ["Name", "Role", "First activity", "Last activity", "Cases registered", "Journey entries", "Issues logged", "Actions", "Resolved", "Escalations", "OVR", "Reviews", "Minutes", "Active cases", "Open issues", "No action yet", "Follow-ups today", "Follow-ups overdue", "Response breaches", "Resolution breaches", "Escalated waiting"],
       rows: rows.map((r) => [r.full_name, r.is_case_manager ? "Case manager" : "Supervisor", fmtTime(r.first_activity_at), fmtTime(r.last_activity_at), r.cases_registered, r.journey_entries, r.issues_logged, r.actions_taken, r.issues_resolved, r.escalations, r.ovr_filed, r.reviews_done, r.minutes_logged, r.active_cases, r.open_issues, r.no_action_yet, r.followups_due_today, r.followups_overdue, r.response_breaches, r.resolution_breaches, r.escalated_waiting]) }];
     store.exports["case_management_activity_" + d] = [{ title: `Activity ${d}${dailyUser ? " — " + pname(dailyUser) : ""}`, headers: ["Time", "Person", "Event", "Case", "Patient", "Reference", "Detail", "Outcome", "Priority", "Minutes"],
@@ -465,6 +515,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       { h: "Actions", cls: "n", f: (r) => z(r.actions_taken) }, { h: "Resolved", cls: "n", f: (r) => z(r.issues_resolved) }, { h: "Escal.", cls: "n", f: (r) => z(r.escalations) },
       { h: "OVR", cls: "n", f: (r) => z(r.ovr_filed) }, { h: "Reviews", cls: "n", f: (r) => z(r.reviews_done) }, { h: "Min", cls: "n", f: (r) => z(r.minutes_logged) },
     ], rows), "Work recorded on the selected day. Click a name to see exactly what that person did.")}
+    ${v4DayCard(v4feed)}
     ${card("Standing position (right now)", table([
       { h: "Name", f: (r) => esc(r.full_name) }, { h: "Active cases", cls: "n", f: (r) => num(r.active_cases) }, { h: "Open issues", cls: "n", f: (r) => num(r.open_issues) },
       { h: "No action yet", cls: "n", f: (r) => z(r.no_action_yet, true) }, { h: "Follow-up today", cls: "n", f: (r) => z(r.followups_due_today) }, { h: "Follow-up overdue", cls: "n", f: (r) => z(r.followups_overdue, true) },
@@ -504,6 +555,12 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       nostage: cases.filter((c) => c.current_stage_no == null && ago(c.created_at) > tIntake),
       tx: cases.filter((c) => c.diagnosis_date && !c.first_treatment_date && (parseD(today) - parseD(c.diagnosis_date)) / 864e5 > tx),
     };
+    const v4a = await v4Attention();
+    Object.assign(gp, { v4claim: v4a.v4claim.filter(mine), v4review: v4a.v4review.filter(mine), v4svc: v4a.v4svc.filter(mine), v4inc: v4a.v4inc.filter(mine), v4out: v4a.v4out.filter(mine) });
+    const vh = [
+      { h: "Ref", f: (x) => esc(x.issue_number) }, { h: "Case", f: (x) => caseLink(x.case_id, `${x.case_number} · ${x.patient_name}`) }, { h: "Case manager", f: (x) => esc(pname(x.case_manager_id)) },
+      { h: "Subject", f: (x) => esc(x.subject) }, { h: "Open for", cls: "n", f: (x) => hrs(ago(x.at)) }, { h: "Why it is listed", f: (x) => esc(x.flag) },
+    ];
     const ih = [
       { h: "Issue", f: (x) => esc(x.issue_number) }, { h: "Case", f: (x) => caseLink(x.case_id, `${x.case_number} · ${x.patient_name}`) }, { h: "Case manager", f: (x) => esc(pname(x.case_manager_id)) },
       { h: "Type", f: (x) => esc(lkl("issue_domain", x.issue_domain) + " › " + lkl("issue_type", x.issue_type)) }, { h: "Priority", f: (x) => esc(PRIORITY_L[x.priority] || x.priority) },
@@ -525,6 +582,11 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       ["idle", `Active cases with no recorded activity for > ${tMon} days`, "warn", ch],
       ["nostage", `Journey stage still not defined after ${tIntake} hours`, "warn", ch],
       ["tx", `Diagnosed, no first treatment recorded, > ${tx} days`, "bad", ch],
+      ["v4claim", "Patient claims past their first-action or resolution target", "bad", vh],
+      ["v4review", "Resolved claims waiting for the supervisor's standards review", "warn", vh],
+      ["v4svc", "Open service actions past the closing target", "warn", vh],
+      ["v4inc", "Supervisor incidents past their response or closing target", "bad", vh],
+      ["v4out", "Patients not contacted within the 21-day cycle (day 20 and later)", "bad", vh],
     ];
     const mgrs = profiles.filter((p) => p.is_case_manager && p.is_active);
     store.exports["case_management_attention"] = defs.map(([k, t]) => ({ title: t, headers: ["Case", "Patient", "Case manager", "Reference / stage"], rows: gp[k].map((x) => [x.case_number, x.patient_name, pname(x.case_manager_id), x.issue_number || x.current_stage_label || ""]) }));
@@ -539,6 +601,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   async function managers() {
     const r = await rpc("cm_manager_scorecard", { p_from: period.from, p_to: period.to });
     const rows = r.data || [], cap = cf("t_caseload_capacity", 80), minI = cf("t_min_issues", 5);
+    const v4 = await v4Kpis();
     const w = (k, d) => cf(k, d);
     const comps = [
       ["c_resp", "First response", "resp_met", "resp_due", "w_cm_response"], ["c_res", "Resolution", "res_met", "res_due", "w_cm_resolution"],
@@ -570,11 +633,13 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     <div class="cma-info">Score = weighted average of the components below (weights in Settings). A component with nothing to measure in the period shows <b>n/a</b> and the remaining weights are re-scaled, so nobody is penalised for missing data. Click a name for the breakdown. Use alongside the supervisor's case reviews and professional judgement.</div>
     ${card("Overall score", chart ? `<div class="cma-bars">${chart}</div>` : '<div class="cma-muted">No scored case managers in this period</div>', `Rating: Excellent ≥ ${cf("t_band_excellent", 90)} · Good ≥ ${cf("t_band_good", 80)} · Needs improvement ≥ ${cf("t_band_fair", 70)} · below = Unsatisfactory`)}
     ${card("Scorecard", rows.length ? `<div class="cma-scroll"><table class="cma-t"><thead><tr><th>#</th><th>Case manager</th><th>Score</th><th>Rating</th><th>Data</th><th>Active cases</th><th>Issues</th><th>Actions</th>${comps.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>` : '<div class="cma-muted">No data</div>', "Component values are the share of items that met the target (hover for counts).")}
+    ${v4CmCard(rows, v4)}
     </div>`;
   }
 
   async function supervisors() {
     const r = await rpc("cm_supervisor_scorecard", { p_from: period.from, p_to: period.to });
+    const v4 = await v4Kpis();
     const rows = r.data || [];
     store.exports["case_management_supervisor_scorecard"] = [{ title: `Supervisor scorecard ${period.from} to ${period.to}`,
       headers: ["Supervisor", "Score", "Rating", "Data coverage %", "Team size", "Team cases", "Team score", "Escalations answered in target %", "Avg escalation response h", "Reviews done", "Reviews required", "Review coverage %", "Team at/above line %"],
@@ -588,7 +653,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       { h: "Escalations in target", cls: "n", f: (x) => cell(x.c_escalation, x.esc_met, x.esc_due) }, { h: "Avg escalation response", cls: "n", f: (x) => hrs(x.avg_esc_response_h) },
       { h: "Reviews done / required", cls: "n", f: (x) => `${x.reviews_done} / ${x.reviews_required}` }, { h: "Review coverage", cls: "n", f: (x) => cell(x.c_review) },
       { h: "Team consistency", cls: "n", f: (x) => cell(x.c_consistency, x.team_at_or_above, x.team_scored) },
-    ], rows, "No supervisors with data in this period"))}</div>`;
+    ], rows, "No supervisors with data in this period"))}${v4SupCard(rows, v4)}</div>`;
   }
 
   /* =========================================================================================
@@ -657,6 +722,12 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       <li><b>Case-review coverage</b> (${wl("w_sup_review", 25)}): reviews done against ${wl("t_reviews_per_cm_month", 4)} per case manager per 30 days.</li>
       <li><b>Team consistency</b> (${wl("w_sup_consistency", 15)}): share of the team at or above the “Needs improvement” line.</li>
     </ul>
+    <h4>Action Log score (service actions, patient claims, supervisor incidents)</h4><ul>
+      <li><b>Case manager Action Log score</b>: average of service actions closed within ${wl("t_action_close_hours", 48)} h, patient claims meeting the standard (first action and resolution within target; a partial result counts as half), and supervisor incidents answered within the priority's response target. Components with nothing to measure are ignored.</li>
+      <li><b>Supervisor Action Log score</b>: average of incidents the supervisor recorded and closed on target, resolved claims of the team that the supervisor reviewed, and the standards result of the team's claims.</li>
+      <li><b>Patient contact (21 days)</b>: every active patient must be contacted by outbound call or WhatsApp at least every ${wl("t_outreach_days", 21)} days (the case manager is alerted from day ${wl("t_outreach_alert_days", 20)}). The contact score is the average of coverage (share of the person's active patients contacted within the cycle, right now) and timeliness (share of contacts made within the cycle of the previous contact). A contact where the patient could not be reached does not reset the clock. It is a component of the case manager's Action Log score; for supervisors the team's coverage is a component.</li>
+      <li><b>Combined score</b>: core score x (100 - ${wl("w_v4_blend", 25)})% + Action Log score x ${wl("w_v4_blend", 25)}% (the weight is editable in Settings). Service actions are credited to the case manager of the case, even when a supervisor typed the record.</li>
+    </ul>
     <h4>Reading the numbers responsibly</h4><ul>
       <li>A case manager with very few issues in the period is flagged <b>Low volume</b>; the score is shown but is less reliable.</li>
       <li>The <b>Data</b> column shows how much of the scoring weight actually had data behind it.</li>
@@ -664,6 +735,156 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       <li>Issues blocked by funders or other departments are labelled by <b>barrier source</b>, so delays outside the case manager's control can be seen and escalated rather than counted as personal failure.</li>
       <li>All days are Cairo calendar days; the weekend (Friday / Saturday) is not counted as missing activity on the Daily Tracker.</li>
     </ul></div>`;
+  }
+
+  /* =========================================================================================
+   * ACTION LOG KPIs (service actions, patient claims, supervisor incidents)
+   * Numbers come from cm_v4_kpis() so the data-entry module, this module and the database all agree.
+   * ========================================================================================= */
+  const REC_L_EN = { admitted_service: "Admitted for a service", instruction: "Instruction / general guidance given", patient_explanation: "Patient explanation (not an incident)", request_fulfilled: "Patient request fulfilled", follow_up_call: "Follow-up call", other: "Other (not an incident)" };
+  const CLAIM_L_EN = { financial_coverage: "Financial coverage / approval", appointment_delay: "Appointment delay", medication_access: "Medication access", investigation: "Investigation / scan / lab", documents: "Documents / reports", transport_accom: "Transport / accommodation", staff_behavior: "Staff behaviour", billing: "Billing / payment", information: "Information / guidance needed", other: "Other" };
+  const SUP_L_EN = { handling_delay: "Delay in handling the case", no_followup: "No follow-up", documentation: "Documentation problem", communication: "Communication problem", wrong_info: "Wrong information given", policy: "Policy non-compliance", patient_complaint: "Patient complaint about the case", other: "Other" };
+  const catLbl = (list, map, k) => lk.find((r) => r.list_key === list && r.code === k)?.label || map[k] || pretty(k);
+  const sc1 = (v) => (v == null || isNaN(v) ? "—" : Number(v).toFixed(1));
+  const avgNN = (xs) => { const v = xs.filter((x) => x != null && !isNaN(x)).map(Number); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  // same three components as the in-module score (case-management.js v4Score): partial claim = half
+  const v4CmScore = (k) => avgNN([k.c_actions, k.c_claims, k.c_inc_resp, k.c_outreach]);
+  const v4SupScore = (k) => avgNN([k.c_inc_follow, k.c_claim_review, k.c_team_outreach, k.tm_cl_evaluated > 0 ? (100 * (Number(k.tm_cl_meets) + 0.5 * Number(k.tm_cl_partial))) / k.tm_cl_evaluated : null]);
+  const blend = (core, v4) => {
+    const w = cf("w_v4_blend", 25) / 100;
+    if (core == null && v4 == null) return null;
+    if (v4 == null) return Number(core);
+    if (core == null) return v4;
+    return (1 - w) * Number(core) + w * v4;
+  };
+  async function v4Kpis() {
+    try {
+      const rows = (await rpc("cm_v4_kpis", { p_from: period.from, p_to: period.to })).data || [];
+      try {
+        const o = (await rpc("cm_v4_outreach_kpis", { p_from: period.from, p_to: period.to })).data || [], by = {};
+        o.forEach((x) => { by[x.user_id] = x; });
+        rows.forEach((k) => Object.assign(k, by[k.user_id] || {}));
+      } catch (_) { /* patch3 not applied: the patient contact columns stay empty */ }
+      return rows;
+    } catch (_) { return null; }
+  }
+  const v4Missing = (t) => card(t, '<div class="cma-muted">Not available yet. Run case_management_v4_patch1.sql and case_management_v4_patch2.sql in the database, then reload.</div>');
+
+  function v4PeopleCard(v4) {
+    if (v4 == null) return v4Missing("Action Log by person");
+    const list = v4.map((k) => ({ k, cm: k.is_case_manager ? v4CmScore(k) : null, sup: k.is_supervisor ? v4SupScore(k) : null }));
+    store.exports.case_management_actionlog_people = [{ title: `Action Log by person ${period.from} to ${period.to}`, headers: ["Name", "Role", "Service actions logged", "Closed on target %", "Claims", "Standards %", "Incidents received", "Response on target %", "Incidents recorded", "Closed on target % (supervisor)", "Case manager Action Log score", "Supervisor Action Log score"],
+      rows: list.map(({ k, cm, sup }) => [k.full_name, [k.is_case_manager ? "Case manager" : "", k.is_supervisor ? "Supervisor" : ""].filter(Boolean).join(" + "), k.sa_logged, k.c_actions, k.cl_total, k.c_claims, k.ir_total, k.c_inc_resp, k.is_total, k.c_inc_follow, cm, sup]) }];
+    return card("Action Log by person", table([
+      { h: "Name", f: ({ k }) => esc(k.full_name) },
+      { h: "Role", f: ({ k }) => esc([k.is_case_manager ? "CM" : "", k.is_supervisor ? "SUP" : ""].filter(Boolean).join(" + ")) },
+      { h: "Service actions", cls: "n", f: ({ k }) => num(k.sa_logged) },
+      { h: "Closed on target", cls: "n", f: ({ k }) => cell(k.c_actions, k.sa_met, k.sa_due) },
+      { h: "Claims", cls: "n", f: ({ k }) => num(k.cl_total) },
+      { h: "Claims meeting standards", cls: "n", f: ({ k }) => cell(k.c_claims, k.cl_meets, k.cl_evaluated) },
+      { h: "Incidents received", cls: "n", f: ({ k }) => num(k.ir_total) },
+      { h: "Incident response on target", cls: "n", f: ({ k }) => cell(k.c_inc_resp, k.ir_met, k.ir_due) },
+      { h: "Incidents recorded", cls: "n", f: ({ k }) => num(k.is_total) },
+      { h: "Incidents closed on target", cls: "n", f: ({ k }) => cell(k.c_inc_follow, k.is_met, k.is_due) },
+      { h: "Patient contacts within 21 days", cls: "n", f: ({ k }) => cell(k.c_cov, k.o_covered, k.o_active) },
+      { h: "Case manager score", cls: "n", f: ({ cm }) => `<b>${sc1(cm)}</b>` },
+      { h: "Supervisor score", cls: "n", f: ({ sup }) => `<b>${sc1(sup)}</b>` },
+    ], list, "No data in this period"), "Service actions are credited to the case manager of the case. A partial claim counts as half. Components with nothing to measure are ignored.") + `<div class="cma-noprint" style="margin-bottom:14px">${exportBtn("case_management_actionlog_people")}</div>`;
+  }
+
+  function v4CmCard(rows, v4) {
+    if (v4 == null) return v4Missing("Action Log KPIs and combined score");
+    const core = {};
+    (rows || []).forEach((x) => { core[x.manager_id] = x.score; });
+    const list = v4.filter((k) => k.is_case_manager).map((k) => { const s4 = v4CmScore(k), s3 = core[k.user_id] ?? null; return { k, s4, s3, c: blend(s3, s4) }; }).sort((a, b) => (b.c ?? -1) - (a.c ?? -1));
+    store.exports.case_management_cm_actionlog = [{ title: `Case manager Action Log KPIs ${period.from} to ${period.to}`, headers: ["Case manager", "Service actions logged", "Closed on target %", "Open service actions", "Claims", "Standards %", "Open claims past target", "Incidents received", "Response on target %", "Action Log score", "Core score", "Combined score"],
+      rows: list.map(({ k, s4, s3, c }) => [k.full_name, k.sa_logged, k.c_actions, k.sa_open, k.cl_total, k.c_claims, k.cl_overdue, k.ir_total, k.c_inc_resp, s4, s3, c]) }];
+    const w = cf("w_v4_blend", 25);
+    return card("Action Log KPIs and combined score", table([
+      { h: "Case manager", f: ({ k }) => esc(k.full_name) },
+      { h: "Service actions", cls: "n", f: ({ k }) => num(k.sa_logged) },
+      { h: "Closed on target", cls: "n", f: ({ k }) => cell(k.c_actions, k.sa_met, k.sa_due) },
+      { h: "Open", cls: "n", f: ({ k }) => num(k.sa_open) },
+      { h: "Claims", cls: "n", f: ({ k }) => num(k.cl_total) },
+      { h: "Meeting standards", cls: "n", f: ({ k }) => cell(k.c_claims, k.cl_meets, k.cl_evaluated) },
+      { h: "Patients overdue for contact", cls: "n", f: ({ k }) => (k.o_overdue ? `<span class="cma-c-bad">${k.o_overdue}</span>` : (k.o_active == null ? "—" : "0")) },
+      { h: "Contacts within 21 days", cls: "n", f: ({ k }) => cell(k.c_cov, k.o_covered, k.o_active) },
+      { h: "Contacts on time", cls: "n", f: ({ k }) => cell(k.c_ontime, k.o_ontime, k.o_contacts) },
+      { h: "Open claims past target", cls: "n", f: ({ k }) => (k.cl_overdue ? `<span class="cma-c-bad">${k.cl_overdue}</span>` : "0") },
+      { h: "Incident response on target", cls: "n", f: ({ k }) => cell(k.c_inc_resp, k.ir_met, k.ir_due) },
+      { h: "Action Log score", cls: "n", f: ({ s4 }) => sc1(s4) },
+      { h: "Core score", cls: "n", f: ({ s3 }) => sc1(s3) },
+      { h: "Combined score", cls: "n", f: ({ c }) => `<b style="font-size:15px">${sc1(c)}</b>` },
+    ], list, "No case managers"), `Combined score = core score x ${100 - w}% + Action Log score x ${w}% (weight editable in Settings). Action Log score = average of service actions closed on target, claims meeting the standard and supervisor incidents answered on target.`) + `<div class="cma-noprint" style="margin-bottom:14px">${exportBtn("case_management_cm_actionlog")}</div>`;
+  }
+
+  function v4SupCard(rows, v4) {
+    if (v4 == null) return v4Missing("Supervisor Action Log KPIs and combined score");
+    const core = {};
+    (rows || []).forEach((x) => { const sc = x.score; core[x.supervisor_id || x.user_id || x.id || x.full_name] = sc; core["n:" + x.full_name] = sc; });
+    const list = v4.filter((k) => k.is_supervisor).map((k) => { const s4 = v4SupScore(k), s3 = core[k.user_id] ?? core["n:" + k.full_name] ?? null; return { k, s4, s3, c: blend(s3, s4), team: k.tm_cl_evaluated > 0 ? (100 * (Number(k.tm_cl_meets) + 0.5 * Number(k.tm_cl_partial))) / k.tm_cl_evaluated : null }; }).sort((a, b) => (b.c ?? -1) - (a.c ?? -1));
+    store.exports.case_management_sup_actionlog = [{ title: `Supervisor Action Log KPIs ${period.from} to ${period.to}`, headers: ["Supervisor", "Incidents recorded", "Closed on target %", "Open incidents recorded", "Team claims evaluated", "Team claims meeting standards %", "Claim reviews %", "Team open service actions", "Team open incidents", "Action Log score", "Core score", "Combined score"],
+      rows: list.map(({ k, s4, s3, c, team }) => [k.full_name, k.is_total, k.c_inc_follow, k.is_open, k.tm_cl_evaluated, team, k.c_claim_review, k.tm_sa_open, k.tm_inc_open, s4, s3, c]) }];
+    const w = cf("w_v4_blend", 25);
+    return card("Supervisor Action Log KPIs and combined score", table([
+      { h: "Supervisor", f: ({ k }) => esc(k.full_name) },
+      { h: "Incidents recorded", cls: "n", f: ({ k }) => num(k.is_total) },
+      { h: "Closed on target", cls: "n", f: ({ k }) => cell(k.c_inc_follow, k.is_met, k.is_due) },
+      { h: "Still open", cls: "n", f: ({ k }) => num(k.is_open) },
+      { h: "Team claims meeting standards", cls: "n", f: ({ k, team }) => cell(team, k.tm_cl_meets, k.tm_cl_evaluated) },
+      { h: "Claim reviews done", cls: "n", f: ({ k }) => cell(k.c_claim_review, k.cr_reviewed, k.cr_resolved) },
+      { h: "Team patients contacted within 21 days", cls: "n", f: ({ k }) => cell(k.c_team_outreach, k.tm_covered, k.tm_active) },
+      { h: "Team open service actions", cls: "n", f: ({ k }) => num(k.tm_sa_open) },
+      { h: "Team open incidents", cls: "n", f: ({ k }) => num(k.tm_inc_open) },
+      { h: "Action Log score", cls: "n", f: ({ s4 }) => sc1(s4) },
+      { h: "Core score", cls: "n", f: ({ s3 }) => sc1(s3) },
+      { h: "Combined score", cls: "n", f: ({ c }) => `<b style="font-size:15px">${sc1(c)}</b>` },
+    ], list, "No supervisors"), `Combined score = core score x ${100 - w}% + Action Log score x ${w}%. Action Log score = average of: incidents the supervisor recorded and closed on target, claim reviews done on the team's resolved claims, and the team's claim standards result (partial = half).`) + `<div class="cma-noprint" style="margin-bottom:14px">${exportBtn("case_management_sup_actionlog")}</div>`;
+  }
+
+  function v4DayCard(feed) {
+    const key = { action_logged: "a", action_closed: "ac", claim_logged: "c", claim_action: "ca", claim_review: "cr", sup_incident: "i", sup_incident_action: "ia", outreach_contact: "oc" };
+    const by = {};
+    (feed || []).forEach((f) => { const k = key[f.event_type]; if (!k) return; const o = (by[f.actor_id] ||= { a: 0, ac: 0, c: 0, ca: 0, cr: 0, i: 0, ia: 0, oc: 0 }); o[k]++; });
+    const rows = Object.entries(by).map(([id, o]) => ({ id, ...o }));
+    const z = (v) => (v ? v : '<span class="cma-muted">0</span>');
+    return card("Action Log activity on this day", table([
+      { h: "Person", f: (r) => esc(pname(r.id)) },
+      { h: "Service actions logged", cls: "n", f: (r) => z(r.a) }, { h: "Service actions closed", cls: "n", f: (r) => z(r.ac) },
+      { h: "Claims logged", cls: "n", f: (r) => z(r.c) }, { h: "Claim actions", cls: "n", f: (r) => z(r.ca) }, { h: "Claim reviews", cls: "n", f: (r) => z(r.cr) },
+      { h: "Incidents recorded", cls: "n", f: (r) => z(r.i) }, { h: "Incident actions", cls: "n", f: (r) => z(r.ia) }, { h: "Patient contacts", cls: "n", f: (r) => z(r.oc) },
+    ], rows, "No Action Log activity on this day"), "Service actions, patient claims and supervisor incidents recorded on the selected day (also listed in the activity log below).");
+  }
+
+  async function v4Attention() {
+    const out = { v4claim: [], v4review: [], v4svc: [], v4inc: [], v4out: [] };
+    try {
+      const [k, a, i] = await Promise.all([
+        get("cm_v4_claims_v", { select: "*", status: "in.(open,resolved)", limit: 3000 }),
+        get("cm_v4_actions_v", { select: "*", status: "eq.open", limit: 3000 }),
+        get("cm_v4_incidents_v", { select: "*", status: "eq.open", limit: 3000 }),
+      ]);
+      const ago = (t) => (Date.now() - new Date(t).getTime()) / 36e5;
+      (k.data || []).forEach((x) => {
+        const base = { case_id: x.case_id, case_number: x.case_number, patient_name: x.patient_name, case_manager_id: x.case_manager_id, issue_number: x.claim_number, subject: catLbl("claim_category", CLAIM_L_EN, x.category), at: x.raised_at };
+        if (x.status === "open") {
+          const h = ago(x.raised_at), noFirst = !x.first_action_at && h > x.t_first_hours;
+          if (noFirst || h > x.t_resolve_hours) out.v4claim.push({ ...base, flag: noFirst ? "No first action within target" : "Past resolution target" });
+        } else if (!x.review_result && x.supervisor_id && x.supervisor_id !== x.case_manager_id) out.v4review.push({ ...base, flag: "Resolved, awaiting supervisor review" });
+      });
+      (a.data || []).forEach((x) => {
+        if (ago(x.recorded_at) > x.t_close_hours) out.v4svc.push({ case_id: x.case_id, case_number: x.case_number, patient_name: x.patient_name, case_manager_id: x.case_manager_id, issue_number: x.action_number, subject: `${REC_L_EN[x.record_type] || pretty(x.record_type)}${x.service_name ? " · " + x.service_name : ""}`, at: x.recorded_at, flag: "Closing target exceeded" });
+      });
+      (i.data || []).forEach((x) => {
+        const h = ago(x.recorded_at), lateR = !x.first_response_at && h > x.t_response_hours;
+        if (lateR || h > x.t_close_hours) out.v4inc.push({ case_id: x.case_id, case_number: x.case_number, patient_name: x.patient_name, case_manager_id: x.case_manager_id, issue_number: x.incident_number, subject: `${catLbl("sup_incident_category", SUP_L_EN, x.category)} · ${PRIORITY_L[x.priority] || x.priority}`, at: x.recorded_at, flag: lateR ? "Response target missed" : "Closing target exceeded" });
+      });
+    } catch (_) { /* Action Log views not available: the other lists still work */ }
+    try {
+      const o = await get("cm_v4_outreach_v", { select: "*", state: "in.(due_soon,overdue)", limit: 3000 });
+      (o.data || []).forEach((x) => out.v4out.push({ case_id: x.case_id, case_number: x.case_number, patient_name: x.patient_name, case_manager_id: x.case_manager_id, issue_number: x.case_number, subject: x.patient_phone || "—", at: x.ref_at, flag: x.state === "overdue" ? "No contact within 21 days" : "Contact due now (day 20 and later)" }));
+    } catch (_) { /* patch3 not applied */ }
+    return out;
   }
 
   /* ---------------- public API ---------------- */
