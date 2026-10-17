@@ -382,26 +382,70 @@
   function toggleUiLanguage() { uiLang = uiLang === "ar" ? "en" : "ar"; localStorage.setItem("cm_ui_lang", uiLang); render(); }
 
   /* ---------------- Cases list ---------------- */
+  /* ---------------- Cases list (paginated + patient count per case manager) ---------------- */
+  let cmPage = 1, cmPageSize = Number(localStorage.getItem("cm_page_size")) || 25, cmCmFilter = "";
+
+  // PostgREST caps one response (usually 1000 rows): read every page so counts and the list are complete
+  async function getAll(path, params = {}, step = 1000) {
+    let out = [];
+    for (let off = 0; ; off += step) {
+      const r = await get(path, { ...params, limit: step, offset: off });
+      const d = r.data || [];
+      out = out.concat(d);
+      if (d.length < step) break;
+    }
+    return out;
+  }
+
   async function casesList(b) {
-    const [r, oi, sr] = await Promise.all([
-      get("cm_cases_computed", { select: "*", order: "created_at.desc" }),
-      get("cm_case_issues", { select: "case_id", status: "neq.resolved" }),
-      get("cm_cases", { select: "id,case_status" }),
+    const [all, oi, sr] = await Promise.all([
+      getAll("cm_cases_computed", { select: "*", order: "created_at.desc,id.desc" }),
+      getAll("cm_case_issues", { select: "case_id", status: "neq.resolved", order: "id.asc" }),
+      getAll("cm_cases", { select: "id,case_status", order: "id.asc" }),
     ]);
-    const all = r.data || [];
     const openBy = {}, st = {};
-    (oi.data || []).forEach((x) => (openBy[x.case_id] = (openBy[x.case_id] || 0) + 1));
-    (sr.data || []).forEach((x) => (st[x.id] = x.case_status));
-    const rs = (showMine ? all.filter(canEdit) : all).filter((c) => showClosed || st[c.id] !== "closed");
+    oi.forEach((x) => (openBy[x.case_id] = (openBy[x.case_id] || 0) + 1));
+    sr.forEach((x) => (st[x.id] = x.case_status));
+    // scope = "mine" toggle + "closed" toggle (before the case-manager filter, so the counts stay visible)
+    const scope = (showMine ? all.filter(canEdit) : all).filter((c) => showClosed || st[c.id] !== "closed");
+    const pKey = (c) => c.patient_id ?? c.patient_dms_number ?? c.patient_name;
+    const perCm = {};
+    scope.forEach((c) => {
+      const k = c.case_manager_id || "none";
+      (perCm[k] = perCm[k] || { cases: 0, pts: new Set() }).cases++;
+      perCm[k].pts.add(pKey(c));
+    });
+    const cmRows = Object.entries(perCm).map(([id, v]) => ({ id, name: id === "none" ? "Unassigned" : pname(id), cases: v.cases, patients: v.pts.size })).sort((a, z) => z.patients - a.patients || a.name.localeCompare(z.name));
+    if (cmCmFilter && !perCm[cmCmFilter]) cmCmFilter = "";
+    const rs = cmCmFilter ? scope.filter((c) => (c.case_manager_id || "none") === cmCmFilter) : scope;
+    const totalPts = new Set(rs.map(pKey)).size;
+    const pages = Math.max(1, Math.ceil(rs.length / cmPageSize));
+    if (cmPage > pages) cmPage = pages;
+    if (cmPage < 1) cmPage = 1;
+    const from = rs.length ? (cmPage - 1) * cmPageSize : 0;
+    const pageRows = rs.slice(from, from + cmPageSize);
+    const chips = cmRows.map((r) => `<button type="button" data-cmf="${esc(r.id)}" class="px-3 py-1 rounded border text-sm ${cmCmFilter === r.id ? "bg-indigo-600 text-white border-indigo-600" : "bg-white hover:bg-indigo-50"}">${esc(r.name)}: <b>${r.patients}</b> patient${r.patients === 1 ? "" : "s"}${r.cases !== r.patients ? ` <span class="opacity-70">(${r.cases} cases)</span>` : ""}</button>`).join("");
+    const pgBtn = (label, p, dis) => `<button type="button" data-pg="${p}" ${dis ? "disabled" : ""} class="px-3 py-1 border rounded text-sm ${dis ? "text-gray-300 cursor-not-allowed" : "hover:bg-gray-100"}">${label}</button>`;
+    const pager = `<div class="flex flex-wrap justify-between items-center gap-3 mt-3 text-sm">
+      <div class="text-gray-600">${rs.length ? `Showing <b>${from + 1}–${from + pageRows.length}</b> of <b>${rs.length}</b> cases` : "No cases"}</div>
+      <div class="flex items-center gap-1">${pgBtn("« First", 1, cmPage === 1)}${pgBtn("‹ Prev", cmPage - 1, cmPage === 1)}<span class="px-2">Page <b>${cmPage}</b> of <b>${pages}</b></span>${pgBtn("Next ›", cmPage + 1, cmPage === pages)}${pgBtn("Last »", pages, cmPage === pages)}</div>
+      <label class="flex items-center gap-2">Rows per page <select id="cmPageSize" class="p-1 border rounded">${[10, 25, 50, 100, 200].map((n) => `<option value="${n}" ${n === cmPageSize ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+    </div>`;
     b.innerHTML = `<div class="flex justify-between items-center mb-3"><div class="flex gap-5"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmMine" ${showMine ? "checked" : ""}> Show only cases I manage or supervise</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmClosed" ${showClosed ? "checked" : ""}> Include closed cases</label></div><button id="cmGoNew" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Register New Case</button></div>
+    <div class="bg-white rounded shadow p-3 mb-3"><div class="text-sm font-medium mb-2">Patients per case manager${showClosed ? "" : " (active)"}: <span class="text-indigo-700">${totalPts} patient${totalPts === 1 ? "" : "s"}</span> in the list below${cmCmFilter ? ' <button type="button" id="cmCmClear" class="ml-2 text-indigo-600 underline">Show all case managers</button>' : ""}</div><div class="flex flex-wrap gap-2">${chips || '<span class="text-gray-400 text-sm">No cases</span>'}</div><div class="text-xs text-gray-500 mt-2">Click a case manager to show only their patients.</div></div>
     <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Status", "Patient", "DMS No.", "Category", "Financial Category", "Cancer Type", "Journey Stage", "Open Issues", "Case Manager", "Supervisor", "Registered", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
-      rs.map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${esc(c.financial_category_name || "—")}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
-      '<tr><td colspan="13" class="p-6 text-center text-gray-400">No cases</td></tr>'}</tbody></table></div>`;
-    $("cmMine").onchange = (e) => { showMine = e.target.checked; render(); };
-    $("cmClosed").onchange = (e) => { showClosed = e.target.checked; render(); };
+      pageRows.map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${esc(c.financial_category_name || "—")}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
+      '<tr><td colspan="13" class="p-6 text-center text-gray-400">No cases</td></tr>'}</tbody></table></div>${pager}`;
+    $("cmMine").onchange = (e) => { showMine = e.target.checked; cmPage = 1; render(); };
+    $("cmClosed").onchange = (e) => { showClosed = e.target.checked; cmPage = 1; render(); };
     $("cmGoNew").onclick = () => { tab = "new"; render(); };
+    b.querySelectorAll("[data-cmf]").forEach((x) => (x.onclick = () => { cmCmFilter = cmCmFilter === x.dataset.cmf ? "" : x.dataset.cmf; cmPage = 1; render(); }));
+    if ($("cmCmClear")) $("cmCmClear").onclick = () => { cmCmFilter = ""; cmPage = 1; render(); };
+    b.querySelectorAll("[data-pg]").forEach((x) => (x.onclick = () => { if (x.disabled) return; cmPage = Number(x.dataset.pg); render(); }));
+    $("cmPageSize").onchange = (e) => { cmPageSize = Number(e.target.value); localStorage.setItem("cm_page_size", cmPageSize); cmPage = 1; render(); };
     b.querySelectorAll("[data-open]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.open); render(); }));
   }
+
 
   /* ---------------- Pending actions (issues + optional OVRs) ---------------- */
   async function pending(b) {
