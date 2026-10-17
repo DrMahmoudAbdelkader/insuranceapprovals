@@ -2822,7 +2822,11 @@
 
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
-            if (res.data?.queued) {
+            const skippedTopupN = (res.data?.skipped_topup || []).length;
+            if (skippedTopupN) {
+                showSmcMessage(`<strong>تم إرسال ${targetIds.length - skippedTopupN} طلب.</strong> تم تخطي ${skippedTopupN} طلب تجديد/خطاب إداري لم تكتمل بياناته — أكملها من «متابعة الخطابات الإداريه» ثم أرسلها.`, 'partial');
+                toast(`تم تخطي ${skippedTopupN} طلب (بانتظار التجديد)`, 'partial');
+            } else if (res.data?.queued) {
                 showSmcMessage(`<strong>وُضعت الجلسة في قائمة الانتظار.</strong> ${escapeHtml(res.data.message || '')}`, 'partial');
                 toast('الجلسة في قائمة الانتظار حتى تنتهي الجلسة الجارية', 'partial');
             } else {
