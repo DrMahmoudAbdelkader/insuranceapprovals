@@ -115,6 +115,10 @@
   const val = (id) => document.getElementById(id)?.value?.trim() || null;
   const $ = (id) => document.getElementById(id);
   const fmt = (d) => (d ? new Date(d).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "—");
+  // phone checks: Egyptian mobile (01x + 8 digits) or landline (0 + area code, 8-9 digits); "+20"/"0020" prefix is converted to 0
+  const cleanPhone = (v) => { let d = String(v ?? "").replace(/[^\d+]/g, ""); if (d.startsWith("+")) d = d.slice(1); if (d.startsWith("0020")) d = "0" + d.slice(4); else if (d.startsWith("20") && d.length === 12) d = "0" + d.slice(2); else if (/^1[0125]\d{8}$/.test(d)) d = "0" + d; return d; };
+  const phoneIssue = (v) => { const d = cleanPhone(v); if (!d) return "Missing"; if (/^01[0125]\d{8}$/.test(d) || /^0[2-9]\d{7,8}$/.test(d)) return null; return "Incomplete or wrong"; };
+  const phoneFlag = (v) => { const i = phoneIssue(v); return i ? `<span class="ml-1 text-xs px-1.5 py-0.5 rounded bg-amber-100 text-amber-800" title="Check this number with the patient and correct it">⚠ ${i}</span>` : ""; };
   const errMsg = (e, fallback) => e.response?.data?.message || fallback;
 
   const select = (id, label, options, required = false) =>
@@ -383,7 +387,7 @@
 
   /* ---------------- Cases list ---------------- */
   /* ---------------- Cases list (paginated + patient count per case manager) ---------------- */
-  let cmPage = 1, cmPageSize = Number(localStorage.getItem("cm_page_size")) || 25, cmCmFilter = "";
+  let cmBadPhone = false, cmPage = 1, cmPageSize = Number(localStorage.getItem("cm_page_size")) || 25, cmCmFilter = "";
 
   // PostgREST caps one response (usually 1000 rows): read every page so counts and the list are complete
   async function getAll(path, params = {}, step = 1000) {
@@ -417,7 +421,9 @@
     });
     const cmRows = Object.entries(perCm).map(([id, v]) => ({ id, name: id === "none" ? "Unassigned" : pname(id), cases: v.cases, patients: v.pts.size })).sort((a, z) => z.patients - a.patients || a.name.localeCompare(z.name));
     if (cmCmFilter && !perCm[cmCmFilter]) cmCmFilter = "";
-    const rs = cmCmFilter ? scope.filter((c) => (c.case_manager_id || "none") === cmCmFilter) : scope;
+    const byCm = cmCmFilter ? scope.filter((c) => (c.case_manager_id || "none") === cmCmFilter) : scope;
+    const badPhones = byCm.filter((c) => phoneIssue(c.patient_phone)).length;
+    const rs = cmBadPhone ? byCm.filter((c) => phoneIssue(c.patient_phone)) : byCm;
     const totalPts = new Set(rs.map(pKey)).size;
     const pages = Math.max(1, Math.ceil(rs.length / cmPageSize));
     if (cmPage > pages) cmPage = pages;
@@ -431,13 +437,14 @@
       <div class="flex items-center gap-1">${pgBtn("« First", 1, cmPage === 1)}${pgBtn("‹ Prev", cmPage - 1, cmPage === 1)}<span class="px-2">Page <b>${cmPage}</b> of <b>${pages}</b></span>${pgBtn("Next ›", cmPage + 1, cmPage === pages)}${pgBtn("Last »", pages, cmPage === pages)}</div>
       <label class="flex items-center gap-2">Rows per page <select id="cmPageSize" class="p-1 border rounded">${[10, 25, 50, 100, 200].map((n) => `<option value="${n}" ${n === cmPageSize ? "selected" : ""}>${n}</option>`).join("")}</select></label>
     </div>`;
-    b.innerHTML = `<div class="flex justify-between items-center mb-3"><div class="flex gap-5"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmMine" ${showMine ? "checked" : ""}> Show only cases I manage or supervise</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmClosed" ${showClosed ? "checked" : ""}> Include closed cases</label></div><button id="cmGoNew" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Register New Case</button></div>
+    b.innerHTML = `<div class="flex justify-between items-center mb-3"><div class="flex gap-5"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmMine" ${showMine ? "checked" : ""}> Show only cases I manage or supervise</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmClosed" ${showClosed ? "checked" : ""}> Include closed cases</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmBadPh" ${cmBadPhone ? "checked" : ""}> Only missing / wrong phone numbers (${badPhones})</label></div><button id="cmGoNew" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Register New Case</button></div>
     <div class="bg-white rounded shadow p-3 mb-3"><div class="text-sm font-medium mb-2">Patients per case manager${showClosed ? "" : " (active)"}: <span class="text-indigo-700">${totalPts} patient${totalPts === 1 ? "" : "s"}</span> in the list below${cmCmFilter ? ' <button type="button" id="cmCmClear" class="ml-2 text-indigo-600 underline">Show all case managers</button>' : ""}</div><div class="flex flex-wrap gap-2">${chips || '<span class="text-gray-400 text-sm">No cases</span>'}</div><div class="text-xs text-gray-500 mt-2">Click a case manager to show only their patients.</div></div>
-    <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Status", "Patient", "DMS No.", "Category", "Financial Category", "Cancer Type", "Journey Stage", "Open Issues", "Case Manager", "Supervisor", "Registered", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
-      pageRows.map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${esc(c.financial_category_name || "—")}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
-      '<tr><td colspan="13" class="p-6 text-center text-gray-400">No cases</td></tr>'}</tbody></table></div>${pager}`;
+    <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Status", "Patient", "DMS No.", "Phone", "Category", "Financial Category", "Cancer Type", "Journey Stage", "Open Issues", "Case Manager", "Supervisor", "Registered", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
+      pageRows.map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2 whitespace-nowrap">${esc(c.patient_phone || "—")}${phoneFlag(c.patient_phone)}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${esc(c.financial_category_name || "—")}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
+      '<tr><td colspan="14" class="p-6 text-center text-gray-400">No cases</td></tr>'}</tbody></table></div>${pager}`;
     $("cmMine").onchange = (e) => { showMine = e.target.checked; cmPage = 1; render(); };
     $("cmClosed").onchange = (e) => { showClosed = e.target.checked; cmPage = 1; render(); };
+    $("cmBadPh").onchange = (e) => { cmBadPhone = e.target.checked; cmPage = 1; render(); };
     $("cmGoNew").onclick = () => { tab = "new"; render(); };
     b.querySelectorAll("[data-cmf]").forEach((x) => (x.onclick = () => { cmCmFilter = cmCmFilter === x.dataset.cmf ? "" : x.dataset.cmf; cmPage = 1; render(); }));
     if ($("cmCmClear")) $("cmCmClear").onclick = () => { cmCmFilter = ""; cmPage = 1; render(); };
@@ -632,7 +639,7 @@
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to cases</button>
     <div class="bg-white rounded shadow p-5 mb-4"><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
       <span class="text-xs px-2 py-1 rounded ${edit ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-600"}">${edit ? "You can edit this case" : "View only"}</span></div>
-      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", c.financial_category_name)}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}</div></div>
+      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}<div><span class="text-gray-500">Phone:</span> ${esc(c.patient_phone ?? "—")}${phoneFlag(c.patient_phone)}${edit ? ' <button type="button" id="cmFixPhone" class="text-indigo-600 underline text-xs ml-1">Edit</button>' : ""}</div>${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", c.financial_category_name)}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}</div></div>
     ${patientPanel(c, edit)}
     ${journeyPanel(c, stages, jlog, editOpen)}
     ${clinicalPanel(x, edit)}
@@ -651,14 +658,15 @@
     bindJourney(c, stages);
     bindExtras(c, x);
     bindPatientEdit(c);
+    if ($("cmFixPhone")) $("cmFixPhone").onclick = () => { const d = $("pePhone")?.closest("details"); if (d) d.open = true; $("pePhone")?.scrollIntoView({ behavior: "smooth", block: "center" }); $("pePhone")?.focus(); };
   }
 
   /* ---------------- Patient main data (editable by the case manager / supervisor) ---------------- */
   function patientPanel(c, edit) {
     if (!edit) return "";
     const v = (x) => esc(x ?? "");
-    return `<details class="bg-white rounded shadow p-5 mb-4"><summary class="cursor-pointer font-bold">Edit patient main data</summary>
-      <p class="text-xs text-gray-500 my-2">Changes update the patient file itself and every case linked to this patient.</p>
+    return `<details class="bg-white rounded shadow p-5 mb-4" ${phoneIssue(c.patient_phone) ? "open" : ""}><summary class="cursor-pointer font-bold">Edit patient main data${phoneIssue(c.patient_phone) ? ' <span class="text-amber-700 text-xs font-normal">(phone needs checking)</span>' : ""}</summary>
+      <p class="text-xs text-gray-500 my-2">If any patient data is wrong or incomplete (phone, ID, age...), correct it here and press Save. Changes update the patient file itself and every case linked to this patient. Phone format: 01XXXXXXXXX (11 digits).</p>
       <div class="grid md:grid-cols-3 gap-3">
         ${input("peName", "Patient Name", "text", true, `value="${v(c.patient_name)}"`)}${input("peNid", "National ID", "text", false, `value="${v(c.patient_national_id)}"`)}${input("peDms", "DMS Number", "text", false, `value="${v(c.patient_dms_number)}"`)}
         ${input("pePhone", "Phone", "tel", false, `value="${v(c.patient_phone)}"`)}${input("peAge", "Age", "number", false, `min="0" max="120" value="${v(c.age)}"`)}${select("peGender", "Gender", GENDERS.map((g) => [g, g]))}
@@ -671,8 +679,10 @@
     $("peGender").value = c.gender || "";
     $("peSave").onclick = async () => {
       if (!val("peName")) return toast("Patient name is required", "error");
+      const ph = val("pePhone") ? cleanPhone(val("pePhone")) : null;
+      if (ph && phoneIssue(ph) && !confirm("This phone number looks incomplete or wrong. Save it anyway?")) return;
       try {
-        const r = await post("rpc/cm_update_patient_main", { p_case_id: c.id, p_name: val("peName"), p_national_id: val("peNid"), p_mr_code: val("peDms"), p_phone: val("pePhone"), p_age: val("peAge") === null ? null : Number(val("peAge")), p_gender: val("peGender"), p_cancer_type: val("peCancer") });
+        const r = await post("rpc/cm_update_patient_main", { p_case_id: c.id, p_name: val("peName"), p_national_id: val("peNid"), p_mr_code: val("peDms"), p_phone: ph, p_age: val("peAge") === null ? null : Number(val("peAge")), p_gender: val("peGender"), p_cancer_type: val("peCancer") });
         const w = r.data?.warning || r.data?.[0]?.warning;
         toast(w || "Patient data saved", w ? "error" : "success");
         render();
