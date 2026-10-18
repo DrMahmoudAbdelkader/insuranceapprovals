@@ -55,106 +55,132 @@ const SessionManager = (() => {
   let _idleTimer = null;
   let _warnTimer = null;
   let _refreshInterval = null;
-  let _isRefreshing = false;
+  let _refreshPromise = null;     // single-flight: concurrent callers share ONE request
   let _onExpired = null;
   let _started = false;
+  let _lastStamp = 0;
 
   const IDLE_WARN_MS = 25 * 60 * 1000;        // warn at 25 min idle
   const IDLE_LOGOUT_MS = 55 * 60 * 1000;      // hand off to onExpired at 55 min idle
-  const REFRESH_INTERVAL_MS = 4 * 60 * 1000;  // proactively refresh every 4 min
+  const REFRESH_CHECK_MS = 60 * 1000;         // check token expiry every minute
+  const REFRESH_BEFORE_MS = 5 * 60 * 1000;    // refresh when < 5 min of life left
+  const STAMP_THROTTLE_MS = 5000;
   const ACTIVITY_EVENTS = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'];
 
   function _http() {
-    // The rest of the app loads axios globally (see index.html) — reuse it
-    // instead of pulling in a second HTTP mechanism.
     if (typeof window !== 'undefined' && window.axios) return window.axios;
     return null;
   }
 
+  // ms-epoch expiry of the stored access token (0 if unreadable)
+  function _tokenExpiryMs() {
+    try {
+      const t = localStorage.getItem('access_token');
+      if (!t) return 0;
+      const p = JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return p.exp ? p.exp * 1000 : 0;
+    } catch (_) { return 0; }
+  }
+
+  // Shared "last activity" timestamp. index.html's F5-restore and other tabs read it;
+  // previously nothing ever wrote it, so an actively-working user was logged out on refresh.
+  function _stampActivity(force) {
+    const now = Date.now();
+    if (!force && now - _lastStamp < STAMP_THROTTLE_MS) return;
+    _lastStamp = now;
+    try { localStorage.setItem('last_activity', String(now)); } catch (_) {}
+  }
+
+  function _lastActivity() {
+    let v = 0;
+    try { v = parseInt(localStorage.getItem('last_activity') || '0', 10) || 0; } catch (_) {}
+    return Math.max(v, _lastStamp);
+  }
+
   /**
    * Exchanges the stored refresh_token for a new access_token.
-   * Returns true on success (localStorage already updated), false on
-   * failure (localStorage left untouched — caller decides what to do,
-   * exactly like the `if (!refreshed) throw err;` in index.html today).
+   * Single-flight: Supabase rotates refresh tokens, so two parallel refreshes
+   * would make the second one fail and could log the user out.
+   * Returns true/false; never clears localStorage itself.
    */
-  async function refreshAccessToken() {
+  function refreshAccessToken() {
+    if (_refreshPromise) return _refreshPromise;
     const refreshToken = localStorage.getItem('refresh_token');
-    if (!refreshToken) return false;
+    if (!refreshToken) return Promise.resolve(false);
 
     const axiosLib = _http();
     if (!axiosLib) {
       console.warn('[SessionManager] axios not available — cannot refresh token');
-      return false;
+      return Promise.resolve(false);
     }
 
-    if (_isRefreshing) {
-      // Avoid firing two refresh calls in parallel (e.g. the proactive
-      // interval and a 401 retry landing at the same time) — wait briefly
-      // and re-check localStorage instead of racing Supabase.
-      await new Promise(res => setTimeout(res, 300));
-      return !!localStorage.getItem('access_token');
-    }
-
-    _isRefreshing = true;
-    try {
-      const resp = await axiosLib.post(
-        `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
-        { refresh_token: refreshToken },
-        { headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' } }
-      );
-      if (!resp.data || !resp.data.access_token) return false;
-
-      localStorage.setItem('access_token', resp.data.access_token);
-      localStorage.setItem('refresh_token', resp.data.refresh_token || refreshToken);
-      console.log('[SessionManager] access token refreshed');
-      return true;
-    } catch (e) {
-      console.warn('[SessionManager] token refresh failed:', e.message);
-      return false;
-    } finally {
-      _isRefreshing = false;
-    }
+    _refreshPromise = (async () => {
+      try {
+        const resp = await axiosLib.post(
+          `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
+          { refresh_token: refreshToken },
+          { headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' } }
+        );
+        if (!resp.data || !resp.data.access_token) return false;
+        localStorage.setItem('access_token', resp.data.access_token);
+        localStorage.setItem('refresh_token', resp.data.refresh_token || refreshToken);
+        console.log('[SessionManager] access token refreshed');
+        return true;
+      } catch (e) {
+        console.warn('[SessionManager] token refresh failed:', e.message);
+        return false;
+      } finally {
+        _refreshPromise = null;
+      }
+    })();
+    return _refreshPromise;
   }
 
-  /**
-   * Call once after login / session restore succeeds. onExpiredCallback is
-   * index.html's handleSessionExpired — this file only ever calls it after
-   * IDLE_LOGOUT_MS of true inactivity; it never clears storage or reloads
-   * on its own.
-   */
+  async function _refreshIfNeeded() {
+    const exp = _tokenExpiryMs();
+    if (!exp || exp - Date.now() < REFRESH_BEFORE_MS) await refreshAccessToken();
+  }
+
   function start(onExpiredCallback) {
     _onExpired = typeof onExpiredCallback === 'function' ? onExpiredCallback : null;
-    if (_started) { // re-start (e.g. after re-login) instead of stacking timers/listeners
-      stop();
-    }
+    if (_started) stop();
     _started = true;
+    _stampActivity(true);
     _startActivityMonitor();
     _startTokenRefresh();
+    document.addEventListener('visibilitychange', _onVisible);
   }
 
   function stop() {
     _stopActivityMonitor();
     _stopTokenRefresh();
     _hideSessionWarning();
+    document.removeEventListener('visibilitychange', _onVisible);
     _started = false;
+  }
+
+  // Timers are throttled/frozen in background tabs; on return, re-evaluate from the
+  // shared timestamp and make sure the token is still fresh.
+  function _onVisible() {
+    if (document.visibilityState !== 'visible' || !_started) return;
+    if (Date.now() - _lastActivity() >= IDLE_LOGOUT_MS) { _onIdleDue(); return; }
+    _refreshIfNeeded();
+    _resetIdleTimers();
   }
 
   function _startActivityMonitor() {
     _resetIdleTimers();
-    ACTIVITY_EVENTS.forEach(evt => {
-      document.addEventListener(evt, _onUserActivity, { passive: true });
-    });
+    ACTIVITY_EVENTS.forEach(evt => document.addEventListener(evt, _onUserActivity, { passive: true }));
   }
 
   function _stopActivityMonitor() {
-    ACTIVITY_EVENTS.forEach(evt => {
-      document.removeEventListener(evt, _onUserActivity);
-    });
+    ACTIVITY_EVENTS.forEach(evt => document.removeEventListener(evt, _onUserActivity));
     if (_idleTimer) clearTimeout(_idleTimer);
     if (_warnTimer) clearTimeout(_warnTimer);
   }
 
   function _onUserActivity() {
+    _stampActivity(false);
     _resetIdleTimers();
     _hideSessionWarning();
   }
@@ -162,24 +188,36 @@ const SessionManager = (() => {
   function _resetIdleTimers() {
     if (_idleTimer) clearTimeout(_idleTimer);
     if (_warnTimer) clearTimeout(_warnTimer);
+    const idle = Math.max(0, Date.now() - _lastActivity());
+    _warnTimer = setTimeout(_onWarnDue, Math.max(1000, IDLE_WARN_MS - idle));
+    _idleTimer = setTimeout(_onIdleDue, Math.max(1000, IDLE_LOGOUT_MS - idle));
+  }
 
-    _warnTimer = setTimeout(_showSessionWarning, IDLE_WARN_MS);
-    _idleTimer = setTimeout(() => {
-      stop();
-      if (_onExpired) _onExpired();
-    }, IDLE_LOGOUT_MS);
+  // Another tab may have been active: trust the shared timestamp, not our own timer.
+  function _onWarnDue() {
+    const idle = Date.now() - _lastActivity();
+    if (idle >= IDLE_WARN_MS) _showSessionWarning();
+    else _warnTimer = setTimeout(_onWarnDue, Math.max(1000, IDLE_WARN_MS - idle));
+  }
+
+  function _onIdleDue() {
+    const idle = Date.now() - _lastActivity();
+    if (idle < IDLE_LOGOUT_MS) {
+      _idleTimer = setTimeout(_onIdleDue, Math.max(1000, IDLE_LOGOUT_MS - idle));
+      return;
+    }
+    stop();
+    if (_onExpired) _onExpired();
   }
 
   function _startTokenRefresh() {
     _stopTokenRefresh();
-    _refreshInterval = setInterval(() => { refreshAccessToken(); }, REFRESH_INTERVAL_MS);
+    _refreshInterval = setInterval(_refreshIfNeeded, REFRESH_CHECK_MS);
+    _refreshIfNeeded();
   }
 
   function _stopTokenRefresh() {
-    if (_refreshInterval) {
-      clearInterval(_refreshInterval);
-      _refreshInterval = null;
-    }
+    if (_refreshInterval) { clearInterval(_refreshInterval); _refreshInterval = null; }
   }
 
   function _showSessionWarning() {
@@ -199,6 +237,7 @@ const SessionManager = (() => {
       `;
       banner.addEventListener('click', () => {
         _hideSessionWarning();
+        _stampActivity(true);
         _resetIdleTimers();
         refreshAccessToken();
       });
@@ -238,7 +277,7 @@ const SessionManager = (() => {
       return await axiosCallFn();
     } catch (err) {
       const status = err.response && err.response.status;
-      if (status === 401 || status === 403) {
+      if (status === 401) {   // 403 is a permission problem, a refresh cannot fix it
         console.warn('[SessionManager] auth error — refreshing token and retrying');
         const ok = await refreshAccessToken();
         if (!ok) {
@@ -280,8 +319,8 @@ const SessionManager = (() => {
     overlay.style.display = 'flex';
 
     const timeout = setTimeout(() => {
-      overlay.querySelector('div > div:nth-child(2)').textContent =
-        'جاري الاتصال... (الاتصال الأول يستغرق أطول وقتاً)';
+      const sub = overlay.querySelector('div > div:nth-child(3)') || overlay.querySelector('div > div:nth-child(2)');
+      if (sub) sub.textContent = 'جاري الاتصال... (الاتصال الأول يستغرق أطول وقتاً)';
     }, 3000);
 
     return () => {
@@ -290,7 +329,7 @@ const SessionManager = (() => {
     };
   }
 
-  return { start, stop, refreshAccessToken, safeQuery, showConnectingOverlay };
+  return { start, stop, refreshAccessToken, safeQuery, showConnectingOverlay, _tokenExpiryMs };
 })();
 
 if (typeof window !== 'undefined') {

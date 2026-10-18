@@ -1,0 +1,746 @@
+/* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «إضافة موافقة جديدة» ══ v2 ══ */
+/**
+ * hi-approvals-entry.js — «إضافة موافقة جديدة» of the health-insurance workflow.
+ *
+ * v2 — what changed
+ *  FREEZE FIX  The old description search used a MutationObserver that watched the <select> it was itself rebuilding.
+ *              Observer callbacks run AFTER the `applying` flag had already been reset, so every rebuild re-triggered
+ *              snapshot() + apply() -> endless loop -> the whole page froze (and the master list was also being
+ *              overwritten with the filtered list). There is no observer any more: the description picker is a
+ *              self-contained combobox over an in-memory array with a debounced, capped render.
+ *  DESCRIPTIONS  One merged list = predefined_descriptions  ∪  every distinct description already used on a submitted approval
+ *              (usage count + last use). Used-but-not-predefined ones are flagged and can be promoted with one click or in bulk.
+ *              Adding a NEW description happens inside this page (no separate module). Before inserting, the text is compared
+ *              (Arabic-normalised) with everything that exists: an identical one is blocked ("use the existing"), similar ones are
+ *              listed with a "use this" button and need an explicit extra confirmation to add anyway.
+ *  ENTRY       The modal is built here (patient search, live approval-number validation, date helpers, insurance-data status,
+ *              description picker). index.html's old #addApprovalModal is no longer used.
+ *  LIST        Search modes (all / patient / national id / approval no. / insurance no. / law / description / patient id),
+ *              word-order-independent Arabic-tolerant matching (أ/إ/آ/ا ى/ي ة/ه), status + date + insurance-data + law filters,
+ *              sorting by patient id / name / approval no. / insurance no. / law / issue / expiry / status (click a header or use the
+ *              sort box), paging, summary chips, Excel export.
+ *
+ * Globals overridden (index.html stays untouched; modules load after it):  loadApprovals · showAddApprovalModal · addApproval
+ * Public API: window.HIApprovals { descriptions: {...}, validateApprovalNumber, openAddModal, reload }
+ *             window.InsuranceApprovals.validateApprovalNumber  (kept for backward compatibility)
+ *
+ * ASSUMPTION to confirm: table `predefined_descriptions` has ONE text column. The module reads a sample row and picks the first of
+ * description / description_text / text / name / title / label that exists (falls back to `description` when the table is empty).
+ */
+(function () {
+    'use strict';
+    console.log('🏥 HI Approvals Entry module loading...');
+    window.insuranceApprovalsReady = false;
+    window.hiApprovalsEntryReady = false;
+
+    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const U = window.RCM;
+    const esc = v => (U && U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c])));
+    const $ = id => document.getElementById(id);
+    const toast = (m, t) => (window.showToast ? window.showToast(m, t) : (typeof alert === 'function' ? alert(m) : console.log(m)));
+    const hdrs = () => (window.getHeaders ? window.getHeaders() : {});
+    const errMsg = e => (U && U.errMsg ? U.errMsg(e) : (e?.response?.data?.message || e?.message || ''));
+    const userId = () => (U && U.userId && U.userId()) || window.currentUser?.user?.id || null;
+    const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+    const localISO = (d = new Date()) => { const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+    const addDays = (iso, n) => { const [y, m, d] = iso.split('-').map(Number); return localISO(new Date(y, m - 1, d + n)); };
+    const daysBetween = (a, b) => { const pa = a.split('-').map(Number), pb = b.split('-').map(Number); return Math.round((new Date(pb[0], pb[1] - 1, pb[2]) - new Date(pa[0], pa[1] - 1, pa[2])) / 86400000); };
+
+    /* ══════════════════ Arabic-aware text helpers (pure — unit-tested in smoke-test.js) ══════════════════ */
+    const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩', FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+    function norm(s) {
+        return String(s ?? '').toLowerCase()
+            .replace(/[٠-٩]/g, d => AR_DIGITS.indexOf(d)).replace(/[۰-۹]/g, d => FA_DIGITS.indexOf(d))
+            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')           // diacritics + tatweel
+            .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+            .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    }
+    const tokens = s => norm(s).split(' ').filter(Boolean);
+    function bigrams(s) { const t = norm(s).replace(/\s/g, ''); const out = new Map(); for (let i = 0; i < t.length - 1; i++) { const g = t.slice(i, i + 2); out.set(g, (out.get(g) || 0) + 1); } return out; }
+    function dice(a, b) {
+        const A = bigrams(a), B = bigrams(b); let inter = 0, na = 0, nb = 0;
+        A.forEach(v => { na += v; }); B.forEach(v => { nb += v; });
+        if (!na || !nb) return 0;
+        A.forEach((v, k) => { if (B.has(k)) inter += Math.min(v, B.get(k)); });
+        return (2 * inter) / (na + nb);
+    }
+    // 0..1 — identical after normalisation = 1; containment of the shorter text counts as high similarity
+    function similarity(a, b) {
+        const na = norm(a), nb = norm(b);
+        if (!na || !nb) return 0;
+        if (na === nb) return 1;
+        const ta = new Set(na.split(' ')), tb = new Set(nb.split(' '));
+        let inter = 0; ta.forEach(t => { if (tb.has(t)) inter++; });
+        const jac = inter / (ta.size + tb.size - inter);
+        const shorter = na.length <= nb.length ? na : nb, longer = shorter === na ? nb : na;
+        const contain = (shorter.length >= 6 && longer.includes(shorter)) ? 0.55 + 0.4 * (shorter.length / longer.length) : 0;
+        return Math.max(dice(na, nb), jac, contain);
+    }
+    // PostgREST ilike pattern for one word: Arabic letter variants become single-char wildcards, %/_/\ and diacritics are dropped
+    function likeWord(w) {
+        let out = '';
+        for (const ch of String(w ?? '').replace(/[\u064B-\u065F\u0670\u0640]/g, '')) {
+            if ('أإآاٱىيةه'.includes(ch)) out += '_';
+            else if ('%_\\*,()"\''.includes(ch)) continue;
+            else out += ch;
+        }
+        return out;
+    }
+    const likeParams = (col, text) => String(text ?? '').trim().split(/\s+/).map(likeWord).filter(w => w.replace(/_/g, '')).map(w => `&${col}=ilike.*${encodeURIComponent(w)}*`).join('');
+
+    /* ══════════════════ approval number ══════════════════ */
+    function validateApprovalNumber(raw) {
+        const value = String(raw ?? '').trim().toUpperCase();
+        if (!/^\d{4}-[0-9A-Z]+$/.test(value)) return { ok: false, value, message: 'صيغة رقم الموافقة غير صحيحة — مثال: 2025-3147B0006706391 (السنة - ثم الرقم)' };
+        return { ok: true, value, year: Number(value.slice(0, 4)) };
+    }
+
+    /* ══════════════════ capped / paged GET ══════════════════ */
+    async function getCapped(url, cap = 1000) {
+        const PAGE = 1000, rows = [];
+        for (let from = 0; from < cap; from += PAGE) {
+            const to = Math.min(from + PAGE, cap) - 1;
+            const r = await axios.get(url, { headers: { ...hdrs(), Range: `${from}-${to}`, 'Range-Unit': 'items' } });
+            const part = r.data || [];
+            rows.push(...part);
+            if (part.length < to - from + 1) return { rows, truncated: false };
+        }
+        return { rows, truncated: true };
+    }
+
+    /* ══════════════════ DESCRIPTIONS SERVICE ══════════════════
+     * items: { text, key (normalised), predefinedId|null, used (count on approvals), lastUsed (issue_date|null) }          */
+    const D = (function () {
+        const TEXT_COLS = ['description', 'description_text', 'text', 'name', 'title', 'label'];
+        let textCol = null, hasCreatedBy = false;
+        let items = [], loadedAt = 0, inflight = null;
+        const TTL = 5 * 60 * 1000;
+
+        async function detectColumn() {
+            if (textCol) return textCol;
+            try {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/predefined_descriptions?select=*&limit=1`, { headers: hdrs() });
+                const row = (r.data || [])[0];
+                if (row) { textCol = TEXT_COLS.find(c => c in row) || Object.keys(row).find(k => typeof row[k] === 'string' && k !== 'id') || 'description'; hasCreatedBy = 'created_by' in row; }
+            } catch (e) { console.warn('predefined_descriptions probe failed', e?.message); }
+            return textCol || 'description';
+        }
+
+        async function fetchPredefined() {
+            const col = await detectColumn();
+            const rows = await window.fetchAllPages(`${SUPABASE_URL}/rest/v1/predefined_descriptions?select=*&order=id.asc`, hdrs());
+            return (rows || []).map(r => ({ id: r.id, text: String(r[col] ?? '').replace(/\s+/g, ' ').trim() })).filter(r => r.text);
+        }
+        async function fetchUsed() {
+            // one narrow column, newest first, hard-capped — enough to cover every distinct wording in practice
+            const out = [];
+            for (let from = 0; from < 20000; from += 1000) {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=description,issue_date&description=not.is.null&order=id.desc`,
+                    { headers: { ...hdrs(), Range: `${from}-${from + 999}`, 'Range-Unit': 'items' } });
+                const part = r.data || [];
+                out.push(...part);
+                if (part.length < 1000) break;
+            }
+            return out;
+        }
+
+        function merge(predefined, used) {
+            const map = new Map();
+            predefined.forEach(p => {
+                const key = norm(p.text); if (!key) return;
+                const cur = map.get(key);
+                if (!cur) map.set(key, { text: p.text, key, predefinedId: p.id, used: 0, lastUsed: null });
+                else if (cur.predefinedId == null) cur.predefinedId = p.id;
+            });
+            used.forEach(u => {
+                const text = String(u.description ?? '').replace(/\s+/g, ' ').trim(); const key = norm(text); if (!key) return;
+                let cur = map.get(key);
+                if (!cur) { cur = { text, key, predefinedId: null, used: 0, lastUsed: null }; map.set(key, cur); }
+                cur.used++;
+                if (u.issue_date && (!cur.lastUsed || u.issue_date > cur.lastUsed)) cur.lastUsed = u.issue_date;
+            });
+            return [...map.values()].sort((a, b) => (b.used - a.used) || a.text.localeCompare(b.text, 'ar'));
+        }
+
+        async function load(force) {
+            if (!force && items.length && Date.now() - loadedAt < TTL) return items;
+            if (inflight) return inflight;
+            inflight = (async () => {
+                const [pre, used] = await Promise.all([fetchPredefined().catch(e => { console.warn('predefined load failed', e); return []; }), fetchUsed().catch(e => { console.warn('used load failed', e); return []; })]);
+                items = merge(pre, used); loadedAt = Date.now();
+                return items;
+            })().finally(() => { inflight = null; });
+            return inflight;
+        }
+
+        // ranked search over the merged list (all words must appear; ranked by usage)
+        function search(list, q, limit = 60) {
+            const words = tokens(q);
+            if (!words.length) return list.slice(0, limit);
+            const hit = list.filter(i => words.every(w => i.key.includes(w)));
+            return hit.slice(0, limit);
+        }
+        // everything that already exists and resembles `text`, best first
+        function findSimilar(list, text, threshold = 0.62, limit = 6) {
+            const key = norm(text); if (!key) return { exact: null, similar: [] };
+            let exact = null; const sim = [];
+            for (const i of list) {
+                if (i.key === key) { exact = i; continue; }
+                const s = similarity(text, i.text);
+                if (s >= threshold) sim.push({ item: i, score: s });
+            }
+            sim.sort((a, b) => b.score - a.score);
+            return { exact, similar: sim.slice(0, limit) };
+        }
+
+        async function insertPredefined(text) {
+            const col = await detectColumn();
+            const body = { [col]: text };
+            if (hasCreatedBy) body.created_by = userId();
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/predefined_descriptions`, body, { headers: { ...hdrs(), Prefer: 'return=representation' } });
+            return Array.isArray(r.data) ? r.data[0] : r.data;
+        }
+        // add (after the duplicate guard) -> returns the merged item
+        async function add(text, { allowSimilar = false } = {}) {
+            const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+            if (clean.length < 3) throw new Error('الوصف قصير جدًا');
+            const list = await load(true);                                   // always compare against fresh data
+            const { exact, similar } = findSimilar(list, clean);
+            if (exact && exact.predefinedId != null) { const e = new Error('DUPLICATE'); e.exact = exact; throw e; }
+            if (!exact && similar.length && !allowSimilar) { const e = new Error('SIMILAR'); e.similar = similar; throw e; }
+            const row = await insertPredefined(clean);
+            loadedAt = 0; const fresh = await load(true);
+            return fresh.find(i => i.key === norm(clean)) || { text: clean, key: norm(clean), predefinedId: row?.id ?? null, used: 0, lastUsed: null };
+        }
+        async function promoteAll() {
+            const list = await load(true);
+            const todo = list.filter(i => i.predefinedId == null);
+            let done = 0;
+            for (const i of todo) { try { await insertPredefined(i.text); done++; } catch (e) { console.warn('promote failed', i.text, e?.message); } }
+            loadedAt = 0; await load(true);
+            return { total: todo.length, done };
+        }
+        return { load, search, findSimilar, add, promoteAll, insertPredefined, invalidate: () => { loadedAt = 0; }, get items() { return items; } };
+    })();
+
+    /* ══════════════════ shared look ══════════════════ */
+    function injectStyles() {
+        if ($('hiApprovalsStyles')) return;
+        const st = document.createElement('style'); st.id = 'hiApprovalsStyles';
+        st.textContent = `
+        .hia-card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+        .hia-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid transparent;cursor:pointer;transition:.15s}
+        .hia-chip:hover{filter:brightness(.97)}
+        .hia-badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700}
+        .hia-in{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;font-size:13px;outline:none;transition:.15s}
+        .hia-in:focus{border-color:#6366f1;box-shadow:0 0 0 3px rgba(99,102,241,.15)}
+        .hia-lbl{display:block;font-size:12px;font-weight:700;color:#475569;margin-bottom:4px}
+        .hia-btn{padding:8px 16px;border-radius:10px;font-weight:700;font-size:13px;border:1px solid transparent;cursor:pointer;transition:.15s}
+        .hia-btn:disabled{opacity:.55;cursor:not-allowed}
+        .hia-btn-primary{background:#4f46e5;color:#fff}.hia-btn-primary:hover:not(:disabled){background:#4338ca}
+        .hia-btn-ghost{background:#f1f5f9;color:#334155;border-color:#e2e8f0}.hia-btn-ghost:hover:not(:disabled){background:#e2e8f0}
+        .hia-table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
+        .hia-table th{position:sticky;top:0;background:#f8fafc;color:#475569;font-weight:700;text-align:right;padding:10px 12px;border-bottom:1px solid #e2e8f0;white-space:nowrap;cursor:pointer;user-select:none}
+        .hia-table th.nosort{cursor:default}
+        .hia-table td{padding:10px 12px;border-bottom:1px solid #f1f5f9;vertical-align:top}
+        .hia-table tbody tr:hover{background:#f8fafc}
+        .hia-pick{max-height:260px;overflow:auto;border:1px solid #cbd5e1;border-radius:10px;background:#fff}
+        .hia-pick-row{padding:8px 10px;border-bottom:1px solid #f1f5f9;cursor:pointer;font-size:13px;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+        .hia-pick-row:hover,.hia-pick-row.sel{background:#eef2ff}
+        .hia-ov{position:fixed;inset:0;z-index:10040;background:rgba(15,23,42,.55);display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto}
+        .hia-modal{background:#fff;border-radius:18px;box-shadow:0 25px 60px rgba(0,0,0,.35);width:100%;max-width:880px}
+        `;
+        document.head.appendChild(st);
+    }
+
+    /* ══════════════════ ADD-APPROVAL MODAL ══════════════════ */
+    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0 };
+
+    function closeModal() { const o = $('hiaOverlay'); if (o) o.remove(); document.removeEventListener('keydown', onEsc); }
+    function onEsc(e) { if (e.key === 'Escape') closeModal(); }
+
+    async function openAddModal() {
+        injectStyles(); closeModal();
+        Object.assign(M, { patient: null, desc: '', pick: null, saving: false });
+        const today = localISO();
+        const ov = document.createElement('div'); ov.id = 'hiaOverlay'; ov.className = 'hia-ov'; ov.dir = 'rtl';
+        ov.innerHTML = `
+        <div class="hia-modal">
+          <div style="background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;padding:18px 22px;border-radius:18px 18px 0 0;display:flex;justify-content:space-between;align-items:center">
+            <div><div style="font-size:18px;font-weight:800">إضافة موافقة تأمين صحي جديدة</div><div style="font-size:12px;opacity:.85">اختر المريض ثم أدخل بيانات الموافقة والوصف</div></div>
+            <button type="button" id="hiaClose" style="background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;width:34px;height:34px;font-size:18px;cursor:pointer">✕</button>
+          </div>
+          <div style="padding:20px 22px;display:grid;gap:18px">
+            <section class="hia-card" style="padding:14px">
+              <div style="font-weight:800;margin-bottom:8px">1) المريض</div>
+              <input id="hiaPatientQ" class="hia-in" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف (حرفان على الأقل)" autocomplete="off">
+              <div id="hiaPatientRes" class="hia-pick" style="display:none;margin-top:6px"></div>
+              <div id="hiaPatientChosen" style="margin-top:8px"></div>
+              <div id="hiaInsBar"></div>
+            </section>
+            <section class="hia-card" style="padding:14px">
+              <div style="font-weight:800;margin-bottom:8px">2) بيانات الموافقة</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
+                <div><label class="hia-lbl">رقم الموافقة</label><input id="hiaNum" class="hia-in" dir="ltr" placeholder="2025-3147B0006706391" autocomplete="off"><div id="hiaNumHint" style="font-size:11px;margin-top:3px;min-height:16px"></div></div>
+                <div><label class="hia-lbl">تاريخ الإصدار</label><input id="hiaIssue" type="date" class="hia-in" value="${today}"></div>
+                <div><label class="hia-lbl">تاريخ الانتهاء</label><input id="hiaExpiry" type="date" class="hia-in">
+                  <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap" id="hiaQuick">${[30, 60, 90, 180, 365].map(n => `<button type="button" class="hia-chip" data-add="${n}" style="background:#eef2ff;color:#4338ca">+${n} يوم</button>`).join('')}</div>
+                  <div id="hiaDur" style="font-size:11px;color:#64748b;margin-top:3px;min-height:16px"></div></div>
+              </div>
+            </section>
+            <section class="hia-card" style="padding:14px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px">
+                <div style="font-weight:800">3) وصف الموافقة</div>
+                <div id="hiaDescStat" style="font-size:11px;color:#64748b"></div>
+              </div>
+              <input id="hiaDescQ" class="hia-in" placeholder="ابحث في الأوصاف (الجاهزة + المستخدمة سابقًا) — اكتب كلمات من الوصف" autocomplete="off">
+              <div id="hiaDescList" class="hia-pick" style="margin-top:6px"><div style="padding:14px;text-align:center;color:#94a3b8">جاري تحميل الأوصاف…</div></div>
+              <div id="hiaDescChosen" style="margin-top:8px"></div>
+              <div style="margin-top:10px;border-top:1px dashed #cbd5e1;padding-top:10px">
+                <label class="hia-lbl">لا يوجد وصف مناسب؟ اكتب وصفًا جديدًا (يُقارَن تلقائيًا بالأوصاف الموجودة قبل الإضافة)</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap"><textarea id="hiaNewDesc" rows="2" class="hia-in" style="flex:1;min-width:220px" placeholder="نص الوصف الجديد"></textarea>
+                <button type="button" id="hiaAddDesc" class="hia-btn hia-btn-ghost" style="align-self:flex-start">➕ إضافة كوصف جاهز</button></div>
+                <div id="hiaNewDescMsg" style="margin-top:8px"></div>
+              </div>
+            </section>
+            <div id="hiaErr" style="color:#dc2626;font-weight:700;min-height:18px"></div>
+            <div style="display:flex;gap:10px;justify-content:flex-start">
+              <button type="button" id="hiaSave" class="hia-btn hia-btn-primary" style="min-width:140px">حفظ الموافقة</button>
+              <button type="button" id="hiaCancel" class="hia-btn hia-btn-ghost">إلغاء</button>
+            </div>
+          </div>
+        </div>`;
+        document.body.appendChild(ov);
+        document.addEventListener('keydown', onEsc);
+        wireModal();
+        // descriptions load in the background; the rest of the form is usable immediately
+        try { M.descItems = await D.load(); } catch (e) { M.descItems = []; console.warn(e); }
+        renderDescList(); updateDescStat();
+        $('hiaPatientQ')?.focus();
+    }
+
+    function wireModal() {
+        $('hiaClose').onclick = $('hiaCancel').onclick = closeModal;
+        $('hiaOverlay').addEventListener('mousedown', e => { if (e.target.id === 'hiaOverlay') e.target.dataset.down = '1'; });
+        $('hiaOverlay').addEventListener('mouseup', e => { if (e.target.id === 'hiaOverlay' && e.target.dataset.down) closeModal(); });
+
+        // patient search (debounced, stale responses ignored)
+        $('hiaPatientQ').addEventListener('input', debounce(async () => {
+            const q = $('hiaPatientQ').value.trim(); const box = $('hiaPatientRes');
+            if (q.length < 2) { box.style.display = 'none'; return; }
+            const seq = ++M.searchSeq;
+            box.style.display = 'block'; box.innerHTML = '<div style="padding:10px;color:#94a3b8">جاري البحث…</div>';
+            try {
+                const rows = await window.searchPatients(q, 30);
+                if (seq !== M.searchSeq) return;
+                box.innerHTML = rows.length ? rows.map(p => `<div class="hia-pick-row" data-pid="${esc(p.id)}"><div><b>${esc(p.name)}</b><div style="font-size:11px;color:#64748b" dir="ltr">${esc(p.national_id || '')}${p.patient_file_number ? ' · ملف ' + esc(p.patient_file_number) : ''}</div></div><span style="font-size:11px;color:#94a3b8">#${esc(p.id)}</span></div>`).join('') : '<div style="padding:10px;color:#94a3b8;text-align:center">لا توجد نتائج</div>';
+                box._rows = rows;
+            } catch (e) { if (seq === M.searchSeq) box.innerHTML = '<div style="padding:10px;color:#dc2626">خطأ في البحث</div>'; }
+        }, 300));
+        $('hiaPatientRes').addEventListener('click', e => {
+            const row = e.target.closest('[data-pid]'); if (!row) return;
+            const p = ($('hiaPatientRes')._rows || []).find(x => String(x.id) === row.dataset.pid); if (p) choosePatient(p);
+        });
+
+        // approval number
+        const num = $('hiaNum');
+        num.addEventListener('input', () => {
+            const pos = num.selectionStart; num.value = num.value.toUpperCase().replace(/\s+/g, ''); try { num.setSelectionRange(pos, pos); } catch (_) {}
+            const h = $('hiaNumHint'); if (!num.value) { h.textContent = ''; return; }
+            const v = validateApprovalNumber(num.value);
+            h.style.color = v.ok ? '#16a34a' : '#dc2626';
+            h.textContent = v.ok ? (v.year === new Date().getFullYear() ? '✓ الصيغة صحيحة' : `✓ الصيغة صحيحة — سنة ${v.year} تختلف عن السنة الحالية`) : 'الصيغة: السنة (4 أرقام) - ثم أحرف/أرقام';
+        });
+        num.addEventListener('blur', debounce(async () => {
+            const v = validateApprovalNumber(num.value); if (!v.ok) return;
+            try {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,patients(name)&approval_number=eq.${encodeURIComponent(v.value)}&limit=1`, { headers: hdrs() });
+                if (r.data && r.data.length) { const h = $('hiaNumHint'); h.style.color = '#dc2626'; h.textContent = `⚠ رقم الموافقة مسجل بالفعل${r.data[0].patients?.name ? ' للمريض ' + r.data[0].patients.name : ''}`; }
+            } catch (_) { /* the save-time check is authoritative */ }
+        }, 50));
+
+        // dates
+        const refreshDur = () => {
+            const i = $('hiaIssue').value, x = $('hiaExpiry').value, el = $('hiaDur'); if (!el) return;
+            if (!i || !x) { el.textContent = ''; return; }
+            const n = daysBetween(i, x); el.style.color = n < 0 ? '#dc2626' : '#64748b';
+            el.textContent = n < 0 ? 'تاريخ الانتهاء قبل الإصدار' : `مدة الصلاحية: ${n} يوم`;
+        };
+        $('hiaIssue').addEventListener('change', refreshDur); $('hiaExpiry').addEventListener('change', refreshDur);
+        $('hiaQuick').addEventListener('click', e => {
+            const b = e.target.closest('[data-add]'); if (!b) return;
+            const base = $('hiaIssue').value || localISO(); $('hiaExpiry').value = addDays(base, Number(b.dataset.add)); refreshDur();
+        });
+
+        // description picker
+        $('hiaDescQ').addEventListener('input', debounce(renderDescList, 150));
+        $('hiaDescList').addEventListener('click', e => {
+            const promote = e.target.closest('[data-promote]');
+            if (promote) { e.stopPropagation(); promoteOne(Number(promote.dataset.promote)); return; }
+            const row = e.target.closest('[data-di]'); if (!row) return;
+            const it = M.view?.[Number(row.dataset.di)]; if (it) chooseDesc(it);
+        });
+        $('hiaAddDesc').onclick = () => submitNewDescription(false);
+        $('hiaNewDescMsg').addEventListener('click', e => {
+            const use = e.target.closest('[data-use]'); if (use) { const it = M.descItems.find(i => i.key === use.dataset.use); if (it) { chooseDesc(it); $('hiaNewDesc').value = ''; $('hiaNewDescMsg').innerHTML = ''; } return; }
+            if (e.target.closest('[data-force]')) submitNewDescription(true);
+        });
+        $('hiaSave').onclick = saveApproval;
+    }
+
+    async function choosePatient(p) {
+        M.patient = p; $('hiaPatientRes').style.display = 'none'; $('hiaPatientQ').value = '';
+        $('hiaPatientChosen').innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;padding:8px 12px"><div><b>${esc(p.name)}</b> <span dir="ltr" style="color:#64748b;font-size:12px">${esc(p.national_id || '')}</span></div><button type="button" id="hiaChange" class="hia-chip" style="background:#fff;color:#4338ca;border-color:#c7d2fe">تغيير</button></div>`;
+        $('hiaChange').onclick = () => { M.patient = null; $('hiaPatientChosen').innerHTML = ''; $('hiaInsBar').innerHTML = ''; $('hiaPatientQ').focus(); };
+        const bar = $('hiaInsBar');
+        if (window.HIPatientInsurance) window.HIPatientInsurance.mountBar(bar, p.id).then(() => { if (bar && bar.firstElementChild) { const s = bar.querySelector('span[style*="92400e"]'); if (s) s.textContent = 'سيُطلب إدخاله إلزاميًا عند حفظ الموافقة'; } });
+    }
+
+    /* ── description picker ── */
+    function renderDescList() {
+        const list = $('hiaDescList'); if (!list) return;
+        const q = $('hiaDescQ')?.value || '';
+        M.view = D.search(M.descItems, q, 60);
+        if (!M.descItems.length) { list.innerHTML = '<div style="padding:14px;text-align:center;color:#94a3b8">لا توجد أوصاف بعد — أضف أول وصف من الأسفل</div>'; return; }
+        if (!M.view.length) { list.innerHTML = '<div style="padding:14px;text-align:center;color:#94a3b8">لا توجد أوصاف مطابقة — يمكنك إضافة هذا الوصف من الأسفل</div>'; return; }
+        list.innerHTML = M.view.map((it, i) => `<div class="hia-pick-row ${M.pick && M.pick.key === it.key ? 'sel' : ''}" data-di="${i}">
+            <div style="flex:1">${esc(it.text)}</div>
+            <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
+              ${it.used ? `<span class="hia-badge" style="background:#dcfce7;color:#166534" title="آخر استخدام ${esc(it.lastUsed || '')}">استُخدم ${it.used}×</span>` : '<span class="hia-badge" style="background:#f1f5f9;color:#64748b">جاهز</span>'}
+              ${it.predefinedId == null ? `<button type="button" class="hia-badge" data-promote="${M.descItems.indexOf(it)}" style="background:#fef3c7;color:#92400e;border:0;cursor:pointer" title="مستخدم في موافقات سابقة وغير موجود في الأوصاف الجاهزة">＋ اعتماد كوصف جاهز</button>` : ''}
+            </div></div>`).join('') + (M.view.length === 60 ? '<div style="padding:8px;text-align:center;font-size:11px;color:#94a3b8">يظهر أول 60 نتيجة — دقّق البحث</div>' : '');
+    }
+    function updateDescStat() {
+        const el = $('hiaDescStat'); if (!el) return;
+        const total = M.descItems.length, un = M.descItems.filter(i => i.predefinedId == null).length;
+        el.innerHTML = `${total} وصف${un ? ` · <button type="button" id="hiaPromoteAll" class="hia-chip" style="background:#fef3c7;color:#92400e;padding:2px 10px">${un} مستخدم سابقًا وغير معتمد — مزامنة الكل</button>` : ' · الأوصاف متزامنة مع الموافقات المسجلة ✓'}`;
+        const b = $('hiaPromoteAll'); if (b) b.onclick = async () => {
+            if (!confirm(`سيتم اعتماد ${un} وصف مستخدم في موافقات سابقة كأوصاف جاهزة. متابعة؟`)) return;
+            b.disabled = true;
+            try { const r = await D.promoteAll(); M.descItems = D.items; renderDescList(); updateDescStat(); toast(`تمت مزامنة ${r.done} من ${r.total} وصف`, r.done === r.total ? 'success' : 'info'); }
+            catch (e) { toast('فشلت المزامنة: ' + errMsg(e), 'error'); b.disabled = false; }
+        };
+    }
+    async function promoteOne(idx) {
+        const it = M.descItems[idx]; if (!it || it.predefinedId != null) return;
+        try { await D.insertPredefined(it.text); D.invalidate(); M.descItems = await D.load(true); renderDescList(); updateDescStat(); toast('تم اعتماد الوصف', 'success'); }
+        catch (e) { toast('تعذر الاعتماد: ' + errMsg(e), 'error'); }
+    }
+    function chooseDesc(it) {
+        M.pick = it; M.desc = it.text;
+        $('hiaDescChosen').innerHTML = `<div style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;padding:8px 12px;display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><div><div style="font-size:11px;color:#047857;font-weight:700">الوصف المختار</div>${esc(it.text)}</div><button type="button" id="hiaClearDesc" class="hia-chip" style="background:#fff;color:#047857;border-color:#a7f3d0">إزالة</button></div>`;
+        $('hiaClearDesc').onclick = () => { M.pick = null; M.desc = ''; $('hiaDescChosen').innerHTML = ''; renderDescList(); };
+        renderDescList();
+    }
+
+    async function submitNewDescription(force) {
+        const msg = $('hiaNewDescMsg'), ta = $('hiaNewDesc'), btn = $('hiaAddDesc');
+        const text = ta.value.replace(/\s+/g, ' ').trim();
+        if (text.length < 3) { msg.innerHTML = '<div style="color:#dc2626;font-weight:700">اكتب الوصف أولًا (3 أحرف على الأقل)</div>'; return; }
+        btn.disabled = true; msg.innerHTML = '<div style="color:#64748b">جاري المقارنة بالأوصاف الموجودة…</div>';
+        try {
+            const it = await D.add(text, { allowSimilar: force });
+            M.descItems = D.items; ta.value = ''; msg.innerHTML = '<div style="color:#16a34a;font-weight:700">✓ تمت إضافة الوصف واختياره</div>';
+            chooseDesc(it); updateDescStat(); toast('تمت إضافة الوصف الجاهز', 'success');
+        } catch (e) {
+            if (e.message === 'DUPLICATE') {
+                M.descItems = D.items;
+                msg.innerHTML = `<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:10px"><div style="color:#b91c1c;font-weight:800;margin-bottom:6px">هذا الوصف موجود بالفعل — لا حاجة لتكراره</div><div style="margin-bottom:8px">${esc(e.exact.text)}</div><button type="button" class="hia-btn hia-btn-primary" data-use="${esc(e.exact.key)}">استخدم الوصف الموجود</button></div>`;
+            } else if (e.message === 'SIMILAR') {
+                M.descItems = D.items;
+                msg.innerHTML = `<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:10px"><div style="color:#92400e;font-weight:800;margin-bottom:6px">وُجدت أوصاف مشابهة — راجعها قبل إضافة وصف جديد</div>
+                    ${e.similar.map(s => `<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;padding:6px 0;border-bottom:1px solid #fde68a"><div style="flex:1">${esc(s.item.text)}<div style="font-size:11px;color:#a16207">تشابه ${Math.round(s.score * 100)}%${s.item.used ? ` · استُخدم ${s.item.used}×` : ''}</div></div><button type="button" class="hia-btn hia-btn-primary" style="padding:4px 12px" data-use="${esc(s.item.key)}">استخدمه</button></div>`).join('')}
+                    <div style="margin-top:8px"><button type="button" class="hia-btn hia-btn-ghost" data-force="1">ليس مطابقًا — أضف وصفًا جديدًا رغم التشابه</button></div></div>`;
+            } else msg.innerHTML = `<div style="color:#dc2626;font-weight:700">تعذرت الإضافة: ${esc(errMsg(e))}</div>`;
+        } finally { btn.disabled = false; }
+    }
+
+    /* ── save ── */
+    async function saveApproval() {
+        if (M.saving) return;
+        const err = m => { const el = $('hiaErr'); if (el) el.textContent = m || ''; };
+        err('');
+        const pid = M.patient?.id, rawNum = $('hiaNum').value, issue = $('hiaIssue').value, expiry = $('hiaExpiry').value;
+        let desc = M.desc;
+        if (!pid) return err('اختر المريض أولًا');
+        if (!rawNum.trim() || !issue || !expiry) return err('أكمل رقم الموافقة وتاريخي الإصدار والانتهاء');
+        const v = validateApprovalNumber(rawNum); if (!v.ok) return err(v.message);
+        if (expiry < issue) return err('تاريخ الانتهاء قبل تاريخ الإصدار');
+        if (v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
+        // text typed in the "new description" box but never added: do not lose it silently
+        const pending = ($('hiaNewDesc')?.value || '').trim();
+        if (pending && !desc) return err('كتبت وصفًا جديدًا ولم تضفه — اضغط «إضافة كوصف جاهز» أو امسحه');
+
+        M.saving = true; const btn = $('hiaSave'); btn.disabled = true;
+        try {
+            const dup = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id&approval_number=eq.${encodeURIComponent(v.value)}&limit=1`, { headers: hdrs() });
+            if (dup.data && dup.data.length) { err('رقم الموافقة مسجل بالفعل'); return; }
+            const HI = window.HIPatientInsurance;
+            if (!HI) { err('وحدة بيانات التأمين غير محمّلة — أعد تحميل الصفحة'); return; }
+            if (!(await HI.ensureForPatient(pid))) { err('لم يتم حفظ الموافقة: بيانات التأمين الإلزامية لم تُستكمل'); return; }
+
+            const status = expiry < localISO() ? 'expired' : 'active';
+            await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, {
+                patient_id: parseInt(pid, 10), approval_number: v.value, issue_date: issue, expiry_date: expiry,
+                description: desc || null, status, created_by: userId()
+            }, { headers: hdrs() });
+
+            D.invalidate();                                              // the new approval changes the usage counts
+            closeModal();
+            if (typeof window.loadDashboard === 'function') { try { await window.loadDashboard(); } catch (_) {} }
+            await loadApprovals();
+            toast('تمت الإضافة', 'success');
+        } catch (e) { err('خطأ في الإضافة: ' + errMsg(e)); }
+        finally { M.saving = false; if ($('hiaSave')) $('hiaSave').disabled = false; }
+    }
+
+    /* ══════════════════ APPROVALS LIST ══════════════════ */
+    const STATUS_AR = { active: 'سارية', expired: 'منتهية', sent_to_insurance: 'أُرسلت للتأمين' };
+    const SEL = 'id,approval_number,issue_date,expiry_date,status,description,patient_id,patients(id,name,national_id,financial_state,insurance_number,usufruct_law)';
+    const SEL_INNER = SEL.replace('patients(', 'patients!inner(');
+    const SORTS = {
+        id: { label: 'ترتيب الإدخال', get: a => a.id, num: true },
+        patient_id: { label: 'رقم المريض (ID)', get: a => Number(a.patient_id) || 0, num: true },
+        name: { label: 'اسم المريض', get: a => a.patients?.name || '' },
+        approval_number: { label: 'رقم الموافقة', get: a => a.approval_number || '' },
+        insurance_number: { label: 'الرقم التأميني', get: a => a.patients?.insurance_number || '' },
+        law: { label: 'قانون الانتفاع', get: a => a.patients?.usufruct_law || '' },
+        issue_date: { label: 'تاريخ الإصدار', get: a => a.issue_date || '' },
+        expiry_date: { label: 'تاريخ الانتهاء', get: a => a.expiry_date || '' },
+        status: { label: 'الحالة', get: a => effStatus(a) },
+    };
+    const MODES = { all: 'الكل', name: 'اسم المريض', national_id: 'الرقم القومي', approval_number: 'رقم الموافقة', insurance_number: 'الرقم التأميني', law: 'قانون الانتفاع', description: 'الوصف', patient_id: 'رقم المريض (ID)' };
+    const L = { q: '', mode: 'all', status: 'all', ins: 'all', law: '', dateField: 'issue_date', from: '', to: '', sort: 'id', dir: 'desc', page: 1, size: 25, rows: [], truncated: false, names: null, seq: 0, mounted: false };
+
+    function effStatus(a) {
+        if (a.status === 'sent_to_insurance') return 'sent_to_insurance';
+        if (a.status === 'expired' || (a.expiry_date && a.expiry_date < localISO())) return 'expired';
+        return 'active';
+    }
+    const isIns = p => !!(L.names && L.names.has(String(p?.financial_state ?? '').trim().toLowerCase()));
+    const insMissing = a => isIns(a.patients) && (!a.patients?.insurance_number || !a.patients?.usufruct_law);
+
+    function serverFilters() {
+        let f = '';
+        const today = localISO();
+        if (L.status === 'active') f += `&status=eq.active&expiry_date=gte.${today}`;
+        else if (L.status === 'expired') f += `&or=(status.eq.expired,expiry_date.lt.${today})`;
+        else if (L.status === 'sent_to_insurance') f += '&status=eq.sent_to_insurance';
+        if (L.from) f += `&${L.dateField}=gte.${encodeURIComponent(L.from)}`;
+        if (L.to) f += `&${L.dateField}=lte.${encodeURIComponent(L.to)}`;
+        return f;
+    }
+    function searchQueries() {
+        const q = L.q.trim(), f = serverFilters();
+        const one = (select, extra) => `select=${select}${extra}${f}`;
+        const m = L.mode, qs = [];
+        const add = (inner, extra) => qs.push(one(inner ? SEL_INNER : SEL, extra));
+        if ((m === 'all' || m === 'approval_number') && likeParams('approval_number', q)) add(false, likeParams('approval_number', q));
+        if ((m === 'all' || m === 'name') && likeParams('patients.name', q)) add(true, likeParams('patients.name', q));
+        if ((m === 'all' || m === 'national_id') && likeParams('patients.national_id', q)) add(true, likeParams('patients.national_id', q));
+        if ((m === 'all' || m === 'insurance_number') && likeParams('patients.insurance_number', q)) add(true, likeParams('patients.insurance_number', q));
+        if ((m === 'all' || m === 'law') && likeParams('patients.usufruct_law', q)) add(true, likeParams('patients.usufruct_law', q));
+        if ((m === 'all' || m === 'description') && likeParams('description', q)) add(false, likeParams('description', q));
+        if ((m === 'all' || m === 'patient_id') && /^\d+$/.test(q)) add(false, `&patient_id=eq.${q}`);
+        return qs;
+    }
+    function serverOrder() {
+        const dir = L.dir === 'asc' ? 'asc' : 'desc';
+        const m = { id: 'id', patient_id: 'patient_id', approval_number: 'approval_number', issue_date: 'issue_date', expiry_date: 'expiry_date', status: 'status', name: 'patients(name)', insurance_number: 'patients(insurance_number)', law: 'patients(usufruct_law)' }[L.sort] || 'id';
+        return `&order=${m}.${dir}.nullslast,id.desc`;
+    }
+
+    async function fetchRows() {
+        const q = L.q.trim();
+        const run = async (qstr, cap) => {
+            try { return await getCapped(`${SUPABASE_URL}/rest/v1/approvals?${qstr}${serverOrder()}`, cap); }
+            catch (e) {
+                if (e?.response?.status === 400 && /patients\(/.test(serverOrder())) {          // PostgREST without embedded ordering -> newest first, client sorts
+                    return getCapped(`${SUPABASE_URL}/rest/v1/approvals?${qstr}&order=id.desc`, cap);
+                }
+                throw e;
+            }
+        };
+        if (!q) return run(`select=${SEL}${serverFilters()}`, 3000);
+        const qs = searchQueries();
+        if (!qs.length) return { rows: [], truncated: false };
+        const parts = await Promise.all(qs.map(s => run(s, 1000)));
+        const byId = new Map(); parts.forEach(p => p.rows.forEach(r => byId.set(r.id, r)));
+        return { rows: [...byId.values()], truncated: parts.some(p => p.truncated) };
+    }
+
+    function clientView() {
+        let rows = L.rows;
+        if (L.ins === 'missing') rows = rows.filter(insMissing);
+        else if (L.ins === 'complete') rows = rows.filter(a => isIns(a.patients) && !insMissing(a));
+        else if (L.ins === 'non') rows = rows.filter(a => !isIns(a.patients));
+        if (L.law) rows = rows.filter(a => (a.patients?.usufruct_law || '') === L.law);
+        const s = SORTS[L.sort] || SORTS.id, mul = L.dir === 'asc' ? 1 : -1;
+        return [...rows].sort((a, b) => {
+            const x = s.get(a), y = s.get(b);
+            const ex = x === '' || x === null || x === undefined, ey = y === '' || y === null || y === undefined;
+            if (ex !== ey) return ex ? 1 : -1;                                   // empty values always last
+            const c = s.num ? (x - y) : String(x).localeCompare(String(y), 'ar', { numeric: true });
+            return c ? c * mul : (b.id - a.id);
+        });
+    }
+
+    async function mountToolbar(box) {
+        if ($('hiaToolbar')) return;
+        injectStyles();
+        const bar = document.createElement('div'); bar.id = 'hiaToolbar'; bar.dir = 'rtl'; bar.className = 'hia-card'; bar.style.cssText = 'padding:14px;margin-bottom:14px';
+        let laws = []; try { laws = window.HIPatientInsurance ? await window.HIPatientInsurance.getLawOptions() : []; } catch (_) {}
+        bar.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+            <div style="font-size:17px;font-weight:800">سجل موافقات التأمين الصحي</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" id="hiaExport" class="hia-btn hia-btn-ghost">⬇ تصدير Excel</button>
+              <button type="button" id="hiaNew" class="hia-btn hia-btn-primary">➕ موافقة جديدة</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
+            <div style="grid-column:span 2;min-width:240px"><label class="hia-lbl">بحث</label>
+              <div style="display:flex;gap:6px"><select id="hiaMode" class="hia-in" style="max-width:150px">${Object.entries(MODES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+              <input id="hiaQ" class="hia-in" placeholder="اكتب كلمات البحث — الترتيب غير مهم، والهمزات/الياء/التاء المربوطة متسامح فيها" autocomplete="off"></div></div>
+            <div><label class="hia-lbl">الحالة</label><select id="hiaStatus" class="hia-in"><option value="all">الكل</option><option value="active">سارية</option><option value="expired">منتهية</option><option value="sent_to_insurance">أُرسلت للتأمين</option></select></div>
+            <div><label class="hia-lbl">بيانات التأمين</label><select id="hiaIns" class="hia-in"><option value="all">الكل</option><option value="missing">ناقصة</option><option value="complete">مكتملة</option><option value="non">مرضى غير تأمين</option></select></div>
+            <div><label class="hia-lbl">قانون الانتفاع</label><select id="hiaLaw" class="hia-in"><option value="">الكل</option>${laws.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join('')}</select></div>
+            <div><label class="hia-lbl">فلتر التاريخ</label><select id="hiaDateField" class="hia-in"><option value="issue_date">تاريخ الإصدار</option><option value="expiry_date">تاريخ الانتهاء</option></select></div>
+            <div><label class="hia-lbl">من</label><input id="hiaFrom" type="date" class="hia-in"></div>
+            <div><label class="hia-lbl">إلى</label><input id="hiaTo" type="date" class="hia-in"></div>
+            <div><label class="hia-lbl">ترتيب حسب</label><div style="display:flex;gap:6px"><select id="hiaSort" class="hia-in">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('')}</select><button type="button" id="hiaDir" class="hia-btn hia-btn-ghost" title="عكس الاتجاه" style="padding:6px 12px">↓</button></div></div>
+            <div><label class="hia-lbl">عدد الصفوف</label><select id="hiaSize" class="hia-in"><option>25</option><option>50</option><option>100</option><option>250</option></select></div>
+            <div style="display:flex;align-items:flex-end"><button type="button" id="hiaReset" class="hia-btn hia-btn-ghost" style="width:100%">إعادة ضبط</button></div>
+          </div>
+          <div id="hiaChips" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"></div>`;
+        box.parentNode.insertBefore(bar, box);
+        const reload = () => { L.page = 1; loadApprovals(); };
+        const rerender = () => { L.page = 1; render(); };
+        $('hiaQ').addEventListener('input', debounce(() => { L.q = $('hiaQ').value; reload(); }, 400));
+        $('hiaMode').onchange = () => { L.mode = $('hiaMode').value; if (L.q.trim()) reload(); };
+        ['hiaStatus', 'hiaDateField', 'hiaFrom', 'hiaTo'].forEach(id => $(id).addEventListener('change', () => { L.status = $('hiaStatus').value; L.dateField = $('hiaDateField').value; L.from = $('hiaFrom').value; L.to = $('hiaTo').value; reload(); }));
+        $('hiaIns').onchange = () => { L.ins = $('hiaIns').value; rerender(); };
+        $('hiaLaw').onchange = () => { L.law = $('hiaLaw').value; rerender(); };
+        $('hiaSort').onchange = () => { L.sort = $('hiaSort').value; sortChanged(); };
+        $('hiaDir').onclick = () => { L.dir = L.dir === 'asc' ? 'desc' : 'asc'; sortChanged(); };
+        $('hiaSize').onchange = () => { L.size = Number($('hiaSize').value); rerender(); };
+        $('hiaNew').onclick = openAddModal;
+        $('hiaExport').onclick = exportExcel;
+        $('hiaReset').onclick = () => {
+            Object.assign(L, { q: '', mode: 'all', status: 'all', ins: 'all', law: '', dateField: 'issue_date', from: '', to: '', sort: 'id', dir: 'desc', page: 1 });
+            $('hiaQ').value = ''; $('hiaMode').value = 'all'; $('hiaStatus').value = 'all'; $('hiaIns').value = 'all'; $('hiaLaw').value = ''; $('hiaDateField').value = 'issue_date'; $('hiaFrom').value = ''; $('hiaTo').value = ''; $('hiaSort').value = 'id';
+            loadApprovals();
+        };
+        bar.addEventListener('click', e => {                                    // summary chips act as quick filters
+            const c = e.target.closest('[data-chip]'); if (!c) return;
+            const [k, v] = c.dataset.chip.split(':');
+            if (k === 'status') { L.status = v; $('hiaStatus').value = v; reload(); } else if (k === 'ins') { L.ins = v; $('hiaIns').value = v; rerender(); }
+        });
+        box.addEventListener('click', e => {
+            const th = e.target.closest('th[data-sort]');
+            if (th) { const k = th.dataset.sort; if (L.sort === k) L.dir = L.dir === 'asc' ? 'desc' : 'asc'; else { L.sort = k; L.dir = (k === 'id' || k.endsWith('_date')) ? 'desc' : 'asc'; } $('hiaSort').value = L.sort; sortChanged(); return; }
+            const ed = e.target.closest('[data-hi-edit-patient]');
+            if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => loadApprovals() }); return; }
+            const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
+            const cp = e.target.closest('[data-copy]'); if (cp && navigator.clipboard) { navigator.clipboard.writeText(cp.dataset.copy).then(() => toast('تم النسخ', 'success')); }
+        });
+        L.mounted = true;
+    }
+    // server-side sort needs a re-fetch only when the capped set could differ (big sets); small sets sort locally
+    function sortChanged() { $('hiaDir').textContent = L.dir === 'asc' ? '↑' : '↓'; if (L.truncated) { L.page = 1; loadApprovals(); } else { L.page = 1; render(); } }
+
+    function renderChips(all, view) {
+        const el = $('hiaChips'); if (!el) return;
+        const act = all.filter(a => effStatus(a) === 'active').length, exp = all.filter(a => effStatus(a) === 'expired').length, miss = all.filter(insMissing).length;
+        const chip = (key, label, n, bg, fg) => `<span class="hia-chip" data-chip="${key}" style="background:${bg};color:${fg}">${label} <b>${n.toLocaleString()}</b></span>`;
+        el.innerHTML = chip('status:all', 'المعروض', view.length, '#eef2ff', '#4338ca') + chip('status:active', 'سارية', act, '#dcfce7', '#166534') + chip('status:expired', 'منتهية', exp, '#fee2e2', '#991b1b') + chip('ins:missing', 'بيانات تأمين ناقصة', miss, '#fef3c7', '#92400e')
+            + (L.truncated ? '<span class="hia-chip" style="background:#fff7ed;color:#c2410c;cursor:default">تم عرض أول مجموعة فقط — ضيّق البحث أو الفلاتر</span>' : '');
+    }
+
+    function render() {
+        const box = $('approvalsList'); if (!box) return;
+        const rows = clientView();
+        renderChips(L.rows, rows);
+        const pages = Math.max(1, Math.ceil(rows.length / L.size)); if (L.page > pages) L.page = pages;
+        const slice = rows.slice((L.page - 1) * L.size, L.page * L.size);
+        const arrow = k => L.sort === k ? (L.dir === 'asc' ? ' ▲' : ' ▼') : '';
+        const th = (k, label) => `<th data-sort="${k}">${label}${arrow(k)}</th>`;
+        const miss = '<span class="hia-badge" style="background:#fee2e2;color:#991b1b">ناقص</span>';
+        const today = localISO();
+        const body = slice.map(a => {
+            const p = a.patients || {}, st = effStatus(a), ins = isIns(p);
+            const left = a.expiry_date ? daysBetween(today, a.expiry_date) : null;
+            const stBadge = st === 'active' ? 'background:#dcfce7;color:#166534' : st === 'expired' ? 'background:#fee2e2;color:#991b1b' : 'background:#dbeafe;color:#1e40af';
+            const leftTxt = st === 'active' && left !== null ? `<div style="font-size:11px;color:${left <= 14 ? '#c2410c' : '#64748b'}">متبقي ${left} يوم</div>` : (st === 'expired' && left !== null ? `<div style="font-size:11px;color:#94a3b8">منذ ${-left} يوم</div>` : '');
+            return `<tr>
+              <td><div style="font-weight:700">${esc(p.name || 'غير محدد')}</div><div style="font-size:11px;color:#64748b" dir="ltr">${esc(p.national_id || '')} · #${esc(a.patient_id ?? '')}</div></td>
+              <td><span dir="ltr" style="font-family:monospace">${esc(a.approval_number)}</span> <button type="button" data-copy="${esc(a.approval_number)}" title="نسخ" style="border:0;background:none;cursor:pointer;color:#94a3b8">⧉</button></td>
+              <td><span class="hia-badge" style="${stBadge}">${esc(STATUS_AR[st] || st)}</span>${leftTxt}</td>
+              <td style="white-space:nowrap"><div>${esc(a.issue_date || '')}</div><div style="color:#64748b">${esc(a.expiry_date || '')}</div></td>
+              <td>${ins ? (p.insurance_number ? `<b dir="ltr">${esc(p.insurance_number)}</b>` : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
+              <td>${ins ? (p.usufruct_law ? esc(p.usufruct_law) : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
+              <td style="max-width:260px;font-size:12px;color:#475569" title="${esc(a.description || '')}">${esc((a.description || '').length > 90 ? a.description.slice(0, 90) + '…' : (a.description || ''))}</td>
+              <td>${ins ? `<button type="button" data-hi-edit-patient="${esc(p.id)}" class="hia-chip" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️ ${(p.insurance_number && p.usufruct_law) ? 'تعديل' : 'إدخال'} بيانات التأمين</button>` : ''}</td>
+            </tr>`;
+        }).join('');
+        const pager = pages > 1 ? `<div style="display:flex;gap:6px;justify-content:center;align-items:center;margin-top:12px;flex-wrap:wrap">
+            <button type="button" class="hia-chip" data-page="${Math.max(1, L.page - 1)}" style="background:#f1f5f9">السابق</button>
+            <span style="font-size:12px;color:#475569">صفحة ${L.page} من ${pages} — ${rows.length.toLocaleString()} سجل</span>
+            <button type="button" class="hia-chip" data-page="${Math.min(pages, L.page + 1)}" style="background:#f1f5f9">التالي</button></div>` : `<div style="text-align:center;font-size:12px;color:#64748b;margin-top:10px">${rows.length.toLocaleString()} سجل</div>`;
+        box.innerHTML = `<div class="hia-card" dir="rtl" style="overflow:hidden"><div style="overflow:auto;max-height:70vh"><table class="hia-table"><thead><tr>
+            ${th('name', 'المريض')}${th('approval_number', 'رقم الموافقة')}${th('status', 'الحالة')}${th('issue_date', 'الإصدار / الانتهاء')}${th('insurance_number', 'الرقم التأميني')}${th('law', 'قانون الانتفاع')}<th class="nosort">الوصف</th><th class="nosort"></th></tr></thead>
+            <tbody>${body || '<tr><td colspan="8" style="text-align:center;color:#94a3b8;padding:30px">لا توجد نتائج</td></tr>'}</tbody></table></div></div>${pager}`;
+    }
+
+    async function loadApprovals() {
+        const box = $('approvalsList'); if (!box) return;
+        await mountToolbar(box);
+        const seq = ++L.seq;
+        box.innerHTML = '<div class="hia-card" style="padding:30px;text-align:center;color:#94a3b8">جاري التحميل…</div>';
+        try {
+            const [res, names] = await Promise.all([fetchRows(), window.HIPatientInsurance ? window.HIPatientInsurance.getInsuranceStateNames().catch(() => null) : null]);
+            if (seq !== L.seq) return;                                          // a newer request owns the screen
+            L.names = names; L.rows = res.rows; L.truncated = res.truncated;
+            $('hiaDir').textContent = L.dir === 'asc' ? '↑' : '↓';
+            render();
+        } catch (e) {
+            if (seq !== L.seq) return;
+            box.innerHTML = '<div class="hia-card" style="padding:20px;color:#dc2626">تعذر تحميل الموافقات: ' + esc(errMsg(e)) + '</div>';
+        }
+    }
+
+    function exportExcel() {
+        const rows = clientView();
+        if (!rows.length) { toast('لا توجد بيانات للتصدير', 'error'); return; }
+        if (typeof XLSX === 'undefined') { toast('مكتبة Excel غير محمّلة', 'error'); return; }
+        const safe = v => (U && U.xlsxSafe) ? U.xlsxSafe(v) : ((typeof v === 'string' && /^[=+\-@\t\r]/.test(v)) ? "'" + v : v);
+        const data = rows.map(a => ({
+            'المريض': safe(a.patients?.name || ''), 'رقم المريض': a.patient_id, 'الرقم القومي': safe(a.patients?.national_id || ''), 'رقم الموافقة': safe(a.approval_number),
+            'الحالة': STATUS_AR[effStatus(a)], 'تاريخ الإصدار': a.issue_date, 'تاريخ الانتهاء': a.expiry_date,
+            'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? (a.patients?.usufruct_law || '') : ''), 'الوصف': safe(a.description || '')
+        }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Approvals');
+        XLSX.writeFile(wb, `approvals_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.xlsx`);
+    }
+
+    /* ══════════════════ overrides + public API ══════════════════ */
+    // index.html's addApproval() read the old modal; callers now just open the new one
+    async function addApproval() { return openAddModal(); }
+    async function showAddApprovalModal() { return openAddModal(); }
+
+    window.loadApprovals = loadApprovals;
+    window.showAddApprovalModal = showAddApprovalModal;
+    window.addApproval = addApproval;
+    window.InsuranceApprovals = { validateApprovalNumber };
+    window.HIApprovals = {
+        descriptions: { norm, similarity, findSimilar: D.findSimilar, search: D.search, likeWord, load: D.load, add: D.add, promoteAll: D.promoteAll },
+        validateApprovalNumber, openAddModal, reload: loadApprovals
+    };
+
+    function init() {
+        try { injectStyles(); } catch (_) {}
+        window.insuranceApprovalsReady = true; window.hiApprovalsEntryReady = true;
+        console.log('✅ HI Approvals Entry module ready');
+    }
+    if (typeof document !== 'undefined' && document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();

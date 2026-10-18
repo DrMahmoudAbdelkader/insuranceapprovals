@@ -5,11 +5,15 @@
  * العمليات (O.R.) / زرع النخاع (BMT) / الرعاية المركزة (ICU) — together with
  * their cumulative DIRECT revenue in each of those departments to date.
  *
- * "Direct revenue" here always means rows where department_id = sub_department_id
- * for one of these 3 departments — i.e. real collected revenue, matching the
- * exact same definition used by the patient-balance lookup in revenue.js.
- * Cross-tracking rows (main≠sub) are intentionally excluded so nothing is
- * double-counted.
+ * "Direct revenue" = rows where department_id = sub_department_id for one of these 3 departments
+ * (same definition as the single-patient balance lookup in revenue.js). Cross-tracking rows
+ * (main≠sub) are excluded so nothing is double-counted.
+ *
+ * Patched: stable paging (order had no unique tiebreaker -> rows could be duplicated/skipped between pages),
+ * department scope from AccessControl (a dept-scoped user no longer sees other departments' patients),
+ * escaped output (XSS), cent-safe totals, stale-refresh guard + visible error state, permission guard,
+ * safe Excel export, Arabic-digit tolerant search, duplicate sidebar injection removed
+ * (loader.js builds the button and calls refreshPatientBalances() on open).
  */
 (function () {
     console.log('🩺 Patient Cross-Revenue Balances Module loading...');
@@ -17,6 +21,12 @@
     window.patientBalancesModuleReady = false;
 
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const U = window.RCM;
+    const esc = v => (U && U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
+    const num = v => (U && U.num ? U.num(v) : (Number(v) || 0));
+    const round2 = v => (U && U.round2 ? U.round2(v) : Math.round((Number(v) + Number.EPSILON) * 100) / 100);
+    const errMsg = e => (U && U.errMsg ? U.errMsg(e) : (e?.response?.data?.message || e?.message || ''));
+    const toast = (m, t) => { if (window.showToast) window.showToast(m, t); };
 
     // Keep this list in sync with CROSS_REVENUE_DEPT_KEYWORDS in revenue.js
     const CROSS_REVENUE_DEPT_KEYWORDS = [
@@ -31,10 +41,29 @@
     }
 
     let crossDepts = [];       // [{id, name_ar}]
-    let allRows = [];          // raw aggregated rows: [{patientId, patientName, nationalId, deptId, deptName, total, count, lastDate}]
+    let allRows = [];          // [{patientId, patientName, nationalId, deptId, deptName, total, count, lastDate}]
     let activeDeptFilter = 'all';
+    let _seq = 0;
 
     function getHeaders() { return window.getHeaders ? window.getHeaders() : {}; }
+
+    function canView() {
+        if (window.AccessControl && window.AccessControl.canAccess) return window.AccessControl.canAccess('patientBalances');
+        return true;   // legacy: loader.js already gates the sidebar button by role
+    }
+    function canExport() { return canView(); }
+
+    // null = all departments, array = only these ids (same rule revenue.js uses)
+    function allowedDeptIds() {
+        if (window.AccessControl && window.AccessControl.allowedDepartmentIds) return window.AccessControl.allowedDepartmentIds();
+        const ids = window.currentUserAllowedDeptIds;
+        return Array.isArray(ids) && ids.length ? ids.map(Number) : null;
+    }
+
+    // Arabic-Indic digits -> Latin so searching a national ID works with either keyboard
+    const normDigits = s => String(s || '')
+        .replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[\u06F0-\u06F9]/g, d => String(d.charCodeAt(0) - 0x06F0));
 
     async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
         if (typeof window.fetchAllPages === 'function') {
@@ -48,7 +77,7 @@
             allData = allData.concat(pageData);
             if (pageData.length < pageSize) break;
             offset += pageSize;
-            if (offset > 200000) break;
+            if (offset > 200000) throw new Error('عدد السجلات أكبر من الحد المسموح للعرض');   // was a silent break -> wrong totals
         }
         return allData;
     }
@@ -118,86 +147,61 @@
         return true;
     }
 
-    function addSidebarButton() {
-        let sidebar = document.querySelector('.w-64 .space-y-2');
-        if (!sidebar) sidebar = document.querySelector('.p-4.space-y-2');
-        if (!sidebar) sidebar = document.querySelector('.w-64.bg-white.shadow-md .p-4.space-y-2');
-        if (!sidebar) {
-            const buttons = document.querySelectorAll('.sidebar-btn');
-            if (buttons.length > 0 && buttons[0].parentElement) sidebar = buttons[0].parentElement;
-        }
-        if (!sidebar) return false;
-        if (document.querySelector('button[data-module="patientBalancesSection"]')) return true;
-
-        const button = document.createElement('button');
-        button.setAttribute('data-module', 'patientBalancesSection');
-        button.className = 'sidebar-btn w-full text-right p-3 rounded-lg hover:bg-gray-100 flex items-center justify-between';
-        button.innerHTML = `<span>🩺 أرصدة المرضى المتقاطعة</span><i class="ri-user-heart-line"></i>`;
-        button.onclick = () => {
-            document.querySelectorAll('.section').forEach(sec => sec.classList.add('hidden'));
-            const sec = document.getElementById('patientBalancesSection');
-            if (sec) sec.classList.remove('hidden');
-            document.querySelectorAll('.sidebar-btn').forEach(btn => btn.classList.remove('bg-gray-100'));
-            button.classList.add('bg-gray-100');
-            refreshPatientBalances();
-        };
-        sidebar.appendChild(button);
-        return true;
-    }
-
     async function loadCrossDepts() {
-        const headers = getHeaders();
-        const res = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true`, { headers });
-        crossDepts = (res.data || []).filter(d => isCrossRevenueDept(d.name_ar));
+        const res = await axios.get(`${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&is_active=eq.true&order=id.asc`, { headers: getHeaders() });
+        const allowed = allowedDeptIds();
+        crossDepts = (res.data || []).filter(d => isCrossRevenueDept(d.name_ar))
+            .filter(d => !allowed || allowed.includes(Number(d.id)));          // dept-scoped users only see their departments
+
+        if (activeDeptFilter !== 'all' && !crossDepts.some(d => String(d.id) === String(activeDeptFilter))) activeDeptFilter = 'all';
 
         const sel = document.getElementById('pbDeptFilter');
         if (sel) {
             sel.innerHTML = '<option value="all">كل الأقسام الثلاثة</option>' +
-                crossDepts.map(d => `<option value="${d.id}">${d.name_ar}</option>`).join('');
+                crossDepts.map(d => `<option value="${esc(d.id)}">${esc(d.name_ar)}</option>`).join('');
+            sel.value = activeDeptFilter;
         }
     }
 
-    async function loadPatientBalances() {
-        const tbody = document.getElementById('pbTableBody');
-        if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-8">جاري التحميل...</td></tr>';
-
+    async function loadPatientBalances(seq) {
         if (crossDepts.length === 0) {
             allRows = [];
             renderPatientBalancesTable();
             return;
         }
 
-        const headers = getHeaders();
-        const deptIds = crossDepts.map(d => d.id).join(',');
+        const deptIds = crossDepts.map(d => encodeURIComponent(d.id)).join(',');
 
-        // Direct entries only: department_id = sub_department_id, both within
-        // the 3 cross-revenue departments. This is the exact same definition
-        // used for the single-patient balance lookup in revenue.js.
+        // Direct entries only: department_id = sub_department_id, both inside the allowed cross-revenue departments.
+        // Unique tiebreaker (id) keeps offset paging stable.
         const query = `${SUPABASE_URL}/rest/v1/revenue_entries` +
-            `?select=patient_id,department_id,sub_department_id,total_value,revenue_date,patients(name,national_id)` +
-            `&department_id=in.(${deptIds})&sub_department_id=in.(${deptIds})&order=revenue_date.desc`;
+            `?select=id,patient_id,department_id,sub_department_id,total_value,revenue_date,patients(name,national_id)` +
+            `&department_id=in.(${deptIds})&sub_department_id=in.(${deptIds})&order=revenue_date.desc,id.desc`;
 
-        const data = await fetchAllPages(query, headers);
-        const directRows = data.filter(r => r.department_id === r.sub_department_id);
+        const data = await fetchAllPages(query, getHeaders());
+        if (seq !== _seq) return;
+        const directRows = data.filter(r => String(r.department_id) === String(r.sub_department_id));
+
+        const deptName = {};
+        crossDepts.forEach(d => { deptName[String(d.id)] = d.name_ar; });
 
         // Aggregate by patient + department
         const map = {};
         for (const r of directRows) {
             const key = `${r.patient_id}__${r.department_id}`;
             if (!map[key]) {
-                const dept = crossDepts.find(d => d.id === r.department_id);
                 map[key] = {
                     patientId: r.patient_id,
                     patientName: r.patients?.name || 'غير معروف',
                     nationalId: r.patients?.national_id || '-',
                     deptId: r.department_id,
-                    deptName: dept ? dept.name_ar : '-',
+                    deptName: deptName[String(r.department_id)] || '-',
                     total: 0,
                     count: 0,
                     lastDate: r.revenue_date,
                 };
             }
-            map[key].total += (r.total_value || 0);
+            map[key].total = round2(map[key].total + num(r.total_value));
             map[key].count += 1;
             if (r.revenue_date > map[key].lastDate) map[key].lastDate = r.revenue_date;
         }
@@ -211,29 +215,33 @@
         renderPatientBalancesTable();
     }
 
+    function filteredRows() {
+        const search = normDigits((document.getElementById('pbSearchInput')?.value || '').trim()).toLowerCase();
+        let rows = allRows;
+        if (activeDeptFilter !== 'all') rows = rows.filter(r => String(r.deptId) === String(activeDeptFilter));
+        if (search) rows = rows.filter(r =>
+            r.patientName.toLowerCase().includes(search) || normDigits(r.nationalId).includes(search)
+        );
+        return rows;
+    }
+
     function renderPatientBalancesTable() {
         const tbody = document.getElementById('pbTableBody');
         const summary = document.getElementById('pbSummaryCards');
         if (!tbody) return;
 
-        const search = (document.getElementById('pbSearchInput')?.value || '').trim().toLowerCase();
-
-        let rows = allRows;
-        if (activeDeptFilter !== 'all') rows = rows.filter(r => r.deptId === parseInt(activeDeptFilter));
-        if (search) rows = rows.filter(r =>
-            r.patientName.toLowerCase().includes(search) || (r.nationalId || '').includes(search)
-        );
+        const rows = filteredRows();
 
         if (rows.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-8">لا توجد بيانات</td></tr>';
         } else {
             tbody.innerHTML = rows.map(r => `
                 <tr class="hover:bg-gray-50 border-b">
-                    <td class="p-2">${r.patientName}</td>
-                    <td class="p-2">${r.nationalId}</td>
-                    <td class="p-2">${r.deptName}</td>
+                    <td class="p-2">${esc(r.patientName)}</td>
+                    <td class="p-2">${esc(r.nationalId)}</td>
+                    <td class="p-2">${esc(r.deptName)}</td>
                     <td class="p-2">${r.count}</td>
-                    <td class="p-2">${r.lastDate || '-'}</td>
+                    <td class="p-2">${esc(r.lastDate || '-')}</td>
                     <td class="p-2 font-bold text-emerald-700">${r.total.toLocaleString()}</td>
                 </tr>
             `).join('');
@@ -241,7 +249,7 @@
 
         if (summary) {
             const totalPatients = new Set(rows.map(r => r.patientId)).size;
-            const totalValue = rows.reduce((s, r) => s + r.total, 0);
+            const totalValue = round2(rows.reduce((s, r) => s + r.total, 0));
             const totalEntries = rows.reduce((s, r) => s + r.count, 0);
             summary.innerHTML = `
                 <div class="bg-cyan-50 rounded-lg p-3 text-center">
@@ -261,28 +269,38 @@
     }
 
     async function refreshPatientBalances() {
+        const tbody = document.getElementById('pbTableBody');
+        if (!canView()) {
+            if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-amber-600 py-8">غير مصرح لك بعرض هذه الوحدة</td></tr>';
+            return;
+        }
+        const seq = ++_seq;
+        if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-8">جاري التحميل...</td></tr>';
         try {
             await loadCrossDepts();
-            await loadPatientBalances();
+            if (seq !== _seq) return;
+            await loadPatientBalances(seq);
         } catch (e) {
+            if (seq !== _seq) return;
             console.error('Error loading patient balances:', e);
-            window.showToast && window.showToast('خطأ في تحميل أرصدة المرضى', 'error');
+            allRows = [];
+            if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-red-500 py-8">حدث خطأ في تحميل أرصدة المرضى</td></tr>';
+            toast('خطأ في تحميل أرصدة المرضى: ' + esc(errMsg(e)), 'error');
         }
     }
 
+    // A cell starting with = + - @ is executed as a formula by Excel
+    const safeCell = v => (typeof v === 'string' && /^[=+\-@\t\r]/.test(v)) ? "'" + v : v;
+
     function exportPatientBalancesToExcel() {
-        const search = (document.getElementById('pbSearchInput')?.value || '').trim().toLowerCase();
-        let rows = allRows;
-        if (activeDeptFilter !== 'all') rows = rows.filter(r => r.deptId === parseInt(activeDeptFilter));
-        if (search) rows = rows.filter(r =>
-            r.patientName.toLowerCase().includes(search) || (r.nationalId || '').includes(search)
-        );
-        if (!rows.length) { window.showToast && window.showToast('لا توجد بيانات للتصدير', 'error'); return; }
+        if (!canExport()) { toast('غير مصرح لك بالتصدير', 'error'); return; }
+        const rows = filteredRows();
+        if (!rows.length) { toast('لا توجد بيانات للتصدير', 'error'); return; }
 
         const exportRows = rows.map(r => ({
-            'المريض': r.patientName,
-            'الرقم القومي': r.nationalId,
-            'القسم': r.deptName,
+            'المريض': safeCell(r.patientName),
+            'الرقم القومي': safeCell(r.nationalId),
+            'القسم': safeCell(r.deptName),
             'عدد الإدخالات': r.count,
             'آخر تاريخ خدمة': r.lastDate || '-',
             'الرصيد الحالي (ج.م)': r.total,
@@ -290,15 +308,15 @@
         const ws = XLSX.utils.json_to_sheet(exportRows);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'أرصدة المرضى');
-        XLSX.writeFile(wb, `patient_cross_revenue_balances_${new Date().toISOString().slice(0,10)}.xlsx`);
-        window.showToast && window.showToast('تم تصدير الملف بنجاح', 'success');
+        const d = (U && U.localISODate) ? U.localISODate(new Date()) : (() => { const n = new Date(), p = x => String(x).padStart(2, '0'); return `${n.getFullYear()}-${p(n.getMonth() + 1)}-${p(n.getDate())}`; })();
+        XLSX.writeFile(wb, `patient_cross_revenue_balances_${d}.xlsx`);
+        toast('تم تصدير الملف بنجاح', 'success');
     }
 
     async function init() {
         console.log('🩺 Initializing Patient Cross-Revenue Balances Module...');
         try {
             createSection();
-            addSidebarButton();
 
             window.refreshPatientBalances = refreshPatientBalances;
             window.onPatientBalancesDeptFilterChange = onPatientBalancesDeptFilterChange;

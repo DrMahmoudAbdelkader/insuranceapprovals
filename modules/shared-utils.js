@@ -8,7 +8,10 @@
  *  - window.fetchUserNamesBatch(ids)             — one API call for N user names
  *  - window.getSharedRole()                      — cached profile+role (one call per session)
  *  - window.fetchAllPages(baseQuery, headers)    — paginated fetcher with retry
- *  - window.batchFetch(ids, table, idCol, select)— batch IN() lookup
+ *  - window.batchFetch(ids, table, idCol, select)— batch IN() lookup (chunked, non-throwing)
+ *  - window.RCM                                  — shared helpers (escapeHtml, LOCAL dates, chunking,
+ *                                                  safe PostgREST terms, print helpers, fetchIn ...)
+ *  - window.clearAllCaches()                     — wipe every client cache (called on logout)
  */
 
 (function () {
@@ -21,6 +24,88 @@
     function getHeaders() {
         return window.getHeaders ? window.getHeaders() : {};
     }
+
+    // ── RCM helpers ───────────────────────────────────────────────────────────
+    // One implementation of what every module re-invented (and got subtly wrong).
+    const RCM = {
+        escapeHtml(v) {
+            return String(v ?? '').replace(/[&<>"'`]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;', '`':'&#96;' }[c]));
+        },
+        num(v) { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : 0; },
+        round2(v) { return Math.round((RCM.num(v) + Number.EPSILON) * 100) / 100; },
+        // Latin digits regardless of browser locale (ar-EG renders Arabic-Indic digits)
+        money(v, min = 0) { return RCM.num(v).toLocaleString('en-US', { minimumFractionDigits: min, maximumFractionDigits: 2 }); },
+        // YYYY-MM-DD in LOCAL time. new Date().toISOString() is UTC: in Cairo it returns the
+        // previous day 00:00-03:00, and new Date(y,m,1).toISOString() returns the LAST day of the previous month.
+        localISODate(d = new Date()) {
+            const p = n => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+        },
+        monthBounds(d = new Date()) {
+            return { first: RCM.localISODate(new Date(d.getFullYear(), d.getMonth(), 1)),
+                     last:  RCM.localISODate(new Date(d.getFullYear(), d.getMonth() + 1, 0)) };
+        },
+        daysAgo(n) { const d = new Date(); d.setDate(d.getDate() - n); return RCM.localISODate(d); },
+        // timestamp-column ranges: `col=lte.2026-10-31` means 00:00 UTC of the 31st and drops that whole day.
+        dayStartISO(dateStr)     { return new Date(`${dateStr}T00:00:00`).toISOString(); },
+        nextDayStartISO(dateStr) { const d = new Date(`${dateStr}T00:00:00`); d.setDate(d.getDate() + 1); return d.toISOString(); },
+        // safe value for PostgREST or()/ilike (drops , ( ) " \ * %)
+        searchTerm(q) { return String(q ?? '').replace(/[,()"\\*%]/g, ' ').replace(/\s+/g, ' ').trim(); },
+        intId(v) { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; },
+        intIds(arr) { return [...new Set((arr || []).map(RCM.intId).filter(n => n !== null))]; },
+        chunk(arr, size = 100) { const out = []; for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size)); return out; },
+        debounce(fn, ms = 350) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; },
+        // "latest request wins": const tok = seq.next(); ...await...; if (!seq.isCurrent(tok)) return;
+        sequence() { let n = 0; return { next: () => ++n, isCurrent: t => t === n }; },
+        fileStamp() { return new Date().toISOString().slice(0, 19).replace(/:/g, '-'); },
+        // Excel/CSV formula-injection guard for exported text cells
+        xlsxSafe(v) { return (typeof v === 'string' && /^[=+\-@\t\r]/.test(v)) ? "'" + v : v; },
+        // After a session restore window.currentUser has only the id (no email) -> use the profile.
+        userDisplayName() {
+            try {
+                const p = window.currentUserProfile || JSON.parse(localStorage.getItem('_cachedUserProfile') || 'null');
+                if (p && (p.full_name || p.username)) return p.full_name || p.username;
+            } catch (_) {}
+            return window.currentUser?.user?.email?.split('@')[0] || 'المستخدم';
+        },
+        userId() { return window.currentUser?.user?.id || _getCurrentUserId(); },
+        canDo(moduleId) { try { return window.AccessControl ? window.AccessControl.canAccess(moduleId) : true; } catch (_) { return true; } },
+        toast(msg, type = 'info') { if (typeof window.showToast === 'function') window.showToast(msg, type); else console.log(`[toast:${type}]`, msg); },
+        // Open the print window SYNCHRONOUSLY inside the click handler (popup blockers refuse
+        // windows opened after an await), fill it in later with writeAndPrint().
+        openPrintWindow(title = '') {
+            const w = window.open('', '_blank');
+            if (w) { try { w.document.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><title>${RCM.escapeHtml(title)}</title></head><body style="font-family:Arial;text-align:center;padding:40px">جاري التحضير...</body></html>`); w.document.close(); } catch (_) {} }
+            return w;
+        },
+        // write final HTML and print once images (logo) have loaded
+        writeAndPrint(win, html) {
+            if (!win || win.closed) return false;
+            win.document.open(); win.document.write(html); win.document.close();
+            const go = () => { try { win.focus(); win.print(); } catch (_) {} };
+            const pendingImgs = Array.from(win.document.images || []).filter(i => !i.complete);
+            if (!pendingImgs.length) { setTimeout(go, 150); return true; }
+            let pending = pendingImgs.length;
+            const done = () => { if (--pending <= 0) setTimeout(go, 100); };
+            pendingImgs.forEach(i => { i.addEventListener('load', done); i.addEventListener('error', done); });
+            setTimeout(go, 4000);
+            return true;
+        },
+        errMsg(e) { return e?.response?.data?.message || e?.response?.data?.hint || e?.message || 'خطأ غير معروف'; },
+        // GET with an IN() list split into URL-safe chunks. THROWS on failure
+        // (use this where a missing row would silently produce a wrong total).
+        async fetchIn(table, col, ids, select = '*', extra = '') {
+            const clean = RCM.intIds(ids);
+            if (!clean.length) return [];
+            const out = [];
+            for (const part of RCM.chunk(clean, 120)) {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=${select}&${col}=in.(${part.join(',')})${extra}`, { headers: getHeaders() });
+                out.push(...(r.data || []));
+            }
+            return out;
+        },
+    };
+    window.RCM = RCM;
 
     // ── 0. Owner-only lock ────────────────────────────────────────────────────
     // Gates a small set of "system asset" modules (prescribing dashboard,
@@ -66,16 +151,16 @@
     //   ?or=(name.ilike.*term*,national_id.ilike.*term*,patient_file_number.ilike.*term*)
     //
     window.searchPatients = async function searchPatients(query, limit = 20) {
-        const q = query.trim();
+        // Sanitised: a comma / parenthesis / quote typed by the user used to break the
+        // or=(...) grammar -> PostgREST 400 -> "خطأ في البحث".
+        const q = RCM.searchTerm(query);
         if (q.length < 2) return [];
-
         const enc = encodeURIComponent(q);
         const url =
             `${SUPABASE_URL}/rest/v1/patients` +
             `?select=id,name,national_id,patient_file_number,financial_state` +
             `&or=(name.ilike.*${enc}*,national_id.ilike.*${enc}*,patient_file_number.ilike.*${enc}*)` +
-            `&limit=${limit}`;
-
+            `&order=name.asc&limit=${Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200)}`;
         try {
             const res = await axios.get(url, { headers: getHeaders() });
             return res.data || [];
@@ -94,22 +179,20 @@
         const unique = [...new Set(userIds.filter(Boolean))];
         if (unique.length === 0) return {};
 
-        const uncached = unique.filter(id => !_userNameCache.has(id));
-        if (uncached.length > 0) {
+        const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const uncached = unique.filter(id => !_userNameCache.has(id) && UUID.test(String(id)));
+        for (const part of RCM.chunk(uncached, 80)) {
             try {
                 const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uncached.join(',')})`,
+                    `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${part.join(',')})`,
                     { headers: getHeaders() }
                 );
-                (res.data || []).forEach(p => {
-                    _userNameCache.set(p.id, p.full_name || 'غير معروف');
-                });
-                uncached.forEach(id => {
-                    if (!_userNameCache.has(id)) _userNameCache.set(id, 'غير معروف');
-                });
+                (res.data || []).forEach(p => { _userNameCache.set(p.id, p.full_name || 'غير معروف'); });
+                part.forEach(id => { if (!_userNameCache.has(id)) _userNameCache.set(id, 'غير معروف'); });
             } catch (e) {
+                // do NOT cache the failure: a transient error must not turn every name into
+                // 'غير معروف' for the rest of the session
                 console.error('[fetchUserNamesBatch] error', e);
-                uncached.forEach(id => _userNameCache.set(id, 'غير معروف'));
             }
         }
 
@@ -202,6 +285,9 @@
     // back to the original sequential walk if the count can't be read
     // (e.g. RLS/policy hides the count header) so it still works either way.
     window.fetchAllPages = async function fetchAllPages(baseQuery, headers, pageSize = 1000) {
+        // offset paging over an UNORDERED query can repeat/skip rows between pages
+        if (!/[?&]order=/.test(baseQuery)) console.warn('[fetchAllPages] no order= in query — add a unique sort (order=id.asc)');
+        headers = headers || getHeaders();
         const MAX_RETRY = 3;
         const CONCURRENCY = 6;
         const OFFSET_CEILING = 500000;
@@ -321,21 +407,22 @@
     // Usage: batchFetch([1,2,3], 'patients', 'id', 'id,name,national_id')
     window.batchFetch = async function batchFetch(ids, table, idCol, selectCols) {
         if (!ids || ids.length === 0) return [];
-        const unique = [...new Set(ids.filter(Boolean))];
+        const unique = [...new Set(ids.filter(v => v !== null && v !== undefined && v !== ''))];
         if (unique.length === 0) return [];
-
-        const url =
-            `${SUPABASE_URL}/rest/v1/${table}` +
-            `?select=${selectCols}` +
-            `&${idCol}=in.(${unique.join(',')})`;
-
-        try {
-            const res = await axios.get(url, { headers: getHeaders() });
-            return res.data || [];
-        } catch (e) {
-            console.error(`[batchFetch] ${table} error`, e);
-            return [];
+        const lit = v => /^-?\d+$/.test(String(v)) ? String(v) : `"${String(v).replace(/["\\,()]/g, '')}"`;
+        const out = [];
+        for (const part of RCM.chunk(unique, 120)) {          // thousands of ids overflow the URL limit
+            const url = `${SUPABASE_URL}/rest/v1/${table}?select=${selectCols}&${idCol}=in.(${part.map(lit).join(',')})`;
+            try {
+                const res = await axios.get(url, { headers: getHeaders() });
+                out.push(...(res.data || []));
+            } catch (e) {
+                // contract kept for modules not reviewed here: log + partial result.
+                // Where a missing row means a WRONG TOTAL use RCM.fetchIn(), which throws.
+                console.error(`[batchFetch] ${table} error`, e);
+            }
         }
+        return out;
     };
 
     // ── 6. PersistentCache — IndexedDB-backed cache that survives page reloads ──
@@ -377,8 +464,19 @@
             get: async (key) => { const v = await run('readonly', s => s.get(key)); return v === undefined ? null : v; },
             set: async (key, value) => { await run('readwrite', s => s.put(value, key)); },
             del: async (key) => { await run('readwrite', s => s.delete(key)); },
+            clear: async () => { await run('readwrite', s => s.clear()); },
         };
     })();
+
+    // ── 7. Wipe every client-side cache ──────────────────────────────────────
+    // IndexedDB PersistentCache, sessionStorage reference cache and the in-memory AppCache all
+    // outlived logout (it only did localStorage.clear()) -> next user on a shared PC could be
+    // served the previous user's cached rows.
+    window.clearAllCaches = async function clearAllCaches() {
+        try { Object.keys(sessionStorage).filter(k => k.startsWith('_refcache_')).forEach(k => sessionStorage.removeItem(k)); } catch (_) {}
+        try { if (window.AppCache && window.AppCache.invalidate) window.AppCache.invalidate(); } catch (_) {}
+        try { await window.PersistentCache.clear(); } catch (_) {}
+    };
 
     console.log('✅ shared-utils.js loaded');
 })();

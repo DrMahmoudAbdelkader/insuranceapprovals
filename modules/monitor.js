@@ -1,138 +1,177 @@
 /**
  * Monitor Module — Pending Decree Monitoring
- * FIX: Patient search now uses a single OR query (was 3 parallel calls)
- * Extracted from index.html inline script.
+ *
+ * FIXES in this version
+ *  - Stored XSS / broken handlers: patient names, decree numbers, free-text
+ *    "action needed" and notes were concatenated into innerHTML and into inline
+ *    onclick="...('name')" strings. A name containing ' or " broke the click,
+ *    and a crafted value ran script with access to the session tokens in
+ *    localStorage. All values are escaped; row actions use data-attributes.
+ *  - Duplicate protection: the same decree number could be registered for the
+ *    same patient any number of times (double click / re-entry). Blocked while
+ *    an open entry for that patient + decree already exists; save is locked
+ *    against double clicks.
+ *  - "Executed by": archive-decrees.js shows a "نفذ بواسطة" column but it was
+ *    filled from created_by (who REGISTERED the decree). Completion now records
+ *    completed_by (needs the column — see sql/rcm_integration_fixes.sql; if it
+ *    does not exist yet the update transparently retries without it).
+ *  - Completing / deleting use conditional updates (status=neq.completed) so a
+ *    record already archived by someone else cannot be changed or deleted from a
+ *    stale screen.
+ *  - Patient search: debounced, out-of-order responses ignored.
+ *  - Load: explicit limit + stable order.
+ *
+ * NOTE: the sidebar entry "متابعة القرارات المغلقة" (id: enhancedmonitor) belongs
+ * to enhanced-monitor.js. This module serves the older #monitorSection screen and
+ * overrides the same-named inline functions from index.html.
  */
 
 (function () {
     'use strict';
 
+    if (!window.RCM) { console.error('monitor: shared-utils.js (window.RCM) is required'); return; }
+    const U = window.RCM;
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const $ = id => document.getElementById(id);
+    const _seq = U.sequence();
+    let _saving = false;
 
-    // FIX: replaced 3 parallel axios.get calls with window.searchPatients()
-    async function searchPatientsForMonitoring() {
-        const searchTerm = document.getElementById('monitorPatientSearch').value.trim();
-        const resultsDiv = document.getElementById('monitorPatientDropdown');
+    // ── Patient search ───────────────────────────────────────────────────────
+    async function _searchNow() {
+        const input = $('monitorPatientSearch');
+        const resultsDiv = $('monitorPatientDropdown');
+        if (!input || !resultsDiv) return;
+        const term = input.value.trim();
+        if (term.length < 2) { resultsDiv.classList.add('hidden'); return; }
 
-        if (searchTerm.length < 2) {
-            resultsDiv.classList.add('hidden');
-            return;
-        }
-
+        const tok = _seq.next();
         try {
-            // Use the global searchPatients function (single optimized query)
-            let patients = [];
-            if (typeof window.searchPatients === 'function') {
-                patients = await window.searchPatients(searchTerm, 50);
-            } else {
-                // Fallback: use the optimized OR query directly
-                const response = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&or=(name.ilike.%25${encodeURIComponent(searchTerm)}%25,national_id.ilike.%25${encodeURIComponent(searchTerm)}%25,patient_file_number.ilike.%25${encodeURIComponent(searchTerm)}%25)&limit=50`,
-                    { headers: window.getHeaders() }
-                );
-                patients = response.data || [];
-            }
+            const safe = encodeURIComponent(U.searchTerm(term));
+            const patients = typeof window.searchPatients === 'function'
+                ? await window.searchPatients(term, 50)
+                : (await axios.get(
+                    `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number` +
+                    `&or=(name.ilike.*${safe}*,national_id.ilike.*${safe}*,patient_file_number.ilike.*${safe}*)&order=name.asc&limit=50`,
+                    { headers: window.getHeaders() })).data || [];
+            if (!_seq.isCurrent(tok)) return;
 
-            if (patients.length > 0) {
-                resultsDiv.innerHTML = patients.map(p => `
-                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100" onclick="selectPatientForMonitoring(${p.id}, '${p.name.replace(/'/g, "\\'")}', '${p.national_id || ''}')">
-                        <div class="font-semibold">${p.name}</div>
+            resultsDiv.innerHTML = patients.length
+                ? patients.map(p => `
+                    <div class="p-3 border-b cursor-pointer hover:bg-gray-100 mon-patient-row"
+                         data-id="${U.escapeHtml(p.id)}" data-name="${U.escapeHtml(p.name)}" data-nid="${U.escapeHtml(p.national_id || '')}">
+                        <div class="font-semibold">${U.escapeHtml(p.name)}</div>
                         <div class="text-sm text-gray-600">
-                            الرقم القومي: ${p.national_id || '-'}
-                            ${p.patient_file_number ? '| رقم الملف: ' + p.patient_file_number : ''}
+                            الرقم القومي: ${U.escapeHtml(p.national_id || '-')}
+                            ${p.patient_file_number ? '| رقم الملف: ' + U.escapeHtml(p.patient_file_number) : ''}
                         </div>
-                    </div>`).join('');
-                resultsDiv.classList.remove('hidden');
-            } else {
-                resultsDiv.innerHTML = '<div class="p-3 text-center text-gray-500">لا توجد نتائج</div>';
-                resultsDiv.classList.remove('hidden');
-            }
+                    </div>`).join('')
+                : '<div class="p-3 text-center text-gray-500">لا توجد نتائج</div>';
+            resultsDiv.classList.remove('hidden');
         } catch (e) {
             console.error('Search error for monitor:', e);
             resultsDiv.innerHTML = '<div class="p-3 text-center text-red-500">خطأ في البحث</div>';
             resultsDiv.classList.remove('hidden');
         }
     }
+    const searchPatientsForMonitoring = U.debounce(_searchNow, 300);
 
     function selectPatientForMonitoring(id, name, nationalId) {
-        document.getElementById('monitorPatientSearch').value = `${name} (${nationalId})`;
-        document.getElementById('monitorPatientId').value = id;
-        document.getElementById('monitorPatientDropdown').classList.add('hidden');
+        $('monitorPatientSearch').value = `${name}${nationalId ? ` (${nationalId})` : ''}`;
+        $('monitorPatientId').value = id;
+        $('monitorPatientDropdown').classList.add('hidden');
     }
 
     function toggleActionDetails() {
-        const actionType = document.getElementById('monitorActionType').value;
-        document.getElementById('monitorServiceDiv').classList.add('hidden');
-        document.getElementById('monitorValueDiv').classList.add('hidden');
-        document.getElementById('monitorOtherDiv').classList.add('hidden');
-
+        const actionType = $('monitorActionType').value;
+        $('monitorServiceDiv').classList.add('hidden');
+        $('monitorValueDiv').classList.add('hidden');
+        $('monitorOtherDiv').classList.add('hidden');
         if (actionType === 'dispense') {
-            document.getElementById('monitorServiceDiv').classList.remove('hidden');
-            document.getElementById('monitorValueDiv').classList.remove('hidden');
+            $('monitorServiceDiv').classList.remove('hidden');
+            $('monitorValueDiv').classList.remove('hidden');
         } else if (actionType === 'other') {
-            document.getElementById('monitorOtherDiv').classList.remove('hidden');
+            $('monitorOtherDiv').classList.remove('hidden');
         }
     }
 
+    // ── Save ─────────────────────────────────────────────────────────────────
     async function savePendingDecree() {
-        const patientId   = document.getElementById('monitorPatientId').value;
-        const decreeNumber = document.getElementById('monitorDecreeNumber').value.trim();
-        const actionType  = document.getElementById('monitorActionType').value;
-        const notes       = document.getElementById('monitorNotes').value;
+        if (_saving) return;
+        const patientId    = U.intId($('monitorPatientId').value);
+        const decreeNumber = $('monitorDecreeNumber').value.trim();
+        const actionType   = $('monitorActionType').value;
+        const notes        = $('monitorNotes').value.trim();
 
-        if (!patientId)    { window.showToast('الرجاء اختيار مريض', 'error'); return; }
-        if (!decreeNumber) { window.showToast('الرجاء إدخال رقم القرار', 'error'); return; }
-        if (!actionType)   { window.showToast('الرجاء اختيار الإجراء المطلوب', 'error'); return; }
+        if (patientId === null) { U.toast('الرجاء اختيار مريض من القائمة', 'error'); return; }
+        if (!decreeNumber)      { U.toast('الرجاء إدخال رقم القرار', 'error'); return; }
+        if (!actionType)        { U.toast('الرجاء اختيار الإجراء المطلوب', 'error'); return; }
 
         let actionNeeded = '';
         let serviceItemId = null;
         let serviceValue  = null;
 
         if (actionType === 'dispense') {
-            serviceItemId = document.getElementById('monitorServiceItem').value;
-            serviceValue  = document.getElementById('monitorValue').value;
-            if (!serviceItemId) { window.showToast('الرجاء اختيار الخدمة', 'error'); return; }
-            const serviceName = document.getElementById('monitorServiceItem').selectedOptions[0]?.text;
+            serviceItemId = U.intId($('monitorServiceItem').value);
+            if (serviceItemId === null) { U.toast('الرجاء اختيار الخدمة', 'error'); return; }
+            const v = $('monitorValue').value;
+            serviceValue = v !== '' ? U.round2(v) : null;
+            if (serviceValue !== null && serviceValue < 0) { U.toast('القيمة لا يمكن أن تكون سالبة', 'error'); return; }
+            const serviceName = $('monitorServiceItem').selectedOptions[0]?.text || '';
             actionNeeded = `صرف: ${serviceName}`;
             if (serviceValue) actionNeeded += ` (${serviceValue} ج.م)`;
         } else if (actionType === 'review') {
             actionNeeded = 'مراجعة القرار';
         } else if (actionType === 'other') {
-            actionNeeded = document.getElementById('monitorOtherAction').value;
-            if (!actionNeeded) { window.showToast('الرجاء كتابة وصف الإجراء', 'error'); return; }
+            actionNeeded = $('monitorOtherAction').value.trim();
+            if (!actionNeeded) { U.toast('الرجاء كتابة وصف الإجراء', 'error'); return; }
         }
 
+        _saving = true;
         try {
+            // same patient + same decree already waiting? (completed ones may legitimately repeat)
+            const dup = await axios.get(
+                `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=id&patient_id=eq.${patientId}` +
+                `&decree_number=eq.${encodeURIComponent(decreeNumber)}&status=neq.completed&limit=1`,
+                { headers: window.getHeaders() });
+            if (dup.data && dup.data.length) {
+                U.toast('هذا القرار مسجل بالفعل للمتابعة لنفس المريض', 'warning');
+                return;
+            }
+
             await axios.post(`${SUPABASE_URL}/rest/v1/pending_decree_actions`, {
-                patient_id:      parseInt(patientId),
+                patient_id:      patientId,
                 decree_number:   decreeNumber,
                 action_needed:   actionNeeded,
-                service_item_id: serviceItemId ? parseInt(serviceItemId) : null,
-                service_value:   serviceValue  ? parseFloat(serviceValue) : null,
+                service_item_id: serviceItemId,
+                service_value:   serviceValue,
                 current_status:  'closed',
                 status:          'pending',
                 notes:           notes || null,
-                created_by:      window.currentUser.user.id
-            }, { headers: window.getHeaders() });
+                created_by:      window.currentUser?.user?.id || null
+            }, { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
 
-            window.showToast('تم تسجيل القرار للمتابعة', 'success');
+            U.toast('تم تسجيل القرار للمتابعة', 'success');
             clearMonitorForm();
             loadPendingDecrees();
         } catch (e) {
-            window.showToast('خطأ: ' + (e.response?.data?.message || e.message), 'error');
+            U.toast('خطأ: ' + U.errMsg(e), 'error');
+        } finally {
+            _saving = false;
         }
     }
 
+    // ── List ─────────────────────────────────────────────────────────────────
     async function loadPendingDecrees() {
+        const container = $('pendingDecreesList');
+        if (!container) return;
         try {
             const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id)&status=neq.completed&order=created_at.desc`,
+                `${SUPABASE_URL}/rest/v1/pending_decree_actions?select=*,patients(name,national_id)` +
+                `&status=neq.completed&order=created_at.desc,id.desc&limit=1000`,
                 { headers: window.getHeaders() }
             );
-
-            const container = document.getElementById('pendingDecreesList');
-
-            if (!response.data.length) {
+            const rows = response.data || [];
+            if (!rows.length) {
                 container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد قرارات قيد المتابعة</div>';
                 return;
             }
@@ -151,82 +190,94 @@
                             </tr>
                         </thead>
                         <tbody>
-                            ${response.data.map(record => `
+                            ${rows.map(record => `
                                 <tr class="border-b hover:bg-gray-50">
-                                    <td class="p-3">${record.patients?.name || record.patient_id}</td>
-                                    <td class="p-3 font-mono">${record.decree_number}</td>
+                                    <td class="p-3">${U.escapeHtml(record.patients?.name || record.patient_id)}</td>
+                                    <td class="p-3 font-mono">${U.escapeHtml(record.decree_number)}</td>
                                     <td class="p-3">
                                         ${record.current_status === 'open'
                                             ? '<span class="status-open">🟢 مفتوح - يحتاج تنفيذ</span>'
                                             : record.current_status === 'closed'
                                                 ? '<span class="status-closed">🔴 مغلق - قيد الانتظار</span>'
-                                                : '<span class="status-pending">⏳ لم يتم الفحص</span>'
-                                        }
+                                                : '<span class="status-pending">⏳ لم يتم الفحص</span>'}
                                     </td>
-                                    <td class="p-3">${record.action_needed}</td>
-                                    <td class="p-3">${new Date(record.created_at).toLocaleDateString('ar-EG')}</td>
+                                    <td class="p-3">${U.escapeHtml(record.action_needed)}</td>
+                                    <td class="p-3">${record.created_at ? new Date(record.created_at).toLocaleDateString('ar-EG') : '-'}</td>
                                     <td class="p-3">
                                         ${record.current_status === 'open'
-                                            ? `<button onclick="markDecreeCompleted(${record.id})" class="bg-green-500 text-white px-3 py-1 rounded text-xs hover:bg-green-600">✅ تم التنفيذ</button>`
-                                            : `<button onclick="deletePendingDecree(${record.id})" class="text-red-500 hover:text-red-700 text-xs"><i class="ri-delete-bin-line"></i> حذف</button>`
-                                        }
+                                            ? `<button data-act="complete" data-id="${U.escapeHtml(record.id)}" class="mon-act bg-green-500 text-white px-3 py-1 rounded text-xs hover:bg-green-600">✅ تم التنفيذ</button>`
+                                            : `<button data-act="delete" data-id="${U.escapeHtml(record.id)}" class="mon-act text-red-500 hover:text-red-700 text-xs"><i class="ri-delete-bin-line"></i> حذف</button>`}
                                     </td>
-                                </tr>
-                            `).join('')}
+                                </tr>`).join('')}
                         </tbody>
                     </table>
-                </div>
-            `;
+                </div>`;
         } catch (e) {
             console.error('Error loading pending decrees:', e);
-            document.getElementById('pendingDecreesList').innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
+            container.innerHTML = '<div class="text-center text-red-500 py-8">خطأ في تحميل البيانات</div>';
         }
     }
 
+    // ── Complete / delete ────────────────────────────────────────────────────
     async function markDecreeCompleted(id) {
+        id = U.intId(id);
+        if (id === null) return;
         if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
 
+        const base = `${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}&status=neq.completed`;
+        const hdr = { headers: { ...window.getHeaders(), Prefer: 'return=representation' } };
+        const body = { status: 'completed', completed_at: new Date().toISOString(), completed_by: window.currentUser?.user?.id || null };
         try {
-            await axios.patch(
-                `${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}`,
-                { status: 'completed', completed_at: new Date().toISOString() },
-                { headers: window.getHeaders() }
-            );
-            window.showToast('تم تسجيل الإجراء بنجاح', 'success');
+            let res;
+            try {
+                res = await axios.patch(base, body, hdr);
+            } catch (e) {
+                // completed_by column not created yet -> retry without it (archive falls back to created_by)
+                if (e.response?.status === 400 && /completed_by/i.test(JSON.stringify(e.response.data || ''))) {
+                    delete body.completed_by;
+                    res = await axios.patch(base, body, hdr);
+                } else { throw e; }
+            }
+            if (!res.data || !res.data.length) { U.toast('تم تنفيذ هذا القرار بالفعل من مستخدم آخر', 'warning'); }
+            else U.toast('تم تسجيل الإجراء بنجاح', 'success');
             loadPendingDecrees();
             if (typeof window.refreshDashboard === 'function') window.refreshDashboard();
         } catch (e) {
-            window.showToast('خطأ: ' + e.message, 'error');
+            U.toast('خطأ: ' + U.errMsg(e), 'error');
         }
     }
 
     async function deletePendingDecree(id) {
+        id = U.intId(id);
+        if (id === null) return;
         if (!confirm('هل أنت متأكد من حذف هذا القرار من المتابعة؟')) return;
-
         try {
-            await axios.delete(
-                `${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}`,
-                { headers: window.getHeaders() }
-            );
-            window.showToast('تم الحذف', 'success');
+            await axios.delete(`${SUPABASE_URL}/rest/v1/pending_decree_actions?id=eq.${id}&status=neq.completed`,
+                { headers: window.getHeaders() });
+            U.toast('تم الحذف', 'success');
             loadPendingDecrees();
         } catch (e) {
-            window.showToast('خطأ في الحذف', 'error');
+            U.toast('خطأ في الحذف: ' + U.errMsg(e), 'error');
         }
     }
 
     function clearMonitorForm() {
-        document.getElementById('monitorPatientSearch').value  = '';
-        document.getElementById('monitorPatientId').value      = '';
-        document.getElementById('monitorDecreeNumber').value   = '';
-        document.getElementById('monitorActionType').value     = '';
-        document.getElementById('monitorNotes').value          = '';
-        document.getElementById('monitorServiceDiv').classList.add('hidden');
-        document.getElementById('monitorValueDiv').classList.add('hidden');
-        document.getElementById('monitorOtherDiv').classList.add('hidden');
-        document.getElementById('monitorOtherAction').value    = '';
-        document.getElementById('monitorValue').value          = '';
-        document.getElementById('monitorServiceItem').value    = '';
+        ['monitorPatientSearch', 'monitorPatientId', 'monitorDecreeNumber', 'monitorActionType', 'monitorNotes',
+         'monitorOtherAction', 'monitorValue', 'monitorServiceItem'].forEach(id => { if ($(id)) $(id).value = ''; });
+        ['monitorServiceDiv', 'monitorValueDiv', 'monitorOtherDiv'].forEach(id => { if ($(id)) $(id).classList.add('hidden'); });
+    }
+
+    // delegated clicks: patient rows + row action buttons (no inline JS built from data)
+    if (!window.__monDelegated) {
+        window.__monDelegated = true;
+        document.addEventListener('click', ev => {
+            const row = ev.target.closest && ev.target.closest('.mon-patient-row');
+            if (row) { selectPatientForMonitoring(row.dataset.id, row.dataset.name, row.dataset.nid); return; }
+            const btn = ev.target.closest && ev.target.closest('.mon-act');
+            if (!btn) return;
+            if (btn.dataset.act === 'complete') markDecreeCompleted(btn.dataset.id);
+            else if (btn.dataset.act === 'delete') deletePendingDecree(btn.dataset.id);
+        });
     }
 
     // Expose functions globally
@@ -239,5 +290,5 @@
     window.deletePendingDecree         = deletePendingDecree;
     window.clearMonitorForm            = clearMonitorForm;
 
-    console.log('✅ Monitor module loaded (performance optimized)');
+    console.log('✅ Monitor module loaded');
 })();

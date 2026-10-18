@@ -23,6 +23,15 @@
  *   The owner (OWNER_USER_ID) always has everything and is the only account
  *   that can open userManagement. Nobody else can ever be granted it.
  *
+ * v2 PATCH NOTES
+ *   - a transient error (network / expired token) while loading the profile no longer downgrades a migrated
+ *     (strict) user to legacy role mode; legacy mode is entered ONLY when the module_permissions column truly
+ *     does not exist
+ *   - ready() no longer caches "no user yet" (it used to return null forever if called before login)
+ *   - reset() clears the previous user's profile/grants (call on logout; refresh() does it implicitly)
+ *   - module / grant lookups are own-property only (an id like "constructor" can never resolve)
+ *   - module_permissions must be a plain object (arrays are ignored); guard() escapes its title
+ *
  * IMPORTANT — this is front-end gating. It hides/blocks modules in the app,
  * but data is only truly protected by Supabase RLS. The accompanying SQL
  * adds a trigger so that only the owner can change module_permissions.
@@ -80,10 +89,12 @@
 
     let modules = [];          // [{id,title,icon,allowedRoles,groupId,groupLabel,meta}]
     let groups  = [];
-    const byId  = {};
+    const byId  = Object.create(null);
     let profile = null;        // the logged-in user's profiles row
     let hasPermColumn = true;
     let loadPromise = null;
+    const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+    const escHtml = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     /* ── identity ─────────────────────────────────────────────────────── */
     function currentUid() {
@@ -167,22 +178,43 @@
 
     /* ── load the logged-in user's profile ───────────────────────────── */
     function ready() {
-        if (!loadPromise) loadPromise = _load();
+        if (!loadPromise) {
+            const p = _load();
+            loadPromise = p;
+            // never cache a "nothing loaded" result (not logged in yet / failed): the next call retries
+            p.then(r => { if (!r && loadPromise === p) loadPromise = null; }, () => { if (loadPromise === p) loadPromise = null; });
+        }
         return loadPromise;
     }
-    function refresh() { loadPromise = null; return ready(); }
+    // drop the previous user's rights (call on logout / user switch)
+    function reset() { profile = null; hasPermColumn = true; loadPromise = null; }
+    function refresh() { reset(); return ready(); }
+
+    // PostgREST/Postgres report a missing column as HTTP 400 + code 42703 / PGRST204 / "does not exist"
+    function isMissingColumnError(e) {
+        const d = e && e.response && e.response.data;
+        const txt = JSON.stringify(d || '') + ' ' + (e && e.message || '');
+        return !!(e && e.response && e.response.status === 400) &&
+            (/42703|PGRST204/.test(txt) || /module_permissions/.test(txt) && /does not exist|column/i.test(txt));
+    }
 
     async function _load() {
         const uid = currentUid();
-        if (!uid || !global.axios) return null;
+        if (!uid || !global.axios) return null;   // not logged in yet (ready() does not cache a null result)
         const headers = global.getHeaders ? global.getHeaders() : {};
-        const base = `${SUPABASE_URL}/rest/v1/profiles?id=eq.${uid}&select=`;
+        const base = `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=`;
         const cols = 'role,allowed_department_ids,is_case_manager,is_case_manager_supervisor,is_case_management_pm';
         try {
             const r = await global.axios.get(base + cols + ',module_permissions', { headers });
             profile = r.data?.[0] || null;
             hasPermColumn = true;
         } catch (e) {
+            if (!isMissingColumnError(e)) {
+                // network / 401 / 5xx: keep whatever we had, never switch a strict user into legacy mode because of a blip
+                console.error('[AccessControl] profile load failed:', e && e.message);
+                loadPromise = null;       // retry on next call
+                return profile;
+            }
             // column not created yet (SQL not run) -> pure legacy mode, nothing breaks
             try {
                 const r = await global.axios.get(base + cols, { headers });
@@ -197,7 +229,7 @@
         return profile;
     }
 
-    const grantsOf = p => (p && p.module_permissions && typeof p.module_permissions === 'object') ? p.module_permissions : null;
+    const grantsOf = p => (p && p.module_permissions && typeof p.module_permissions === 'object' && !Array.isArray(p.module_permissions)) ? p.module_permissions : null;
     const isMigrated = p => !!grantsOf(p);
 
     /* ── checks ──────────────────────────────────────────────────────── */
@@ -206,7 +238,7 @@
         const m = byId[id];
         if (!m || m.meta.hardOwnerOnly) return false;
         const g = grantsOf(profile);
-        if (g) return !!(g[id] && g[id].on);
+        if (g) return own(g, id) && !!(g[id] && g[id].on === true);
         return legacyOn(m, profile || {});
     }
 
@@ -215,7 +247,7 @@
         if (!canAccess(id)) return false;
         const m = byId[id];
         const g = grantsOf(profile);
-        if (g) return !!(g[id].features && g[id].features[featureKey]);
+        if (g) return own(g[id].features, featureKey) && g[id].features[featureKey] === true;
         const f = (m.meta.features || []).find(x => x.key === featureKey);
         return f ? legacyFeature(m, f, profile || {}) : true;
     }
@@ -224,7 +256,7 @@
     function allowedDepartmentIds() {
         if (isOwner()) return null;
         const g = grantsOf(profile);
-        if (g) return (g.revenue && Array.isArray(g.revenue.departments)) ? g.revenue.departments.map(Number) : null;
+        if (g) return (own(g, 'revenue') && g.revenue && Array.isArray(g.revenue.departments)) ? g.revenue.departments.map(Number) : null;
         const ids = Array.isArray(profile?.allowed_department_ids) ? profile.allowed_department_ids.map(Number) : [];
         return ids.length ? ids : null;
     }
@@ -237,7 +269,7 @@
             el.innerHTML = `
                 <div class="bg-white rounded-xl shadow p-10 flex flex-col items-center justify-center text-center">
                     <i class="ri-lock-2-line text-5xl text-amber-500 mb-4"></i>
-                    <p class="text-lg font-semibold text-gray-700">${title ? title + ' — ' : ''}غير مصرح لك بفتح هذه الوحدة</p>
+                    <p class="text-lg font-semibold text-gray-700">${title ? escHtml(title) + ' — ' : ''}غير مصرح لك بفتح هذه الوحدة</p>
                     <p class="text-sm text-gray-400 mt-2">تواصل مع مالك التطبيق لمنحك الصلاحية.</p>
                 </div>`;
             el.classList.remove('hidden');
@@ -248,7 +280,7 @@
     global.AccessControl = {
         OWNER_USER_ID,
         registerModules, getModules, getGroups, getModule,
-        ready, refresh,
+        ready, refresh, reset,
         isOwner, isMigrated, hasPermissionColumn: () => hasPermColumn,
         canAccess, canUse, allowedDepartmentIds, guard,
         buildLegacyGrants, syncColumnsFor,

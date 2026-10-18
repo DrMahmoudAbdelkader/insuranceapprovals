@@ -11,6 +11,17 @@
  *
  * RBAC roles:
  *   admin, manager, supervisor, staff, rcm_authorizer, viewer, dept_viewer
+ *
+ * v5.1 PATCH NOTES
+ *   - navigateTo() now follows the router.js v2 contract: returns false when nothing was rendered (access refused),
+ *     the id it actually showed when it redirected, otherwise the id. The URL hash can no longer drift to a module
+ *     the user is not allowed to see. Without access-control.js it now enforces allowedRoles itself
+ *     (a typed #hash used to bypass the role list in that fallback mode).
+ *   - Role lookup fails CLOSED: a failed profile fetch used to hand out 'staff'; it now yields 'user' (minimal) and is
+ *     not cached.
+ *   - Sidebar: user name / titles are HTML-escaped (full_name is user data), retry loops are bounded (a user with zero
+ *     visible modules used to re-fetch their profile every 500 ms forever), concurrent renders are serialised.
+ *   - window._rcmResetSession() drops role/grant caches (call on logout / user switch).
  */
 
 (function () {
@@ -51,6 +62,9 @@
         accessControl: false,
         caseManagement: false,
         caseManagementAnalytics: false,
+        hiPatientInsuranceData: false,
+        insuranceApprovals: false,
+        hiStatistics: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -350,6 +364,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         return window.currentUser?.user?.id === OWNER_USER_ID;
     }
 
+    const _esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
     /* ─── Role cache ────────────────────────────────────────────────────────── */
     let cachedUserRole = null;
     let cachedUserRoleTime = null;
@@ -366,6 +382,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'refunds',          title: 'مرتجع صرف',                        icon: 'ri-refund-line',              allowedRoles: ['admin','manager','staff','user','rcm_authorizer'] },
         { id: 'claims',           title: 'المطالبات المالية',                icon: 'ri-file-copy-line',           allowedRoles: ['admin','manager'] },
         { id: 'claimsreports',    title: 'تقارير المطالبات',                 icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager'] },
+        { id: 'histats',          title: 'إحصائيات التأمين الصحي',           icon: 'ri-pie-chart-2-line',         allowedRoles: ['admin','manager'] },
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
@@ -375,7 +392,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'archiveClaims',    title: 'أرشيف المطالبات المغلقة',          icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
-        { id: 'admin',            title: 'إضافة وصف موافقة جديد',           icon: 'ri-settings-line',            allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        // RETIRED: «إضافة وصف موافقة جديد» now lives inside the new-approval modal (hi-approvals-entry.js).
+        // { id: 'admin',            title: 'إضافة وصف موافقة جديد',           icon: 'ri-settings-line',            allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         // Owner-only: role list is wide on purpose, visibility is decided by _isOwner() (not by role).
         { id: 'userManagement',   title: 'إدارة المستخدمين',                 icon: 'ri-user-settings-line',       allowedRoles: ['admin','manager','supervisor','staff','user','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'changepassword',   title: 'تغيير كلمة المرور',                icon: 'ri-lock-password-line',       allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
@@ -472,9 +490,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         },
         {
             id: 'claims_group',
-            label: 'المشتريات والمطالبات',
+            label: 'التأمين الصحي',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','admin','purchases','refunds','claims','claimsreports'],
+            ids: ['approvals','purchases','refunds','claims','claimsreports','histats'],
         },
         {
             id: 'revenue_group',
@@ -591,16 +609,16 @@ html, body { overflow: hidden !important; height: 100% !important; }
         let uid = null;
         try { const p = JSON.parse(atob((localStorage.getItem('access_token') || '').split('.')[1])); uid = p.sub || p.user_id; } catch (_) {}
         if (!uid && window.currentUser?.user?.id) uid = window.currentUser.user.id;
-        if (!uid) { cachedUserRole = 'staff'; cachedUserRoleTime = Date.now(); return 'staff'; }
+        if (!uid) return 'user';                       // unknown identity: minimal role, nothing cached
 
         try {
-            const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${uid}`, { headers });
-            const role = r.data?.[0]?.role || 'staff';
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=role&id=eq.${encodeURIComponent(uid)}`, { headers });
+            const role = r.data?.[0]?.role || 'user';
             cachedUserRole = role; cachedUserRoleTime = Date.now();
             window.currentUserRole = role;
             localStorage.setItem('_cachedUserRole', role);
             return role;
-        } catch (_) { cachedUserRole = 'staff'; cachedUserRoleTime = Date.now(); return 'staff'; }
+        } catch (_) { return 'user'; }                 // fail CLOSED (was 'staff'); not cached, so the next render retries
     }
 
     /* ─── Case-management analytics: visible ONLY to users granted is_case_management_pm (no role bypass) ─── */
@@ -613,7 +631,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (!uid && window.currentUser?.user?.id) uid = window.currentUser.user.id;
             if (!uid) return false;
             const headers = window.getHeaders ? window.getHeaders() : {};
-            const r = await axios.get(`https://rwvxhoubyztyeeyhamrn.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${uid}`, { headers });
+            const r = await axios.get(`https://rwvxhoubyztyeeyhamrn.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${encodeURIComponent(uid)}`, { headers });
             _cmPmCache = r.data?.[0]?.is_case_management_pm === true;
         } catch (_) { return false; } // fail closed, but don't cache the failure — retry on next render
         return _cmPmCache;
@@ -630,17 +648,26 @@ html, body { overflow: hidden !important; height: 100% !important; }
     }
 
     /* ─── Navigate ──────────────────────────────────────────────────────────── */
+    // Returns false = nothing rendered (refused); a string = the id actually shown (may differ on redirect);
+    // router.js v2 uses that to keep the URL hash in sync with what is on screen.
     function navigateTo(id) {
+        const known = SIDEBAR_BUTTONS.find(b => b.id === id);
+        if (!known) return false;
         // Owner-only page: block typed URLs / bookmarks / #userManagement for everyone else.
-        if (id === 'userManagement' && !_isOwner()) return;
+        if (id === 'userManagement' && !_isOwner()) return false;
         // Per-user grant check: blocks typed URLs / bookmarks / #hash for any
         // module this user was not granted. Falls back to the first allowed
         // module so a refused hash never leaves a blank screen.
-        if (window.AccessControl && !window.AccessControl.canAccess(id)) {
+        if (window.AccessControl) {
+            if (!window.AccessControl.canAccess(id)) {
+                if (window.showToast) window.showToast('⛔ غير مصرح لك بفتح هذه الوحدة', 'error');
+                const fallback = SIDEBAR_BUTTONS.find(b => b.id !== id && window.AccessControl.canAccess(b.id));
+                return fallback ? navigateTo(fallback.id) : false;
+            }
+        } else if (!known.allowedRoles.includes(currentUserRole || window.currentUserRole)) {
+            // access-control.js failed to load: enforce the plain role list here too (the sidebar already hides these)
             if (window.showToast) window.showToast('⛔ غير مصرح لك بفتح هذه الوحدة', 'error');
-            const fallback = SIDEBAR_BUTTONS.find(b => window.AccessControl.canAccess(b.id));
-            if (fallback && fallback.id !== id) navigateTo(fallback.id);
-            return;
+            return false;
         }
         // Create the economy section on demand in case the host page did not
         // contain a static placeholder when modules were initialized.
@@ -653,6 +680,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         setActive(id);
         if (id === 'rcmauthorization' && window.rcmLoadOrders) window.rcmLoadOrders();
         if (id === 'dashboard'         && window.loadDashboard)  window.loadDashboard();
+        if (id === 'approvals'         && window.loadApprovals)  window.loadApprovals();
+        if (id === 'histats'           && window.loadHiStats)    window.loadHiStats();
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
@@ -679,6 +708,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
         if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
+        return id;
     }
 
     /* ─── Router wiring ─────────────────────────────────────────────────────── *
@@ -692,11 +722,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
      * Falls back to calling navigateTo() directly if router.js didn't load
      * for some reason, so the app still works, just without the URL sync. */
     window._rcmNavigate = function (id) {
-        if (window.AppRouter) {
-            window.AppRouter.go(id);
-        } else {
-            navigateTo(id);
-        }
+        if (window.AppRouter) return window.AppRouter.go(id);
+        return !!navigateTo(id);
     };
 
     /* Called from the onclick on every sidebar <a href="#id">. A plain left
@@ -722,7 +749,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
      * function. */
     function _registerRoutes() {
         if (!window.AppRouter) return;
-        SIDEBAR_BUTTONS.forEach(b => window.AppRouter.register(b.id, () => navigateTo(b.id)));
+        SIDEBAR_BUTTONS.forEach(b => window.AppRouter.register(b.id, () => navigateTo(b.id)));   // returns false / shown id -> router.js v2 contract
     }
 
     /* ─── Inject toggle button into top nav ─────────────────────────────────── */
@@ -758,11 +785,25 @@ html, body { overflow: hidden !important; height: 100% !important; }
     };
 
     /* ─── Render sidebar ────────────────────────────────────────────────────── */
-    async function renderSidebar() {
+    let _sidebarBusy = null;      // serialises concurrent renders (refreshSidebar + initializeModules can overlap)
+    let _sidebarRetries = 0;
+    const SIDEBAR_MAX_RETRIES = 20;   // 20 x 500 ms = 10 s, then stop instead of looping forever
+
+    function renderSidebar() {
+        if (_sidebarBusy) return _sidebarBusy;
+        _sidebarBusy = _renderSidebar().finally(() => { _sidebarBusy = null; });
+        return _sidebarBusy;
+    }
+
+    async function _renderSidebar() {
         const wrapper = document.querySelector('.w-64.bg-white.shadow-md')
                      || document.querySelector('.w-64')
                      || document.querySelector('.rcm-sidebar');
-        if (!wrapper) { setTimeout(renderSidebar, 500); return; }
+        if (!wrapper) {
+            if (_sidebarRetries++ < SIDEBAR_MAX_RETRIES) setTimeout(renderSidebar, 500);
+            else console.error('Sidebar container not found — giving up after retries');
+            return;
+        }
 
         currentUserRole = await getCurrentUserRole();
         window.currentUserRole = currentUserRole;
@@ -780,8 +821,16 @@ html, body { overflow: hidden !important; height: 100% !important; }
                 ? window.AccessControl.canAccess(b.id)
                 : b.allowedRoles.includes(currentUserRole)).map(b => b.id)
         );
-        if (!visibleIds.size) { setTimeout(renderSidebar, 500); return; }
         if (visibleIds.has('userManagement') && !_isOwner()) visibleIds.delete('userManagement');
+        if (!visibleIds.size) {
+            // profile/grants may simply not be loaded yet -> a few bounded retries, then tell the user instead of spinning
+            if (_sidebarRetries++ < SIDEBAR_MAX_RETRIES) { setTimeout(renderSidebar, 500); return; }
+            wrapper.className = 'rcm-sidebar';
+            wrapper.innerHTML = '<div style="padding:18px;font-size:13px;color:#64748b;line-height:1.7">لا توجد وحدات مصرّح لك بها حالياً.<br>تواصل مع مالك التطبيق لمنحك الصلاحية.</div>';
+            console.warn('Sidebar: user has no visible modules');
+            return;
+        }
+        _sidebarRetries = 0;
         if (!window.AccessControl && visibleIds.has('casemanagementanalytics') && !(await _canSeeCmAnalytics())) visibleIds.delete('casemanagementanalytics');
 
         const btnMap = {};
@@ -807,19 +856,19 @@ html, body { overflow: hidden !important; height: 100% !important; }
                 // natively because there's an actual link target. A plain left
                 // click is intercepted below so it still does the instant
                 // in-page navigation instead of a full page reload.
-                return `<a class="rcm-item sidebar-btn" data-id="${id}" data-tip="${b.title}"
-                                href="#${id}" onclick="return window._rcmHandleNavClick(event, '${id}')">
-                    <i class="rcm-item-icon ${b.icon}"></i>
-                    <span class="rcm-item-label">${b.title}</span>
+                return `<a class="rcm-item sidebar-btn" data-id="${_esc(id)}" data-tip="${_esc(b.title)}"
+                                href="#${_esc(id)}" onclick="return window._rcmHandleNavClick(event, '${_esc(id)}')">
+                    <i class="rcm-item-icon ${_esc(b.icon)}"></i>
+                    <span class="rcm-item-label">${_esc(b.title)}</span>
                 </a>`;
             }).join('');
 
             const openClass = i === 0 ? ' open' : '';
             groupsHTML += `
-            <div class="rcm-group${openClass}" data-g="${group.id}">
-                <div class="rcm-group-header" onclick="window._rcmToggleGroup('${group.id}')">
-                    <i class="rcm-group-icon ${group.icon}"></i>
-                    <span class="rcm-group-label">${group.label}</span>
+            <div class="rcm-group${openClass}" data-g="${_esc(group.id)}">
+                <div class="rcm-group-header" onclick="window._rcmToggleGroup('${_esc(group.id)}')">
+                    <i class="rcm-group-icon ${_esc(group.icon)}"></i>
+                    <span class="rcm-group-label">${_esc(group.label)}</span>
                     <i class="rcm-chevron ri-arrow-up-s-line"></i>
                 </div>
                 <div class="rcm-group-body">${items}</div>
@@ -829,10 +878,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
 
         const html = `
         <div class="rcm-user-card">
-            <div class="rcm-avatar">${initial}</div>
+            <div class="rcm-avatar">${_esc(initial)}</div>
             <div class="rcm-user-info">
-                <div class="rcm-user-name">${userName}</div>
-                <div class="rcm-user-role">${roleLabel}</div>
+                <div class="rcm-user-name">${_esc(userName)}</div>
+                <div class="rcm-user-role">${_esc(roleLabel)}</div>
             </div>
         </div>
         <div class="rcm-scroll">${groupsHTML}</div>`;
@@ -856,6 +905,14 @@ html, body { overflow: hidden !important; height: 100% !important; }
         cachedUserRole = null; cachedUserRoleTime = null; currentUserRole = null;
         localStorage.removeItem('_cachedUserRole');
         return 'Role cache cleared';
+    };
+    // Full reset of everything this file / access-control.js remembers about the previous user.
+    window._rcmResetSession = function () {
+        cachedUserRole = null; cachedUserRoleTime = null; currentUserRole = null; _cmPmCache = null;
+        _sidebarRetries = 0;
+        window.currentUserRole = null;
+        try { localStorage.removeItem('_cachedUserRole'); } catch (_) {}
+        if (window.AccessControl && window.AccessControl.reset) window.AccessControl.reset();
     };
 
     /* ─── Section scaffolding ───────────────────────────────────────────────── */
@@ -934,16 +991,19 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['dashboard',             'modules/dashboard.js'],
             ['enhancedMonitor',       'modules/enhanced-monitor.js'],
             ['monitor',               'modules/monitor.js'],
-            ['reports',               'modules/reports.js'],
-            ['purchasesEnhanced',     'modules/purchases-enhanced.js'],
-            ['financialClaims',       'modules/financial-claims.js'],
-            ['refunds',               'modules/refunds.js'],
-            ['claimsReports',         'modules/claims-reports.js'],
+            ['reports',               'modules/hi-approvals-dispensing-reports.js'],
+            ['hiPatientInsuranceData', 'modules/hi-patient-insurance-data.js'],
+            ['purchasesEnhanced',     'modules/hi-dispensing.js'],
+            ['insuranceApprovals',    'modules/hi-approvals-entry.js'],
+            ['financialClaims',       'modules/hi-claims.js'],
+            ['refunds',               'modules/hi-dispensing-refunds.js'],
+            ['claimsReports',         'modules/hi-claims-reports.js'],
+            ['hiStatistics',          'modules/hi-statistics.js'],
             ['revenue',               'modules/revenue.js'],
             ['revenueStats',          'modules/revenue-stats.js'],
             ['patientBalances',       'modules/patient-balances.js'],
             ['archiveDecrees',        'modules/archive-decrees.js'],
-            ['archiveClaims',         'modules/archive-claims.js'],
+            ['archiveClaims',         'modules/hi-claims-archive.js'],
             ['userManagement',        'modules/user-management.js'],
             ['passwordChange',        'modules/change-password.js'],
             ['physicianPrescription', 'modules/physician-prescription.js'],
@@ -1022,6 +1082,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.financialClaimsReady)       ensureSection('claimsSection',            'المطالبات المالية');
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');
+            if (window.hiStatisticsReady)          ensureSection('histatsSection',           'إحصائيات التأمين الصحي');
             if (window.revenueModuleReady)         ensureSection('revenueSection',           'الإيرادات اليومية');
             if (window.revenueModuleReady)         ensureSection('treasuryPayslipsSection',  'إيصالات الخزينة');
             if (window.revenueStatsReady)          ensureSection('revenueStatsSection',      'تحليلات الإيرادات');
