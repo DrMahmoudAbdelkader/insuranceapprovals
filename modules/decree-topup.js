@@ -138,8 +138,9 @@
         .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[^a-z0-9\u0621-\u064A]+/g, ' ').trim();
     function descProtocol(desc) {
         const k = normAr(desc);
-        if (!k || /فلفسترانت|فولفسترانت|cdk|كيماوي|كيميائي|كيميايي|تاكسان|انثراسيكلين/.test(k)) return null;
-        const z = /زولاديكس|zoladex|جوسيرلين/.test(k), tam = /تاموكس/.test(k), exe = /اكسيميستان|اروماسين/.test(k), h = /هرموني/.test(k);
+        // supportive plans (bone protection / zoledronic acid ...) only MENTION hormonal therapy to describe the patients: never overlap
+        if (!k || /فلفسترانت|فولفسترانت|cdk|كيماوي|كيميائي|كيميايي|تاكسان|انثراسيكلين|عظام|زيلودرونيك|زوليدرونيك|zoledron|دينوسوماب|denosumab|بايفوسفونيت|مساعد|تدعيمي|حمض/.test(k)) return null;
+        const z = /زولاديكس|zoladex|جوسيرلين/.test(k), tam = /تاموكس/.test(k), exe = /اكسيميستان|اروماسين/.test(k), h = /^(علاج )?هرموني/.test(k);
         if (z && (h || tam)) return tam ? 'tamoxifen_zoladex' : 'hormonal_zoladex';
         return z ? 'zoladex' : tam ? 'tamoxifen' : exe ? 'aromasin' : h ? 'hormonal' : null;
     }
