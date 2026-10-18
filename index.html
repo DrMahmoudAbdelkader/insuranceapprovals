@@ -825,12 +825,12 @@
             const from = (page - 1) * pageSize;
             
             const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/patients?select=*&order=name.asc&limit=${pageSize}&offset=${from}`, 
+                `${SUPABASE_URL}/rest/v1/patients?select=*&is_active=eq.true&order=name.asc&limit=${pageSize}&offset=${from}`, 
                 { headers: getHeaders() }
             );
             
             const countResponse = await axios.head(
-                `${SUPABASE_URL}/rest/v1/patients?select=id`, 
+                `${SUPABASE_URL}/rest/v1/patients?select=id&is_active=eq.true`, 
                 { headers: { ...getHeaders(), 'Prefer': 'count=exact' } }
             );
             const totalCount = parseInt(countResponse.headers['content-range']?.split('/')[1] || '0');
@@ -849,10 +849,10 @@
         const patientsHtml = `
             <table class="w-full">
                 <thead class="bg-gray-50">
-                    <tr><th class="p-3 text-right">الاسم</th><th class="p-3 text-right">الرقم القومي</th><th class="p-3 text-right">رقم الملف</th><th class="p-3 text-right">الحالة المالية</th></tr>
+                    <tr><th class="p-3 text-right">ID</th><th class="p-3 text-right">الاسم</th><th class="p-3 text-right">الرقم القومي</th><th class="p-3 text-right">رقم الملف</th><th class="p-3 text-right">الحالة المالية</th></tr>
                 </thead>
                 <tbody>
-                    ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td></tr>`).join('')}
+                    ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.id ?? '-'}</td><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td></tr>`).join('')}
                 </tbody>
               </table>
             <div class="flex justify-between items-center mt-4 p-3">
@@ -883,7 +883,7 @@
             // Single OR query replaces the old 3-parallel-call pattern
             const res = await axios.get(
                 `${SUPABASE_URL}/rest/v1/patients` +
-                `?select=*&order=name.asc&limit=100` +
+                `?select=*&is_active=eq.true&order=name.asc&limit=100` +
                 `&or=(name.ilike.*${enc}*,national_id.ilike.*${enc}*,patient_file_number.ilike.*${enc}*)`,
                 { headers: getHeaders() }
             );
@@ -894,44 +894,46 @@
         }
     }
     
-    // Egyptian national ID: must start with 2 or 3, and be 14 or 15 digits total.
-    // (Blocks the common shortcut of typing a 12/13-digit or letters-only "ID".)
-    const EGYPT_NATIONAL_ID_REGEX = /^[23]\d{13,14}$/;
+    // Patient identifier rules - MUST match public.patient_identifier_problem() in the database
+    // (the database trigger is the final gatekeeper; this gives the user an instant message).
+    //  * Egyptian national id: 14 digits (15 tolerated, first 14 checked), starts with 2 or 3,
+    //    real birth date (not in the future), valid governorate code.
+    //  * Passport: 6-9 letters/digits containing at least one letter.
+    // No role (admin included) bypasses these rules.
+    const EGYPT_GOV_CODES = new Set([1,2,3,4,11,12,13,14,15,16,17,18,19,21,22,23,24,25,26,27,28,29,31,32,33,34,35,88]);
 
-    // General passport number pattern covering common international formats:
-    // 6-9 characters, letters and/or digits (covers all-numeric formats like the
-    // US/China style as well as letter-prefixed formats like India/EU style).
-    const PASSPORT_REGEX = /^[A-Za-z0-9]{6,9}$/;
-
-    // Central validator for the identifier typed into the "الرقم القومي" field.
-    // isAdmin === true bypasses all format rules (admins may enter anything,
-    // e.g. "SATDC" for satellite daycare patients), but duplicate-checking
-    // always still applies for every user, admin or not.
-    function validatePatientIdentifier(rawValue, isAdmin) {
+    function validatePatientIdentifier(rawValue /*, isAdmin - intentionally ignored */) {
         const value = (rawValue || '').trim();
         if (!value) return { valid: false, reason: 'الرقم القومي / الباسبور مطلوب' };
 
-        if (isAdmin) return { valid: true, value };
-
-        const digitsOnly = /^\d+$/.test(value);
-
-        if (EGYPT_NATIONAL_ID_REGEX.test(value)) {
+        if (/^\d+$/.test(value)) {
+            if (value.length !== 14 && value.length !== 15) {
+                return { valid: false, reason: 'رقم قومي غير صحيح: يجب أن يتكون من 14 رقمًا (تم إدخال ' + value.length + ' رقمًا)' };
+            }
+            if (value[0] !== '2' && value[0] !== '3') {
+                return { valid: false, reason: 'رقم قومي غير صحيح: يجب أن يبدأ بـ 2 أو 3' };
+            }
+            const year  = (value[0] === '2' ? 1900 : 2000) + parseInt(value.substr(1, 2), 10);
+            const month = parseInt(value.substr(3, 2), 10);
+            const day   = parseInt(value.substr(5, 2), 10);
+            const dob   = new Date(year, month - 1, day);
+            if (dob.getFullYear() !== year || dob.getMonth() !== month - 1 || dob.getDate() !== day) {
+                return { valid: false, reason: 'رقم قومي غير صحيح: تاريخ الميلاد المضمّن في الرقم غير حقيقي' };
+            }
+            if (dob > new Date()) {
+                return { valid: false, reason: 'رقم قومي غير صحيح: تاريخ الميلاد في المستقبل' };
+            }
+            if (!EGYPT_GOV_CODES.has(parseInt(value.substr(7, 2), 10))) {
+                return { valid: false, reason: 'رقم قومي غير صحيح: كود المحافظة غير صحيح' };
+            }
             return { valid: true, value };
         }
 
-        if (digitsOnly && (value.length === 12 || value.length === 13)) {
-            return { valid: false, reason: 'رقم قومي غير صحيح: الرقم القومي المصري يجب أن يبدأ بـ 2 أو 3 ويتكون من 14 أو 15 رقمًا (تم إدخال ' + value.length + ' رقمًا فقط)' };
+        const up = value.toUpperCase();
+        if (/^[A-Z0-9]{6,9}$/.test(up) && /[A-Z]/.test(up)) {
+            return { valid: true, value: up };
         }
-
-        if (digitsOnly) {
-            return { valid: false, reason: 'رقم قومي غير صحيح: يجب أن يبدأ الرقم القومي بـ 2 أو 3 ويتكون من 14 أو 15 رقمًا' };
-        }
-
-        if (PASSPORT_REGEX.test(value.toUpperCase())) {
-            return { valid: true, value: value.toUpperCase() };
-        }
-
-        return { valid: false, reason: 'صيغة غير مقبولة: أدخل رقمًا قوميًا صحيحًا (يبدأ بـ 2 أو 3 - 14 أو 15 رقمًا) أو رقم جواز سفر صحيح (6-9 أحرف/أرقام)' };
+        return { valid: false, reason: 'صيغة غير مقبولة: أدخل رقمًا قوميًا صحيحًا (14 رقمًا يبدأ بـ 2 أو 3) أو رقم جواز سفر (6-9 أحرف/أرقام تحتوي على حرف واحد على الأقل)' };
     }
 
     async function addPatient() { 
@@ -984,9 +986,7 @@
     function showAddPatientModal() { 
         const hint = document.getElementById('patientIdHint');
         if (hint) {
-            hint.textContent = (window.currentUserRole === 'admin')
-                ? 'صلاحية المدير: يمكنك إدخال أي قيمة كمعرّف (مثال: SATDC لمرضى الرعاية النهارية)، مع استمرار منع التكرار.'
-                : 'الرقم القومي: يبدأ بـ 2 أو 3 ويتكون من 14 أو 15 رقمًا. للأجانب: يمكن إدخال رقم جواز السفر بدلًا من ذلك.';
+            hint.textContent = 'الرقم القومي: 14 رقمًا يبدأ بـ 2 أو 3 بتاريخ ميلاد وكود محافظة صحيحين. للأجانب: رقم جواز السفر (6-9 أحرف/أرقام وبه حرف واحد على الأقل). لا يُقبل رقم مكرر.';
         }
         document.getElementById('addPatientModal').classList.remove('hidden'); 
     }
@@ -1023,15 +1023,15 @@
         try {
             let allResults = [];
             
-            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
             allResults.push(...nameRes.data);
             
-            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
             allResults.push(...nationalIdRes.data);
             
-            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
             allResults.push(...fileNumberRes.data);
             
@@ -1128,15 +1128,15 @@
         try {
             let allResults = [];
             
-            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
             allResults.push(...nameRes.data);
             
-            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
             allResults.push(...nationalIdRes.data);
             
-            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
             allResults.push(...fileNumberRes.data);
             
@@ -1280,15 +1280,15 @@
         try {
             let allResults = [];
             
-            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nameQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&name=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nameRes = await axios.get(nameQuery, { headers: getHeaders() });
             allResults.push(...nameRes.data);
             
-            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const nationalIdQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&national_id=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const nationalIdRes = await axios.get(nationalIdQuery, { headers: getHeaders() });
             allResults.push(...nationalIdRes.data);
             
-            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
+            const fileNumberQuery = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number&is_active=eq.true&order=name.asc&patient_file_number=ilike.%25${encodeURIComponent(searchTerm)}%25&limit=50`;
             const fileNumberRes = await axios.get(fileNumberQuery, { headers: getHeaders() });
             allResults.push(...fileNumberRes.data);
             
