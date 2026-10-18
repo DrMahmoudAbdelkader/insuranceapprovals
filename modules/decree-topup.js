@@ -95,7 +95,7 @@
                 { key: 'evidence', label: '⏳ بانتظار / جارٍ طلب الفواتير', test: r => EV_OPEN(r) && needsWork(r) && EV_QUEUED.includes(r.evidence_status) },
                 { key: 'ev_err', label: '⚠ تعذّر الاستخراج / يحتاج مراجعة', test: r => EV_OPEN(r) && needsWork(r) && EV_PROBLEM.includes(r.evidence_status) },
                 { key: 'ev_ok', label: '✓ تم استخراج الفواتير', test: r => EV_OPEN(r) && needsWork(r) && r.evidence_status === 'READY' },
-                { key: 'ready', label: 'جاهز للتجديد', test: r => r.status === 'READY' && needsWork(r) }, ENOUGH_TAB, ...COMMON_TABS];
+                { key: 'ready', label: 'جاهز للتجديد', test: r => isReady(r) && needsWork(r) }, ENOUGH_TAB, ...COMMON_TABS];
     // kinds that run the SAME workflow (cycle counts + protocol + signed invoices + report sentence)
     const TOPUP_LIKE = ['TOPUP', 'PREV_INCLUSIVE'];
     const isTopupLike = k => TOPUP_LIKE.includes(k);
@@ -108,13 +108,48 @@
             tabs: [
                 { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && needsWork(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
                 { key: 'rp_err', label: '⚠ تعذّر طلب التقرير / يحتاج مراجعة', test: r => EV_OPEN(r) && needsWork(r) && EV_PROBLEM.includes(r.evidence_status) },
-                { key: 'rp_ready', label: 'جاهز لإنشاء الطلب', test: r => r.status === 'READY' && needsWork(r) }, ...COMMON_TABS] },
+                { key: 'rp_ready', label: 'جاهز لإنشاء الطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] },
         ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. هذه مشكلة إدارية: استبدل صورة البطاقة في مستندات المريض بصورة صحيحة، ثم اضغط «تم تصحيح البطاقة» ليصبح الطلب جاهزاً للإرسال من جديد.',
             tabs: [
                 { key: 'id_open', label: 'بحاجة لتصحيح البطاقة', test: r => r.status === 'DETECTED' && needsWork(r) },
-                { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => r.status === 'READY' && needsWork(r) }, ...COMMON_TABS] }
+                { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] }
     };
     const kindOf = r => (r && r.kind) || 'TOPUP';
+
+    // ─── continuous regimens + "no previous decree" + overlapping hormonal/Zoladex protocols ───────────────
+    // Same rules as topup_gate._adjust() / topup_overlap.py / the edge function. Keep the three lists in step.
+    const CONTINUOUS_PROTOCOLS = ['hormonal', 'zoladex', 'hormonal_zoladex', 'tamoxifen', 'aromasin', 'tamoxifen_zoladex'];
+    const PROTO_COMPONENTS = { hormonal: ['h'], zoladex: ['z'], hormonal_zoladex: ['h', 'z'], tamoxifen: ['h'], aromasin: ['h'], tamoxifen_zoladex: ['h', 'z'] };
+    const isContinuous = r => CONTINUOUS_PROTOCOLS.includes(String((r && r.protocol_key) || '').toLowerCase());
+    const NO_PREVIOUS_PREFIX = 'لا يوجد قرار سابق';
+    const hasManualInput = r => ((r.manual_decree_numbers || []).length > 0) || ((r.manual_receipt_ids || []).length > 0);
+    // no earlier decree of the same plan, the patient lookup finished, nobody typed decrees by hand -> the request goes out NORMALLY
+    const isNoPrevious = r => r.evidence_status === 'NO_PREVIOUS_DECREE' && r.lookup_status === 'DONE' && !hasManualInput(r)
+        && String(r.evidence_message || '').trim().startsWith(NO_PREVIOUS_PREFIX);
+    // READY as the DB says, or ready by the two rules above (never for ID_CARD / PREV_REPORT)
+    const isReady = r => {
+        if (r.status === 'READY') return true;
+        if (!isTopupLike(kindOf(r)) || !isOpenStatus(r) || r.topup_case_id) return false;
+        if (isNoPrevious(r)) return true;
+        return isContinuous(r) && r.evidence_status === 'READY';
+    };
+    // keyword reading of an SMC decree description (mirror of topup_overlap._keyword_protocol)
+    const normAr = t => String(t || '').toLowerCase().replace(/\u0640/g, '').replace(/[\u064B-\u065F]/g, '')
+        .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[^a-z0-9\u0621-\u064A]+/g, ' ').trim();
+    function descProtocol(desc) {
+        const k = normAr(desc);
+        if (!k || /فلفسترانت|فولفسترانت|cdk|كيماوي|كيميائي|كيميايي|تاكسان|انثراسيكلين/.test(k)) return null;
+        const z = /زولاديكس|zoladex|جوسيرلين/.test(k), tam = /تاموكس/.test(k), exe = /اكسيميستان|اروماسين/.test(k), h = /هرموني/.test(k);
+        if (z && (h || tam)) return tam ? 'tamoxifen_zoladex' : 'hormonal_zoladex';
+        return z ? 'zoladex' : tam ? 'tamoxifen' : exe ? 'aromasin' : h ? 'hormonal' : null;
+    }
+    // a decree of an OVERLAPPING protocol (not the view's PLAN/PROTOCOL match): hormonal <-> combined <-> Zoladex
+    function overlapKind(r, d) {
+        if (!d || d.match_kind) return null;
+        const mine = PROTO_COMPONENTS[String((r && r.protocol_key) || '').toLowerCase()];
+        const p = descProtocol(d.description), theirs = p && PROTO_COMPONENTS[p];
+        return (mine && theirs && mine.some(c => theirs.includes(c))) ? 'OVERLAP' : null;
+    }
     let activeKind = 'TOPUP';
     const curTabs = () => KINDS[activeKind].tabs;
     const rowsOfKind = () => rows.filter(r => kindOf(r) === activeKind);
@@ -558,7 +593,7 @@
         const linked = r.topup_case_id
             ? `<span class="text-xs text-indigo-700">طلب التجديد: #${esc(r.topup_case_id)} (${esc(r.topup_case_status || '')})</span>` : '';
 
-        const countsBox = !isTopupLike(kind) ? '' : done ? `<div class="text-sm">مستلم: <b>${esc(r.cycles_received ?? '-')}</b> — متبقي: <b>${esc(r.cycles_remaining ?? '-')}</b> ${esc(unit)}</div>` : `
+        const countsBox = !isTopupLike(kind) ? '' : isContinuous(r) ? (done ? '' : `<div class="text-xs text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">علاج مستمر (${esc(r.protocol_label_ar || r.protocol_key)}) — لا تُطلب أعداد الجرعات ولا يُكتب في التقرير الطبي عدد الجرعات المستلمة/المتبقية؛ تُرفق فواتير القرار السابق فقط.</div>`) : done ? `<div class="text-sm">مستلم: <b>${esc(r.cycles_received ?? '-')}</b> — متبقي: <b>${esc(r.cycles_remaining ?? '-')}</b> ${esc(unit)}</div>` : `
           <div class="flex flex-wrap items-end gap-2">
             <label class="text-sm">${esc(unit)} مستلمة<input type="number" min="0" data-f="recv" data-id="${r.id}" value="${r.cycles_received ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
             <label class="text-sm">${esc(unit)} متبقية<input type="number" min="0" data-f="rem" data-id="${r.id}" value="${r.cycles_remaining ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
@@ -614,7 +649,7 @@
         const actions = [];
         if (!done && !parked) {
             if (kind !== 'ID_CARD' && r.evidence_status !== 'FETCHING') actions.push(`<button data-act="retry-ev" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">${kind === 'PREV_REPORT' ? 'إعادة طلب التقرير' : 'إعادة طلب الفواتير (استبدال القديمة)'}</button>`);
-            if (r.status === 'READY' && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
+            if (isReady(r) && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
             if (replacesInvoices(r) && invs.some(i => i.doc_kind !== 'PREV_REPORT')) actions.push(`<button data-act="clear-inv" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-50 text-rose-800 hover:bg-rose-100" title="يحذف الفواتير المخزنة (ملفات + سجلات) لهذه الحالة">حذف الفواتير</button>`);
             if (r.topup_case_id) actions.push(`<button data-act="unlink" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">فك الربط</button>`);
             actions.push(`<button data-act="resolve" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-100 text-emerald-900">إغلاق (تم الحل)</button>`);
@@ -724,15 +759,16 @@
 
     // ─── the patient's decrees as read from SMC ───────────────────────────
     const money = v => (v === null || v === undefined || v === '') ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    function lookupRow(d) {
+    function lookupRow(d, r) {
         const today = new Date().toISOString().slice(0, 10);
         const expired = d.expiry_date && d.expiry_date < today;
         const badge = d.match_kind === 'PLAN' ? '<span class="px-1.5 rounded bg-emerald-100 text-emerald-800">نفس الخطة</span>'
-            : d.match_kind === 'PROTOCOL' ? '<span class="px-1.5 rounded bg-indigo-100 text-indigo-800">نفس البروتوكول</span>' : '';
+            : d.match_kind === 'PROTOCOL' ? '<span class="px-1.5 rounded bg-indigo-100 text-indigo-800">نفس البروتوكول</span>'
+            : overlapKind(r, d) ? '<span class="px-1.5 rounded bg-violet-100 text-violet-800" title="قرار هرموني / زولاديكس / مشترك يُحتسب كقرار سابق لهذه الخطة">قرار متداخل</span>' : '';
         const flag = d.flag === 'expired' ? '<span class="px-1.5 rounded bg-orange-100 text-orange-800">تجاوز المدة</span>'
             : d.flag === 'stopped' ? '<span class="px-1.5 rounded bg-sky-100 text-sky-800">موقوف</span>' : '';
         const real = Number(d.real_value_left);
-        return `<tr class="border-t ${d.match_kind ? 'bg-emerald-50/40' : ''}">
+        return `<tr class="border-t ${(d.match_kind || overlapKind(r, d)) ? 'bg-emerald-50/40' : ''}">
             <td class="p-1.5 font-mono">${esc(d.decree_number)}</td>
             <td class="p-1.5">${esc(d.description || '—')} ${badge}</td>
             <td class="p-1.5">${esc(fmtAnyDate(d.decree_date) || '—')}</td>
@@ -752,15 +788,15 @@
         else if (st === 'ERROR') head = `<span class="text-rose-700">فشل الفحص: ${esc(r.lookup_message || '')}</span>`;
         else head = `<span class="text-gray-600">آخر فحص: ${esc(fmtAnyDate(r.lookup_finished_at))} · ${esc(r.lookup_message || '')}</span>`;
         if (st !== 'DONE' || !ds.length) return `<div class="border rounded-lg p-2 text-xs bg-white">${head}${st === 'DONE' ? ' — لا توجد قرارات.' : ''}</div>`;
-        const mine = ds.filter(d => d.match_kind), others = ds.filter(d => !d.match_kind);
+        const mine = ds.filter(d => d.match_kind || overlapKind(r, d)), others = ds.filter(d => !(d.match_kind || overlapKind(r, d)));
         const th = '<thead class="bg-gray-50 text-gray-600"><tr><th class="p-1.5 text-right">القرار</th><th class="p-1.5 text-right">الإجراء</th><th class="p-1.5 text-right">الإصدار</th><th class="p-1.5 text-right">الانتهاء</th><th class="p-1.5 text-right">الحالة</th><th class="p-1.5 text-right">القيمة</th><th class="p-1.5 text-right">المتبقي بالموقع</th><th class="p-1.5 text-right">معلّق للتسجيل</th><th class="p-1.5 text-right">المتبقي الحقيقي</th></tr></thead>';
         return `<div class="border rounded-lg p-2 text-xs bg-white space-y-1">
             <div class="flex flex-wrap justify-between gap-2"><b>قرارات المريض على SMC</b>${head}</div>
             ${mine.length ? `<div class="font-semibold text-emerald-800">قرارات سابقة لنفس الخطة / البروتوكول (${mine.length})</div>
-              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${mine.map(lookupRow).join('')}</tbody></table></div>`
+              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${mine.map(d => lookupRow(d, r)).join('')}</tbody></table></div>`
                 : '<div class="text-amber-800">لا يوجد بين قرارات المريض قرار بنفس الخطة أو البروتوكول.</div>'}
             ${others.length ? `<details><summary class="cursor-pointer text-gray-600">قرارات أخرى (${others.length})</summary>
-              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${others.map(lookupRow).join('')}</tbody></table></div></details>` : ''}
+              <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${others.map(d => lookupRow(d, r)).join('')}</tbody></table></div></details>` : ''}
             <div class="text-gray-500">«المتبقي الحقيقي» = المتبقي بالموقع − فواتير المراقب المحسَّن التي لم تُسجَّل بعد.</div></div>`;
     }
 
@@ -849,7 +885,7 @@
         { k: 'retry-ev', label: 'إعادة طلب الفواتير / التقرير', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && r.evidence_status !== 'FETCHING' },
         { k: 'save-counts', label: 'حفظ الدورات المُدخلة', ok: r => isTopupLike(kindOf(r)) && isOpen(r) },
         { k: 'approve-inv', label: 'اعتماد فواتير المراجعة', ok: r => isOpen(r) && (invoicesByCand.get(r.id) || []).some(i => i.status === 'REVIEW' && i.r2_key) },
-        { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => r.status === 'READY' && !r.topup_case_id && !!r.plan_id },
+        { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => isReady(r) && !r.topup_case_id && !!r.plan_id },
         { k: 'resolve', label: 'إغلاق (تم الحل)', ok: r => !['SUBMITTED', 'RESOLVED'].includes(r.status) },
         { k: 'release-retry', label: '↻ إلغاء ربط الطلب الملغي', ok: cancelledRetry },
         { k: 'wait', label: 'انتظار انتهاء المدة', ok: isOpen },
@@ -1014,7 +1050,7 @@
 
     async function createRetry(id, bulk) {
         const r = byId(id);
-        if (!r || r.status !== 'READY') return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (!r || !isReady(r)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
         if (!r.plan_id) return bulk ? 'skip' : toast('الطلب الأصلي بخطة مخصصة — أنشئ طلب التجديد يدوياً من وحدة تسجيل الطلبات ثم اربطه', 'error');
         if (!bulk && !global.confirm(`سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
 
@@ -1023,7 +1059,10 @@
         if (!src) throw new Error('تعذر قراءة بيانات الطلب الأصلي');
         const unit = r.unit_word_ar || 'دورة';
         const kind = kindOf(r);
-        const notes = kind === 'PREV_REPORT' ? `استيفاء خطاب إداري: إرفاق القرار السابق (الطلب المرفوض #${r.request_number})`
+        const plainTopup = isContinuous(r) || isNoPrevious(r);      // no "received / remaining" wording for continuous regimens or when there is no previous decree
+        const notes = plainTopup && kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل (الطلب المرفوض #${r.request_number})`
+            : plainTopup && kind === 'TOPUP' ? `تجديد في نهاية المدة (الطلب المرفوض #${r.request_number})`
+            : kind === 'PREV_REPORT' ? `استيفاء خطاب إداري: إرفاق القرار السابق (الطلب المرفوض #${r.request_number})`
             : kind === 'ID_CARD' ? `استيفاء خطاب إداري: تم تصحيح صورة بطاقة الرقم القومي (الطلب المرفوض #${r.request_number})`
             : kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`
             : `تجديد في نهاية المدة — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`;
