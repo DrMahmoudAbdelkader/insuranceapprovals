@@ -78,7 +78,7 @@
     const needsWork = r => isOpenStatus(r) && !cancelledRetry(r) && !coveredReason(r) && !enoughValue(r) && !waitingReady(r);
     const COMMON_TABS = [
         { key: 'recancel', label: '↻ الطلب المرتبط أُلغي — أعد الطلب', test: cancelledRetry },
-        { key: 'waiting', label: 'طلب جاهز للإرسال (يمر بمنطق التجديد)', test: waitingReady },
+        { key: 'waiting', label: 'طلب جاهز للإرسال (لم يتم ارساله بعد)', test: waitingReady },
         { key: 'submitted', label: 'تم إرسال الطلب — متابعة', test: r => r.status === 'SUBMITTED' && !cancelledRetry(r) },
         { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' },
         { key: 'covered', label: 'سبق التعامل معها (لا تحتاج طلباً)', test: r => !!coveredReason(r) },
@@ -798,7 +798,7 @@
                 : '<div class="text-amber-800">لا يوجد بين قرارات المريض قرار بنفس الخطة أو البروتوكول.</div>'}
             ${others.length ? `<details><summary class="cursor-pointer text-gray-600">قرارات أخرى (${others.length})</summary>
               <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${others.map(d => lookupRow(d, r)).join('')}</tbody></table></div></details>` : ''}
-            <div class="text-gray-500">«المتبقي الحقيقي» = المتبقي بالموقع − فواتير المراقب المحسَّن التي لم تُسجَّل بعد.</div></div>`;
+            <div class="text-gray-500">«المتبقي الحقيقي» = المتبقي بالموقع − الفواتير المغلقه التي لم تُسجَّل بعد.</div></div>`;
     }
 
     // refresh the page while a lookup is running (every 15 s, for at most 12 min)
