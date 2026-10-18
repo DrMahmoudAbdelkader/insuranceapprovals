@@ -1213,6 +1213,10 @@
             const btn = event.target.closest('[data-case-id]');
             openReviewModal(Number(btn?.dataset.caseId), { autoFinalize: false });
         }
+        if (action === 'smc-discard-delta') {
+            const btn = event.target.closest('[data-case-id]');
+            discardDeltaPagesOne(Number(btn?.dataset.caseId));
+        }
         if (action === 'smc-master-review') {
             reviewAllPendingDocuments();
         }
@@ -2174,12 +2178,17 @@
                            </button>`;
             } else {
                 const finishedBadge = smcFinishedDocs.has(Number(r.caseId))
-                    ? `<span class="px-2 py-1 rounded text-xs bg-amber-100 text-amber-800 font-semibold"><i class="ri-hourglass-line"></i> منتهي — بانتظار الرفع</span>`
+                    ? (smcFinishedDocs.get(Number(r.caseId))?.discard
+                        ? `<span class="px-2 py-1 rounded text-xs bg-slate-200 text-slate-700 font-semibold"><i class="ri-delete-bin-line"></i> أوراق مستبعدة — بانتظار الاعتماد</span>`
+                        : `<span class="px-2 py-1 rounded text-xs bg-amber-100 text-amber-800 font-semibold"><i class="ri-hourglass-line"></i> منتهي — بانتظار الرفع</span>`)
+                    : '';
+                const discardBtn = (r.reviewMode === 'delta' && !smcFinishedDocs.has(Number(r.caseId)))
+                    ? `<button data-action="smc-discard-delta" data-case-id="${Number(r.caseId)}" title="كل الأوراق الجديدة غير ذات صلة — استخدم ملف المريض المصنّف كما هو" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300"><i class="ri-delete-bin-line"></i> لا توجد أوراق مناسبة</button>`
                     : '';
                 const deltaBadge = r.reviewMode === 'delta'
                     ? `<span class="px-2 py-1 rounded text-xs bg-amber-50 text-amber-800 border border-amber-300 font-semibold" title="ملف المريض مصنّف سابقاً — ستظهر لك الأوراق الجديدة من أرشيف DMS فقط وتُضاف تلقائياً إلى الملف المصنّف"><i class="ri-file-add-line"></i> أوراق جديدة فقط</span>`
                     : '';
-                action = `${deltaBadge}${finishedBadge}<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
+                action = `${deltaBadge}${finishedBadge}${discardBtn}<button data-action="smc-review-one" data-case-id="${Number(r.caseId)}" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">
                                <i class="ri-file-search-line"></i> ${r.reviewMode === 'delta' ? 'مراجعة الأوراق الجديدة' : 'مراجعة المستند'}
                            </button>`;
             }
@@ -2287,6 +2296,7 @@
             overlay.innerHTML = `
                 <div class="dre-card" style="width:96vw;height:92vh;max-width:1600px;background:#fff;position:relative;display:flex;flex-direction:column;padding:14px;">
                     <button id="smcReviewClose" style="position:absolute;top:10px;left:10px;z-index:1;" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600"><i class="ri-close-line"></i></button>
+                    ${row.reviewMode === 'delta' ? `<button id="smcReviewDiscard" type="button" style="position:absolute;top:10px;left:52px;z-index:1;" class="px-3 py-1 rounded-lg text-sm bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300" title="كل الأوراق الجديدة غير ذات صلة"><i class="ri-delete-bin-line"></i> لا توجد أوراق مناسبة</button>` : ''}
                     <div id="smcReviewMountPoint" style="flex:1;min-height:0;"><div class="text-center text-slate-400 py-10">جارِ التحميل…</div></div>
                 </div>`;
             document.body.appendChild(overlay);
@@ -2299,6 +2309,24 @@
             const closeAndCancel = () => { closeReviewModal(); finish({ approved: false, reason: 'closed' }); };
             overlay.addEventListener('click', (e) => { if (e.target === overlay) closeAndCancel(); });
             overlay.querySelector('#smcReviewClose').addEventListener('click', closeAndCancel);
+            const discardBtnEl = overlay.querySelector('#smcReviewDiscard');
+            if (discardBtnEl) {
+                discardBtnEl.addEventListener('click', async () => {
+                    if (!global.confirm('هل تريد استبعاد كل الأوراق الجديدة باعتبارها غير ذات صلة؟ سيُستخدم ملف المريض المصنّف الحالي كما هو.')) return;
+                    discardBtnEl.disabled = true;
+                    const [r] = await discardDeltaCases([row.caseId]);
+                    if (r && r.ok) {
+                        closeReviewModal();
+                        finish({ approved: true, caseId: row.caseId, discarded: true });
+                        toast('تم استبعاد الأوراق الجديدة واعتماد الطلب.', 'success');
+                        if (autoFinalize) finalizeAfterApproval(row.caseId);
+                        else loadSmcSubmissionData();
+                    } else {
+                        discardBtnEl.disabled = false;
+                        toast(r?.error || 'تعذر استبعاد الأوراق الجديدة.', 'error');
+                    }
+                });
+            }
 
             try {
                 await ensureDocReviewDeps();
@@ -2356,6 +2384,48 @@
         return error?.response?.data?.error || error?.response?.data?.message || error?.message || String(error);
     }
 
+    // "No relevant new pages" approval (delta reviews only). The operator looked
+    // at the new DMS archive pages and none of them belong in the patient's file,
+    // so there is NOTHING to upload — and an empty/near-empty delta file is
+    // exactly what the edge function used to refuse (409), leaving the case
+    // stuck and finalize failing. This asks the edge function to approve the case
+    // without an upload; finalize then submits the patient's existing labeled
+    // file unchanged and records the discarded archive papers in the merge log.
+    // Returns [{ case_id, ok, error? }].
+    async function discardDeltaCases(caseIds) {
+        const ids = [...new Set((caseIds || []).map(Number).filter(Number.isFinite))];
+        const out = [];
+        for (let start = 0; start < ids.length; start += DOC_BATCH_SIZE) {
+            const chunk = ids.slice(start, start + DOC_BATCH_SIZE);
+            try {
+                const res = await axios.post(DOC_REVIEW_FN(), { action: 'confirm_no_new_pages_batch', case_ids: chunk }, { headers: getHeaders() });
+                (res.data?.results || []).forEach(r => out.push({ case_id: Number(r.case_id), ok: !!r.ok, error: r.error }));
+            } catch (e) {
+                chunk.forEach(id => out.push({ case_id: id, ok: false, error: docReviewErrorText(e) }));
+            }
+        }
+        return out;
+    }
+
+    // One-click version for a single delta card ("no relevant pages").
+    async function discardDeltaPagesOne(caseId) {
+        const row = smcReviewRows.find(r => Number(r.caseId) === Number(caseId));
+        if (!row || row.reviewMode !== 'delta') {
+            toast('هذا الخيار متاح فقط لمراجعة «الأوراق الجديدة فقط».', 'error');
+            return;
+        }
+        if (smcBatchUploading || smcFinalizing) return;
+        if (!global.confirm(`هل تريد استبعاد كل الأوراق الجديدة (${row.deltaCount || 0}) لهذا المريض باعتبارها غير ذات صلة؟\nسيُستخدم ملف المريض المصنّف الحالي كما هو، ولن تظهر هذه الأوراق للمراجعة مرة أخرى.`)) return;
+        const [r] = await discardDeltaCases([caseId]);
+        smcFinishedDocs.delete(Number(caseId));
+        if (r && r.ok) {
+            toast('تم استبعاد الأوراق الجديدة واعتماد الطلب — يمكنك الآن إرساله للتوقيع.', 'success');
+        } else {
+            showSmcMessage(`تعذر استبعاد الأوراق الجديدة للطلب #${Number(caseId)}: ${escapeHtml(r?.error || 'خطأ غير معروف')}`, 'error');
+        }
+        await loadSmcSubmissionData();
+    }
+
     // Uploads every finished document (in chunks) and approves them. Files
     // that fail stay in smcFinishedDocs so the button can simply be pressed
     // again to retry just those.
@@ -2371,9 +2441,22 @@
         const failures = [];
         const report = (text) => { if (typeof onProgress === 'function') onProgress(text); };
         report(`جارِ الرفع… 0/${total}`);
+        // Entries the operator marked "no relevant new pages" have no PDF to
+        // upload — they go straight to confirm_no_new_pages_batch.
+        const discardEntries = entries.filter(([, d]) => d && d.discard);
+        const uploadEntries = entries.filter(([, d]) => !(d && d.discard));
         try {
-            for (let start = 0; start < entries.length; start += DOC_BATCH_SIZE) {
-                const chunk = entries.slice(start, start + DOC_BATCH_SIZE);
+            if (discardEntries.length) {
+                report('جارِ اعتماد الاستبعاد…');
+                const discardResults = await discardDeltaCases(discardEntries.map(([id]) => id));
+                discardResults.forEach(r => {
+                    if (r.ok) { smcFinishedDocs.delete(Number(r.case_id)); approved += 1; }
+                    else failures.push({ caseId: Number(r.case_id), error: r.error || 'فشل الاعتماد.' });
+                    processed += 1;
+                });
+            }
+            for (let start = 0; start < uploadEntries.length; start += DOC_BATCH_SIZE) {
+                const chunk = uploadEntries.slice(start, start + DOC_BATCH_SIZE);
                 const chunkIds = chunk.map(([id]) => id);
 
                 let urlResults;
@@ -2455,6 +2538,7 @@
                     <div id="smcBatchProgress" class="font-bold text-slate-700 text-sm"></div>
                     <div id="smcBatchStatus" class="text-xs text-slate-500"></div>
                     <div class="flex items-center gap-2 flex-wrap" style="margin-inline-start:auto;">
+                        <button id="smcBatchDiscard" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300" title="كل الأوراق الجديدة غير ذات صلة — استخدم ملف المريض المصنّف كما هو"><i class="ri-delete-bin-line"></i> لا توجد أوراق مناسبة</button>
                         <button id="smcBatchSkip" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-700 hover:bg-slate-200"><i class="ri-skip-forward-line"></i> تخطي الملف</button>
                         <button id="smcBatchUpload" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700 font-semibold"></button>
                         <button id="smcBatchClose" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-600 hover:bg-slate-200"><i class="ri-close-line"></i> إغلاق</button>
@@ -2482,6 +2566,22 @@
             btn.disabled = finished === 0 || smcBatchUploading;
             btn.innerHTML = `<i class="ri-upload-cloud-2-line"></i> اعتماد ورفع المنتهية (${finished})`;
             q('#smcBatchSkip').disabled = index >= queue.length;
+            // only a delta review (new archive pages of an already-labeled patient) can be discarded
+            q('#smcBatchDiscard').style.display = (index < queue.length && queue[index].reviewMode === 'delta') ? '' : 'none';
+        };
+
+        // Stage a "no relevant new pages" decision for the current delta row; it
+        // is sent by the same «اعتماد ورفع المنتهية» button, with no upload.
+        const stageDiscard = (row) => {
+            smcFinishedDocs.set(Number(row.caseId), {
+                discard: true,
+                blob: null,
+                nationalId: row.nationalId,
+                patientName: row.patientName,
+                finishedAt: Date.now(),
+            });
+            index++;
+            mountCurrent();
         };
 
         const destroyInstance = () => {
@@ -2515,6 +2615,20 @@
                 onFinished: (result) => {
                     if (closed || myIndex !== index) return;   // stale callback
                     const pdf = result && (result.pdfBytes || result.blob || result);
+                    // The operator deleted EVERY new page of a delta review: the
+                    // labeler hands back nothing / an empty PDF, which can never be
+                    // uploaded (edge function refuses < 1 KB). Treat it as an explicit
+                    // "no relevant pages" decision — after confirming, so a labeler
+                    // glitch can't silently drop real pages.
+                    const pdfSize = pdf ? (pdf.size ?? pdf.byteLength ?? pdf.length ?? 0) : 0;
+                    if (row.reviewMode === 'delta' && (!pdf || pdfSize < 1000)) {
+                        if (global.confirm('لم يتبقَّ أي ورقة بعد المراجعة. هل تريد استبعاد كل الأوراق الجديدة واستخدام ملف المريض المصنّف الحالي كما هو؟')) {
+                            stageDiscard(row);
+                        } else {
+                            toast('لم يتم حفظ شيء — راجع الأوراق مرة أخرى أو اضغط «تخطي الملف».', 'info');
+                        }
+                        return;
+                    }
                     if (!pdf) { toast('لم يُرجع المراجع ملف PDF النهائي — لم يتم حفظ هذا الملف.', 'error'); return; }
                     smcFinishedDocs.set(Number(row.caseId), {
                         blob: normalizePdfBlob(pdf),
@@ -2529,6 +2643,12 @@
         };
 
         q('#smcBatchSkip').addEventListener('click', () => { index++; mountCurrent(); });
+        q('#smcBatchDiscard').addEventListener('click', () => {
+            const row = queue[index];
+            if (!row || row.reviewMode !== 'delta') return;
+            if (!global.confirm('هل تريد استبعاد كل الأوراق الجديدة لهذا المريض باعتبارها غير ذات صلة؟ سيُستخدم ملفه المصنّف الحالي كما هو.')) return;
+            stageDiscard(row);
+        });
 
         q('#smcBatchUpload').addEventListener('click', async () => {
             q('#smcBatchUpload').disabled = true;
@@ -2822,11 +2942,7 @@
 
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
-            const skippedTopupN = (res.data?.skipped_topup || []).length;
-            if (skippedTopupN) {
-                showSmcMessage(`<strong>تم إرسال ${targetIds.length - skippedTopupN} طلب.</strong> تم تخطي ${skippedTopupN} طلب تجديد/خطاب إداري لم تكتمل بياناته — أكملها من «متابعة الخطابات الإداريه» ثم أرسلها.`, 'partial');
-                toast(`تم تخطي ${skippedTopupN} طلب (بانتظار التجديد)`, 'partial');
-            } else if (res.data?.queued) {
+            if (res.data?.queued) {
                 showSmcMessage(`<strong>وُضعت الجلسة في قائمة الانتظار.</strong> ${escapeHtml(res.data.message || '')}`, 'partial');
                 toast('الجلسة في قائمة الانتظار حتى تنتهي الجلسة الجارية', 'partial');
             } else {
