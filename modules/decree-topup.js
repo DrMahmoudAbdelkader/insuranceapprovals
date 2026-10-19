@@ -92,7 +92,7 @@
     const EV_QUEUED = ['PENDING', 'FETCHING', 'REPORT_PENDING'];
     const EV_PROBLEM = ['FAILED', 'NEEDS_REVIEW', 'NO_PREVIOUS_DECREE', 'NEEDS_PROTOCOL'];
     const TOPUP_TABS = [
-                { key: 'needs_counts', label: 'بحاجة لعدد الدورات', test: r => r.status === 'NEEDS_COUNTS' && needsWork(r) },
+                { key: 'needs_counts', label: 'بحاجة لعدد الدورات', test: r => r.status === 'NEEDS_COUNTS' && needsWork(r) && kindOf(r) !== 'PREV_INCLUSIVE' },
                 { key: 'evidence', label: '⏳ بانتظار / جارٍ طلب الفواتير', test: r => EV_OPEN(r) && needsWork(r) && EV_QUEUED.includes(r.evidence_status) },
                 { key: 'ev_err', label: '⚠ تعذّر الاستخراج / يحتاج مراجعة', test: r => EV_OPEN(r) && needsWork(r) && EV_PROBLEM.includes(r.evidence_status) },
                 { key: 'ev_ok', label: '✓ تم استخراج الفواتير', test: r => EV_OPEN(r) && needsWork(r) && r.evidence_status === 'READY' },
@@ -103,8 +103,8 @@
     const KINDS = {
         TOPUP: { label: 'التجديد في نهاية المدة', short: 'تجديد', intro: 'طلبات رُفضت بخطاب إداري يتضمن «التجديد في نهاية المده» (للخطط التي لها قاعدة تجديد فقط). أدخل عدد الدورات، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ طلب التجديد.',
             tabs: TOPUP_TABS },
-        PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل» (نفقات القرار السابق تغطي المطلوب). نفس مسار التجديد: أدخل عدد الدورات المستلمة والمتبقية، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ الطلب من جديد. الخطط غير المرتبطة ببروتوكول (مثل العلاج التدعيمي) تظهر بحالة «يلزم تحديد البروتوكول».',
-            tabs: TOPUP_TABS },
+        PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل». يبحث النظام عن أحدث قرار سابق لنفس الخطة ويستخرج فواتيره الموقّعة، ثم تنشئ الطلب من جديد. لا يلزم بروتوكول ولا عدد جرعات ولا تعديل في التقرير الطبي.',
+            tabs: TOPUP_TABS.filter(t => t.key !== 'needs_counts') },
         PREV_REPORT: { label: 'طلب ارفاق القرار السابق', short: 'تقرير سابق', intro: 'خطابات تطلب «قرار اللجنة السابقة». يطلب النظام تلقائياً تقرير آخر قرار صدر لنفس الخطة (توصية المجلس الطبي المتخصص) ويُرفقه بالطلب الجديد. راجع التقرير ثم أنشئ الطلب.',
             tabs: [
                 { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && needsWork(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
@@ -132,7 +132,7 @@
         if (r.status === 'READY') return true;
         if (!isTopupLike(kindOf(r)) || !isOpenStatus(r) || r.topup_case_id) return false;
         if (isNoPrevious(r)) return true;
-        return isContinuous(r) && r.evidence_status === 'READY';
+        return (isContinuous(r) || kindOf(r) === 'PREV_INCLUSIVE') && r.evidence_status === 'READY';   // سابق شامل: الفواتير وحدها تكفي
     };
     // keyword reading of an SMC decree description (mirror of topup_overlap._keyword_protocol)
     const normAr = t => String(t || '').toLowerCase().replace(/\u0640/g, '').replace(/[\u064B-\u065F]/g, '')
@@ -209,7 +209,7 @@
         return list.filter(r =>
             (!q || [r.patient_name, r.national_id, r.request_number, r.plan_text, r.patient_file_number]
                 .some(x => String(x ?? '').toLowerCase().includes(q)))
-            && (!isTopupLike(activeKind) || !F.protocol || (F.protocol === '__none' ? !r.protocol_key : r.protocol_key === F.protocol))
+            && (activeKind !== 'TOPUP' || !F.protocol || (F.protocol === '__none' ? !r.protocol_key : r.protocol_key === F.protocol))
             && inRange(reqDate(r), F.reqFrom, F.reqTo)
             && inRange(letterDate(r), F.letFrom, F.letTo));
     }
@@ -599,6 +599,7 @@
     // Automatic dose count: authorised / received / remaining, the dispensing DATES behind every dose, and the review flags.
     // The numbers themselves are written into the editable boxes above (typing there always wins over the automatic value).
     function doseBox(r, done) {
+        if (kindOf(r) === 'PREV_INCLUSIVE') return '';            // no dose count for «القرار السابق شامل»
         const dc = doseByCand.get(r.id);
         if (!dc) return '';
         const fd = v => v ? esc(fmtAnyDate(v)) : '<i>بلا تاريخ</i>';
@@ -642,14 +643,14 @@
         const linked = r.topup_case_id
             ? `<span class="text-xs text-indigo-700">طلب التجديد: #${esc(r.topup_case_id)} (${esc(r.topup_case_status || '')})</span>` : '';
 
-        const countsBox = !isTopupLike(kind) ? '' : isContinuous(r) ? (done ? '' : `<div class="text-xs text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">علاج مستمر (${esc(r.protocol_label_ar || r.protocol_key)}) — لا تُطلب أعداد الجرعات ولا يُكتب في التقرير الطبي عدد الجرعات المستلمة/المتبقية؛ تُرفق فواتير القرار السابق فقط.</div>`) : done ? `<div class="text-sm">مستلم: <b>${esc(r.cycles_received ?? '-')}</b> — متبقي: <b>${esc(r.cycles_remaining ?? '-')}</b> ${esc(unit)}</div>` : `
+        const countsBox = !isTopupLike(kind) ? '' : kind === 'PREV_INCLUSIVE' ? (done ? '' : `<div class="text-xs text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">القرار السابق شامل — لا يُطلب بروتوكول ولا عدد جرعات ولا يُعدَّل التقرير الطبي؛ تُرفق فواتير أحدث قرار سابق لنفس الخطة فقط.</div>`) : isContinuous(r) ? (done ? '' : `<div class="text-xs text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">علاج مستمر (${esc(r.protocol_label_ar || r.protocol_key)}) — لا تُطلب أعداد الجرعات ولا يُكتب في التقرير الطبي عدد الجرعات المستلمة/المتبقية؛ تُرفق فواتير القرار السابق فقط.</div>`) : done ? `<div class="text-sm">مستلم: <b>${esc(r.cycles_received ?? '-')}</b> — متبقي: <b>${esc(r.cycles_remaining ?? '-')}</b> ${esc(unit)}</div>` : `
           <div class="flex flex-wrap items-end gap-2">
             <label class="text-sm">${esc(unit)} مستلمة<input type="number" min="0" data-f="recv" data-id="${r.id}" value="${r.cycles_received ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
             <label class="text-sm">${esc(unit)} متبقية<input type="number" min="0" data-f="rem" data-id="${r.id}" value="${r.cycles_remaining ?? ''}" class="block w-24 border rounded px-2 py-1"></label>
             <button data-act="save-counts" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-800 text-white">حفظ</button>
           </div>`;
 
-        const protocolBox = (isTopupLike(kind) && !done && (r.evidence_status === 'NEEDS_PROTOCOL' || !r.protocol_key)) ? `
+        const protocolBox = (kind !== 'PREV_INCLUSIVE' && isTopupLike(kind) && !done && (r.evidence_status === 'NEEDS_PROTOCOL' || !r.protocol_key)) ? `
           <div class="flex items-end gap-2">
             <label class="text-sm">البروتوكول
               <select data-f="proto" data-id="${r.id}" class="block border rounded px-2 py-1">
@@ -1123,7 +1124,7 @@
         if (!src) throw new Error('تعذر قراءة بيانات الطلب الأصلي');
         const unit = r.unit_word_ar || 'دورة';
         const kind = kindOf(r);
-        const plainTopup = isContinuous(r) || isNoPrevious(r);      // no "received / remaining" wording for continuous regimens or when there is no previous decree
+        const plainTopup = isContinuous(r) || isNoPrevious(r) || kind === 'PREV_INCLUSIVE';      // no "received / remaining" wording for continuous regimens or when there is no previous decree
         const notes = plainTopup && kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل (الطلب المرفوض #${r.request_number})`
             : plainTopup && kind === 'TOPUP' ? `تجديد في نهاية المدة (الطلب المرفوض #${r.request_number})`
             : kind === 'PREV_REPORT' ? `استيفاء خطاب إداري: إرفاق القرار السابق (الطلب المرفوض #${r.request_number})`
