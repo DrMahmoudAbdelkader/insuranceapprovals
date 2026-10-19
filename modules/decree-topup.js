@@ -64,9 +64,10 @@
     let triageByCand = new Map();      // candidate id -> row of decree_topup_triage
     const tri = r => triageByCand.get(r.id) || {};
     const isOpenStatus = r => !['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'].includes(r.status);
-    const COVER_AR = { SUPERSEDED: 'خطاب أحدث لنفس الخطة', RESOLVED_FINAL: 'قرار لاحق نهائي', UNDER_REVIEW: 'طلب لاحق قيد المراجعة' };
+    const COVER_AR = { MANUAL_PENDING: 'طلب يدوي معلّق على موقع SMC', SUPERSEDED: 'خطاب أحدث لنفس الخطة', RESOLVED_FINAL: 'قرار لاحق نهائي', UNDER_REVIEW: 'طلب لاحق قيد المراجعة' };
     const coveredReason = r => {
         if (!isOpenStatus(r) || r.topup_case_id) return null;
+        if ((manualByCand.get(r.id) || []).length) return 'MANUAL_PENDING';      // somebody already filed a request by hand: no new request (all kinds)
         const t = tri(r).triage;
         if (t === 'SUPERSEDED' || t === 'RESOLVED_FINAL' || t === 'UNDER_REVIEW') return t;
         return r.resolved_by_case_id ? 'RESOLVED_FINAL' : null;           // the old ⚑ flag keeps working when migration 14 is missing
@@ -109,9 +110,9 @@
                 { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && needsWork(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
                 { key: 'rp_err', label: '⚠ تعذّر طلب التقرير / يحتاج مراجعة', test: r => EV_OPEN(r) && needsWork(r) && EV_PROBLEM.includes(r.evidence_status) },
                 { key: 'rp_ready', label: 'جاهز لإنشاء الطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] },
-        ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. هذه مشكلة إدارية: استبدل صورة البطاقة في مستندات المريض بصورة صحيحة، ثم اضغط «تم تصحيح البطاقة» ليصبح الطلب جاهزاً للإرسال من جديد.',
+        ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. يفحص النظام أرشيف DMS كل 24 ساعة: إن وُجدت ورقة مؤرخة في يوم استلام الخطاب أو بعده يستخرجها لك ويحوّل الطلب إلى «تم التصحيح — جاهز للطلب» لتراجعها (إن لم تكن بطاقة سارية اضغط «البطاقة غير سارية» فيعود إلى الانتظار)، وإلا يبقى في «بانتظار بطاقة سارية جديدة». عند إنشاء الطلب تُدرج ورقة الأرشيف الجديدة تلقائياً في ملف المريض.',
             tabs: [
-                { key: 'id_open', label: 'بحاجة لتصحيح البطاقة', test: r => r.status === 'DETECTED' && needsWork(r) },
+                { key: 'id_open', label: 'بانتظار بطاقة سارية جديدة', test: r => r.status === 'DETECTED' && needsWork(r) },
                 { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] }
     };
     const kindOf = r => (r && r.kind) || 'TOPUP';
@@ -188,6 +189,10 @@
     let coverFilter = 'all';          // reason chip inside the «سبق التعامل معها» tab
     const F = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' };
     let lookupByCand = new Map();      // candidate id -> decrees read from SMC (decree_topup_lookup_view)
+    let manualByCand = new Map();      // candidate id -> requests filed BY HAND on the SMC website, still pending (migration 15, topup_live_checks.py)
+    let liveByCand = new Map();        // candidate id -> decree_topup_live_state row (last manual-request / DMS-archive check)
+    const manualOf = r => manualByCand.get(r.id) || [];
+    const liveOf = r => liveByCand.get(r.id) || {};
     let pollTimer = null, pollUntil = 0, filterTimer = null;
     const reqDate = r => r.request_submitted_at || r.request_created_at;
     const letterDate = r => letterDateByCase.get(Number(r.source_case_id)) || r.detected_at;
@@ -322,6 +327,19 @@
                 }
             }
         } catch (e) { console.warn('[decree-topup] lookup view not loaded (migration 06?)', e); }
+        // manual requests filed on the SMC website outside the app + last live-check state (migration 15); missing = feature simply off
+        manualByCand = new Map(); liveByCand = new Map();
+        try {
+            for (let i = 0; i < ids.length; i += 150) {
+                const chunk = ids.slice(i, i + 150).join(',');
+                const [mr, lv] = await Promise.all([
+                    axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_manual_requests?select=*&candidate_id=in.(${chunk})&order=request_date.desc.nullslast`, { headers }),
+                    axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_live_state?select=*&candidate_id=in.(${chunk})`, { headers })
+                ]);
+                for (const d of mr.data || []) { if (!manualByCand.has(d.candidate_id)) manualByCand.set(d.candidate_id, []); manualByCand.get(d.candidate_id).push(d); }
+                for (const d of lv.data || []) liveByCand.set(d.candidate_id, d);
+            }
+        } catch (e) { console.warn('[decree-topup] live-check data not loaded (migration 15?)', e); }
         try { await loadHistory(); }
         catch (e) { followupsByCand = new Map(); console.warn('[decree-topup] request history not loaded', e); }
     }
@@ -513,6 +531,36 @@
             <span>تاريخ استلام الخطاب: ${letter}</span>${seen}</div>`;
     }
 
+    // Requests filed BY HAND on the SMC website (outside this app) that are still pending, found by topup_live_checks.py.
+    // While one exists no new request is made for this letter (topup_gate.py refuses it).
+    function manualRequestsBox(r) {
+        if (!isOpenStatus(r)) return '';
+        const list = manualOf(r), lv = liveOf(r);
+        if (!list.length) {
+            if (lv.manual_check_message) return `<div class="text-xs p-2 rounded bg-rose-50 text-rose-900 border border-rose-200">تعذّر فحص الطلبات اليدوية على موقع SMC: ${esc(lv.manual_check_message)}</div>`;
+            return lv.manual_check_at ? `<div class="text-xs text-gray-500">✓ لا توجد طلبات يدوية معلّقة لهذا المريض على موقع SMC (آخر فحص ${esc(fmtDate(lv.manual_check_at))})</div>` : '';
+        }
+        return `<div class="p-3 rounded-lg border border-rose-300 bg-rose-50 text-sm space-y-2">
+            <div class="font-semibold text-rose-900">⛔ يوجد للمريض ${list.length === 1 ? 'طلب' : list.length + ' طلبات'} مُقدَّم يدوياً على موقع SMC خارج النظام ولم يصل بعد إلى «قرار نهائي» أو «خطاب إداري» — لا يُنشأ طلب جديد قبل ذلك:</div>
+            <div class="border rounded divide-y bg-white">${list.map(m => `
+              <div class="flex flex-wrap items-start justify-between gap-2 px-3 py-2">
+                <div class="space-y-0.5">
+                  <div>طلب <b class="font-mono">${esc(m.request_number)}</b> · بتاريخ <b>${esc(fmtAnyDate(m.request_date) || '—')}</b> · الحالة الحالية: <span class="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-900">${esc(m.status_raw || '—')}</span></div>
+                  <div class="text-xs text-gray-700">الخطة المكتوبة في الطلب: ${m.plan_text ? esc(m.plan_text) : '<span class="text-gray-400">لم تُقرأ</span>'}</div>
+                </div>
+                <button data-act="manual-ignore" data-id="${r.id}" data-num="${esc(m.request_number)}" class="px-2 py-1 rounded bg-white border text-xs" title="هذا الطلب لا يخص هذه الخطة / ليس طلباً معلّقاً: لا يُحتسب مرة أخرى لهذا الخطاب">تجاهل</button>
+              </div>`).join('')}</div>
+            <div class="flex flex-wrap items-center gap-2 text-xs text-gray-700">يُعاد الفحص تلقائياً كل 24 ساعة${lv.manual_check_at ? ` (آخر فحص ${esc(fmtDate(lv.manual_check_at))})` : ''}.
+              <button data-act="live-check" data-id="${r.id}" class="px-2 py-1 rounded bg-sky-100 text-sky-900 hover:bg-sky-200">🔍 إعادة الفحص الآن</button></div></div>`;
+    }
+    async function liveCheck(ids) {
+        try {
+            await startWorkflow(ids.map(Number));
+            toast('بدأ فحص الطلبات اليدوية على SMC وأرشيف البطاقة — حدّث الصفحة بعد دقائق', 'success');
+        } catch (e) { toast(`تعذر بدء الفحص الآن (${errText(e)}) — سيُنفَّذ في الفحص الليلي`, 'error'); }
+        pollUntil = Date.now() + 12 * 60 * 1000;
+    }
+
     // later requests of the same patient: date · plan · live status · admin-letter text (toggle)
     function followupsBox(r) {
         const items = followupsByCand.get(r.id) || [];
@@ -588,7 +636,7 @@
         const unit = r.unit_word_ar || 'دورة';
         const kind = kindOf(r);
         const evWord = kind === 'PREV_REPORT' ? 'التقرير' : 'الفواتير';
-        const evBadge = kind === 'ID_CARD' ? `<span class="px-2 py-0.5 rounded text-xs ${r.id_fixed_at ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${r.id_fixed_at ? 'تم تصحيح البطاقة' : 'بحاجة لتصحيح البطاقة'}</span>`
+        const evBadge = kind === 'ID_CARD' ? `<span class="px-2 py-0.5 rounded text-xs ${r.id_fixed_at ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">${r.id_fixed_at ? (liveOf(r).idcard_state === 'FOUND' ? 'وُجدت ورقة جديدة — راجعها' : 'تم تصحيح البطاقة') : 'بانتظار بطاقة سارية جديدة'}</span>`
           : `<span class="px-2 py-0.5 rounded text-xs ${r.evidence_status === 'READY' ? 'bg-emerald-100 text-emerald-800' : ['FAILED', 'NO_PREVIOUS_DECREE', 'NEEDS_PROTOCOL', 'NEEDS_REVIEW'].includes(r.evidence_status) ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'}">
             ${evWord}: ${esc(EVIDENCE_AR[r.evidence_status] || r.evidence_status)}</span>`;
         const linked = r.topup_case_id
@@ -615,15 +663,26 @@
             <div class="mt-2"><label>رقم القرار (سطر لكل رقم — يُستخدم أحدثها)
               <textarea data-f="mdec" data-id="${r.id}" rows="2" class="block w-full border rounded px-2 py-1">${esc((r.manual_decree_numbers || []).join('\n'))}</textarea>
               <button data-act="save-mdec" data-id="${r.id}" class="mt-1 px-3 py-1 rounded bg-gray-800 text-white">حفظ وإعادة طلب التقرير</button></label></div></details>` : '';
+        const lvv = liveOf(r);
+        const idDocs = invs.filter(i => i.doc_kind === 'ID_CARD_NEW' && i.r2_key && i.status !== 'REJECTED');
+        const idCheckLine = lvv.idcard_check_at ? `<div class="text-xs text-gray-600">آخر فحص للأرشيف: ${esc(fmtDate(lvv.idcard_check_at))}${lvv.idcard_message ? ' — ' + esc(lvv.idcard_message) : ''}</div>` : '';
         const idBox = kind !== 'ID_CARD' ? '' : r.id_fixed_at ? `
-          <div class="p-3 rounded-lg border border-emerald-300 bg-emerald-50 text-sm flex flex-wrap items-center justify-between gap-2">
-            <span>✔ تم تصحيح البطاقة بتاريخ <b>${esc(fmtDate(r.id_fixed_at))}</b>${r.id_fixed_note ? ` — ${esc(r.id_fixed_note)}` : ''}</span>
-            ${done ? '' : `<button data-act="id-unfix" data-id="${r.id}" class="px-3 py-1 rounded bg-white border">تراجع عن التصحيح</button>`}</div>` : `
+          <div class="p-3 rounded-lg border border-emerald-300 bg-emerald-50 text-sm space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span>${lvv.idcard_state === 'FOUND' ? '🔎 وُجدت في أرشيف DMS أوراق جديدة بعد تاريخ الخطاب' : '✔ تم تصحيح البطاقة'} بتاريخ <b>${esc(fmtDate(r.id_fixed_at))}</b>${r.id_fixed_note ? ` — ${esc(r.id_fixed_note)}` : ''}</span>
+              ${done ? '' : `<span class="flex gap-2">
+                ${lvv.idcard_state === 'FOUND' ? `<button data-act="id-reject" data-id="${r.id}" class="px-3 py-1 rounded bg-rose-600 text-white" title="الورقة المستخرجة ليست بطاقة سارية: يعود الطلب إلى «بانتظار بطاقة سارية جديدة» ولا تُقترح هذه الورقة مرة أخرى">✖ البطاقة غير سارية</button>` : ''}
+                <button data-act="id-unfix" data-id="${r.id}" class="px-3 py-1 rounded bg-white border">تراجع عن التصحيح</button></span>`}</div>
+            ${idDocs.length ? `<div class="flex flex-wrap items-center gap-2">${idDocs.map(i => `<button data-act="open-inv" data-inv="${i.id}" class="px-3 py-1 rounded bg-white border hover:bg-gray-50">عرض الورقة المستخرجة من الأرشيف${i.page_count ? ` (${esc(i.page_count)} ص)` : ''}</button>`).join('')}<span class="text-xs text-gray-600">تأكد أنها تحمل البطاقة السارية على الوجهين قبل إنشاء الطلب.</span></div>` : ''}
+          </div>` : `
           <div class="p-3 rounded-lg border border-amber-300 bg-amber-50 text-sm space-y-2">
-            <div>راجع ملف المريض واستبدل صورة بطاقة الرقم القومي (منتهية / غير واضحة / وجه واحد فقط) بصورة <b>واضحة وسارية على الوجهين</b>، ثم اضغط الزر.</div>
+            <div>⏳ لا توجد حتى الآن ورقة جديدة في أرشيف DMS بتاريخ الخطاب أو بعده. يُعاد الفحص تلقائياً كل 24 ساعة، فإذا ظهرت ورقة تُستخرج لك وينتقل الطلب إلى «تم التصحيح — جاهز للطلب». أو استبدل صورة البطاقة بنفسك (منتهية / غير واضحة / وجه واحد فقط) بصورة <b>واضحة وسارية على الوجهين</b> ثم اضغط الزر.</div>
+            ${idCheckLine}
             <div class="flex flex-wrap items-end gap-2">
               <input data-f="idnote" data-id="${r.id}" placeholder="ملاحظة (اختياري)" class="border rounded px-2 py-1 bg-white w-64">
-              <button data-act="id-fix" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">✔ تم تصحيح البطاقة</button></div></div>`;
+              <button data-act="id-fix" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">✔ تم تصحيح البطاقة</button>
+              <button data-act="live-check" data-id="${r.id}" class="px-3 py-1.5 rounded bg-sky-100 text-sky-900 hover:bg-sky-200">🔍 فحص الأرشيف الآن</button></div></div>`;
+        const manualReqBox = manualRequestsBox(r);
         const letterPrev = (r.letter_prev_decree && kind !== 'ID_CARD') ? `<div class="text-xs p-2 rounded bg-sky-50 text-sky-900">القرار السابق المذكور في الخطاب: <b class="font-mono">${esc(r.letter_prev_decree)}</b>${r.letter_prev_decree_date ? ` · تاريخ إصداره ${esc(fmtAnyDate(r.letter_prev_decree_date))}` : ''}</div>` : '';
         const manualBox = (isTopupLike(kind) && !done && ['NO_PREVIOUS_DECREE', 'FAILED', 'NEEDS_REVIEW'].includes(r.evidence_status)) ? `
           <details class="text-sm"><summary class="cursor-pointer text-indigo-700">إدخال قرارات / إيصالات سابقة يدوياً</summary>
@@ -655,7 +714,7 @@
             if (r.topup_case_id) actions.push(`<button data-act="unlink" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">فك الربط</button>`);
             actions.push(`<button data-act="resolve" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-100 text-emerald-900">إغلاق (تم الحل)</button>`);
             actions.push(`<span class="inline-flex items-center gap-1"><select data-f="kind" data-id="${r.id}" class="border rounded px-2 py-1 text-sm bg-white">${Object.entries(KINDS).filter(([k]) => k !== 'PREV_INCLUSIVE' || k === kind).map(([k, m]) => `<option value="${k}" ${k === kind ? 'selected' : ''}>${m.short}</option>`).join('')}</select><button data-act="set-kind" data-id="${r.id}" class="px-2 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-sm" title="الخطاب صُنّف خطأً؟ انقله إلى المجموعة الصحيحة">نقل</button></span>`);
-            actions.push(`<button data-act="wait" data-id="${r.id}" class="px-3 py-1.5 rounded bg-amber-100 text-amber-900">انتظار انتهاء المدة</button>`);
+            if (kind === 'TOPUP') actions.push(`<button data-act="wait" data-id="${r.id}" class="px-3 py-1.5 rounded bg-amber-100 text-amber-900">انتظار انتهاء المدة</button>`);   // meaningful only for «التجديد في نهاية المدة»
             actions.push(`<button data-act="dismiss" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-100 text-rose-800">استبعاد</button>`);
         }
         const lkBusy = r.lookup_status === 'RUNNING';
@@ -677,7 +736,7 @@
           </div>
           ${evidenceHint(r, invs)}
           ${cancelledBanner(r)}${triageBanner(r)}${resolvedBanner(r)}${r.status === 'RESOLVED' ? '<span class="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">مغلقة — تم الحل</span>' : ''}
-          ${letterPrev}${idBox}${countsBox}${isTopupLike(kind) ? doseBox(r, done) : ''}${protocolBox}${manualBox}${reportManualBox}${invBox}
+          ${manualReqBox}${letterPrev}${idBox}${countsBox}${isTopupLike(kind) ? doseBox(r, done) : ''}${protocolBox}${manualBox}${reportManualBox}${invBox}
           <details class="text-xs text-gray-600"><summary class="cursor-pointer">نص الخطاب الإداري</summary><div class="mt-1 whitespace-pre-wrap">${esc(r.letter_text || '')}</div></details>
           ${followupsBox(r)}
           ${trackingBox(r)}
@@ -882,14 +941,15 @@
     const isClosedish = r => ['WAIT_FOR_EXPIRY', 'DISMISSED', 'RESOLVED'].includes(r.status);
     const BULKS = [
         { k: 'id-fixed', label: '✔ تم تصحيح البطاقة', ok: r => kindOf(r) === 'ID_CARD' && isOpen(r) && !r.id_fixed_at },
+        { k: 'live-check', label: '🔍 فحص الطلبات اليدوية / أرشيف البطاقة', ok: r => isOpen(r) },
         { k: 'lookup', label: '🔎 فحص قرارات المريض', ok: r => kindOf(r) !== 'ID_CARD' && r.lookup_status !== 'RUNNING' },   // PENDING ones are already queued: pressing just starts the run
         { k: 'retry-ev', label: 'إعادة طلب الفواتير / التقرير', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && r.evidence_status !== 'FETCHING' },
         { k: 'save-counts', label: 'حفظ الدورات المُدخلة', ok: r => isTopupLike(kindOf(r)) && isOpen(r) },
-        { k: 'approve-inv', label: 'اعتماد فواتير المراجعة', ok: r => isOpen(r) && (invoicesByCand.get(r.id) || []).some(i => i.status === 'REVIEW' && i.r2_key) },
+        { k: 'approve-inv', label: 'اعتماد فواتير المراجعة', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && (invoicesByCand.get(r.id) || []).some(i => i.status === 'REVIEW' && i.r2_key) },
         { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => isReady(r) && !r.topup_case_id && !!r.plan_id },
         { k: 'resolve', label: 'إغلاق (تم الحل)', ok: r => !['SUBMITTED', 'RESOLVED'].includes(r.status) },
         { k: 'release-retry', label: '↻ إلغاء ربط الطلب الملغي', ok: cancelledRetry },
-        { k: 'wait', label: 'انتظار انتهاء المدة', ok: isOpen },
+        { k: 'wait', label: 'انتظار انتهاء المدة', ok: r => kindOf(r) === 'TOPUP' && isOpen(r) },           // only «التجديد في نهاية المدة»
         { k: 'dismiss', label: 'استبعاد', ok: isOpen },
         { k: 'reopen', label: 'إعادة فتح', ok: isClosedish }
     ];
@@ -976,6 +1036,9 @@
                     try { await startWorkflow(items.map(r => Number(r.id))); pollUntil = Date.now() + 12 * 60 * 1000; }
                     catch (e) { toast(`سُجّلت الطلبات لكن تعذر بدء التشغيل الآن (${errText(e)}) — سيُنفَّذ في التشغيل الليلي`, 'error'); }
                 }
+            } else if (k === 'live-check') {
+                await liveCheck(items.map(r => r.id));
+                res = { ok: items.length, skip: 0, errs: [] };
             } else if (k === 'id-fixed') {
                 res = await bulkEach(items, r => rpc('topup_mark_id_fixed', { p_id: Number(r.id), p_note: arg || null }));
             } else if (k === 'retry-ev') {
@@ -1107,6 +1170,13 @@
             case 'kind': activeKind = el.dataset.kind; selected.clear(); activeTab = curTabs()[0].key; trackFilter = 'all'; coverFilter = 'all'; return render();
             case 'tab': activeTab = el.dataset.tab; return renderList();
             case 'id-fix': return run('تصحيح البطاقة', () => rpc('topup_mark_id_fixed', { p_id: Number(id), p_note: (field(id, 'idnote')?.value || '').trim() || null }), 'تم — الطلب جاهز للإرسال من جديد');
+            case 'live-check': return liveCheck([id]);
+            case 'manual-ignore':
+                if (!global.confirm(`تجاهل الطلب ${el.dataset.num} لهذا الخطاب؟ استخدمه فقط إذا كان لا يخص هذه الخطة أو لم يعد معلّقاً.`)) return;
+                return run('التجاهل', () => rpc('topup_manual_ignore', { p_id: Number(id), p_request_number: String(el.dataset.num) }), 'تم تجاهل الطلب لهذا الخطاب');
+            case 'id-reject':
+                if (!global.confirm('الورقة المستخرجة ليست بطاقة رقم قومي سارية؟ سيعود الطلب إلى «بانتظار بطاقة سارية جديدة» ولن تُقترح هذه الورقة مرة أخرى.')) return;
+                return run('الرفض', () => rpc('topup_idcard_reject', { p_id: Number(id), p_note: null }), 'عاد الطلب إلى انتظار بطاقة سارية جديدة');
             case 'id-unfix': return run('التراجع', () => rpc('topup_unmark_id_fixed', { p_id: Number(id) }), 'تم التراجع عن التصحيح');
             case 'set-kind': {
                 const k = field(id, 'kind')?.value;
@@ -1241,5 +1311,5 @@
         }
     };
 
-    console.log('✅ Decree administrative-letters module loaded (v6 — triage tabs: covered / enough value / waiting READY request)');
+    console.log('✅ Decree administrative-letters module loaded (v7 — live checks: manual SMC requests block new requests, new ID card from DMS archive)');
 })(window);
