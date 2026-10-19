@@ -1,30 +1,27 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
- * v3  — drop-in replacement for v2 (same file name, same global function names, same element ids → index.html is unchanged).
+ * v4 — drop-in replacement for v3 (same file name, same global function names, same element ids → index.html is unchanged).
  *
- * ROOT-CAUSE FIX — «newly added services never appear, old ones do»
- *   The v2 module requested  service_items_backup?limit=10000  but the API (PostgREST / Supabase "max rows") silently returns at most
- *   1000 rows per request. Rows were sorted by item_name, so only the first 1000 names ever reached the dropdown; every service that
- *   sorts after that (all the Arabic-named booklet services, ~1450 of 2450 rows) was simply never loaded.
- *   → the catalogue is now loaded in PAGES (stable order by id, total taken from Content-Range, remaining pages fetched in parallel).
- *   The header of the screen shows how many services were loaded, and there is a refresh button.
+ * WHAT CHANGED IN v4
+ *   • CATEGORIES: the chip "tabs" are replaced by a clean card grid in a FIXED order (service_types.display_order), with an Arabic
+ *     display label + icon + one-line instruction per category (CATEGORY_UI below — display only, the DB names are untouched).
+ *     Empty categories are hidden. Works with the unified catalogue (hi_catalog_cleanup_v3.sql).
+ *   • BLANK GAP ABOVE THE LIST — FIXED: the search box now lives in its own `position:relative` wrapper (#hiSearchWrap) and the dropdown is
+ *     anchored to THAT wrapper. Before, the dropdown was anchored to a grid cell stretched by the tall category chips next to it,
+ *     so it opened ~150px below the input. The category block now takes its own full row so it can never stretch the search cell.
+ *   • COMPOUND PRICING («نفس الخدمة بأكثر من سعر»): services whose price depends on a variable — room grade (درجة الإقامة), surgery class,
+ *     stay length, physician rank — are shown ONCE in the list as a group (price_group). Choosing it opens a second step «اختر الدرجة»
+ *     with every variant and its price; the grade chosen last is highlighted on the next group so the whole bill uses one grade consistently.
+ *   • PRICE: the proposed price is now the health-insurance price (hi_price), falling back to public_price only when hi_price is empty
+ *     (tagged «سعر عام» so nobody mistakes it). One switch: PRICE_MODE below.
+ *   • GUIDANCE: dismissible 4-step guide, a context hint under the search box, a readiness checklist (approval / date / items) next to the
+ *     save button, and a confirmation when any line price was changed from the proposed one.
+ *   • display: «&amp;» in old names is shown as «&»; a price-less service says so and asks for a manual price.
  *
- * CATEGORIES
- *   • the service-type list is fetched fresh (never from a stale cache), so categories created by a migration show up immediately;
- *   • the category <select> is replaced by compact chips with item counts; categories that contain no active service are not shown at all;
- *   • search ignores diacritics / alef & ya & ta-marbuta variants / Arabic-Indic digits and matches several words in any order.
- *
- * INTERFACE
- *   • card layout, modern inputs, richer item dropdown (category, variant, price, review flag, keyboard ↑ ↓ Enter Esc, match highlight);
- *   • selected-service panel with the price quotation (price basis, rules, source) – always shown, basis block when available;
- *   • cart: quantity stepper, price editable per line with «modified vs proposed» flag, totals strip, clear-cart;
- *   • Enter in the quantity / price boxes adds the line.
- *
- * KEPT FROM v2:  single cart state (window.cartItems) · double-submit lock · save-vs-dashboard error separation · approval re-check
- *                at submit · same item at a different price = separate line · escaping + delegated handlers · mandatory insurance dialog.
- * ALSO FIXED:    editing the search text after choosing a service used to keep the OLD id with the NEW text in the cart; the selection is
- *                now cleared as soon as the text no longer matches, and the cart always uses the catalogue name of the chosen id.
+ * KEPT FROM v3: paged catalogue loading (the API returns max 1000 rows per request) · single cart state (window.cartItems) · double-submit
+ *   lock · save-vs-dashboard error separation · approval re-check at submit · same item at a different price = separate line · escaping +
+ *   delegated handlers · mandatory insurance dialog · search that ignores diacritics / alef / ya / ta-marbuta variants.
  */
 
 (function () {
@@ -37,12 +34,57 @@
     const MAX_DROPDOWN = 60;
     const PAGE = 1000;          // the API never returns more than this per request
 
+    // 'hi'     → proposed price = hi_price (fallback public_price when hi_price is empty)  ← health-insurance workflow
+    // 'public' → proposed price = public_price (v3 behaviour)
+    const PRICE_MODE = 'hi';
+
+    // Display-only decoration per category (key = service_types.type_name exactly). Unknown categories still work (they just show their DB name).
+    const CATEGORY_UI = {
+        'Medication':                   { label: 'الأدوية',                    icon: '💊', hint: 'اكتب اسم الدواء التجاري أو المادة الفعالة. لكل جنيس سعره — اختر العبوة والتركيز المطابقين لما صُرف.' },
+        'Lab Investigation':            { label: 'التحاليل الطبية',            icon: '🧪', hint: 'اكتب اسم التحليل بالإنجليزية أو العربية (مثال: CBC أو صورة دم).' },
+        'Scan/Radiology':               { label: 'الأشعة والتصوير',            icon: '🩻', hint: 'أشعة عادية / مقطعية / رنين / موجات صوتية / مسح ذري — اكتب نوع الفحص ثم المنطقة (مثال: مقطعية صدر).' },
+        'Pathology':                    { label: 'الباثولوجي',                 icon: '🔬', hint: 'التسعير حسب حجم العينة (صغيرة / كلية / جذرية) أو نوع الصبغة المناعية.' },
+        'Intervention_Radiology':       { label: 'الأشعة التداخلية والقسطرة',  icon: '💉', hint: 'السعر لا يشمل المستلزمات — أضفها من «المستلزمات» عند الحاجة.' },
+        'O.R':                          { label: 'العمليات والجراحة',          icon: '🏥', hint: 'أتعاب الجراح والتخدير ورسم غرفة العمليات: اختر تصنيف العملية ثم درجة إقامة المريض. عند أكثر من عملية: الأعلى كاملة + 50% من كل عملية أخرى (حد أقصى 3).' },
+        'Medical Care & Consultations': { label: 'الرعاية الطبية والكشف',      icon: '🩺', hint: 'الكشف حسب درجة الطبيب (أخصائي / استشاري / خبير) والرعاية اليومية حسب درجة الإقامة ومدتها.' },
+        'Specialty & Therapy Services': { label: 'الأقسام التخصصية والعلاج',   icon: '🧑‍⚕️', hint: 'ابدأ باسم القسم (عيون، عظام، أنف وأذن، أسنان، علاج طبيعي، غسيل كلوي) ثم الإجراء.' },
+        'رسوم اقامه':                   { label: 'الإقامة والمرافق',           icon: '🛏️', hint: 'الكمية = عدد الليالي. اختر درجة الإقامة، ومرافق المريض بند منفصل.' },
+        'Consumables':                  { label: 'المستلزمات',                 icon: '🧰', hint: 'اكتب اسم المستلزم أو مقاسه (مثال: كانيولا 18).' },
+        'Blood Transfusion':            { label: 'نقل الدم',                   icon: '🩸', hint: 'الدم يُعامل كمستلزم؛ راجع الكمية بعناية.' },
+        'Other_Services':               { label: 'خدمات أخرى',                 icon: '📋', hint: 'خدمات لا تندرج تحت الأقسام الأخرى.' }
+    };
+    const ALL_UI = { label: 'كل الخدمات', icon: '📚' };
+
     let _submitting = false;
     let _typeFilter = '';       // '' = all categories
-    let _activeIdx = -1;        // keyboard highlight in the item dropdown
+    let _activeIdx = -1;        // keyboard highlight in the dropdown
     let _typeNames = {};        // id -> name (fresh)
+    let _typeOrder = {};        // id -> display_order
     let _loadInfo = { count: 0, at: null, error: null };
+    let _lastVariant = '';      // the grade (variant label) chosen last in this bill — highlighted on the next group
+    let _ddView = null;         // null = list, or a group key while the variants step is open
     const _patientSeq = U.sequence();
+
+    // ── small helpers ────────────────────────────────────────────────────────
+    const clean = s => String(s == null ? '' : s).replace(/&amp;/gi, '&').replace(/\s{2,}/g, ' ').trim();
+    const catUI = name => CATEGORY_UI[String(name || '').trim()] || { label: name || '', icon: '📁', hint: '' };
+    function storageGet(k) { try { return window.localStorage.getItem(k); } catch (_) { return null; } }
+    function storageSet(k, v) { try { window.localStorage.setItem(k, v); } catch (_) { /* private mode — ignore */ } }
+
+    function effPrice(r) {
+        const pub = U.num(r.public_price), hi = U.num(r.hi_price);
+        if (PRICE_MODE === 'hi' && hi > 0) return { v: hi, src: 'hi' };
+        return pub > 0 ? { v: pub, src: PRICE_MODE === 'hi' ? 'public-fallback' : 'public' } : { v: 0, src: 'none' };
+    }
+    function dimOf(items) {                       // what the variants of a group vary by — used in the instruction text
+        const t = items.map(i => String(i.variant_label || '')).join(' ');
+        if (/جناح|أولى|اولى|ثانية|ثانيه|ثالثة|ثالثه|غرفة|درجات/.test(t)) return 'درجة الإقامة';
+        if (/يوم|يومان/.test(t)) return 'مدة الإقامة';
+        if (/استشاري|أخصائي|اخصائي|خبير/.test(t)) return 'درجة الطبيب';
+        if (/م\.ك/.test(t)) return 'الجرعة';
+        if (/فيلم|لقطة|ساعة|نصف/.test(t)) return 'المدة / عدد مرات الإضافة';
+        return 'الخيار المناسب';
+    }
 
     // ── styles (scoped to this screen) ───────────────────────────────────────
     function injectStyles() {
@@ -63,36 +105,67 @@
         [onclick*="submitMultiPurchase"]:hover:not(:disabled){transform:translateY(-1px)}
         [onclick*="submitMultiPurchase"]:disabled{cursor:wait}
 
-        #purchasePatientResults,#serviceItemsDropdown{background:#fff;border:1px solid #e2e8f0;border-radius:14px;box-shadow:0 18px 40px -16px rgba(15,23,42,.35);max-height:380px;overflow-y:auto;z-index:50;padding:4px}
-        #serviceItemsDropdown{position:absolute;right:0;left:0;top:100%;margin-top:6px}
+        #purchasePatientResults{background:#fff;border:1px solid #e2e8f0;border-radius:14px;box-shadow:0 18px 40px -16px rgba(15,23,42,.35);max-height:380px;overflow-y:auto;z-index:50;padding:4px}
         #purchasePatientResults .pe-patient-row{display:flex;gap:10px;align-items:center;padding:9px 10px!important;border:0!important;border-radius:10px;cursor:pointer}
         #purchasePatientResults .pe-patient-row:hover{background:#eef2ff}
         .pe-avatar{flex:0 0 auto;width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#a5b4fc,#6366f1);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:14px}
 
-        #hiTypeBar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}
-        .pe-chip{border:1.5px solid #e2e8f0;background:#fff;color:#475569;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:700;cursor:pointer;transition:all .12s;display:inline-flex;gap:6px;align-items:center;line-height:1.6}
-        .pe-chip:hover{border-color:#a5b4fc;color:#4338ca}
-        .pe-chip.on{background:#4f46e5;border-color:#4f46e5;color:#fff}
-        .pe-chip small{font-weight:600;opacity:.7;font-size:11px}
-        .pe-meta{margin-inline-start:auto;font-size:11.5px;color:#64748b;display:flex;gap:8px;align-items:center}
-        .pe-meta button{border:0;background:#f1f5f9;border-radius:8px;padding:3px 8px;cursor:pointer;color:#334155;font-weight:700}
-        .pe-meta button:hover{background:#e2e8f0}
-        .pe-meta.err{color:#b91c1c}
+        /* search box + its dropdown: the wrapper is the ONLY positioning context → the list always opens right under the input */
+        #hiSearchWrap{position:relative;width:100%}
+        #hiSearchWrap #serviceItemSearchInput{width:100%}
+        #serviceItemsDropdown{position:absolute!important;inset-inline:0;top:100%!important;margin:6px 0 0!important;padding:4px!important;background:#fff;border:1px solid #e2e8f0;border-radius:14px;
+            box-shadow:0 18px 40px -16px rgba(15,23,42,.35);max-height:min(62vh,420px);overflow-y:auto;overscroll-behavior:contain;z-index:60;scrollbar-width:thin}
+        #hiSearchHint{margin-top:6px;font-size:12px;line-height:1.7;color:#64748b}
 
-        .pe-item-row{display:flex!important;gap:12px;align-items:center;justify-content:space-between;padding:9px 11px!important;border-radius:10px;cursor:pointer;border:0!important}
-        .pe-item-row:hover,.pe-item-row.is-active{background:#eef2ff}
+        /* step guide + category cards */
+        #hiTypeBar{width:100%;margin:2px 0 12px}
+        .pe-guide{border:1px solid #c7d2fe;background:linear-gradient(180deg,#eef2ff,#f8faff);border-radius:14px;padding:10px 14px;margin:0 0 12px;font-size:12.5px;line-height:1.9;color:#1e293b}
+        .pe-guide-top{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:800;color:#3730a3}
+        .pe-guide-top button{border:0;background:#fff;border-radius:8px;padding:2px 10px;font-size:11.5px;font-weight:700;color:#475569;cursor:pointer}
+        .pe-guide ol{margin:4px 0 0;padding-inline-start:20px}
+        .pe-guide li b{color:#3730a3}
+        .pe-steptitle{font-size:12.5px;font-weight:800;color:#334155;margin:2px 0 8px;display:flex;align-items:center;gap:8px}
+        .pe-steptitle i{font-style:normal;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#4f46e5;color:#fff;font-size:11px}
+        .pe-cats{display:grid;grid-template-columns:repeat(auto-fill,minmax(138px,1fr));gap:8px}
+        .pe-cat{display:flex;align-items:center;gap:9px;padding:9px 11px;border:1.5px solid #e2e8f0;background:#fff;border-radius:12px;cursor:pointer;text-align:start;transition:border-color .12s,background .12s,box-shadow .12s;min-width:0}
+        .pe-cat:hover{border-color:#a5b4fc;background:#f8faff}
+        .pe-cat.on{border-color:#4f46e5;background:#eef2ff;box-shadow:0 0 0 3px rgba(79,70,229,.13)}
+        .pe-cat .ic{font-size:19px;flex:0 0 auto;line-height:1}
+        .pe-cat .tx{min-width:0;flex:1}
+        .pe-cat b{display:block;font-size:12.5px;line-height:1.35;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .pe-cat small{font-size:11px;color:#64748b;font-weight:600}
+        .pe-cat.on b{color:#3730a3}
+        .pe-catmeta{margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:11.5px;color:#64748b}
+        .pe-catmeta button{border:0;background:#f1f5f9;border-radius:8px;padding:3px 9px;cursor:pointer;color:#334155;font-weight:700}
+        .pe-catmeta button:hover{background:#e2e8f0}
+        .pe-catmeta.err{color:#b91c1c}
+
+        .pe-item-row,.pe-group-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:9px 11px;border-radius:10px;cursor:pointer;margin:0}
+        .pe-item-row:hover,.pe-item-row.is-active,.pe-group-row:hover,.pe-group-row.is-active{background:#eef2ff}
+        .pe-group-row{border-inline-start:3px solid #6366f1}
         .pe-it-name{font-weight:700;font-size:13.5px;color:#0f172a;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
         .pe-it-name mark{background:#fde68a;color:inherit;border-radius:3px;padding:0 1px}
         .pe-it-meta{display:flex;flex-wrap:wrap;gap:5px;margin-top:3px;align-items:center}
         .pe-tag{font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:#e0e7ff;color:#3730a3}
         .pe-tag.var{background:#f1f5f9;color:#475569}
+        .pe-tag.grp{background:#ede9fe;color:#5b21b6}
         .pe-tag.warn{background:#fee2e2;color:#b91c1c}
+        .pe-tag.fb{background:#fef3c7;color:#92400e}
         .pe-it-price{flex:0 0 auto;text-align:left;font-weight:800;color:#047857;font-size:14px;white-space:nowrap}
         .pe-it-price small{display:block;font-size:10px;font-weight:600;color:#94a3b8}
-        .pe-it-price.none{color:#94a3b8;font-weight:600}
+        .pe-it-price.none{color:#b45309;font-weight:700;font-size:12px}
         .pe-hint{padding:10px 12px;color:#64748b;font-size:12.5px;text-align:center}
         .pe-skel{height:44px;margin:6px;border-radius:10px;background:linear-gradient(90deg,#f1f5f9,#e2e8f0,#f1f5f9);background-size:200% 100%;animation:peSk 1.1s infinite}
         @keyframes peSk{to{background-position:-200% 0}}
+
+        /* variants step (compound pricing) */
+        .pe-vhead{display:flex;gap:10px;align-items:center;padding:8px 8px 10px;border-bottom:1px solid #eef2f7;margin-bottom:4px;position:sticky;top:0;background:#fff;z-index:1}
+        .pe-vhead button{border:0;background:#f1f5f9;border-radius:9px;padding:5px 10px;font-weight:700;font-size:12px;color:#334155;cursor:pointer;flex:0 0 auto}
+        .pe-vhead button:hover{background:#e2e8f0}
+        .pe-vtitle{font-weight:800;font-size:13.5px;color:#0f172a;line-height:1.5}
+        .pe-vsub{font-size:12px;color:#4338ca;font-weight:700}
+        .pe-var-label{font-weight:700;font-size:13.5px;color:#0f172a;line-height:1.6}
+        .pe-last{font-size:10.5px;font-weight:800;color:#047857;background:#d1fae5;border-radius:999px;padding:1px 8px;margin-inline-start:6px}
 
         #hiQuoteBox .pe-q{border:1px solid #c7d2fe;background:linear-gradient(180deg,#eef2ff,#f8faff);border-radius:14px;padding:12px 14px;font-size:12.5px;line-height:1.8;color:#1e293b}
         #hiQuoteBox .pe-q-top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start}
@@ -102,6 +175,7 @@
         #hiQuoteBox details{margin-top:6px}
         #hiQuoteBox summary{cursor:pointer;font-weight:700;color:#4338ca}
         #hiQuoteBox .pe-warn{color:#b91c1c;font-weight:700;margin-top:4px}
+        #hiQuoteBox .pe-note{color:#92400e;font-weight:700;margin-top:4px}
 
         #cartItemsBody tr.pe-line td{padding:10px 8px!important;vertical-align:middle}
         #cartItemsBody tr.pe-line:hover{background:#f8fafc}
@@ -120,6 +194,11 @@
         #hiCartSummary .pe-pill b{color:#0f172a}
         #hiCartSummary button{margin-inline-start:auto;border:0;background:transparent;color:#dc2626;font-weight:700;font-size:12px;cursor:pointer}
         #cartTotal{font-weight:900;font-size:20px;color:#047857}
+
+        #hiReady{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0 8px;font-size:12px}
+        #hiReady .pe-rd{border-radius:999px;padding:3px 11px;font-weight:700;background:#f1f5f9;color:#64748b}
+        #hiReady .pe-rd.ok{background:#d1fae5;color:#065f46}
+        #hiReady .pe-rd.no{background:#fef3c7;color:#92400e}
         `;
         document.head.appendChild(st);
     }
@@ -134,6 +213,7 @@
     const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩';
     function norm(s) {
         return String(s == null ? '' : s).toLowerCase()
+            .replace(/&amp;/gi, '&')
             .replace(/[\u064B-\u065F\u0670\u0640]/g, '')       // tashkeel + tatweel
             .replace(/[إأآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
             .replace(/[٠-٩]/g, d => AR_DIGITS.indexOf(d))
@@ -177,9 +257,20 @@
         return Array.from(seen.values());
     }
 
+    // richest column set first; a 400 (column does not exist yet) falls through to the next one
+    async function loadItemsWithFallback() {
+        const tries = [FULL_COLS + ',hi_price', FULL_COLS, BASE_COLS];
+        let lastErr;
+        for (const cols of tries) {
+            try { return await loadAllItems(cols); }
+            catch (e) { if (e?.response?.status !== 400) throw e; lastErr = e; }
+        }
+        throw lastErr;
+    }
+
     async function loadTypesFresh() {
         try {
-            const r = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name,is_active&order=type_name.asc&limit=1000`, { headers: window.getHeaders() });
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=id,type_name,is_active,display_order&order=display_order.asc,type_name.asc&limit=1000`, { headers: window.getHeaders() });
             return (r.data || []).filter(t => t.is_active !== false);
         } catch (e) {
             console.warn('fresh service types failed, falling back to AppCache:', e);
@@ -195,24 +286,35 @@
         if (force) window.__purchaseCatalogPromise = null;
         if (!window.__purchaseCatalogPromise) {
             window.__purchaseCatalogPromise = (async () => {
-                const [types, rows] = await Promise.all([
-                    loadTypesFresh(),
-                    (async () => {
-                        try { return await loadAllItems(FULL_COLS); }          // pricing-basis columns exist after hi_services_catalog_2017*.sql
-                        catch (e) { if (e?.response?.status !== 400) throw e; return await loadAllItems(BASE_COLS); }
-                    })()
-                ]);
-                _typeNames = {}; types.forEach(t => { _typeNames[String(t.id)] = t.type_name; });
+                const [types, rows] = await Promise.all([loadTypesFresh(), loadItemsWithFallback()]);
+                _typeNames = {}; _typeOrder = {};
+                types.forEach(t => { _typeNames[String(t.id)] = t.type_name; _typeOrder[String(t.id)] = (t.display_order == null ? 999 : Number(t.display_order)); });
                 // make new categories visible to the rest of the app too, without replacing anything it already holds
                 const old = Array.isArray(window.serviceTypes) ? window.serviceTypes : [];
                 const known = new Set(old.map(t => String(t.id)));
                 types.forEach(t => { if (!known.has(String(t.id))) old.push(t); });
                 window.serviceTypes = old;
 
+                // compound-price groups: same price_group + a variant label, at least 2 variants in the same category
+                const groups = new Map();
                 rows.forEach(r => {
-                    r._n = norm([r.item_name, r.variant_label, r.price_group].filter(Boolean).join(' '));
                     r._type = _typeNames[String(r.type_id)] || '';
+                    const p = effPrice(r); r._price = p.v; r._psrc = p.src;
+                    r._n = norm([r.item_name, r.variant_label, r.price_group].filter(Boolean).join(' '));
+                    r._gk = '';
+                    if (r.price_group && r.variant_label) {
+                        const k = r.type_id + '|' + r.price_group;
+                        if (!groups.has(k)) groups.set(k, []);
+                        groups.get(k).push(r);
+                    }
                 });
+                groups.forEach((arr, k) => {
+                    if (arr.length < 2) { groups.delete(k); return; }
+                    arr.sort((a, b) => (a._price - b._price) || String(a.variant_label).localeCompare(String(b.variant_label), 'ar'));
+                    arr.forEach(r => { r._gk = k; });
+                });
+                window.__hiGroups = groups;
+
                 rows.sort((a, b) => String(a.item_name || '').localeCompare(String(b.item_name || ''), 'ar'));
                 window.allServiceItemsForSearch = rows;
                 window.allServiceItems = rows;
@@ -229,36 +331,75 @@
         return rows;
     }
 
-    // ── category chips (replace the long <select>) ───────────────────────────
+    // ── search box wrapper: the dropdown is anchored to THIS element only ────
+    function mountSearchWrap() {
+        const input = $('serviceItemSearchInput'), dd = $('serviceItemsDropdown');
+        if (!input || !dd) return null;
+        let wrap = $('hiSearchWrap');
+        if (!wrap) {
+            wrap = document.createElement('div'); wrap.id = 'hiSearchWrap';
+            input.parentNode.insertBefore(wrap, input);
+            wrap.appendChild(input); wrap.appendChild(dd);
+            const hint = document.createElement('div'); hint.id = 'hiSearchHint'; wrap.appendChild(hint);
+            input.setAttribute('autocomplete', 'off');
+        }
+        return wrap;
+    }
+
+    function updateSearchHint() {
+        const input = $('serviceItemSearchInput'), hint = $('hiSearchHint');
+        const name = _typeFilter ? _typeNames[_typeFilter] : '';
+        const ui = name ? catUI(name) : null;
+        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — اكتب جزءًا من الاسم…` : 'ابحث في كل الخدمات — اكتب جزءًا من الاسم (عربي أو إنجليزي)…';
+        if (hint) hint.textContent = ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.';
+    }
+
+    // ── category cards (replace the long <select> and the old chip tabs) ─────
     function typeBar() {
         let bar = $('hiTypeBar');
         if (bar) return bar;
         const sel = $('purchaseType');
         const input = $('serviceItemSearchInput');
-        const host = sel || input;
-        if (!host) return null;
+        if (!sel && !input) return null;
         bar = document.createElement('div');
         bar.id = 'hiTypeBar'; bar.dir = 'rtl';
-        if (sel) { sel.style.display = 'none'; sel.parentNode.insertBefore(bar, sel.nextSibling); }
-        else { const wrap = input.parentNode; wrap.parentNode.insertBefore(bar, wrap); }
+        let cell;
+        if (sel) { sel.style.display = 'none'; sel.parentNode.insertBefore(bar, sel.nextSibling); cell = sel.parentNode; }
+        else { const wrap = mountSearchWrap() || input.parentNode; wrap.parentNode.insertBefore(bar, wrap); cell = bar.parentNode; }
+        // the category block takes the whole row of the form grid, so it can never stretch the search cell next to it
+        if (cell && cell.style) { cell.style.gridColumn = '1 / -1'; cell.style.flex = '1 1 100%'; cell.style.width = '100%'; cell.style.minWidth = '0'; }
         return bar;
     }
 
     function renderTypeBar() {
         const bar = typeBar(); if (!bar) return;
+        mountSearchWrap();
+        const e = U.escapeHtml;
         const rows = window.allServiceItemsForSearch || [];
         const counts = new Map();
         rows.forEach(r => counts.set(String(r.type_id), (counts.get(String(r.type_id)) || 0) + 1));
         const cats = Array.from(counts.entries())
             .map(([id, n]) => ({ id, n, name: _typeNames[id] || ('#' + id) }))
-            .sort((a, b) => b.n - a.n);                                         // categories with no active service are not shown at all
+            .sort((a, b) => ((_typeOrder[a.id] == null ? 999 : _typeOrder[a.id]) - (_typeOrder[b.id] == null ? 999 : _typeOrder[b.id])) || a.name.localeCompare(b.name, 'ar'));   // fixed order; empty categories are not shown
         if (_typeFilter && !counts.has(_typeFilter)) _typeFilter = '';
-        const chip = (id, label, n) => `<button type="button" class="pe-chip${_typeFilter === id ? ' on' : ''}" data-type="${U.escapeHtml(id)}">${U.escapeHtml(label)}<small>${n}</small></button>`;
+        const card = (id, ui, n) => `<button type="button" class="pe-cat${_typeFilter === id ? ' on' : ''}" data-type="${e(id)}" aria-pressed="${_typeFilter === id}">` +
+            `<span class="ic">${ui.icon}</span><span class="tx"><b title="${e(ui.label)}">${e(ui.label)}</b><small>${n} خدمة</small></span></button>`;
+        const guideOn = storageGet('hiGuideHidden') !== '1';
+        const guide = guideOn ? `<div class="pe-guide">
+            <div class="pe-guide-top"><span>💡 كيف أضيف الخدمات؟</span><button type="button" data-act="hideguide">إخفاء الإرشادات</button></div>
+            <ol>
+                <li><b>اختر نوع الخدمة</b> من البطاقات (أو «كل الخدمات»).</li>
+                <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter.</li>
+                <li>إذا كان سعر الخدمة يتغير حسب <b>درجة الإقامة / تصنيف العملية / درجة الطبيب</b> ستظهر لك خطوة «اختر الدرجة» — اختر ما ينطبق على المريض.</li>
+                <li>راجع <b>الكمية والسعر</b> ثم اضغط «إضافة»، وبعد الانتهاء راجع السلة والتاريخ ثم <b>حفظ</b>.</li>
+            </ol></div>` : '';
         const meta = _loadInfo.error
-            ? `<span class="pe-meta err">تعذر تحميل الأصناف <button type="button" data-act="reload">إعادة المحاولة</button></span>`
-            : `<span class="pe-meta">${rows.length} صنف متاح <button type="button" data-act="reload" title="تحديث قائمة الأصناف">⟳ تحديث</button></span>`;
-        bar.innerHTML = chip('', 'الكل', rows.length) + cats.map(c => chip(c.id, c.name, c.n)).join('') + meta;
+            ? `<div class="pe-catmeta err">تعذر تحميل الخدمات <button type="button" data-act="reload">إعادة المحاولة</button></div>`
+            : `<div class="pe-catmeta"><span>${rows.length} خدمة متاحة</span><button type="button" data-act="reload" title="تحديث قائمة الخدمات">⟳ تحديث</button>${guideOn ? '' : '<button type="button" data-act="showguide">؟ إرشادات الاستخدام</button>'}</div>`;
+        bar.innerHTML = guide + `<div class="pe-steptitle"><i>1</i> اختر نوع الخدمة</div><div class="pe-cats">` +
+            card('', ALL_UI, rows.length) + cats.map(c => card(c.id, catUI(c.name), c.n)).join('') + `</div>` + meta;
         const sel = $('purchaseType'); if (sel) sel.value = _typeFilter;        // keep the hidden select in sync for any code that reads it
+        updateSearchHint();
     }
 
     function setTypeFilter(id) {
@@ -319,6 +460,7 @@
         $('purchasePatientResults').classList.add('hidden');
         $('purchaseForm').classList.remove('hidden');
         window.cartItems = [];
+        _lastVariant = ''; _ddView = null;
         renderCartTable();
         if ($('purchaseDate') && !$('purchaseDate').value) $('purchaseDate').value = U.localISODate();   // convenience: default to today
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
@@ -355,20 +497,22 @@
             selectApproval.innerHTML = '<option value="">تعذر تحميل الموافقات</option>';
             U.toast('خطأ في تحميل الموافقات', 'error');
         }
+        updateReady();
     }
 
     function onApprovalChange() {
         const sel = $('purchaseApproval');
         const descDiv = $('approvalDescription');
-        if (!sel || !descDiv) return;
+        if (!sel || !descDiv) { updateReady(); return; }
         const opt = sel.options[sel.selectedIndex];
         descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') : '';
+        updateReady();
     }
 
-    // ── Service item dropdown ────────────────────────────────────────────────
+    // ── Service dropdown: list step, then (compound prices only) the variants step ──
     function highlight(text, tokens) {
         const e = U.escapeHtml;
-        const s = String(text == null ? '' : text);
+        const s = clean(text);
         if (!tokens.length) return e(s);
         const re = new RegExp('(' + tokens.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
         return s.split(re).map((part, i) => (i % 2 ? `<mark>${e(part)}</mark>` : e(part))).join('');
@@ -395,21 +539,74 @@
         return scored.map(x => x[1]);
     }
 
+    // one entry per compound-price group (all its variants are reached in the 2nd step), one entry per ordinary service
+    function toEntries(list) {
+        const groups = window.__hiGroups || new Map();
+        const seen = new Set(), out = [];
+        for (const it of list) {
+            if (it._gk && groups.has(it._gk)) {
+                if (seen.has(it._gk)) continue;
+                seen.add(it._gk);
+                out.push({ kind: 'group', key: it._gk, items: groups.get(it._gk) });
+            } else out.push({ kind: 'item', item: it });
+        }
+        return out;
+    }
+
+    function priceHtml(item) {
+        if (!(item._price > 0)) return '<div class="pe-it-price none">بدون سعر — أدخله يدويًا</div>';
+        return `<div class="pe-it-price">${U.money(item._price, 2)}<small>ج.م${item._psrc === 'public-fallback' ? ' · سعر عام' : ''}</small></div>`;
+    }
+
+    function itemRowHtml(item, tokens) {
+        const e = U.escapeHtml;
+        return `<div class="pe-item-row pe-row" role="option" data-id="${e(item.id)}" data-name="${e(clean(item.item_name))}" data-price="${item._price > 0 ? e(item._price) : ''}">
+            <div style="min-width:0">
+                <div class="pe-it-name">${highlight(item.item_name, tokens)}</div>
+                <div class="pe-it-meta">
+                    ${item._type ? `<span class="pe-tag">${e(catUI(item._type).label)}</span>` : ''}
+                    ${item.variant_label ? `<span class="pe-tag var">${e(item.variant_label)}</span>` : ''}
+                    ${item._psrc === 'public-fallback' ? '<span class="pe-tag fb">لا يوجد سعر تأمين</span>' : ''}
+                    ${item.price_review ? '<span class="pe-tag warn">⚠ يحتاج مراجعة</span>' : ''}
+                </div>
+            </div>
+            ${priceHtml(item)}
+        </div>`;
+    }
+
+    function groupRowHtml(g, tokens) {
+        const e = U.escapeHtml;
+        const first = g.items[0];
+        const prices = g.items.map(i => i._price).filter(p => p > 0);
+        const lo = prices.length ? Math.min(...prices) : 0, hi = prices.length ? Math.max(...prices) : 0;
+        return `<div class="pe-group-row pe-row" role="option" data-gk="${e(g.key)}">
+            <div style="min-width:0">
+                <div class="pe-it-name">${highlight(first.price_group, tokens)}</div>
+                <div class="pe-it-meta">
+                    ${first._type ? `<span class="pe-tag">${e(catUI(first._type).label)}</span>` : ''}
+                    <span class="pe-tag grp">${g.items.length} خيارات حسب ${e(dimOf(g.items))}</span>
+                </div>
+            </div>
+            <div class="pe-it-price">${prices.length ? (lo === hi ? U.money(lo, 2) : 'من ' + U.money(lo, 2)) : 'بدون سعر'}<small>${prices.length && lo !== hi ? 'إلى ' + U.money(hi, 2) + ' ج.م ‹' : 'ج.م ‹'}</small></div>
+        </div>`;
+    }
+
     function setActive(idx) {
         const dd = $('serviceItemsDropdown'); if (!dd) return;
-        const rows = dd.querySelectorAll('.pe-item-row');
+        const rows = dd.querySelectorAll('.pe-row');
         if (!rows.length) { _activeIdx = -1; return; }
         _activeIdx = (idx + rows.length) % rows.length;
         rows.forEach((r, i) => r.classList.toggle('is-active', i === _activeIdx));
-        rows[_activeIdx].scrollIntoView({ block: 'nearest' });
+        if (rows[_activeIdx].scrollIntoView) rows[_activeIdx].scrollIntoView({ block: 'nearest' });
     }
 
     async function showServiceItemsDropdown() {
         injectStyles();
+        mountSearchWrap();
         const searchInput = $('serviceItemSearchInput');
         const dropdown = $('serviceItemsDropdown');
         if (!searchInput || !dropdown) return;
-        if (searchInput.parentNode && getComputedStyle(searchInput.parentNode).position === 'static') searchInput.parentNode.style.position = 'relative';
+        _ddView = null;
 
         if (!window.__purchaseCatalogPromise || !(window.allServiceItemsForSearch || []).length) {
             dropdown.innerHTML = '<div class="pe-skel"></div><div class="pe-skel"></div><div class="pe-skel"></div>';
@@ -418,49 +615,61 @@
         try {
             await ensureCatalog();
         } catch (e) {
-            dropdown.innerHTML = '<div class="pe-hint" style="color:#dc2626">تعذر تحميل قائمة الأصناف — اضغط «إعادة المحاولة» أعلاه</div>';
+            dropdown.innerHTML = '<div class="pe-hint" style="color:#dc2626">تعذر تحميل قائمة الخدمات — اضغط «إعادة المحاولة» أعلاه</div>';
             dropdown.classList.remove('hidden');
             renderTypeBar();
-            U.toast('تعذر تحميل قائمة الأصناف: ' + U.errMsg(e), 'error');
+            U.toast('تعذر تحميل قائمة الخدمات: ' + U.errMsg(e), 'error');
             return;
         }
 
         const term = searchInput.value.trim();
         const filtered = searchItems(term, _typeFilter);
-        const tokens = norm(term) ? term.toLowerCase().split(/\s+/).filter(Boolean) : [];
+        const entries = toEntries(filtered);
+        const tokens = norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
 
-        if (filtered.length) {
-            const shown = filtered.slice(0, MAX_DROPDOWN);
-            dropdown.innerHTML = shown.map(item => {
-                const hasPrice = item.public_price != null && U.num(item.public_price) > 0;
-                return `
-                <div class="dropdown-item pe-item-row" role="option" data-id="${U.escapeHtml(item.id)}" data-name="${U.escapeHtml(item.item_name)}"
-                     data-price="${item.public_price != null ? U.escapeHtml(item.public_price) : ''}">
-                    <div style="min-width:0">
-                        <div class="pe-it-name">${highlight(item.item_name, tokens)}</div>
-                        <div class="pe-it-meta">
-                            ${item._type ? `<span class="pe-tag">${U.escapeHtml(item._type)}</span>` : ''}
-                            ${item.variant_label ? `<span class="pe-tag var">${U.escapeHtml(item.variant_label)}</span>` : ''}
-                            ${item.price_review ? '<span class="pe-tag warn">⚠ يحتاج مراجعة</span>' : ''}
-                        </div>
-                    </div>
-                    <div class="pe-it-price${hasPrice ? '' : ' none'}">${hasPrice ? U.money(item.public_price, 2) + '<small>ج.م</small>' : 'بدون سعر'}</div>
-                </div>`;
-            }).join('') +
-                (filtered.length > shown.length
-                    ? `<div class="pe-hint">يوجد ${filtered.length - shown.length} صنف آخر — أكمل الكتابة أو اختر تصنيفاً لتضييق النتائج</div>` : '');
-            _activeIdx = -1;
+        if (entries.length) {
+            const shown = entries.slice(0, MAX_DROPDOWN);
+            dropdown.innerHTML = shown.map(en => en.kind === 'group' ? groupRowHtml(en, tokens) : itemRowHtml(en.item, tokens)).join('') +
+                (entries.length > shown.length
+                    ? `<div class="pe-hint">يوجد ${entries.length - shown.length} نتيجة أخرى — أكمل الكتابة أو اختر نوع الخدمة لتضييق النتائج</div>` : '');
         } else {
-            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد أصناف تطابق البحث' + (_typeFilter ? ' في هذا التصنيف — جرّب «الكل»' : '') + '</div>';
-            _activeIdx = -1;
+            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>';
         }
+        _activeIdx = -1;
         dropdown.classList.remove('hidden');
     }
     const filterServiceItemsDropdown = U.debounce(showServiceItemsDropdown, 150);
 
+    // step 2 of a compound price: choose the grade / class / rank → every variant with its own price
+    function openGroup(key) {
+        const dd = $('serviceItemsDropdown');
+        const arr = (window.__hiGroups || new Map()).get(key);
+        if (!dd || !arr) return;
+        const e = U.escapeHtml;
+        _ddView = key;
+        const dim = dimOf(arr);
+        dd.innerHTML = `<div class="pe-vhead">
+                <button type="button" data-act="back">→ رجوع</button>
+                <div><div class="pe-vtitle">${e(clean(arr[0].price_group))}</div><div class="pe-vsub">اختر ${e(dim)} المطابقة لحالة المريض — السعر يتغير حسب الاختيار</div></div>
+            </div>` +
+            arr.map(it => `<div class="pe-item-row pe-row pe-var" role="option" data-id="${e(it.id)}" data-name="${e(clean(it.item_name))}" data-price="${it._price > 0 ? e(it._price) : ''}">
+                <div style="min-width:0">
+                    <div class="pe-var-label">${e(it.variant_label)}${_lastVariant && it.variant_label === _lastVariant ? '<span class="pe-last">✓ نفس الدرجة السابقة</span>' : ''}</div>
+                    ${it._psrc === 'public-fallback' ? '<span class="pe-tag fb">لا يوجد سعر تأمين</span>' : ''}${it.price_review ? ' <span class="pe-tag warn">⚠ يحتاج مراجعة</span>' : ''}
+                </div>
+                ${priceHtml(it)}
+            </div>`).join('');
+        dd.classList.remove('hidden');
+        dd.scrollTop = 0;
+        _activeIdx = -1;
+        const idx = _lastVariant ? arr.findIndex(r => r.variant_label === _lastVariant) : -1;
+        if (idx >= 0) setActive(idx);
+        const inp = $('serviceItemSearchInput'); if (inp) inp.focus();
+    }
+
     // ── Price quotation: why the proposed price is what it is ────────────────
     // Needs hi_price_bases + the new columns of service_items_backup. Without them only the compact selected-service panel is shown
-    // and the screen behaves exactly as before (price pre-filled from public_price, editable).
+    // and the screen behaves exactly as before (price pre-filled, editable).
     let _bases = null, _listPrice = null, _quoteItem = null;
     async function getBases() {
         if (_bases) return _bases;
@@ -498,18 +707,22 @@
         const bases = item.price_basis_code ? await getBases() : {};
         if (_quoteItem !== item) return;                                   // another item was chosen meanwhile
         const b = item.price_basis_code ? bases[item.price_basis_code] : null;
-        const hasPrice = item.public_price != null && U.num(item.public_price) > 0;
+        const hasPrice = item._price > 0;
+        const pub = U.num(item.public_price);
         box.innerHTML = `<div class="pe-q">
             <div class="pe-q-top">
                 <div>
-                    <div class="pe-q-name">${e(item.item_name)}</div>
+                    <div class="pe-q-name">${e(clean(item.item_name))}</div>
                     <div class="pe-it-meta">
-                        ${item._type ? `<span class="pe-tag">${e(item._type)}</span>` : ''}
+                        ${item._type ? `<span class="pe-tag">${e(catUI(item._type).label)}</span>` : ''}
                         ${item.variant_label ? `<span class="pe-tag var">${e(item.variant_label)}</span>` : ''}
                     </div>
                 </div>
-                <div class="pe-q-price">${b ? 'عرض السعر — ' + e(b.title) + '<br>' : 'السعر المقترح<br>'}<b>${hasPrice ? U.money(item.public_price, 2) + ' ج.م' : 'غير محدد'}</b>${item.price_year ? ' <span>(أسعار ' + e(item.price_year) + ')</span>' : ''}</div>
+                <div class="pe-q-price">${b ? 'عرض السعر — ' + e(b.title) + '<br>' : (item._psrc === 'hi' ? 'سعر التأمين المقترح<br>' : 'السعر المقترح<br>')}<b>${hasPrice ? U.money(item._price, 2) + ' ج.م' : 'غير محدد'}</b>${item.price_year ? ' <span>(أسعار ' + e(item.price_year) + ')</span>' : ''}
+                    ${item._psrc === 'hi' && pub > 0 && U.round2(pub) !== U.round2(item._price) ? `<br><span style="color:#94a3b8">السعر العام للمرجعية: ${U.money(pub, 2)}</span>` : ''}</div>
             </div>
+            ${!hasPrice ? '<div class="pe-note">هذه الخدمة بدون سعر في القائمة — أدخل السعر يدويًا في خانة «السعر».</div>' : ''}
+            ${item._psrc === 'public-fallback' ? '<div class="pe-note">لا يوجد سعر تأمين لهذه الخدمة — تم اقتراح السعر العام، راجعه قبل الإضافة.</div>' : ''}
             ${b ? `<details open><summary>كيف يُحسب السعر؟</summary>
                 <div>${e(b.basis)}</div>
                 ${b.rules ? `<div style="color:#92400e">قواعد إضافية: ${e(b.rules)}</div>` : ''}
@@ -524,20 +737,23 @@
 
     function selectServiceItem(id, name, price) {
         const it = (window.allServiceItemsForSearch || []).find(i => String(i.id) === String(id));
-        $('serviceItemSearchInput').value = (it && it.item_name) || name;
+        $('serviceItemSearchInput').value = it ? clean(it.item_name) : clean(name);
         $('selectedServiceItemId').value = id;
         $('serviceItemsDropdown').classList.add('hidden');
-        let p = price;
-        if (p === undefined || p === '') p = it && it.public_price;
+        _ddView = null;
+        if (it && it._gk && it.variant_label) _lastVariant = it.variant_label;     // remember the grade chosen for the next compound-price service
+        let p = it ? it._price : price;
         const listPrice = (p !== undefined && p !== null && p !== '' && U.num(p) > 0) ? U.num(p) : null;
         _listPrice = listPrice;
         const priceInput = $('cartPrice');
         // (re)fill when empty OR when the current value was only auto-filled by a previous selection; a price the user typed is kept
-        if (priceInput && listPrice !== null && (!priceInput.value || priceInput.dataset.auto === '1')) {
-            priceInput.value = listPrice; priceInput.dataset.auto = '1';   // proposal only; cartPrice stays editable
+        if (priceInput && (!priceInput.value || priceInput.dataset.auto === '1')) {
+            if (listPrice !== null) { priceInput.value = listPrice; priceInput.dataset.auto = '1'; }   // proposal only; cartPrice stays editable
+            else { priceInput.value = ''; priceInput.dataset.auto = '1'; }
         }
         renderQuote(it);
-        if ($('cartQuantity')) $('cartQuantity').focus();
+        if (listPrice === null && priceInput) priceInput.focus();
+        else if ($('cartQuantity')) $('cartQuantity').focus();
     }
 
     // ── Cart ─────────────────────────────────────────────────────────────────
@@ -546,11 +762,11 @@
         const quantity = parseInt($('cartQuantity').value, 10);
         const price    = U.round2($('cartPrice').value);
         const cat      = (window.allServiceItemsForSearch || []).find(i => i.id === itemId);
-        const itemName = (cat && cat.item_name) || $('serviceItemSearchInput').value.trim();   // the catalogue name of the chosen id, never stale text
+        const itemName = clean((cat && cat.item_name) || $('serviceItemSearchInput').value);   // the catalogue name of the chosen id, never stale text
 
-        if (itemId === null || !itemName)    { U.toast('اختر صنفاً من القائمة أولاً', 'error'); return; }
+        if (itemId === null || !itemName)    { U.toast('اختر خدمة من القائمة أولاً (الخطوة 2)', 'error'); return; }
         if (!(quantity > 0))                 { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
-        if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); return; }
+        if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
 
         const items = cart();
         // merge only when it is the same item AT THE SAME PRICE
@@ -561,7 +777,7 @@
         } else {
             items.push({
                 service_item_id: itemId, item_name: itemName, quantity, unit_price: price, total: U.round2(quantity * price),
-                list_price: (cat && U.num(cat.public_price) > 0) ? U.num(cat.public_price) : null, type_name: (cat && cat._type) || ''
+                list_price: (cat && cat._price > 0) ? cat._price : null, type_name: (cat && cat._type) ? catUI(cat._type).label : ''
             });
         }
         renderCartTable();
@@ -585,6 +801,19 @@
         return el;
     }
 
+    // «what is still missing before saving» next to the save button
+    function updateReady() {
+        const btn = document.querySelector('[onclick*="submitMultiPurchase"]'); if (!btn || !btn.parentNode) return;
+        let el = $('hiReady');
+        if (!el) { el = document.createElement('div'); el.id = 'hiReady'; el.dir = 'rtl'; btn.parentNode.insertBefore(el, btn); }
+        const ap = $('purchaseApproval') && $('purchaseApproval').value;
+        const dt = $('purchaseDate') && $('purchaseDate').value;
+        const n = cart().length;
+        const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
+        el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
+            pill(!!ap, 'اختيار الموافقة') + pill(/^\d{4}-\d{2}-\d{2}$/.test(dt || ''), 'تاريخ الخدمة') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+    }
+
     function renderCartTable() {
         injectStyles();
         const tbody = $('cartItemsBody');
@@ -592,9 +821,10 @@
         const items = cart();
         const sum = cartSummary();
         if (!items.length) {
-            tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">🛒 السلة فارغة — ابحث عن خدمة وأضفها</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">🛒 السلة فارغة — اختر نوع الخدمة ثم ابحث عنها وأضفها</td></tr>';
             $('cartTotal').innerText = '0.00';
             if (sum) sum.innerHTML = '';
+            updateReady();
             return;
         }
         let total = 0, qty = 0;
@@ -616,6 +846,7 @@
         $('cartTotal').innerText = U.money(total, 2);
         if (sum) sum.innerHTML = `<span class="pe-pill">البنود: <b>${items.length}</b></span><span class="pe-pill">إجمالي الكميات: <b>${qty}</b></span>
             <button type="button" data-act="clear">تفريغ السلة</button>`;
+        updateReady();
     }
 
     function removeCartItem(idx) {
@@ -642,6 +873,8 @@
         if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الخدمة', 'error'); return; }
         if (!items.length)              { U.toast('أضف أصنافاً', 'error'); return; }
         if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
+        const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
+        if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
 
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]');
         const btnHtml = btn ? btn.innerHTML : '';
@@ -682,6 +915,7 @@
 
             U.toast(`تم تسجيل ${items.length} صنف بنجاح`, 'success');
             window.cartItems = [];
+            _lastVariant = '';
             renderCartTable();
             $('purchaseForm').classList.add('hidden');
             $('purchasePatientSearch').value = '';
@@ -714,14 +948,19 @@
             const t = ev.target; if (!t || !t.closest) return;
             const p = t.closest('.pe-patient-row');
             if (p) { selectPatientForPurchase(p.dataset.id, p.dataset.name, p.dataset.nid); return; }
+            const g = t.closest('.pe-group-row');
+            if (g) { openGroup(g.dataset.gk); return; }
             const it = t.closest('.pe-item-row');
             if (it) { selectServiceItem(it.dataset.id, it.dataset.name, it.dataset.price === '' ? undefined : it.dataset.price); return; }
-            const chip = t.closest('.pe-chip');
-            if (chip) { setTypeFilter(chip.dataset.type); return; }
+            const cat = t.closest('.pe-cat');
+            if (cat) { setTypeFilter(cat.dataset.type); return; }
             const act = t.closest('[data-act]');
             if (act) {
                 const a = act.dataset.act, idx = parseInt(act.dataset.idx, 10);
-                if (a === 'reload') { refreshServiceCatalog(); return; }
+                if (a === 'reload')    { refreshServiceCatalog(); return; }
+                if (a === 'back')      { showServiceItemsDropdown(); const i = $('serviceItemSearchInput'); if (i) i.focus(); return; }
+                if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
+                if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
                 if (a === 'inc')   { const l = cart()[idx]; if (l) updateLine(idx, { quantity: l.quantity + 1 }); return; }
                 if (a === 'dec')   { const l = cart()[idx]; if (l && l.quantity > 1) updateLine(idx, { quantity: l.quantity - 1 }); return; }
@@ -738,6 +977,7 @@
             const t = ev.target; if (!t || !t.classList) return;
             if (t.classList.contains('pe-line-qty'))   updateLine(parseInt(t.dataset.idx, 10), { quantity: t.value });
             if (t.classList.contains('pe-line-price')) updateLine(parseInt(t.dataset.idx, 10), { unit_price: t.value });
+            if (t.id === 'purchaseApproval' || t.id === 'purchaseDate') updateReady();
         });
 
         document.addEventListener('input', ev => {
@@ -746,9 +986,10 @@
                 const sid = $('selectedServiceItemId');
                 if (sid && sid.value) {
                     const it = (window.allServiceItemsForSearch || []).find(i => String(i.id) === String(sid.value));
-                    if (!it || it.item_name !== t.value) { sid.value = ''; hideQuote(); }
+                    if (!it || clean(it.item_name) !== t.value) { sid.value = ''; hideQuote(); }
                 }
             }
+            if (t && t.id === 'purchaseDate') updateReady();
         });
 
         document.addEventListener('keydown', ev => {
@@ -759,11 +1000,15 @@
                 if (ev.key === 'ArrowDown') { ev.preventDefault(); if (!open) showServiceItemsDropdown(); else setActive(_activeIdx + 1); }
                 else if (ev.key === 'ArrowUp' && open) { ev.preventDefault(); setActive(_activeIdx - 1); }
                 else if (ev.key === 'Enter' && open) {
-                    const rows = dd.querySelectorAll('.pe-item-row');
+                    const rows = dd.querySelectorAll('.pe-row');
                     const row = rows[_activeIdx >= 0 ? _activeIdx : 0];
-                    if (row) { ev.preventDefault(); selectServiceItem(row.dataset.id, row.dataset.name, row.dataset.price === '' ? undefined : row.dataset.price); }
+                    if (row) {
+                        ev.preventDefault();
+                        if (row.dataset.gk) openGroup(row.dataset.gk);
+                        else selectServiceItem(row.dataset.id, row.dataset.name, row.dataset.price === '' ? undefined : row.dataset.price);
+                    }
                 }
-                else if (ev.key === 'Escape' && open) dd.classList.add('hidden');
+                else if (ev.key === 'Escape' && open) { if (_ddView) showServiceItemsDropdown(); else dd.classList.add('hidden'); }   // Esc: variants → list → closed
             } else if ((t.id === 'cartQuantity' || t.id === 'cartPrice') && ev.key === 'Enter') {
                 ev.preventDefault(); addItemToCart();
             }
@@ -771,10 +1016,10 @@
     }
     _wireDelegation();
 
-    // manual refresh (button in the category bar) — also useful right after running a catalogue migration
+    // manual refresh (button under the category cards) — also useful right after running a catalogue migration
     async function refreshServiceCatalog() {
         const bar = $('hiTypeBar');
-        if (bar) { const m = bar.querySelector('.pe-meta'); if (m) m.textContent = 'جارٍ التحديث…'; }
+        if (bar) { const m = bar.querySelector('.pe-catmeta'); if (m) m.textContent = 'جارٍ التحديث…'; }
         try { await ensureCatalog(true); U.toast(`تم تحديث القائمة: ${(window.allServiceItemsForSearch || []).length} صنف`, 'success'); }
         catch (e) { renderTypeBar(); U.toast('تعذر تحديث القائمة: ' + U.errMsg(e), 'error'); }
     }
@@ -793,5 +1038,6 @@
     window.refreshServiceCatalog      = refreshServiceCatalog;
 
     injectStyles();
-    console.log('✅ Purchases Enhanced module loaded (v3 — paged catalogue)');
+    updateReady();
+    console.log('✅ Purchases Enhanced module loaded (v4 — unified categories, compound-price steps, guided UI)');
 })();

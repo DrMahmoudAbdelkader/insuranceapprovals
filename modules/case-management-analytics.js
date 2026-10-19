@@ -602,6 +602,10 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     const r = await rpc("cm_manager_scorecard", { p_from: period.from, p_to: period.to });
     const rows = r.data || [], cap = cf("t_caseload_capacity", 80), minI = cf("t_min_issues", 5);
     const v4 = await v4Kpis();
+    const v4By = {};
+    (v4 || []).forEach((k) => (v4By[k.user_id] = k));
+    rows.forEach((x) => { x.core_actor = coreActorCm(x); const k = v4By[x.manager_id]; x.v4_score = k ? v4CmScore(k) : null; x.score = blend(x.core_actor, x.v4_score); x.band = bandOf(x.score); });
+    rows.sort((a, z) => (z.score ?? -1) - (a.score ?? -1));
     const w = (k, d) => cf(k, d);
     const comps = [
       ["c_resp", "First response", "resp_met", "resp_due", "w_cm_response"], ["c_res", "Resolution", "res_met", "res_due", "w_cm_resolution"],
@@ -620,17 +624,17 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       if (x.active_cases > cap) flags.push(`Caseload ${x.active_cases} is above the reference capacity of ${cap}`);
       const id = "cmaD" + i;
       const detail = `<tr id="${id}" class="cma-trow-d" style="display:none"><td colspan="15"><div class="cma-g3">
-        <div><b>How the score was built</b><table class="cma-t"><tbody>${comps.map(([k, l, m, d, wk]) => `<tr><td>${l}</td><td class="n">${num(w(wk, 0))} wt</td><td class="n">${cell(x[k], d ? x[m] : null, d ? x[d] : null)}</td><td class="cma-muted">${k === "c_backlog" ? `${x.open_issues - x.overdue_open} of ${x.open_issues} open issues within target` : k === "c_review" ? `${x.review_yes} met · ${x.review_no} not met` : `${x[m]} of ${x[d]}`}</td></tr>`).join("")}</tbody></table></div>
+        <div><b>How the score was built</b><table class="cma-t"><tbody>${comps.map(([k, l, m, d, wk]) => `<tr><td>${l}</td><td class="n">${SCORED_CM.includes(k) ? num(w(wk, 0)) + " wt" : '<span class="cma-muted">not scored</span>'}</td><td class="n">${cell(x[k], d ? x[m] : null, d ? x[d] : null)}</td><td class="cma-muted">${k === "c_backlog" ? `${x.open_issues - x.overdue_open} of ${x.open_issues} open issues within target` : k === "c_review" ? `${x.review_yes} met · ${x.review_no} not met` : `${x[m]} of ${x[d]}`}</td></tr>`).join("")}</tbody></table></div>
         <div><b>Activity in period</b><table class="cma-t"><tbody><tr><td>New cases</td><td class="n">${x.new_cases}</td></tr><tr><td>Journey updates</td><td class="n">${x.journey_updates}</td></tr><tr><td>Issues logged</td><td class="n">${x.issues_logged}</td></tr><tr><td>Actions documented</td><td class="n">${x.actions_count}</td></tr><tr><td>Effort logged</td><td class="n">${(x.time_spent_min / 60).toFixed(1)} h</td></tr><tr><td>Avg first response</td><td class="n">${hrs(x.avg_response_h)}</td></tr><tr><td>Avg resolution</td><td class="n">${hrs(x.avg_resolution_h)}</td></tr><tr><td>Issues blocked by external parties</td><td class="n">${x.ext_barrier_issues}</td></tr><tr><td>OVR filed</td><td class="n">${x.ovr_filed}</td></tr></tbody></table></div>
         <div><b>Notes</b>${flags.length ? flags.map((f) => `<div class="cma-note" style="margin-top:6px">${esc(f)}</div>`).join("") : '<div class="cma-muted" style="margin-top:6px">No data-quality warnings.</div>'}<div class="cma-muted" style="margin-top:6px">Supervisors: ${esc((x.supervisor_ids || []).map(pname).join("، ") || "—")}<br>Last recorded work: ${esc(fmtDT(x.last_activity_at))}</div><div style="margin-top:8px"><a class="cma-link cma-noprint" data-gouser="${esc(x.manager_id)}">See today's activity</a></div></div></div></td></tr>`;
-      return `<tr><td class="n">${i + 1}</td><td><a class="cma-link" data-toggle="${id}">${esc(x.full_name)}</a>${flags.length ? ' <span title="' + esc(flags.join(" | ")) + '">⚠</span>' : ""}</td>
+      return `<tr><td class="n">${x.score == null ? "—" : i + 1}</td><td><a class="cma-link" data-toggle="${id}">${esc(x.full_name)}</a>${flags.length ? ' <span title="' + esc(flags.join(" | ")) + '">⚠</span>' : ""}</td>
         <td class="n"><b style="font-size:15px">${x.score == null ? "—" : x.score}</b></td><td>${band(x.band)}</td><td class="n">${x.coverage_pct == null ? "—" : x.coverage_pct + "%"}</td>
         <td class="n"><span class="${x.active_cases > cap ? "cma-c-bad" : ""}">${x.active_cases}</span></td><td class="n">${x.issues_logged}</td><td class="n">${x.actions_count}</td>
         ${comps.map(([k, , m, d]) => `<td class="n">${cell(x[k], d ? x[m] : null, d ? x[d] : null)}</td>`).join("")}</tr>${detail}`;
     }).join("");
     return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Case Manager Performance Scorecard">Print / Save PDF</button>${exportBtn("case_management_manager_scorecard")}`)}
     <div id="cmaPrint">
-    <div class="cma-info">Score = weighted average of the components below (weights in Settings). A component with nothing to measure in the period shows <b>n/a</b> and the remaining weights are re-scaled, so nobody is penalised for missing data. Click a name for the breakdown. Use alongside the supervisor's case reviews and professional judgement.</div>
+    <div class="cma-info">Score is built ONLY from work the person actually did: issue first response, resolution and follow-up kept (weights in Settings), combined with the Action Log score (service actions, claims, incident responses). Caseload columns (Monitoring, Intake, Backlog, Review) are shown for information and are <b>not scored</b>. A person with no recorded work in the period is <b>Not rated</b>: no work never means a high score. Click a name for the breakdown. Use alongside the supervisor's case reviews and professional judgement.</div>
     ${card("Overall score", chart ? `<div class="cma-bars">${chart}</div>` : '<div class="cma-muted">No scored case managers in this period</div>', `Rating: Excellent ≥ ${cf("t_band_excellent", 90)} · Good ≥ ${cf("t_band_good", 80)} · Needs improvement ≥ ${cf("t_band_fair", 70)} · below = Unsatisfactory`)}
     ${card("Scorecard", rows.length ? `<div class="cma-scroll"><table class="cma-t"><thead><tr><th>#</th><th>Case manager</th><th>Score</th><th>Rating</th><th>Data</th><th>Active cases</th><th>Issues</th><th>Actions</th>${comps.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>` : '<div class="cma-muted">No data</div>', "Component values are the share of items that met the target (hover for counts).")}
     ${v4CmCard(rows, v4)}
@@ -641,11 +645,18 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     const r = await rpc("cm_supervisor_scorecard", { p_from: period.from, p_to: period.to });
     const v4 = await v4Kpis();
     const rows = r.data || [];
+    const v4By = {};
+    (v4 || []).forEach((k) => (v4By[k.user_id] = k));
+    rows.forEach((x) => {
+      const k = v4By[x.supervisor_id] || v4By[x.user_id] || v4By[x.id] || (v4 || []).find((y) => y.full_name === x.full_name);
+      x.core_actor = coreActorSup(x); x.v4_score = k ? v4SupScore(k) : null; x.score = blend(x.core_actor, x.v4_score); x.band = bandOf(x.score);
+    });
+    rows.sort((a, z) => (z.score ?? -1) - (a.score ?? -1));
     store.exports["case_management_supervisor_scorecard"] = [{ title: `Supervisor scorecard ${period.from} to ${period.to}`,
       headers: ["Supervisor", "Score", "Rating", "Data coverage %", "Team size", "Team cases", "Team score", "Escalations answered in target %", "Avg escalation response h", "Reviews done", "Reviews required", "Review coverage %", "Team at/above line %"],
       rows: rows.map((x) => [x.full_name, x.score, (BAND[x.band] || BAND.na)[0], x.coverage_pct, x.team_size, x.team_cases, x.c_team, x.c_escalation, x.avg_esc_response_h, x.reviews_done, x.reviews_required, x.c_review, x.c_consistency]) }];
     return `${periodBar(`<button class="cma-btn alt" data-act="print" data-title="Supervisor Performance Scorecard">Print / Save PDF</button>${exportBtn("case_management_supervisor_scorecard")}`)}
-    <div id="cmaPrint"><div class="cma-info">Supervisor score combines: team performance weighted by caseload, escalations answered within ${cf("t_escalation_hours", 24)} h, supervisor case-review coverage (target ${cf("t_reviews_per_cm_month", 4)} reviews per case manager per 30 days), and the share of the team at or above the “Needs improvement” line.</div>
+    <div id="cmaPrint"><div class="cma-info">Supervisor score is built ONLY from what the supervisor personally did: escalations answered within ${cf("t_escalation_hours", 24)} h, plus the Action Log work (incidents recorded and closed on target, claim reviews done). Team score, review coverage and team consistency are shown for information and are <b>not scored</b>: a supervisor is never credited or penalised for what the team or other users did. No recorded supervisor work in the period = Not rated.</div>
     ${card("Supervisor scorecard", table([
       { h: "Supervisor", f: (x) => esc(x.full_name) }, { h: "Score", cls: "n", f: (x) => `<b style="font-size:15px">${x.score == null ? "—" : x.score}</b>` }, { h: "Rating", f: (x) => band(x.band) },
       { h: "Data", cls: "n", f: (x) => (x.coverage_pct == null ? "—" : x.coverage_pct + "%") }, { h: "Team", cls: "n", f: (x) => `${x.team_size} CM · ${x.team_cases} cases` },
@@ -708,6 +719,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       <li><b>Case-file audit</b> (NCQA / URAC-style): the supervisor's six-item case review (assessment, plan, classification, documentation, follow-up, communication) feeds the quality component.</li>
     </ul>
     <h4>Case manager score</h4><ul>
+      <li><b>Scoring rule:</b> only work the person performed is scored (first response, resolution, follow-up kept, plus the Action Log). Monitoring, Intake, Backlog and Review below are displayed but <b>not scored</b>.</li>
       <li><b>First response on target</b> (weight ${wl("w_cm_response", 20)}): issues whose first documented action came within the priority's response target, among those due.</li>
       <li><b>Resolution on target</b> (${wl("w_cm_resolution", 20)}): issues resolved within the priority's resolution target, among those due.</li>
       <li><b>Follow-up kept</b> (${wl("w_cm_followup", 15)}): follow-up dates the case manager set that were honoured with a new action within ${wl("t_followup_grace_days", 1)} day grace.</li>
@@ -717,15 +729,16 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       <li><b>Case-review result</b> (${wl("w_cm_review", 10)}): share of supervisor checklist items answered Yes (Not applicable is ignored).</li>
     </ul>
     <h4>Supervisor score</h4><ul>
+      <li><b>Scoring rule:</b> only what the supervisor personally did is scored (escalations answered, Action Log work). Team performance, review coverage and team consistency below are displayed but <b>not scored</b>.</li>
       <li><b>Team performance</b> (${wl("w_sup_team", 40)}): case-weighted average of the team's scores.</li>
       <li><b>Escalations answered</b> (${wl("w_sup_escalation", 20)}): escalated issues where the supervisor acted within ${wl("t_escalation_hours", 24)} hours.</li>
       <li><b>Case-review coverage</b> (${wl("w_sup_review", 25)}): reviews done against ${wl("t_reviews_per_cm_month", 4)} per case manager per 30 days.</li>
       <li><b>Team consistency</b> (${wl("w_sup_consistency", 15)}): share of the team at or above the “Needs improvement” line.</li>
     </ul>
     <h4>Action Log score (service actions, patient claims, supervisor incidents)</h4><ul>
-      <li><b>Case manager Action Log score</b>: average of service actions closed within ${wl("t_action_close_hours", 48)} h, patient claims meeting the standard (first action and resolution within target; a partial result counts as half), and supervisor incidents answered within the priority's response target. Components with nothing to measure are ignored.</li>
-      <li><b>Supervisor Action Log score</b>: average of incidents the supervisor recorded and closed on target, resolved claims of the team that the supervisor reviewed, and the standards result of the team's claims.</li>
-      <li><b>Patient contact (21 days)</b>: every active patient must be contacted by outbound call or WhatsApp at least every ${wl("t_outreach_days", 21)} days (the case manager is alerted from day ${wl("t_outreach_alert_days", 20)}). The contact score is the average of coverage (share of the person's active patients contacted within the cycle, right now) and timeliness (share of contacts made within the cycle of the previous contact). A contact where the patient could not be reached does not reset the clock. It is a component of the case manager's Action Log score; for supervisors the team's coverage is a component.</li>
+      <li><b>Case manager Action Log score</b>: average of service actions closed within ${wl("t_action_close_hours", 48)} h, patient claims meeting the standard (first action and resolution within target; a partial result counts as half), and supervisor incidents answered within the priority's response target. Components with nothing to measure are ignored; a person with no recorded work in the period is <b>Not rated</b> (never 100).</li>
+      <li><b>Supervisor Action Log score</b>: average of incidents the supervisor recorded and closed on target and claim reviews the supervisor personally did. Team results are not credited to the supervisor.</li>
+      <li><b>Patient contact (21 days)</b>: every active patient must be contacted by outbound call or WhatsApp at least every ${wl("t_outreach_days", 21)} days (the case manager is alerted from day ${wl("t_outreach_alert_days", 20)}). The contact score is the average of coverage (share of the person's active patients contacted within the cycle, right now) and timeliness (share of contacts made within the cycle of the previous contact). A contact where the patient could not be reached does not reset the clock. It is shown for information and is not part of any score, because it measures the caseload rather than work performed.</li>
       <li><b>Combined score</b>: core score x (100 - ${wl("w_v4_blend", 25)})% + Action Log score x ${wl("w_v4_blend", 25)}% (the weight is editable in Settings). Action Log figures are credited to the user who actually performed the action (recorded, logged, answered, resolved or reviewed it), never to the case's case manager by default: a case manager who did nothing gets no Action Log figures.</li>
     </ul>
     <h4>Reading the numbers responsibly</h4><ul>
@@ -748,8 +761,8 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   const sc1 = (v) => (v == null || isNaN(v) ? "—" : Number(v).toFixed(1));
   const avgNN = (xs) => { const v = xs.filter((x) => x != null && !isNaN(x)).map(Number); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
   // same three components as the in-module score (case-management.js v4Score): partial claim = half
-  const v4CmScore = (k) => avgNN([k.c_actions, k.c_claims, k.c_inc_resp, k.c_outreach]);
-  const v4SupScore = (k) => avgNN([k.c_inc_follow, k.c_claim_review, k.c_team_outreach, k.tm_cl_evaluated > 0 ? (100 * (Number(k.tm_cl_meets) + 0.5 * Number(k.tm_cl_partial))) / k.tm_cl_evaluated : null]);
+  const v4CmScore = (k) => avgNN([k.c_actions, k.c_claims, k.c_inc_resp]); // only work the person performed; patient-contact coverage (caseload) is shown but not scored
+  const v4SupScore = (k) => avgNN([k.c_inc_follow, k.c_claim_review]); // only what the supervisor personally did; team figures are shown but not scored
   const blend = (core, v4) => {
     const w = cf("w_v4_blend", 25) / 100;
     if (core == null && v4 == null) return null;
@@ -757,6 +770,19 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (core == null) return v4;
     return (1 - w) * Number(core) + w * v4;
   };
+  const bandOf = (sc) => (sc == null ? "na" : sc >= cf("t_band_excellent", 90) ? "excellent" : sc >= cf("t_band_good", 80) ? "good" : sc >= cf("t_band_fair", 70) ? "fair" : "poor");
+  // Issue-handling score of a case manager: ONLY components that measure work the person performed (first response, resolution, follow-up kept).
+  // Caseload based components (monitoring, intake, backlog, review) are displayed but never scored. No issue work at all -> null (Not rated), never 100.
+  const SCORED_CM = ["c_resp", "c_res", "c_fu"];
+  const coreActorCm = (x) => {
+    if (!(Number(x.issues_logged) > 0 || Number(x.actions_count) > 0)) return null;
+    const parts = [["c_resp", "w_cm_response", 20], ["c_res", "w_cm_resolution", 20], ["c_fu", "w_cm_followup", 15]].filter(([k]) => x[k] != null);
+    const wt = parts.reduce((a, [, wk, d]) => a + cf(wk, d), 0);
+    return wt > 0 ? parts.reduce((a, [k, wk, d]) => a + Number(x[k]) * cf(wk, d), 0) / wt : null;
+  };
+  // Supervisor: only escalations the supervisor personally answered count; team results are never credited.
+  const coreActorSup = (x) => (Number(x.esc_met) > 0 && x.c_escalation != null ? Number(x.c_escalation) : null);
+
   /* ---- ACTOR-BASED Action Log KPIs ----
    * Every figure is credited to the user who actually performed the action (recorded_by / logged_by / action_by / reviewed_by),
    * NOT to the case manager the case belongs to. A case manager who did nothing gets nothing; a supervisor who did the work gets it.
@@ -808,7 +834,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
 
     claims.forEach((cl) => {
       const list = asc(byClaim[cl.id] || []);
-      if (inPer(cl.raised_at)) u(cl.logged_by)?.cl_total++;
+      if (inPer(cl.raised_at)) { const lg = u(cl.logged_by); if (lg) lg.cl_total++; }
       if (cl.reviewed_by && inPer(cl.reviewed_at)) u(cl.reviewed_by).cr_reviewed++;
       if (cl.status === "resolved" && !cl.review_result && cl.supervisor_id && inPer(cl.resolved_at)) u(cl.supervisor_id).cr_resolved++;
       if (!inPer(cl.raised_at)) return;
@@ -899,7 +925,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   function v4CmCard(rows, v4) {
     if (v4 == null) return v4Missing("Action Log KPIs and combined score");
     const core = {};
-    (rows || []).forEach((x) => { core[x.manager_id] = x.score; });
+    (rows || []).forEach((x) => { core[x.manager_id] = x.core_actor; });
     const did = (k) => [k.sa_logged, k.cl_total, k.cl_evaluated, k.ir_total].some((n) => Number(n) > 0); // anyone who actually did the work is listed, whatever their role flag
     const list = v4.filter((k) => k.is_case_manager || did(k)).map((k) => { const s4 = v4CmScore(k), s3 = core[k.user_id] ?? null; return { k, s4, s3, c: blend(s3, s4) }; }).sort((a, b) => (b.c ?? -1) - (a.c ?? -1));
     store.exports.case_management_cm_actionlog = [{ title: `Case manager Action Log KPIs ${period.from} to ${period.to}`, headers: ["Case manager", "Service actions logged", "Closed on target %", "Open service actions", "Claims", "Standards %", "Open claims past target", "Incidents received", "Response on target %", "Action Log score", "Core score", "Combined score"],
@@ -926,7 +952,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   function v4SupCard(rows, v4) {
     if (v4 == null) return v4Missing("Supervisor Action Log KPIs and combined score");
     const core = {};
-    (rows || []).forEach((x) => { const sc = x.score; core[x.supervisor_id || x.user_id || x.id || x.full_name] = sc; core["n:" + x.full_name] = sc; });
+    (rows || []).forEach((x) => { const sc = x.core_actor; core[x.supervisor_id || x.user_id || x.id || x.full_name] = sc; core["n:" + x.full_name] = sc; });
     const list = v4.filter((k) => k.is_supervisor || [k.is_total, k.cr_reviewed].some((n) => Number(n) > 0)).map((k) => { const s4 = v4SupScore(k), s3 = core[k.user_id] ?? core["n:" + k.full_name] ?? null; return { k, s4, s3, c: blend(s3, s4), team: k.tm_cl_evaluated > 0 ? (100 * (Number(k.tm_cl_meets) + 0.5 * Number(k.tm_cl_partial))) / k.tm_cl_evaluated : null }; }).sort((a, b) => (b.c ?? -1) - (a.c ?? -1));
     store.exports.case_management_sup_actionlog = [{ title: `Supervisor Action Log KPIs ${period.from} to ${period.to}`, headers: ["Supervisor", "Incidents recorded", "Closed on target %", "Open incidents recorded", "Team claims evaluated", "Team claims meeting standards %", "Claim reviews %", "Team open service actions", "Team open incidents", "Action Log score", "Core score", "Combined score"],
       rows: list.map(({ k, s4, s3, c, team }) => [k.full_name, k.is_total, k.c_inc_follow, k.is_open, k.tm_cl_evaluated, team, k.c_claim_review, k.tm_sa_open, k.tm_inc_open, s4, s3, c]) }];
@@ -936,15 +962,15 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       { h: "Incidents recorded", cls: "n", f: ({ k }) => num(k.is_total) },
       { h: "Closed on target", cls: "n", f: ({ k }) => cell(k.c_inc_follow, k.is_met, k.is_due) },
       { h: "Still open", cls: "n", f: ({ k }) => num(k.is_open) },
-      { h: "Team claims meeting standards", cls: "n", f: ({ k, team }) => cell(team, k.tm_cl_meets, k.tm_cl_evaluated) },
+      { h: "Team claims meeting standards (not scored)", cls: "n", f: ({ k, team }) => cell(team, k.tm_cl_meets, k.tm_cl_evaluated) },
       { h: "Claim reviews done", cls: "n", f: ({ k }) => cell(k.c_claim_review, k.cr_reviewed, k.cr_resolved) },
-      { h: "Team patients contacted within 21 days", cls: "n", f: ({ k }) => cell(k.c_team_outreach, k.tm_covered, k.tm_active) },
+      { h: "Team patients contacted within 21 days (not scored)", cls: "n", f: ({ k }) => cell(k.c_team_outreach, k.tm_covered, k.tm_active) },
       { h: "Team open service actions", cls: "n", f: ({ k }) => num(k.tm_sa_open) },
       { h: "Team open incidents", cls: "n", f: ({ k }) => num(k.tm_inc_open) },
       { h: "Action Log score", cls: "n", f: ({ s4 }) => sc1(s4) },
       { h: "Core score", cls: "n", f: ({ s3 }) => sc1(s3) },
       { h: "Combined score", cls: "n", f: ({ c }) => `<b style="font-size:15px">${sc1(c)}</b>` },
-    ], list, "No supervisors"), `Combined score = core score x ${100 - w}% + Action Log score x ${w}%. Action Log score = average of: incidents the supervisor recorded and closed on target, claim reviews done on the team's resolved claims, and the team's claim standards result (partial = half).`) + `<div class="cma-noprint" style="margin-bottom:14px">${exportBtn("case_management_sup_actionlog")}</div>`;
+    ], list, "No supervisors"), `Combined score = core score x ${100 - w}% + Action Log score x ${w}%. Action Log score = average of: incidents the supervisor recorded and closed on target, claim reviews done on the team's resolved claims. Team columns are information only and are not scored.`) + `<div class="cma-noprint" style="margin-bottom:14px">${exportBtn("case_management_sup_actionlog")}</div>`;
   }
 
   function v4DayCard(feed) {
