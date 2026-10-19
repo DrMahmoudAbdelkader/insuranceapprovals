@@ -127,6 +127,8 @@
   const me = () => profiles.find((p) => p.id === uid());
   const pname = (id) => profiles.find((p) => p.id === id)?.full_name || "—";
   const canEdit = (c) => !!uid() && [c.case_manager_id, c.supervisor_id].includes(uid());
+  // supervisors may record a patient claim on ANY case (not only the cases they manage or supervise)
+  const canClaim = (c) => canEdit(c) || isSupervisor();
   const canRegister = () => !!(me()?.is_case_manager || me()?.is_case_manager_supervisor);
   const catLabel = (k) => OVR.find((c) => c.key === k)?.label || k;
   const isSupervisor = () => !!me()?.is_case_manager_supervisor;
@@ -140,6 +142,68 @@
   const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const badge = (t, cls) => `<span class="text-xs px-2 py-1 rounded ${cls}">${esc(t)}</span>`;
   const statusBadge = (st) => badge(...(STATUS[st] || [st, "bg-gray-100"]));
+  const fmtD = (d) => (d ? new Date(`${String(d).slice(0, 10)}T00:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—");
+
+  /* ---------------- financial-category highlight ----------------
+   * Every patient row is coloured by the financial category saved on the PATIENTS table (patients.<column>).
+   * The column is detected automatically (first column whose name contains "financ"). If detection picks the wrong one,
+   * or your column has another name, type its exact name below, e.g. const PATIENT_FIN_COL = "financial_category_id";
+   * The value may be a text name or an id of the financial categories table: both work.
+   * If the patients table has no such column, the category saved on the case is used instead. */
+  const PATIENT_FIN_COL = "";
+  let casePat = {}, patFin = {}, patFinCol = null, patFinAt = 0, patFinNote = "";
+  const FIN_PALETTE = [["#dbeafe", "#2563eb"], ["#dcfce7", "#16a34a"], ["#fef3c7", "#d97706"], ["#fce7f3", "#db2777"], ["#ede9fe", "#7c3aed"], ["#ccfbf1", "#0d9488"], ["#ffedd5", "#ea580c"], ["#e0f2fe", "#0284c7"], ["#fee2e2", "#dc2626"], ["#ecfccb", "#65a30d"]];
+  const finOrder = [];
+  const finColor = (name) => {
+    if (!name) return ["#f9fafb", "#d1d5db"];
+    let i = finOrder.indexOf(name);
+    if (i < 0) i = finOrder.push(name) - 1;
+    return FIN_PALETTE[i % FIN_PALETTE.length];
+  };
+  const finResolve = (v) => { if (v == null || v === "") return ""; const hit = finCats.find(([id]) => String(id) === String(v)); return hit ? hit[1] : String(v); };
+  const finOfCase = (caseId, fallback) => { const pid = casePat[caseId]; const v = pid != null ? patFin[pid] : undefined; return v ? v : (fallback || ""); };
+  const finName = (c) => finOfCase(c.id, c.financial_category_name);
+  const finStyle = (name, late) => { const [bg, bar] = finColor(name); return ` style="${late ? "" : `background:${bg};`}box-shadow:inset 5px 0 0 ${bar}"`; };
+  const finRow = (caseId, fallback, late) => finStyle(finOfCase(caseId, fallback), late);
+  const finChip = (name) => { if (!name) return "—"; const [bg, bar] = finColor(name); return `<span class="text-xs px-2 py-1 rounded font-medium" style="background:${bg};border:1px solid ${bar};color:#1f2937">${esc(name)}</span>`; };
+  const finLegend = () => {
+    const names = finOrder.filter(Boolean);
+    if (!names.length) return "";
+    return `<div class="bg-white rounded shadow p-3 mb-3 flex flex-wrap gap-2 items-center text-xs"><span class="text-gray-600 font-medium">Highlight by financial category:</span>${names.map(finChip).join("")}${patFinNote ? `<span class="text-amber-700">${esc(patFinNote)}</span>` : ""}</div>`;
+  };
+  async function loadPatientFin() {
+    try {
+      finCats.forEach(([, n]) => finColor(n));
+      if (Date.now() - patFinAt > 15 * 60 * 1000) {
+        casePat = {}; patFin = {};
+        (await getAll("cm_cases", { select: "id,patient_id", order: "id.asc" })).forEach((x) => { casePat[x.id] = x.patient_id; });
+        patFinAt = Date.now();
+      }
+      if (patFinCol === null) {
+        patFinCol = PATIENT_FIN_COL || "";
+        if (!patFinCol) {
+          const sample = (await get("patients", { select: "*", limit: 1 })).data?.[0] || {};
+          const keys = Object.keys(sample).filter((k) => /financ/i.test(k));
+          patFinCol = keys.find((k) => /name/i.test(k)) || keys[0] || "";
+        }
+        patFinNote = patFinCol ? "" : "No financial-category column was found in the patients table: the category saved on the case is used instead.";
+      }
+      if (!patFinCol) return;
+      const need = [...new Set(Object.values(casePat).filter((p) => p != null && patFin[p] === undefined))];
+      const chunks = [];
+      for (let i = 0; i < need.length; i += 150) chunks.push(need.slice(i, i + 150));
+      for (let g = 0; g < chunks.length; g += 5) {
+        await Promise.all(chunks.slice(g, g + 5).map(async (ch) => {
+          const r = await get("patients", { select: `id,${patFinCol}`, id: `in.(${ch.join(",")})` });
+          (r.data || []).forEach((p) => { patFin[p.id] = finResolve(p[patFinCol]); });
+          ch.forEach((id) => { if (patFin[id] === undefined) patFin[id] = ""; });
+        }));
+      }
+    } catch (e) {
+      patFinAt = 0; patFinCol = null;
+      patFinNote = "The patients table could not be read: the category saved on the case is used instead.";
+    }
+  }
 
   /* ---------------- search & sort toolkit ----------------
    * Everything is client-side on rows that are already loaded, so typing never re-downloads data.
@@ -243,6 +307,9 @@
     await lookups();
     hydrateV4Lists();
     renderTabs(); // profile flags are known now
+    // a supervisor sees every case by default (the "only my cases" tick boxes stay available)
+    if (!mineDefaulted && me()) { mineDefaulted = true; if (isSupervisor()) { showMine = false; alogMine = false; } }
+    await loadPatientFin();
     try {
       if (reporting === "supinc_search") return supIncSearch(b);
       if (openCase) return reporting === "issue" ? await issueForm(b) : reporting === "ovr" ? await incidentForm(b) : reporting === "action" ? await actionForm4(b) : reporting === "claim" ? await claimForm(b) : reporting === "supinc" ? await supIncForm(b) : reporting === "outreach" ? await outreachForm(b) : await caseDetail(b);
@@ -256,6 +323,7 @@
     } catch (e) {
       b.innerHTML = `<div class="text-red-600 p-5">${esc(errMsg(e, "Failed to load. Make sure case_management_v2.sql, patch2 and patch3 have been applied."))}</div>`;
     } finally {
+      if (!openCase && !reporting && ["cases", "actions", "pending", "contacts"].includes(tab) && b.firstElementChild && !b.querySelector("#cmFinLegend")) { const lg = finLegend(); if (lg) b.insertAdjacentHTML("afterbegin", lg.replace("<div ", '<div id="cmFinLegend" ')); }
       await refreshOutreachBanner(b);
       applyUiLanguage();
     }
@@ -336,13 +404,23 @@
     "Every selected user must be an active case manager": "يجب أن يكون كل مستخدم مختار مدير حالة نشطًا", "Select a valid supervisor": "اختر مشرفًا صحيحًا", "Case category is required": "فئة الحالة مطلوبة", "Financial category is required": "الفئة المالية مطلوبة", "Import failed": "تعذّر الاستيراد", "{0} row(s) read from the file.": "تمت قراءة {0} صف من الملف."
   };
   const UI_AR_X3 = {"Search": "بحث", "Sort by": "ترتيب حسب", "Clear filters": "مسح التصفية", "All": "الكل", "Show": "عرض", "Last activity": "آخر نشاط", "Last action": "آخر إجراء", "{0} ago": "منذ {0}", "{0} of {1} shown": "{0} من {1} معروض", "Search by patient name, national ID, DMS number, case number, phone or case manager": "ابحث باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة أو الهاتف أو مدير الحالة", "Search by patient name, national ID, DMS number, case number, entry number, subject or case manager": "ابحث باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة أو رقم السجل أو الموضوع أو مدير الحالة", "Search by patient name, national ID, DMS number, case number, entry number or subject": "ابحث باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة أو رقم السجل أو الموضوع", "Search by patient name, national ID, phone, DMS number, case number or case manager": "ابحث باسم المريض أو الرقم القومي أو الهاتف أو رقم DMS أو رقم الحالة أو مدير الحالة", "Search by patient name, national ID, case number, issue number or case manager": "ابحث باسم المريض أو الرقم القومي أو رقم الحالة أو رقم المشكلة أو مدير الحالة", "Registered: newest first": "التسجيل: الأحدث أولًا", "Registered: oldest first": "التسجيل: الأقدم أولًا", "Last activity: most recent first": "آخر نشاط: الأحدث أولًا", "Last activity: longest idle first": "آخر نشاط: الأطول خمولًا أولًا", "Patient name: A → Z": "اسم المريض: أ → ي", "Patient name: Z → A": "اسم المريض: ي → أ", "Case No.: low → high": "رقم الحالة: من الأقل إلى الأعلى", "Case No.: high → low": "رقم الحالة: من الأعلى إلى الأقل", "Open issues: most first": "المشكلات المفتوحة: الأكثر أولًا", "Journey stage: earliest first": "مرحلة الرحلة: الأبكر أولًا", "Journey stage: latest first": "مرحلة الرحلة: الأحدث أولًا", "Defined": "محددة", "With open issues": "لديها مشكلات مفتوحة", "No open issues": "بلا مشكلات مفتوحة", "More than 7 days ago": "قبل أكثر من 7 أيام", "More than 14 days ago": "قبل أكثر من 14 يومًا", "More than 30 days ago": "قبل أكثر من 30 يومًا", "No cases match your search or filters": "لا توجد حالات تطابق بحثك أو التصفية", "Nothing matches your search or filters": "لا شيء يطابق بحثك أو التصفية", "Needs attention first (late, then oldest)": "الأحوج للانتباه أولًا (المتأخر ثم الأقدم)", "Recorded: newest first": "التسجيل: الأحدث أولًا", "Recorded: oldest first": "التسجيل: الأقدم أولًا", "Last action: most recent first": "آخر إجراء: الأحدث أولًا", "Last action: oldest first": "آخر إجراء: الأقدم أولًا", "Late only": "المتأخر فقط", "Search by patient name or national ID, and sort by the date recorded or the last action.": "ابحث باسم المريض أو الرقم القومي، ورتّب حسب تاريخ التسجيل أو آخر إجراء.", "Waiting longest first": "الأطول انتظارًا أولًا", "Newest first": "الأحدث أولًا", "Flagged first": "المُنبَّه عنه أولًا", "Oldest first": "الأقدم أولًا", "Most flags first": "الأكثر تنبيهات أولًا", "Case manager: A → Z": "مدير الحالة: أ → ي", "Most days since contact first": "الأكثر أيامًا منذ التواصل أولًا", "Fewest days since contact first": "الأقل أيامًا منذ التواصل أولًا", "Last contact: oldest first": "آخر تواصل: الأقدم أولًا", "Last contact: newest first": "آخر تواصل: الأحدث أولًا", "Due date: soonest first": "تاريخ الاستحقاق: الأقرب أولًا", "Showing the first 100 matches: refine the search to narrow it down": "يعرض أول 100 نتيجة: دقّق البحث لتضييقها", "Pick the active case you manage or supervise. Type to filter by patient name, national ID, DMS number or case number.": "اختر الحالة النشطة التي تديرها أو تشرف عليها. اكتب للتصفية باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة.", "Filter by name, national ID, DMS number or case number": "صفِّ بالاسم أو الرقم القومي أو رقم DMS أو رقم الحالة"};
-  const UI_ALL = Object.assign(Object.create(null), UI_AR, UI_AR_X, UI_AR_X2, UI_AR_X3);
+  const UI_AR_X4 = {
+    "Highlight by financial category:": "تمييز حسب الفئة المالية:",
+    "No financial-category column was found in the patients table: the category saved on the case is used instead.": "لم يتم العثور على عمود للفئة المالية في جدول المرضى: تُستخدم الفئة المحفوظة على الحالة بدلًا منه.",
+    "The patients table could not be read: the category saved on the case is used instead.": "تعذّرت قراءة جدول المرضى: تُستخدم الفئة المحفوظة على الحالة بدلًا منه.",
+    "Supervisor: you can record an incident or a patient claim": "مشرف: يمكنك تسجيل حادثة أو شكوى مريض",
+    "Claim logged: the case manager will see it in their Pending Actions": "تم تسجيل الشكوى: سيراها مدير الحالة في إجراءاته المعلّقة",
+    "You are recording this claim as a supervisor on a case you do not manage. The case manager responsible will see it in their Pending Actions and document the action taken.": "أنت تسجّل هذه الشكوى بصفتك مشرفًا على حالة لا تديرها. سيراها مدير الحالة المسؤول في إجراءاته المعلّقة ويوثّق الإجراء المتخذ.",
+    "Pick any active case: as a supervisor you can record a claim on a case you do not manage. Type to filter by patient name, national ID, DMS number or case number.": "اختر أي حالة نشطة: بصفتك مشرفًا يمكنك تسجيل شكوى على حالة لا تديرها. اكتب للتصفية باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة.",
+    "Date of death": "تاريخ الوفاة",
+  };
+  const UI_ALL = Object.assign(Object.create(null), UI_AR, UI_AR_X, UI_AR_X2, UI_AR_X3, UI_AR_X4);
   // keys that contain {0}, {1}: match the text with the numbers filled in (digits / dates / hours only, so free text is never touched)
   const TR_TEMPLATES = Object.keys(UI_ALL).filter((k) => /\{\d\}/.test(k)).map((k) => ({
     re: new RegExp("^" + k.replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\{(\d)\}/g, "(\\d[\\w.:/%-]*(?: [hd])?)") + "$"),
     ar: UI_ALL[k],
   }));
-  const TR_PREFIX = [["Selected patient: ", "المريض المختار: "], ["Already registered — case ", "مسجّل مسبقًا — الحالة "], ["Already has a case (", "لديه حالة بالفعل ("]];
+  const TR_PREFIX = [["Died ", "تاريخ الوفاة: "], ["Selected patient: ", "المريض المختار: "], ["Already registered — case ", "مسجّل مسبقًا — الحالة "], ["Already has a case (", "لديه حالة بالفعل ("]];
   function trText(s) {
     const str = String(s), key = str.trim();
     if (!key) return s;
@@ -440,12 +518,12 @@
     const [all, oi, sr, la] = await Promise.all([
       getAll("cm_cases_computed", { select: "*", order: "created_at.desc,id.desc" }),
       getAll("cm_case_issues", { select: "case_id", status: "neq.resolved", order: "id.asc" }),
-      getAll("cm_cases", { select: "id,case_status,patient_national_id", order: "id.asc" }),
+      getAll("cm_cases", { select: "id,case_status,patient_national_id,death_date", order: "id.asc" }).catch(() => getAll("cm_cases", { select: "id,case_status,patient_national_id", order: "id.asc" })),
       getAll("cm_cases_analytics", { select: "id,last_activity_at", order: "id.asc" }).catch(() => []), // last action date per case (same view the Analytics module uses)
     ]);
-    const openBy = {}, st = {}, nid = {}, lastBy = {};
+    const openBy = {}, st = {}, nid = {}, lastBy = {}, dd = {};
     oi.forEach((x) => (openBy[x.case_id] = (openBy[x.case_id] || 0) + 1));
-    sr.forEach((x) => { st[x.id] = x.case_status; nid[x.id] = x.patient_national_id; });
+    sr.forEach((x) => { st[x.id] = x.case_status; nid[x.id] = x.patient_national_id; dd[x.id] = x.death_date; });
     la.forEach((x) => (lastBy[x.id] = x.last_activity_at));
     const lastOf = (c) => c.last_activity_at || lastBy[c.id] || c.created_at; // a case with no recorded activity counts from its registration
     const nidOf = (c) => c.patient_national_id || nid[c.id] || "";
@@ -460,7 +538,7 @@
     });
     const cmRows = Object.entries(perCm).map(([id, v]) => ({ id, name: id === "none" ? "Unassigned" : pname(id), cases: v.cases, patients: v.pts.size })).sort((a, z) => z.patients - a.patients || a.name.localeCompare(z.name));
     if (cmCmFilter && !perCm[cmCmFilter]) cmCmFilter = "";
-    const finOpts = [...new Set(scope.map((c) => c.financial_category_name).filter(Boolean))].sort(cmpS).map((x) => [x, x]);
+    const finOpts = [...new Set(scope.map((c) => finName(c)).filter(Boolean))].sort(cmpS).map((x) => [x, x]);
     const F = [
       ["cat", "Category", CASE_CATEGORIES.map((x) => [x, x])],
       ["fin", "Financial Category", finOpts],
@@ -495,11 +573,11 @@
       if (reset) cmPage = 1;
       const f = SS.cases;
       const rs = (cmCmFilter ? scope.filter((c) => (c.case_manager_id || "none") === cmCmFilter) : scope)
-        .filter((c) => (!f.cat || c.case_category === f.cat) && (!f.fin || (c.financial_category_name || "") === f.fin)
+        .filter((c) => (!f.cat || c.case_category === f.cat) && (!f.fin || finName(c) === f.fin)
           && (!f.stage || (f.stage === "undefined" ? !c.current_stage_no : !!c.current_stage_no))
           && (!f.issues || (f.issues === "with" ? (openBy[c.id] || 0) > 0 : !openBy[c.id]))
           && (!f.stale || hoursSince(lastOf(c)) > Number(f.stale) * 24)
-          && qHit(f.q, c.case_number, c.patient_name, c.patient_dms_number, nidOf(c), c.patient_phone, c.cancer_type, pname(c.case_manager_id), pname(c.supervisor_id)))
+          && qHit(f.q, c.case_number, c.patient_name, c.patient_dms_number, nidOf(c), c.patient_phone, c.cancer_type, finName(c), pname(c.case_manager_id), pname(c.supervisor_id)))
         .sort(CMP[f.sort] || CMP.reg_desc);
       const filtered = !!(f.q || f.cat || f.fin || f.stage || f.issues || f.stale);
       const totalPts = new Set(rs.map(pKey)).size;
@@ -517,7 +595,7 @@
       </div>`;
       $("cmCasesView").innerHTML = `<div class="bg-white rounded shadow p-3 mb-3"><div class="text-sm font-medium mb-2">Patients per case manager${showClosed ? "" : " (active)"}: <span class="text-indigo-700">${totalPts} patient${totalPts === 1 ? "" : "s"}</span> in the list below${cmCmFilter ? ' <button type="button" id="cmCmClear" class="ml-2 text-indigo-600 underline">Show all case managers</button>' : ""}</div><div class="flex flex-wrap gap-2">${chips || '<span class="text-gray-400 text-sm">No cases</span>'}</div><div class="text-xs text-gray-500 mt-2">Click a case manager to show only their patients.</div></div>
       <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Status", "Patient", "National ID", "DMS No.", "Category", "Financial Category", "Cancer Type", "Journey Stage", "Open Issues", "Case Manager", "Supervisor", "Registered", "Last activity", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
-        pageRows.map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(nidOf(c) || "—")}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${esc(c.financial_category_name || "—")}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2">${fmt(lastOf(c))}<div class="text-xs text-gray-500">${dur(hoursSince(lastOf(c)))} ago</div></td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
+        pageRows.map((c) => `<tr class="border-b"${finRow(c.id, c.financial_category_name)}><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${st[c.id] === "closed" ? badge("Closed", "bg-gray-200 text-gray-700") : badge("Active", "bg-emerald-100 text-emerald-800")}${dd[c.id] ? `<div class="text-xs text-gray-600 mt-1">Died ${fmtD(dd[c.id])}</div>` : ""}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(nidOf(c) || "—")}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(c.case_category)}</td><td class="p-2">${finChip(finName(c))}</td><td class="p-2">${esc(c.cancer_type)}</td><td class="p-2">${c.current_stage_no ? esc(`${c.current_stage_no}. ${c.current_stage_label || ""}`) : '<span class="text-amber-700">Not defined</span>'}</td><td class="p-2">${openBy[c.id] ? `<b class="text-amber-700">${openBy[c.id]}</b>` : "0"}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2">${esc(pname(c.supervisor_id))}</td><td class="p-2">${fmt(c.created_at)}</td><td class="p-2">${fmt(lastOf(c))}<div class="text-xs text-gray-500">${dur(hoursSince(lastOf(c)))} ago</div></td><td class="p-2"><button class="text-indigo-600" data-open="${c.id}">${canEdit(c) ? "Open / Edit" : "View"}</button></td></tr>`).join("") ||
         `<tr><td colspan="15" class="p-6 text-center text-gray-400">${filtered ? "No cases match your search or filters" : "No cases"}</td></tr>`}</tbody></table></div>${pager}`;
       const view = $("cmCasesView");
       view.querySelectorAll("[data-cmf]").forEach((x) => (x.onclick = () => { cmCmFilter = cmCmFilter === x.dataset.cmf ? "" : x.dataset.cmf; paint(true); }));
@@ -577,7 +655,7 @@
       const rs = rows.filter((r) => (!f.type || r.kind === f.type) && qHit(f.q, r.patient, nid[r.case_id], dms[r.case_id], r.case_no, r.no, r.subject, r.kind)).sort(CMP[f.sort] || CMP.wait_desc);
       const filtered = !!(f.q || f.type);
       $("pdList").innerHTML = `${shownLine(rs.length, rows.length)}<div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Type", "No.", "Case", "Patient", "National ID", "Subject", "Priority", "Status", "Reported", "Last action", "Waiting", "Flag", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
-        rs.map((r) => `<tr class="border-b"><td class="p-2">${r.kind}</td><td class="p-2">${esc(r.no)}</td><td class="p-2">${esc(r.case_no)}</td><td class="p-2">${esc(r.patient)}</td><td class="p-2">${esc(nid[r.case_id] || "—")}</td><td class="p-2">${esc(r.subject)}</td><td class="p-2">${r.prio}</td><td class="p-2">${r.status}</td><td class="p-2">${fmt(r.at)}</td><td class="p-2">${fmt(r.last)}</td><td class="p-2">${dur(hoursSince(r.at))}</td><td class="p-2">${r.flag}</td><td class="p-2"><button class="text-indigo-600" data-open="${r.case_id}">Open</button></td></tr>`).join("") ||
+        rs.map((r) => `<tr class="border-b"${finRow(r.case_id)}><td class="p-2">${r.kind}</td><td class="p-2">${esc(r.no)}</td><td class="p-2">${esc(r.case_no)}</td><td class="p-2">${esc(r.patient)}</td><td class="p-2">${esc(nid[r.case_id] || "—")}</td><td class="p-2">${esc(r.subject)}</td><td class="p-2">${r.prio}</td><td class="p-2">${r.status}</td><td class="p-2">${fmt(r.at)}</td><td class="p-2">${fmt(r.last)}</td><td class="p-2">${dur(hoursSince(r.at))}</td><td class="p-2">${r.flag}</td><td class="p-2"><button class="text-indigo-600" data-open="${r.case_id}">Open</button></td></tr>`).join("") ||
         `<tr><td colspan="13" class="p-6 text-center text-gray-400">${filtered ? "Nothing matches your search or filters" : "Nothing is waiting for an action"}</td></tr>`}</tbody></table></div>`;
       $("pdList").querySelectorAll("[data-open]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.open); tab = "cases"; render(); }));
     };
@@ -720,7 +798,7 @@
       get("cm_cases_computed", { select: "*", id: `eq.${openCase}` }),
       get("cm_case_issues_computed", { select: "*", case_id: `eq.${openCase}`, order: "logged_at.desc" }),
       get("cm_ovr_incidents_computed", { select: "*", case_id: `eq.${openCase}`, order: "submitted_at.desc" }),
-      get("cm_cases", { select: "id,case_status,closed_at,closure_reason,cancer_group,cancer_stage,diagnosis_date,first_treatment_date", id: `eq.${openCase}` }),
+      get("cm_cases", { select: "id,case_status,closed_at,closure_reason,cancer_group,cancer_stage,diagnosis_date,first_treatment_date,death_date", id: `eq.${openCase}` }).catch(() => get("cm_cases", { select: "id,case_status,closed_at,closure_reason,cancer_group,cancer_stage,diagnosis_date,first_treatment_date", id: `eq.${openCase}` })),
       get("cm_ovr_incidents", { select: "id,detected_by,contributing_factors,physician_notified,disclosed_to_patient,preventability", case_id: `eq.${openCase}` }),
       get("cm_case_reviews", { select: "*", case_id: `eq.${openCase}`, order: "reviewed_at.desc" }),
     ]);
@@ -738,9 +816,9 @@
     const v4 = await loadCaseV4(c.id);
     const row = (l, v) => `<div><span class="text-gray-500">${l}:</span> ${esc(v ?? "—")}</div>`;
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to cases</button>
-    <div class="bg-white rounded shadow p-5 mb-4"><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
-      <span class="text-xs px-2 py-1 rounded ${edit ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-600"}">${edit ? "You can edit this case" : "View only"}</span></div>
-      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", c.financial_category_name)}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}</div></div>
+    <div class="bg-white rounded shadow p-5 mb-4"${finStyle(finName(c))}><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
+      <span class="text-xs px-2 py-1 rounded ${edit ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-600"}">${edit ? "You can edit this case" : isSupervisor() ? "Supervisor: you can record an incident or a patient claim" : "View only"}</span></div>
+      <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", finName(c))}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}${x.death_date ? row("Date of death", fmtD(x.death_date)) : ""}</div></div>
     ${patientPanel(c, edit)}
     ${journeyPanel(c, stages, jlog, editOpen)}
     ${clinicalPanel(x, edit)}
@@ -897,7 +975,7 @@
     meets: ["Meets standards", "bg-emerald-100 text-emerald-800"], partial: ["Partially meets standard", "bg-amber-100 text-amber-800"],
     not: ["Below standards", "bg-red-100 text-red-800"], progress: ["Standards: in progress", "bg-gray-100 text-gray-700"],
   };
-  let alogMine = true, alogClosed = false;
+  let alogMine = true, alogClosed = false, mineDefaulted = false;
 
   const nowLocal = () => new Date(Date.now() - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
   const guide = (title, lines) =>
@@ -1105,8 +1183,8 @@
 
   function v4Panel(c, v4, closed, edit) {
     if (!v4.ok) return notice(NOT_READY);
-    const editOpen = edit && !closed, canInc = isSupervisor() && uid() !== c.case_manager_id && !closed;
-    const head = `<div class="flex justify-between items-center mb-1 mt-6"><h4 class="font-bold">Action Log</h4><div class="flex gap-2">${editOpen ? '<button id="v4NewAct" class="border border-indigo-600 text-indigo-700 px-3 py-2 rounded">+ Record Action</button><button id="v4NewClaim" class="border border-rose-600 text-rose-700 px-3 py-2 rounded">+ Patient Claim</button>' : ""}${canInc ? '<button id="v4NewInc" class="border border-gray-700 text-gray-800 px-3 py-2 rounded">+ Record Incident</button>' : ""}</div></div>
+    const editOpen = edit && !closed, canInc = isSupervisor() && uid() !== c.case_manager_id && !closed, canClm = !editOpen && isSupervisor() && !closed;
+    const head = `<div class="flex justify-between items-center mb-1 mt-6"><h4 class="font-bold">Action Log</h4><div class="flex gap-2">${editOpen ? '<button id="v4NewAct" class="border border-indigo-600 text-indigo-700 px-3 py-2 rounded">+ Record Action</button><button id="v4NewClaim" class="border border-rose-600 text-rose-700 px-3 py-2 rounded">+ Patient Claim</button>' : canClm ? '<button id="v4NewClaim" class="border border-rose-600 text-rose-700 px-3 py-2 rounded">+ Patient Claim</button>' : ""}${canInc ? '<button id="v4NewInc" class="border border-gray-700 text-gray-800 px-3 py-2 rounded">+ Record Incident</button>' : ""}</div></div>
       <p class="text-xs text-gray-500 mb-2">Record non-incident actions, difficulties raised by the patient (claims), and supervisor incidents here. Every entry is time-stamped automatically.</p>`;
     const sec = (title, n, html, empty) => `<h5 class="font-semibold text-sm mt-4 mb-2">${title} (${n})</h5>${html || `<div class="bg-white rounded shadow p-4 text-center text-gray-400 text-sm mb-3">${empty}</div>`}`;
     return head
@@ -1192,10 +1270,10 @@
 
   async function claimForm(b) {
     const c = await loadCase(openCase);
-    if (!c || !canEdit(c)) { reporting = null; return toast("You cannot edit this case", "error"); }
+    if (!c || !canClaim(c)) { reporting = null; return toast("You cannot edit this case", "error"); }
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back to case ${esc(c.case_number)}</button>
     <div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">Patient Claim</h3><p class="text-sm text-gray-600 mb-3">${esc(c.patient_name)}</p>
-    ${guide("What to do here", ["Use this form when the patient raised a difficulty or complaint. Choose the closest category and describe it in free text.", "The date and time are recorded automatically and the claim appears in your Pending Actions until you document what you did."])}
+    ${guide("What to do here", ["Use this form when the patient raised a difficulty or complaint. Choose the closest category and describe it in free text.", canEdit(c) ? "The date and time are recorded automatically and the claim appears in your Pending Actions until you document what you did." : "You are recording this claim as a supervisor on a case you do not manage. The case manager responsible will see it in their Pending Actions and document the action taken."])}
     ${select("v4Cat", "Claim category", CLAIM_CATS, true)}
     <div class="mt-3">${area("v4Det", "Claim details (what the patient is facing, in the patient's words)", true, 4)}</div>
     <button id="v4Save" class="mt-5 bg-rose-700 text-white px-5 py-2 rounded">Save Claim</button></div>`;
@@ -1205,7 +1283,7 @@
       if (!cat) miss.push("Claim category");
       if (!det || det.length < 10) miss.push("Describe the claim (at least 10 characters)");
       if (miss.length) return toast(`Please complete: ${miss.join(", ")}`, "error");
-      v4Call("cm_v4_log_claim", { p_case_id: c.id, p_category: cat, p_details: det }, "Claim logged: now pending your action", "Failed to save claim", () => { reporting = null; });
+      v4Call("cm_v4_log_claim", { p_case_id: c.id, p_category: cat, p_details: det }, canEdit(c) ? "Claim logged: now pending your action" : "Claim logged: the case manager will see it in their Pending Actions", "Failed to save claim", () => { reporting = null; });
     };
   }
 
@@ -1257,7 +1335,7 @@
           const enc = encodeURIComponent(t);
           const r = await axios.get(`${BASE}/rest/v1/cm_cases?select=id,case_number,patient_name,patient_dms_number,patient_national_id,case_manager_id,supervisor_id,case_status&or=(patient_name.ilike.%25${enc}%25,patient_national_id.ilike.%25${enc}%25,patient_dms_number.ilike.%25${enc}%25)&limit=30&order=patient_name.asc`, { headers: headers() });
           const rs = r.data || [];
-          $("v4Res").innerHTML = rs.length ? `<div class="border rounded overflow-hidden">${rs.map((x) => `<div class="p-3 border-b hover:bg-indigo-50 cursor-pointer" data-pick="${x.id}"><b>${esc(x.patient_name)}</b> <span class="text-xs text-gray-500">${esc(x.patient_national_id || "-")} · DMS ${esc(x.patient_dms_number || "—")}</span>
+          $("v4Res").innerHTML = rs.length ? `<div class="border rounded overflow-hidden">${rs.map((x) => `<div class="p-3 border-b hover:bg-indigo-50 cursor-pointer" data-pick="${x.id}"${finRow(x.id)}><b>${esc(x.patient_name)}</b> <span class="text-xs text-gray-500">${esc(x.patient_national_id || "-")} · DMS ${esc(x.patient_dms_number || "—")}</span>
             <div class="text-xs mt-1">${esc(x.case_number)} · ${kv("Case manager responsible", pname(x.case_manager_id))} · ${x.case_status === "closed" ? "Closed" : "Active"}</div></div>`).join("")}</div>`
             : `<div class="text-sm text-amber-700">No registered case: an incident can only be recorded on a registered case</div>`;
           $("v4Res").querySelectorAll("[data-pick]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.pick); reporting = "supinc"; render(); }));
@@ -1271,15 +1349,15 @@
     const [r, sr] = await Promise.all([get("cm_cases_computed", { select: "id,case_number,patient_name,patient_dms_number,patient_national_id,case_manager_id,supervisor_id", order: "created_at.desc" }), get("cm_cases", { select: "id,case_status" })]);
     const st = {};
     (sr.data || []).forEach((x) => (st[x.id] = x.case_status));
-    const all = (r.data || []).filter((c) => canEdit(c) && st[c.id] !== "closed");
     const claim = reporting === "pick_claim";
+    const all = (r.data || []).filter((c) => (claim ? canClaim(c) : canEdit(c)) && st[c.id] !== "closed");
     const draw = (q) => {
       const f = all.filter((c) => qHit(q, c.patient_name, c.patient_national_id, c.patient_dms_number, c.case_number, pname(c.case_manager_id)));
-      $("v4Pick").innerHTML = f.length ? `<table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Patient", "National ID", "DMS No.", "Case Manager", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${f.slice(0, 100).map((c) => `<tr class="border-b"><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_national_id || "—")}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2"><button class="text-indigo-600" data-choose="${c.id}">Choose</button></td></tr>`).join("")}</tbody></table>` : '<div class="p-4 text-center text-gray-400">No active case matches</div>';
+      $("v4Pick").innerHTML = f.length ? `<table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Patient", "National ID", "DMS No.", "Case Manager", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${f.slice(0, 100).map((c) => `<tr class="border-b"${finRow(c.id)}><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_national_id || "—")}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2"><button class="text-indigo-600" data-choose="${c.id}">Choose</button></td></tr>`).join("")}</tbody></table>` : '<div class="p-4 text-center text-gray-400">No active case matches</div>';
       $("v4Pick").querySelectorAll("[data-choose]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.choose); reporting = claim ? "claim" : "action"; render(); }));
     };
     b.innerHTML = `<button class="text-indigo-600 mb-3" id="cmBack">← Back</button><div class="bg-white rounded shadow p-5"><h3 class="font-bold text-lg mb-1">${claim ? "Patient Claim: choose the case" : "Record Action: choose the case"}</h3>
-      ${guide("What to do here", ["Pick the active case you manage or supervise. Type to filter by patient name, national ID, DMS number or case number."])}
+      ${guide("What to do here", [claim && isSupervisor() ? "Pick any active case: as a supervisor you can record a claim on a case you do not manage. Type to filter by patient name, national ID, DMS number or case number." : "Pick the active case you manage or supervise. Type to filter by patient name, national ID, DMS number or case number."])}
       ${input("v4F", "Filter by name, national ID, DMS number or case number")}<div id="v4Pick" class="mt-3 overflow-auto"></div></div>`;
     $("cmBack").onclick = () => { reporting = null; tab = "actions"; render(); };
     $("v4F").oninput = (e) => draw(e.target.value.trim());
@@ -1354,7 +1432,7 @@
       $("ctList").innerHTML = `${shownLine(rows.length, base.length)}<div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${head.map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
         rows.map((x) => {
           const ph = x.patient_phone, wa = waLink(ph);
-          return `<tr class="border-b ${x.state === "overdue" ? "bg-red-50" : ""}"><td class="p-2">${esc(x.patient_name)}</td><td class="p-2">${esc(nidOf(x) || "—")}</td><td class="p-2">${ph ? `<a class="text-indigo-600" href="tel:${esc(ph)}">${esc(ph)}</a>${wa ? ` · <a class="text-emerald-700" target="_blank" rel="noopener" href="${esc(wa)}">WhatsApp</a>` : ""}` : "—"}</td><td class="p-2">${esc(x.case_number)}</td>${team ? `<td class="p-2">${esc(pname(x.case_manager_id))}</td>` : ""}<td class="p-2">${x.last_contact_at ? fmt(x.last_contact_at) : "No contact yet"}</td><td class="p-2">${Math.floor(Number(x.days_since))}</td><td class="p-2">${new Date(x.due_at).toLocaleDateString("en-GB")}</td><td class="p-2">${stBadge(x.state)}</td><td class="p-2"><button class="text-indigo-600" data-log="${x.case_id}">Log contact</button></td></tr>`;
+          return `<tr class="border-b ${x.state === "overdue" ? "bg-red-50" : ""}"${finRow(x.case_id, null, x.state === "overdue")}><td class="p-2">${esc(x.patient_name)}</td><td class="p-2">${esc(nidOf(x) || "—")}</td><td class="p-2">${ph ? `<a class="text-indigo-600" href="tel:${esc(ph)}">${esc(ph)}</a>${wa ? ` · <a class="text-emerald-700" target="_blank" rel="noopener" href="${esc(wa)}">WhatsApp</a>` : ""}` : "—"}</td><td class="p-2">${esc(x.case_number)}</td>${team ? `<td class="p-2">${esc(pname(x.case_manager_id))}</td>` : ""}<td class="p-2">${x.last_contact_at ? fmt(x.last_contact_at) : "No contact yet"}</td><td class="p-2">${Math.floor(Number(x.days_since))}</td><td class="p-2">${new Date(x.due_at).toLocaleDateString("en-GB")}</td><td class="p-2">${stBadge(x.state)}</td><td class="p-2"><button class="text-indigo-600" data-log="${x.case_id}">Log contact</button></td></tr>`;
         }).join("") || `<tr><td colspan="${head.length}" class="p-6 text-center text-gray-400">${filtered ? "Nothing matches your search or filters" : "No patients to show"}</td></tr>`}</tbody></table></div>`;
       $("ctList").querySelectorAll("[data-log]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.log); reporting = "outreach"; render(); }));
     };
@@ -1584,7 +1662,7 @@
         && qHit(f.q, r.c.patient_name, r.c.patient_national_id, r.c.patient_dms_number, r.c.case_number, r.no, r.subj, r.k, pname(r.c.case_manager_id))).sort(CMP[f.sort] || CMP.attn);
       const filtered = !!(f.q || f.type || f.late);
       $("alList").innerHTML = `${shownLine(rows.length, base.length)}<div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Type", "No.", "Case", "Patient", "National ID", "Subject", "Status", "Recorded", "Last action", "Waiting", "Flag", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
-        rows.map((r) => `<tr class="border-b ${r.late ? "bg-red-50" : ""}"><td class="p-2">${typeBadge(r.k, r.cls)}</td><td class="p-2">${esc(r.no)}</td><td class="p-2">${esc(r.c.case_number)}</td><td class="p-2">${esc(r.c.patient_name)}</td><td class="p-2">${esc(r.c.patient_national_id || "—")}</td><td class="p-2">${esc(r.subj)}</td><td class="p-2">${r.status}</td><td class="p-2">${fmt(r.at)}</td><td class="p-2">${fmt(r.last)}</td><td class="p-2">${dur(hoursSince(r.at))}</td><td class="p-2 text-red-700">${r.flag ? `<span>${r.flag}</span>` : ""}</td><td class="p-2"><button class="text-indigo-600" data-open="${r.case_id}">Open</button></td></tr>`).join("") ||
+        rows.map((r) => `<tr class="border-b ${r.late ? "bg-red-50" : ""}"${finRow(r.case_id, null, r.late)}><td class="p-2">${typeBadge(r.k, r.cls)}</td><td class="p-2">${esc(r.no)}</td><td class="p-2">${esc(r.c.case_number)}</td><td class="p-2">${esc(r.c.patient_name)}</td><td class="p-2">${esc(r.c.patient_national_id || "—")}</td><td class="p-2">${esc(r.subj)}</td><td class="p-2">${r.status}</td><td class="p-2">${fmt(r.at)}</td><td class="p-2">${fmt(r.last)}</td><td class="p-2">${dur(hoursSince(r.at))}</td><td class="p-2 text-red-700">${r.flag ? `<span>${r.flag}</span>` : ""}</td><td class="p-2"><button class="text-indigo-600" data-open="${r.case_id}">Open</button></td></tr>`).join("") ||
         `<tr><td colspan="12" class="p-6 text-center text-gray-400">${filtered ? "Nothing matches your search or filters" : "Nothing to show"}</td></tr>`}</tbody></table></div>`;
       $("alList").querySelectorAll("[data-open]").forEach((x) => (x.onclick = () => { openCase = Number(x.dataset.open); tab = "cases"; reporting = null; render(); }));
     };
