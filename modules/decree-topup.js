@@ -104,7 +104,10 @@
         TOPUP: { label: 'التجديد في نهاية المدة', short: 'تجديد', intro: 'طلبات رُفضت بخطاب إداري يتضمن «التجديد في نهاية المده» (للخطط التي لها قاعدة تجديد فقط). أدخل عدد الدورات، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ طلب التجديد.',
             tabs: TOPUP_TABS },
         PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل». يبحث النظام عن أحدث قرار سابق لنفس الخطة ويستخرج فواتيره الموقّعة، ثم تنشئ الطلب من جديد. لا يلزم بروتوكول ولا عدد جرعات ولا تعديل في التقرير الطبي.',
-            tabs: TOPUP_TABS.filter(t => t.key !== 'needs_counts') },
+            tabs: [
+                { key: 'incl_nodec', label: '🔎 بلا قرار سابق لنفس الخطة — قرارك', test: r => EV_OPEN(r) && needsWork(r) && isInclNoPrev(r) },
+                ...TOPUP_TABS.filter(t => t.key !== 'needs_counts')
+                    .map(t => t.key === 'ev_err' ? { ...t, test: r => t.test(r) && !isInclNoPrev(r) } : t)] },
         PREV_REPORT: { label: 'طلب ارفاق القرار السابق', short: 'تقرير سابق', intro: 'خطابات تطلب «قرار اللجنة السابقة». يطلب النظام تلقائياً تقرير آخر قرار صدر لنفس الخطة (توصية المجلس الطبي المتخصص) ويُرفقه بالطلب الجديد. راجع التقرير ثم أنشئ الطلب.',
             tabs: [
                 { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && needsWork(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
@@ -121,6 +124,8 @@
     // Same rules as topup_gate._adjust() / topup_overlap.py / the edge function. Keep the three lists in step.
     const CONTINUOUS_PROTOCOLS = ['hormonal', 'zoladex', 'hormonal_zoladex', 'tamoxifen', 'aromasin', 'tamoxifen_zoladex'];
     const PROTO_COMPONENTS = { hormonal: ['h'], zoladex: ['z'], hormonal_zoladex: ['h', 'z'], tamoxifen: ['h'], aromasin: ['h'], tamoxifen_zoladex: ['h', 'z'] };
+    // «القرار السابق شامل» and NO earlier decree of the same plan: the letter points at a DIFFERENT plan's decree -> the operator decides
+    const isInclNoPrev = r => kindOf(r) === 'PREV_INCLUSIVE' && isNoPrevious(r);
     const isContinuous = r => CONTINUOUS_PROTOCOLS.includes(String((r && r.protocol_key) || '').toLowerCase());
     const NO_PREVIOUS_PREFIX = 'لا يوجد قرار سابق';
     const hasManualInput = r => ((r.manual_decree_numbers || []).length > 0) || ((r.manual_receipt_ids || []).length > 0);
@@ -131,7 +136,7 @@
     const isReady = r => {
         if (r.status === 'READY') return true;
         if (!isTopupLike(kindOf(r)) || !isOpenStatus(r) || r.topup_case_id) return false;
-        if (isNoPrevious(r)) return true;
+        if (isNoPrevious(r)) return kindOf(r) !== 'PREV_INCLUSIVE';     // سابق شامل بلا قرار لنفس الخطة: ينتظر قرارك (إغلاق أو إعادة طلب عادي)
         return (isContinuous(r) || kindOf(r) === 'PREV_INCLUSIVE') && r.evidence_status === 'READY';   // سابق شامل: الفواتير وحدها تكفي
     };
     // keyword reading of an SMC decree description (mirror of topup_overlap._keyword_protocol)
@@ -710,6 +715,7 @@
         const actions = [];
         if (!done && !parked) {
             if (kind !== 'ID_CARD' && r.evidence_status !== 'FETCHING') actions.push(`<button data-act="retry-ev" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">${kind === 'PREV_REPORT' ? 'إعادة طلب التقرير' : 'إعادة طلب الفواتير (استبدال القديمة)'}</button>`);
+            if (isInclNoPrev(r) && !r.topup_case_id) actions.push(`<button data-act="create-plain" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white" title="لا يوجد قرار سابق لنفس الخطة: يُنشأ طلب عادي بلا فواتير مرفقة">إعادة الطلب كطلب عادي</button>`);
             if (isReady(r) && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
             if (replacesInvoices(r) && invs.some(i => i.doc_kind !== 'PREV_REPORT')) actions.push(`<button data-act="clear-inv" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-50 text-rose-800 hover:bg-rose-100" title="يحذف الفواتير المخزنة (ملفات + سجلات) لهذه الحالة">حذف الفواتير</button>`);
             if (r.topup_case_id) actions.push(`<button data-act="unlink" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">فك الربط</button>`);
@@ -849,14 +855,17 @@
         else if (st === 'ERROR') head = `<span class="text-rose-700">فشل الفحص: ${esc(r.lookup_message || '')}</span>`;
         else head = `<span class="text-gray-600">آخر فحص: ${esc(fmtAnyDate(r.lookup_finished_at))} · ${esc(r.lookup_message || '')}</span>`;
         if (st !== 'DONE' || !ds.length) return `<div class="border rounded-lg p-2 text-xs bg-white">${head}${st === 'DONE' ? ' — لا توجد قرارات.' : ''}</div>`;
-        const mine = ds.filter(d => d.match_kind || overlapKind(r, d)), others = ds.filter(d => !(d.match_kind || overlapKind(r, d)));
+        const incl = kindOf(r) === 'PREV_INCLUSIVE';          // same PLAN only: no hormonal/Zoladex overlap for this kind
+        const isMine = d => incl ? !!d.match_kind : !!(d.match_kind || overlapKind(r, d));
+        const mine = ds.filter(isMine), others = ds.filter(d => !isMine(d));
         const th = '<thead class="bg-gray-50 text-gray-600"><tr><th class="p-1.5 text-right">القرار</th><th class="p-1.5 text-right">الإجراء</th><th class="p-1.5 text-right">الإصدار</th><th class="p-1.5 text-right">الانتهاء</th><th class="p-1.5 text-right">الحالة</th><th class="p-1.5 text-right">القيمة</th><th class="p-1.5 text-right">المتبقي بالموقع</th><th class="p-1.5 text-right">معلّق للتسجيل</th><th class="p-1.5 text-right">المتبقي الحقيقي</th></tr></thead>';
         return `<div class="border rounded-lg p-2 text-xs bg-white space-y-1">
             <div class="flex flex-wrap justify-between gap-2"><b>قرارات المريض على SMC</b>${head}</div>
             ${mine.length ? `<div class="font-semibold text-emerald-800">قرارات سابقة لنفس الخطة / البروتوكول (${mine.length})</div>
               <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${mine.map(d => lookupRow(d, r)).join('')}</tbody></table></div>`
-                : '<div class="text-amber-800">لا يوجد بين قرارات المريض قرار بنفس الخطة أو البروتوكول.</div>'}
-            ${others.length ? `<details><summary class="cursor-pointer text-gray-600">قرارات أخرى (${others.length})</summary>
+                : (incl ? `<div class="p-2 rounded bg-amber-50 border border-amber-300 text-amber-900">لم يصدر للمريض قرار سابق لنفس الخطة${r.plan_text ? ` («${esc(r.plan_text)}»)` : ''}. الخطاب يشير إلى قرار لخطة أخرى — راجع قرارات المريض أدناه لتتأكد هل أحدها يغطي الخدمة المطلوبة، ثم قرّر: «إغلاق (تم الحل)» إن كان الادعاء صحيحاً، أو «إعادة الطلب كطلب عادي».</div>`
+                    : '<div class="text-amber-800">لا يوجد بين قرارات المريض قرار بنفس الخطة أو البروتوكول.</div>')}
+            ${others.length ? `<details ${incl && !mine.length ? 'open' : ''}><summary class="cursor-pointer text-gray-600">قرارات أخرى (${others.length})</summary>
               <div class="overflow-x-auto"><table class="w-full">${th}<tbody>${others.map(d => lookupRow(d, r)).join('')}</tbody></table></div></details>` : ''}
             <div class="text-gray-500">«المتبقي الحقيقي» = المتبقي بالموقع − الفواتير المغلقه التي لم تُسجَّل بعد.</div></div>`;
     }
@@ -1113,11 +1122,12 @@
         } catch (e) { toast(`تعذر فتح الفاتورة: ${errText(e)}`, 'error'); }
     }
 
-    async function createRetry(id, bulk) {
+    async function createRetry(id, bulk, plain) {
         const r = byId(id);
-        if (!r || !isReady(r)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)))) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
         if (!r.plan_id) return bulk ? 'skip' : toast('الطلب الأصلي بخطة مخصصة — أنشئ طلب التجديد يدوياً من وحدة تسجيل الطلبات ثم اربطه', 'error');
-        if (!bulk && !global.confirm(`سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
+        if (!bulk && !global.confirm(plain ? `لا يوجد قرار سابق لنفس الخطة. سيتم إنشاء طلب عادي للمريض ${r.patient_name} بدون فواتير مرفقة. متابعة؟`
+            : `سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
 
         const src = (await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=eq.${r.source_case_id}&limit=1`,
             { headers: getHeaders() })).data?.[0];
@@ -1217,6 +1227,7 @@
             case 'retry-ev':
                 return run('إعادة الطلب', () => retryEvidenceNow(id));
             case 'create-retry': return run('إنشاء الطلب', () => createRetry(id));
+            case 'create-plain': return run('إنشاء الطلب', () => createRetry(id, false, true));
             case 'unlink':
                 if (!global.confirm('فك ربط طلب التجديد بهذه الحالة؟')) return;
                 return run('فك الربط', () => rpc('topup_unlink_case', { p_id: Number(id) }), 'تم فك الربط');
