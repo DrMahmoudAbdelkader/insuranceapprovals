@@ -126,12 +126,15 @@
 
   const me = () => profiles.find((p) => p.id === uid());
   const pname = (id) => profiles.find((p) => p.id === id)?.full_name || "—";
-  const canEdit = (c) => !!uid() && [c.case_manager_id, c.supervisor_id].includes(uid());
+  // The one super-supervisor has full access to EVERY case (edit, modify, submit any entry), whoever the case manager / supervisor is.
+  const SUPER_UID = "f48663bd-a45f-4dfc-be7f-637cac824b65";
+  const isSuper = () => uid() === SUPER_UID;
+  const canEdit = (c) => !!uid() && (isSuper() || [c.case_manager_id, c.supervisor_id].includes(uid()));
   // supervisors may record a patient claim on ANY case (not only the cases they manage or supervise)
   const canClaim = (c) => canEdit(c) || isSupervisor();
   const canRegister = () => !!(me()?.is_case_manager || me()?.is_case_manager_supervisor);
   const catLabel = (k) => OVR.find((c) => c.key === k)?.label || k;
-  const isSupervisor = () => !!me()?.is_case_manager_supervisor;
+  const isSupervisor = () => !!me()?.is_case_manager_supervisor || isSuper();
   // Dropdown lists live in cm_lookups (editable in the database without touching this file)
   const lkText = (r) => (uiLang === "ar" && r.label_ar ? r.label_ar : r.label);
   const LK = (list, parent) => lk.filter((r) => r.active && r.list_key === list && (parent === undefined || r.parent_code === parent)).map((r) => [r.code, lkText(r)]);
@@ -897,7 +900,7 @@
   };
 
   function reviewPanel(c, reviews) {
-    const canReview = !!uid() && uid() === c.supervisor_id && uid() !== c.case_manager_id;
+    const canReview = !!uid() && (uid() === c.supervisor_id || isSuper()) && uid() !== c.case_manager_id;
     const hist = reviews.map((r) => `<div class="text-sm border-b py-2"><b>${reviewPct(r) == null ? "All N/A" : reviewPct(r) + "% met"}</b> <span class="text-xs text-gray-500">— ${fmt(r.reviewed_at)} · ${esc(pname(r.reviewer_id))}</span>
       <div class="text-xs text-gray-600">${REVIEW_ITEMS.filter(([k]) => r[k] === "no").map(([, l]) => "Not met: " + esc(l)).join(" · ") || "No items marked as not met"}</div>${r.comment ? `<div class="mt-1 whitespace-pre-wrap">${esc(r.comment)}</div>` : ""}</div>`).join("");
     const form = canReview ? `<details class="mt-2"><summary class="cursor-pointer text-indigo-600 text-sm font-medium">+ Record a supervisor review of this case</summary>
@@ -1147,7 +1150,7 @@
       <div class="grid md:grid-cols-3 gap-3">${select(`v4cm_${cl.id}`, "Method", LK("contact_method"), true)}${select(`v4co_${cl.id}`, "Outcome", CLAIM_OUT, true)}<div id="v4cfw_${cl.id}" class="hidden">${input(`v4cf_${cl.id}`, "Next follow-up date", "date", true)}</div></div>
       <div class="mt-3">${area(`v4cn_${cl.id}`, "Describe the action taken (at least 10 characters)", true, 3)}</div>
       <button class="mt-2 bg-indigo-600 text-white px-4 py-2 rounded" data-claim-act="${cl.id}">Save Claim Action</button></div>` : "";
-    const canRev = cl.status === "resolved" && !cl.review_result && !!uid() && uid() === cl.supervisor_id && uid() !== cl.case_manager_id;
+    const canRev = cl.status === "resolved" && !cl.review_result && !!uid() && (uid() === cl.supervisor_id || isSuper()) && uid() !== cl.case_manager_id;
     const rform = canRev ? `<div class="mt-3 p-3 border rounded-lg bg-purple-50"><div class="font-medium text-sm mb-2">Review this claim against the standard</div>
       <div class="grid md:grid-cols-2 gap-3">${select(`v4rr_${cl.id}`, "Review result", REVIEW_RES, true)}${area(`v4rn_${cl.id}`, "Review note (optional)", false, 2)}</div>
       <button class="mt-2 bg-purple-700 text-white px-4 py-2 rounded" data-claim-review="${cl.id}">Save Claim Review</button></div>` : "";
@@ -1163,7 +1166,7 @@
     const closeLate = open && hoursSince(i.recorded_at) > sla.resolution_hours;
     const recActive = profiles.some((p) => p.id === i.recorded_by && p.is_case_manager_supervisor);
     // same rule as the database: the supervisor who recorded it; the case supervisor only when the recorder is no longer an active supervisor
-    const isSupSide = isSupervisor() && (me === i.recorded_by || (me === i.case_supervisor_id && !recActive));
+    const isSupSide = isSuper() || (isSupervisor() && (me === i.recorded_by || (me === i.case_supervisor_id && !recActive)));
     const canAct = open && (me === i.case_manager_id || isSupSide);
     const status = !open ? badge("Closed by the supervisor", "bg-gray-200 text-gray-700") : i.first_response_at ? badge("Awaiting supervisor closure", "bg-blue-100 text-blue-800") : badge("Awaiting the case manager's response", "bg-amber-100 text-amber-800");
     const tl = acts.map((a) => `<div class="text-sm border-l-2 border-rose-200 pl-3 py-1 mb-1"><span class="text-xs text-gray-500">${fmt(a.action_at)} · ${esc(pname(a.action_by))} · <span>${a.by_role === "supervisor" ? "Supervisor" : "Case Manager"}</span></span>${a.closes ? ` ${badge("Closing the incident", "bg-gray-200 text-gray-700")}` : ""}<div class="whitespace-pre-wrap">${esc(a.action_text)}</div></div>`).join("");
@@ -1393,9 +1396,10 @@
   async function contactsTab(b) {
     const team = ctTeam && isSupervisor();
     const mgrKey = team ? "supervisor_id" : "case_manager_id";
+    const scopeF = team && isSuper() ? {} : { [mgrKey]: `eq.${uid()}` }; // the super-supervisor's team view = every patient
     const [r, cr] = await Promise.all([
-      get("cm_v4_outreach_v", { select: "*", [mgrKey]: `eq.${uid()}`, order: "days_since.desc", limit: 5000 }),
-      getAll("cm_cases", { select: "id,patient_national_id,patient_dms_number", [mgrKey]: `eq.${uid()}`, order: "id.asc" }).catch(() => []),
+      get("cm_v4_outreach_v", { select: "*", ...scopeF, order: "days_since.desc", limit: 5000 }),
+      getAll("cm_cases", { select: "id,patient_national_id,patient_dms_number", ...scopeF, order: "id.asc" }).catch(() => []),
     ]);
     const nid = {}, dms = {};
     cr.forEach((x) => { nid[x.id] = x.patient_national_id; dms[x.id] = x.patient_dms_number; });
