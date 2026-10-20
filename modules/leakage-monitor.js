@@ -92,6 +92,13 @@
         pa_dept_id: 'رقم قسم الباثولوجي', icu_dept_id: 'رقم قسم الرعاية المركزة',
         pharm_outpatient_dept_id: 'رقم صيدلية الخارجي', pharm_daycare_dept_id: 'رقم صيدلية الداي كير',
         pharm_inpatient_dept_id: 'رقم صيدلية الداخلي',
+        adm_match_days_after: 'مهلة الإيراد بعد تاريخ الدخول (أيام) — زرع نخاع / عمليات / أشعة تداخلية',
+        adm_match_days_before: 'أيام قبل تاريخ الدخول يُقبل فيها الإيراد',
+        adm_surg_dept_id: 'رقم قسم العمليات', adm_bmt_dept_id: 'رقم قسم زرع النخاع (فارغ = بحث بالاسم)',
+        bmt_price_state_fund: 'سعر باقة زرع النخاع — نفقة الدولة (فئة 4)',
+        bmt_price_health_ins: 'سعر باقة زرع النخاع — التأمين الصحي (فئة 1)',
+        bmt_price_uhia: 'سعر باقة زرع النخاع — التأمين الشامل (فئة 6)',
+        bmt_price_other: 'سعر باقة زرع النخاع — باقي الفئات',
     };
 
     const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
@@ -260,7 +267,7 @@
         S.loadErrors = [];
         const guard = (label, p) => p.catch(e => { S.loadErrors.push(`${label}: ${errMsg(e)}`); return null; });
         const [findings, runs, cov, settings, cats] = await Promise.all([
-            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id&order=event_date.desc')),
+            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id&order=event_date.desc,id.desc')),
             guard('سجل التشغيل', apiGet('leakage_runs?select=id,trigger,started_at,finished_at,status,counts,error&order=id.desc&limit=30')),
             guard('تغطية الرفع', apiGet('v_ingest_coverage?select=*')),
             guard('الإعدادات', apiGet('leakage_settings?select=key,value,updated_at&order=key.asc')),
@@ -311,6 +318,9 @@
                     throw e;
                 }
             }
+            // BMT / عمليات / أشعة تداخلية checks (leakage_admissions_addon.sql)
+            try { S.runMsg = 'فحص حالات الدخول…'; render(); await rpc('leakage_run_admissions', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS); }
+            catch (e) { if (!isMissingFn(e)) alert('تعذّر فحص حالات الدخول:\n' + errMsg(e)); }
             await loadAll();
             const r = S.runs[0];
             if (r && r.status === 'failed') alert('فشل الفحص:\n' + (r.error || 'سبب غير معروف'));
