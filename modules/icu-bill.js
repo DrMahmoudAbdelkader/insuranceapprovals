@@ -197,12 +197,6 @@
                                 class="w-full p-2 border border-indigo-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-indigo-400 outline-none"
                                 onchange="icuRenderPreview()">
                             <option value="">— اختر الحالة المالية —</option>
-                            <option value="نفقة الدوله">نفقة الدوله</option>
-                            <option value="التأمين الصحي الحكومي">التأمين الصحي الحكومي</option>
-                            <option value="تأمين صحي خاص">تأمين صحي خاص</option>
-                            <option value="نقابة">نقابة</option>
-                            <option value="اقتصادي">اقتصادي</option>
-                            <option value="تعاقد خاص">تعاقد خاص</option>
                         </select>
                     </div>
                 </div>
@@ -555,6 +549,20 @@
         });
     }
 
+    // Picks a search result by id. Patient data is read from memory, never from an
+    // inline string, so line breaks / quotes / backslashes in names or financial
+    // categories cannot break the click.
+    window.icuPickPatient = function (id) {
+        const p = (window._icuPatientResults || {})[id];
+        if (!p) return;
+        const clean = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+        window.icuSelectPatient(
+            p.id, clean(p.name), clean(p.national_id),
+            clean(p.patient_file_number), clean(p.financial_state),
+            p.financial_category_id
+        );
+    };
+
     /* ─── Patient search ────────────────────────────────────────────────────── */
     window.icuSearchPatient = async function () {
         const term = document.getElementById('icuPatientSearch').value.trim();
@@ -563,8 +571,8 @@
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const [nameRes, nidRes] = await Promise.all([
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state&name=ilike.%25${encodeURIComponent(term)}%25&limit=30`, { headers }),
-                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state&national_id=ilike.%25${encodeURIComponent(term)}%25&limit=30`, { headers })
+                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state,financial_category_id&name=ilike.%25${encodeURIComponent(term)}%25&limit=30`, { headers }),
+                axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number,financial_state,financial_category_id&national_id=ilike.%25${encodeURIComponent(term)}%25&limit=30`, { headers })
             ]);
             const seen = new Set(), results = [];
             for (const p of [...nameRes.data, ...nidRes.data])
@@ -573,9 +581,11 @@
                 drop.innerHTML = '<div class="p-3 text-gray-400 text-sm text-center">لا توجد نتائج</div>';
                 drop.classList.remove('hidden'); return;
             }
+            window._icuPatientResults = {};
+            results.forEach(p => { window._icuPatientResults[p.id] = p; });
             drop.innerHTML = results.map(p => `
                 <div class="p-3 border-b cursor-pointer hover:bg-indigo-50 transition"
-                     onclick="icuSelectPatient(${p.id},'${escQ(p.name)}','${escQ(p.national_id)}','${escQ(p.patient_file_number||'')}','${escQ(p.financial_state||'')}')">
+                     onclick="icuPickPatient(${p.id})">
                     <div class="font-semibold text-sm">${p.name}</div>
                     <div class="text-xs text-gray-500">ر.ق: ${p.national_id}${p.patient_file_number?' | ملف: '+p.patient_file_number:''}</div>
                 </div>`).join('');
@@ -583,26 +593,97 @@
         } catch (e) { console.error('ICU patient search error:', e); }
     };
 
-    window.icuSelectPatient = function (id, name, nid, fileNum, finState) {
+    /* ─── Financial-category dropdown (id based) ──────────────────────────────
+       Option value = financial_categories.id, option text = category name.
+       - icuSetFinCategory(id, nameText) selects a patient's / bill's category
+         by id. If the id is not in the list (e.g. an inactive category) a
+         temporary option is added. Bills saved before the id existed pass
+         id = null and are matched by normalised name instead.
+       - icuGetFinSelection() returns { id, name } for save / print.
+    ──────────────────────────────────────────────────────────────────────── */
+    const _finNorm = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    let _finCatsLoaded = false;
+
+    function icuSetFinCategory(id, nameText) {
+        const sel = document.getElementById('icuFinStateOverride');
+        if (!sel) return;
+        Array.from(sel.querySelectorAll('option[data-dynamic="1"]')).forEach(o => o.remove());
+        const name = _finNorm(nameText);
+        const numId = (id === null || id === undefined || id === '' || id === 'null') ? null : Number(id);
+        let found = null;
+        if (numId !== null && !Number.isNaN(numId)) {
+            found = Array.from(sel.options).find(o => o.value === String(numId)) || null;
+            if (!found) {
+                found = document.createElement('option');
+                found.value = String(numId);
+                found.textContent = name || ('#' + numId);
+                found.setAttribute('data-dynamic', '1');
+                sel.appendChild(found);
+            }
+        } else if (name) {
+            // legacy value without an id: match by normalised name
+            found = Array.from(sel.options).find(o => o.value !== '' && _finNorm(o.textContent) === name) || null;
+            if (!found) {
+                found = document.createElement('option');
+                found.value = 'txt:' + name;
+                found.textContent = name;
+                found.setAttribute('data-dynamic', '1');
+                sel.appendChild(found);
+            }
+        }
+        sel.value = found ? found.value : '';
+    }
+
+    function icuGetFinSelection() {
+        const sel = document.getElementById('icuFinStateOverride');
+        const v = sel ? sel.value : '';
+        const txt = sel && sel.selectedOptions[0] ? _finNorm(sel.selectedOptions[0].textContent) : '';
+        if (v && v.startsWith('txt:')) return { id: null, name: v.slice(4) };
+        if (v && !Number.isNaN(Number(v))) return { id: Number(v), name: txt };
+        const fallback = _finNorm(document.getElementById('icuPtFinState')?.textContent);
+        return { id: null, name: (fallback && fallback !== '-') ? fallback : '' };
+    }
+
+    /* Load categories from public.financial_categories (active, by display_order) */
+    async function icuLoadFinCategories() {
+        const sel = document.getElementById('icuFinStateOverride');
+        if (!sel) return;
+        try {
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            const res = await fetch(
+                `${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&is_active=eq.true&order=display_order.asc,id.asc`,
+                { headers }
+            );
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const rows = await res.json();
+            if (!rows.length) return;
+            const cur = sel.value;
+            const curText = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '';
+            Array.from(sel.options).forEach(o => { if (o.value !== '') o.remove(); });
+            rows.forEach(r => {
+                const o = document.createElement('option');
+                o.value = String(r.id);
+                o.textContent = _finNorm(r.category_name);
+                sel.appendChild(o);
+            });
+            _finCatsLoaded = true;
+            if (cur && cur.startsWith('txt:')) icuSetFinCategory(null, cur.slice(4));
+            else if (cur) icuSetFinCategory(cur, curText);
+        } catch (err) {
+            console.error('[ICU] Failed to load financial categories:', err);
+        }
+    }
+
+    window.icuSelectPatient = function (id, name, nid, fileNum, finState, finCatId) {
         document.getElementById('icuPatientSearch').value = name;
         document.getElementById('icuPatientDropdown').classList.add('hidden');
         document.getElementById('icuPtName').textContent     = name;
         document.getElementById('icuPtNid').textContent      = nid;
         document.getElementById('icuPtFile').textContent     = fileNum  || '-';
         document.getElementById('icuPtFinState').textContent = finState || '-';
-        // Pre-select the patient's financial state in the override dropdown
-        const sel = document.getElementById('icuFinStateOverride');
-        if (sel && finState) {
-            let matched = false;
-            for (let i = 0; i < sel.options.length; i++) {
-                if (sel.options[i].value === finState) { sel.value = finState; matched = true; break; }
-            }
-            if (!matched) {
-                const opt = document.createElement('option');
-                opt.value = finState; opt.textContent = finState;
-                sel.appendChild(opt); sel.value = finState;
-            }
-        }
+        // Pre-select the patient's financial category by id
+        if (!_finCatsLoaded) icuLoadFinCategories().then(() => icuSetFinCategory(finCatId, finState));
+        icuSetFinCategory(finCatId, finState);
         document.getElementById('icuPatientInfo').classList.remove('hidden');
         icuRenderPreview();
     };
@@ -794,9 +875,7 @@ window.icuToggleService = function (id) {
         const name     = document.getElementById('icuPtName')?.textContent     || '-';
         const nid      = document.getElementById('icuPtNid')?.textContent      || '-';
         const fileNum  = document.getElementById('icuPtFile')?.textContent     || '-';
-        const finState = document.getElementById('icuFinStateOverride')?.value
-                      || document.getElementById('icuPtFinState')?.textContent
-                      || '-';
+        const finState = icuGetFinSelection().name || '-';
         const billNo   = document.getElementById('icuBillNumber')?.value       || '-';
         const billDate = document.getElementById('icuBillDate')?.value         || '-';
         const stayFrom = document.getElementById('icuStayFrom')?.value         || '';
@@ -1189,8 +1268,7 @@ window.icuToggleService = function (id) {
         document.getElementById('icuPtNid').textContent      = '-';
         document.getElementById('icuPtFile').textContent     = '-';
         document.getElementById('icuPtFinState').textContent = '-';
-        const _fsel = document.getElementById('icuFinStateOverride');
-        if (_fsel) _fsel.value = '';
+        icuSetFinCategory(null, '');
         document.getElementById('icuStayFrom').value = '';
         document.getElementById('icuStayTo').value   = '';
         document.getElementById('icuDaysDisplay').classList.add('hidden');
@@ -1292,9 +1370,8 @@ window.icuToggleService = function (id) {
             patient_name:     document.getElementById('icuPtName')?.textContent    || '',
             patient_nid:      document.getElementById('icuPtNid')?.textContent     || '',
             patient_file:     document.getElementById('icuPtFile')?.textContent    || '',
-            financial_state:  document.getElementById('icuFinStateOverride')?.value
-                           || document.getElementById('icuPtFinState')?.textContent
-                           || '',
+            financial_state:  icuGetFinSelection().name,
+            financial_category_id: icuGetFinSelection().id,
             stay_from:        document.getElementById('icuStayFrom')?.value || null,
             stay_to:          document.getElementById('icuStayTo')?.value   || null,
             stay_days:        days,
@@ -1343,7 +1420,7 @@ window.icuToggleService = function (id) {
                     body: JSON.stringify({
                         bill_number: state.bill_number, bill_date: state.bill_date || null,
                         patient_name: state.patient_name, patient_nid: state.patient_nid,
-                        patient_file: state.patient_file, financial_state: state.financial_state,
+                        patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
                         stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                         stay_days: state.stay_days, services: state.services,
                         custom_services: state.custom_services, checked_services: state.checked_services,
@@ -1361,7 +1438,7 @@ window.icuToggleService = function (id) {
                             body: JSON.stringify({
                                 bill_number: state.bill_number, bill_date: state.bill_date || null,
                                 patient_name: state.patient_name, patient_nid: state.patient_nid,
-                                patient_file: state.patient_file, financial_state: state.financial_state,
+                                patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
                                 stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                                 stay_days: state.stay_days, services: state.services,
                                 custom_services: state.custom_services, checked_services: state.checked_services,
@@ -1382,7 +1459,7 @@ window.icuToggleService = function (id) {
                     body: JSON.stringify({
                         bill_number: billNumber, bill_date: state.bill_date || null,
                         patient_name: state.patient_name, patient_nid: state.patient_nid,
-                        patient_file: state.patient_file, financial_state: state.financial_state,
+                        patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
                         stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                         stay_days: state.stay_days, services: state.services,
                         custom_services: state.custom_services, checked_services: state.checked_services,
@@ -1740,19 +1817,8 @@ window.icuToggleService = function (id) {
         const ps = document.getElementById('icuPatientSearch'); if (ps) ps.value = row.patient_name||'';
         setTxt('icuPtName', row.patient_name); setTxt('icuPtNid', row.patient_nid);
         setTxt('icuPtFile', row.patient_file); setTxt('icuPtFinState', row.financial_state);
-        // Restore financial state override dropdown
-        const _editSel = document.getElementById('icuFinStateOverride');
-        if (_editSel && row.financial_state) {
-            let _matched = false;
-            for (let i = 0; i < _editSel.options.length; i++) {
-                if (_editSel.options[i].value === row.financial_state) { _editSel.value = row.financial_state; _matched = true; break; }
-            }
-            if (!_matched) {
-                const _opt = document.createElement('option');
-                _opt.value = row.financial_state; _opt.textContent = row.financial_state;
-                _editSel.appendChild(_opt); _editSel.value = row.financial_state;
-            }
-        }
+        // Restore the category dropdown by id (older bills fall back to the saved name)
+        icuSetFinCategory(row.financial_category_id, row.financial_state);
         const pi = document.getElementById('icuPatientInfo'); if (pi) pi.classList.remove('hidden');
         setVal('icuBillNumber', row.bill_number); setVal('icuBillDate', row.bill_date);
         setVal('icuStayFrom',   row.stay_from);   setVal('icuStayTo',   row.stay_to);
@@ -1940,7 +2006,7 @@ window.icuToggleService = function (id) {
     }
 
     /* ─── Utility ───────────────────────────────────────────────────────────── */
-    function escQ(s) { return String(s||'').replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
+    function escQ(s) { return String(s||'').replace(/[\r\n]+/g,' ').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
 
     /* ─── Init ──────────────────────────────────────────────────────────────── */
     function init() {
@@ -1956,6 +2022,7 @@ window.icuToggleService = function (id) {
              'icuExportBillsExcel','icuHandleReasonSelect'
             ].forEach(fn => { window[fn] = window[fn]; });
             icuRefreshAdminStatus();
+            setTimeout(icuLoadFinCategories, 300);
             setTimeout(icuLoadBillsLog, 400);
             console.log('✅ ICU Bill Module ready');
             window.icuBillReady = true;
