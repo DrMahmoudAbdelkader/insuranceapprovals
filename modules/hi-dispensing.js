@@ -63,6 +63,8 @@
     let _loadInfo = { count: 0, at: null, error: null };
     let _lastVariant = '';      // the grade (variant label) chosen last in this bill — highlighted on the next group
     let _ddView = null;         // null = list, or a group key while the variants step is open
+    let _ddPath = [];           // choices already made inside the open group (e.g. ['تصنيف أ'] before the room grade is picked)
+    let _ddChoices = [];        // the values listed in the current step (rows refer to them by index)
     const _patientSeq = U.sequence();
 
     // ── small helpers ────────────────────────────────────────────────────────
@@ -76,6 +78,17 @@
         if (PRICE_MODE === 'hi' && hi > 0) return { v: hi, src: 'hi' };
         return pub > 0 ? { v: pub, src: PRICE_MODE === 'hi' ? 'public-fallback' : 'public' } : { v: 0, src: 'none' };
     }
+    // A variant label may carry SEVERAL choices in one string (surgery class + room grade: «فئة أ - درجة أولى»).
+    // It is split on  " - " " – " " — " " | " " / " " > " "›"  so each choice becomes its own step. Single-choice labels give one part.
+    function splitVariant(label) {
+        const parts = String(label == null ? '' : label).split(/\s+[-–—|\/>]\s+|\s*›\s*/).map(x => x.trim()).filter(Boolean);
+        return parts.length ? parts : [''];
+    }
+    function groupDepth(arr) {                    // number of steps = the part count shared by ALL variants (otherwise 1 step, the full label)
+        const n = splitVariant(arr[0].variant_label).length;
+        return n > 1 && arr.every(i => splitVariant(i.variant_label).length === n) ? n : 1;
+    }
+    function variantParts(it, depth) { return depth > 1 ? splitVariant(it.variant_label) : [String(it.variant_label || '')]; }
     function dimOf(items) {                       // what the variants of a group vary by — used in the instruction text
         const t = items.map(i => String(i.variant_label || '')).join(' ');
         if (/جناح|أولى|اولى|ثانية|ثانيه|ثالثة|ثالثه|غرفة|درجات/.test(t)) return 'درجة الإقامة';
@@ -600,13 +613,15 @@
         if (rows[_activeIdx].scrollIntoView) rows[_activeIdx].scrollIntoView({ block: 'nearest' });
     }
 
-    async function showServiceItemsDropdown() {
+    async function showServiceItemsDropdown(force) {
         injectStyles();
         mountSearchWrap();
         const searchInput = $('serviceItemSearchInput');
         const dropdown = $('serviceItemsDropdown');
         if (!searchInput || !dropdown) return;
-        _ddView = null;
+        // a focus / click event on the search box must NOT throw away the choices step that was just opened
+        if (_ddView != null && force !== true && !dropdown.classList.contains('hidden')) return;
+        _ddView = null; _ddPath = [];
 
         if (!window.__purchaseCatalogPromise || !(window.allServiceItemsForSearch || []).length) {
             dropdown.innerHTML = '<div class="pe-skel"></div><div class="pe-skel"></div><div class="pe-skel"></div>';
@@ -640,31 +655,72 @@
     }
     const filterServiceItemsDropdown = U.debounce(showServiceItemsDropdown, 150);
 
-    // step 2 of a compound price: choose the grade / class / rank → every variant with its own price
-    function openGroup(key) {
+    // step 2..n of a compound price: choose class / grade / rank (one step per choice) → the final choice selects the service
+    function openGroup(key, path) {
         const dd = $('serviceItemsDropdown');
         const arr = (window.__hiGroups || new Map()).get(key);
         if (!dd || !arr) return;
         const e = U.escapeHtml;
-        _ddView = key;
-        const dim = dimOf(arr);
-        dd.innerHTML = `<div class="pe-vhead">
-                <button type="button" data-act="back">→ رجوع</button>
-                <div><div class="pe-vtitle">${e(clean(arr[0].price_group))}</div><div class="pe-vsub">اختر ${e(dim)} المطابقة لحالة المريض — السعر يتغير حسب الاختيار</div></div>
-            </div>` +
-            arr.map(it => `<div class="pe-item-row pe-row pe-var" role="option" data-id="${e(it.id)}" data-name="${e(clean(it.item_name))}" data-price="${it._price > 0 ? e(it._price) : ''}">
+        path = Array.isArray(path) ? path : [];
+        const depth = groupDepth(arr);
+        const lvl = path.length;
+        _ddView = key; _ddPath = path;
+        const inPath = it => { const pr = variantParts(it, depth); return path.every((v, k) => pr[k] === v); };
+        const pool = arr.filter(inPath);
+        const isLeaf = lvl >= depth - 1;
+        const lvlItems = pool.map(it => variantParts(it, depth)[lvl]);
+        const dim = depth === 1 ? dimOf(arr)
+            : (lvl === 0 && /O\.R/i.test(arr[0]._type || '') ? 'تصنيف العملية' : (lvl === depth - 1 ? 'درجة الإقامة' : dimOf(pool.map(x => ({ variant_label: variantParts(x, depth)[lvl] })))));
+        const crumbs = path.length ? `<div class="pe-vsub" style="color:#047857">${path.map(x => e(x)).join(' ‹ ')}</div>` : '';
+        let body = '';
+        if (isLeaf) {
+            _ddChoices = pool;
+            body = pool.map(it => {
+                const lab = variantParts(it, depth)[lvl];
+                return `<div class="pe-item-row pe-row pe-var" role="option" data-id="${e(it.id)}" data-name="${e(clean(it.item_name))}" data-price="${it._price > 0 ? e(it._price) : ''}">
                 <div style="min-width:0">
-                    <div class="pe-var-label">${e(it.variant_label)}${_lastVariant && it.variant_label === _lastVariant ? '<span class="pe-last">✓ نفس الدرجة السابقة</span>' : ''}</div>
+                    <div class="pe-var-label">${e(lab)}${_lastVariant && lab === _lastVariant ? '<span class="pe-last">✓ نفس الدرجة السابقة</span>' : ''}</div>
                     ${it._psrc === 'public-fallback' ? '<span class="pe-tag fb">لا يوجد سعر تأمين</span>' : ''}${it.price_review ? ' <span class="pe-tag warn">⚠ يحتاج مراجعة</span>' : ''}
                 </div>
                 ${priceHtml(it)}
-            </div>`).join('');
+            </div>`;
+            }).join('');
+        } else {
+            const vals = []; lvlItems.forEach(v => { if (!vals.includes(v)) vals.push(v); });
+            _ddChoices = vals;
+            body = vals.map((v, vi) => {
+                const ps = pool.filter(it => variantParts(it, depth)[lvl] === v).map(it => it._price).filter(x => x > 0);
+                const lo = ps.length ? Math.min(...ps) : 0, hi = ps.length ? Math.max(...ps) : 0;
+                const cnt = pool.filter(it => variantParts(it, depth)[lvl] === v).length;
+                return `<div class="pe-item-row pe-row pe-vstep-row" role="option" data-vi="${vi}">
+                <div style="min-width:0"><div class="pe-var-label">${e(v)}</div><div class="pe-it-meta"><span class="pe-tag grp">${cnt} خيارات ›</span></div></div>
+                <div class="pe-it-price">${ps.length ? (lo === hi ? U.money(lo, 2) : 'من ' + U.money(lo, 2)) : 'بدون سعر'}<small>${ps.length && lo !== hi ? 'إلى ' + U.money(hi, 2) + ' ج.م' : 'ج.م'}</small></div>
+            </div>`;
+            }).join('');
+        }
+        dd.innerHTML = `<div class="pe-vhead">
+                <button type="button" data-act="back">→ رجوع</button>
+                <div><div class="pe-vtitle">${e(clean(arr[0].price_group))}</div>${crumbs}<div class="pe-vsub">اختر ${e(dim)}${depth > 1 ? ` (الخطوة ${lvl + 1} من ${depth})` : ''} — السعر يتغير حسب الاختيار</div></div>
+            </div>` + body;
         dd.classList.remove('hidden');
         dd.scrollTop = 0;
         _activeIdx = -1;
-        const idx = _lastVariant ? arr.findIndex(r => r.variant_label === _lastVariant) : -1;
-        if (idx >= 0) setActive(idx);
-        const inp = $('serviceItemSearchInput'); if (inp) inp.focus();
+        if (isLeaf && _lastVariant) {
+            const idx = pool.findIndex(r => variantParts(r, depth)[lvl] === _lastVariant);
+            if (idx >= 0) setActive(idx);
+        }
+    }
+    // pressing a non-final choice → go one step deeper
+    function stepGroup(vi) {
+        if (_ddView == null) return;
+        const v = _ddChoices[vi];
+        if (v === undefined || typeof v === 'object') return;
+        openGroup(_ddView, _ddPath.concat([v]));
+    }
+    function backOneStep() {
+        if (_ddView != null && _ddPath.length) openGroup(_ddView, _ddPath.slice(0, -1));
+        else { showServiceItemsDropdown(true); }
+        const i = $('serviceItemSearchInput'); if (i) i.focus();
     }
 
     // ── Price quotation: why the proposed price is what it is ────────────────
@@ -740,8 +796,8 @@
         $('serviceItemSearchInput').value = it ? clean(it.item_name) : clean(name);
         $('selectedServiceItemId').value = id;
         $('serviceItemsDropdown').classList.add('hidden');
-        _ddView = null;
-        if (it && it._gk && it.variant_label) _lastVariant = it.variant_label;     // remember the grade chosen for the next compound-price service
+        _ddView = null; _ddPath = [];
+        if (it && it._gk && it.variant_label) { const pr = splitVariant(it.variant_label); _lastVariant = pr[pr.length - 1]; }     // remember the grade chosen for the next compound-price service
         let p = it ? it._price : price;
         const listPrice = (p !== undefined && p !== null && p !== '' && U.num(p) > 0) ? U.num(p) : null;
         _listPrice = listPrice;
@@ -950,6 +1006,8 @@
             if (p) { selectPatientForPurchase(p.dataset.id, p.dataset.name, p.dataset.nid); return; }
             const g = t.closest('.pe-group-row');
             if (g) { openGroup(g.dataset.gk); return; }
+            const vs = t.closest('.pe-vstep-row');
+            if (vs) { stepGroup(parseInt(vs.dataset.vi, 10)); return; }
             const it = t.closest('.pe-item-row');
             if (it) { selectServiceItem(it.dataset.id, it.dataset.name, it.dataset.price === '' ? undefined : it.dataset.price); return; }
             const cat = t.closest('.pe-cat');
@@ -958,7 +1016,7 @@
             if (act) {
                 const a = act.dataset.act, idx = parseInt(act.dataset.idx, 10);
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
-                if (a === 'back')      { showServiceItemsDropdown(); const i = $('serviceItemSearchInput'); if (i) i.focus(); return; }
+                if (a === 'back')      { backOneStep(); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
@@ -968,9 +1026,15 @@
             }
             // click elsewhere closes the two dropdowns
             const dd = $('serviceItemsDropdown');
-            if (dd && !dd.classList.contains('hidden') && !t.closest('#serviceItemsDropdown') && t.id !== 'serviceItemSearchInput') dd.classList.add('hidden');
+            if (dd && !dd.classList.contains('hidden') && !t.closest('#serviceItemsDropdown') && t.id !== 'serviceItemSearchInput') { dd.classList.add('hidden'); _ddView = null; _ddPath = []; }
             const pr = $('purchasePatientResults');
             if (pr && !pr.classList.contains('hidden') && !t.closest('#purchasePatientResults') && t.id !== 'purchasePatientSearch') pr.classList.add('hidden');
+        });
+
+        // pressing a row must not move focus away from the search box (the focus/blur handlers of the input would re-render the list mid-click)
+        document.addEventListener('mousedown', ev => {
+            const t = ev.target; if (!t || !t.closest) return;
+            if (t.closest('#serviceItemsDropdown .pe-row, #serviceItemsDropdown .pe-vhead button')) ev.preventDefault();
         });
 
         document.addEventListener('change', ev => {
@@ -982,6 +1046,7 @@
 
         document.addEventListener('input', ev => {
             const t = ev.target;
+            if (t && t.id === 'serviceItemSearchInput') _ddView = null, _ddPath = [];   // typing always returns to the results list
             if (t && t.id === 'serviceItemSearchInput') {                   // text edited after a choice → the choice no longer applies
                 const sid = $('selectedServiceItemId');
                 if (sid && sid.value) {
@@ -1005,10 +1070,11 @@
                     if (row) {
                         ev.preventDefault();
                         if (row.dataset.gk) openGroup(row.dataset.gk);
+                        else if (row.dataset.vi !== undefined) stepGroup(parseInt(row.dataset.vi, 10));
                         else selectServiceItem(row.dataset.id, row.dataset.name, row.dataset.price === '' ? undefined : row.dataset.price);
                     }
                 }
-                else if (ev.key === 'Escape' && open) { if (_ddView) showServiceItemsDropdown(); else dd.classList.add('hidden'); }   // Esc: variants → list → closed
+                else if (ev.key === 'Escape' && open) { if (_ddView != null) backOneStep(); else dd.classList.add('hidden'); }   // Esc: variants → list → closed
             } else if ((t.id === 'cartQuantity' || t.id === 'cartPrice') && ev.key === 'Enter') {
                 ev.preventDefault(); addItemToCart();
             }
