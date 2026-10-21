@@ -195,7 +195,7 @@
                         <label class="block text-xs font-semibold text-indigo-700 mb-1">🏷️ الحالة المالية للفاتورة — يمكن تغييرها</label>
                         <select id="icuFinStateOverride"
                                 class="w-full p-2 border border-indigo-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-indigo-400 outline-none"
-                                onchange="icuRenderPreview()">
+                                onchange="this.classList.remove('ring-2','ring-red-400','border-red-500');icuRenderPreview()">
                             <option value="">— اختر الحالة المالية —</option>
                         </select>
                     </div>
@@ -343,20 +343,23 @@
                 <table class="w-full text-sm" dir="rtl">
                     <thead>
                         <tr class="bg-slate-50 border-b text-slate-600 text-xs">
-                            <th class="px-4 py-3 text-right font-semibold">رقم الفاتورة</th>
-                            <th class="px-4 py-3 text-right font-semibold">المريض</th>
-                            <th class="px-4 py-3 text-right font-semibold">الرقم القومي</th>
-                            <th class="px-4 py-3 text-right font-semibold">من</th>
-                            <th class="px-4 py-3 text-right font-semibold">إلى</th>
-                            <th class="px-4 py-3 text-right font-semibold">الأيام</th>
-                            <th class="px-4 py-3 text-right font-semibold">الإجمالي (ج.م)</th>
-                            <th class="px-4 py-3 text-right font-semibold">تاريخ الحفظ</th>
-                            <th class="px-4 py-3 text-right font-semibold">بواسطة</th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="bill_number" onclick="icuSortLog('bill_number')">رقم الفاتورة <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_name" onclick="icuSortLog('patient_name')">المريض <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_nid" onclick="icuSortLog('patient_nid')">الرقم القومي <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_from" onclick="icuSortLog('stay_from')">تاريخ الدخول (من) <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_to" onclick="icuSortLog('stay_to')">تاريخ الخروج (إلى) <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_days" onclick="icuSortLog('stay_days')">الأيام <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="grand_total" onclick="icuSortLog('grand_total')">الإجمالي (ج.م) <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="financial_state" onclick="icuSortLog('financial_state')">الحالة المالية (للفاتورة) <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_at" onclick="icuSortLog('created_at')">تاريخ الحفظ <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_by" onclick="icuSortLog('created_by')">حُفظت بواسطة <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="_last_editor" onclick="icuSortLog('_last_editor')">آخر تعديل بواسطة <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="updated_at" onclick="icuSortLog('updated_at')">تاريخ آخر تعديل <span class="icu-sort-arrow text-indigo-600"></span></th>
                             <th class="px-4 py-3 text-center font-semibold">إجراءات</th>
                         </tr>
                     </thead>
                     <tbody id="icuBillsLogBody">
-                        <tr><td colspan="10" class="text-center py-10 text-gray-400 text-sm">
+                        <tr><td colspan="13" class="text-center py-10 text-gray-400 text-sm">
                             <i class="ri-loader-4-line animate-spin text-xl block mb-2"></i>
                             جاري تحميل السجلات...
                         </td></tr>
@@ -640,8 +643,23 @@
         const txt = sel && sel.selectedOptions[0] ? _finNorm(sel.selectedOptions[0].textContent) : '';
         if (v && v.startsWith('txt:')) return { id: null, name: v.slice(4) };
         if (v && !Number.isNaN(Number(v))) return { id: Number(v), name: txt };
-        const fallback = _finNorm(document.getElementById('icuPtFinState')?.textContent);
-        return { id: null, name: (fallback && fallback !== '-') ? fallback : '' };
+        // No fallback to the patient file's category on purpose: the user must
+        // explicitly choose the category that applies to THIS bill.
+        return { id: null, name: '' };
+    }
+
+    // Returns true when a financial category has been chosen; otherwise warns
+    // the user, highlights the dropdown and returns false (caller must stop).
+    function icuRequireFinCategory(actionLabel) {
+        if (icuGetFinSelection().name) return true;
+        const sel = document.getElementById('icuFinStateOverride');
+        if (sel) {
+            sel.classList.add('ring-2', 'ring-red-400', 'border-red-500');
+            try { sel.scrollIntoView({ behavior: 'smooth', block: 'center' }); sel.focus(); } catch (_) {}
+        }
+        if (window.showToast) window.showToast('⚠️ يرجى اختيار الحالة المالية الفعلية للمريض أولاً', 'error');
+        window.alert(`⚠️ لا يمكن ${actionLabel}\n\nلم يتم اختيار «الحالة المالية للفاتورة».\nيرجى اختيار الحالة المالية الفعلية للمريض من القائمة (ولا تعتمد على الحالة المسجلة في ملف المريض لأنها قد تكون غير صحيحة).`);
+        return false;
     }
 
     /* Load categories from public.financial_categories (active, by display_order) */
@@ -681,9 +699,11 @@
         document.getElementById('icuPtNid').textContent      = nid;
         document.getElementById('icuPtFile').textContent     = fileNum  || '-';
         document.getElementById('icuPtFinState').textContent = finState || '-';
-        // Pre-select the patient's financial category by id
-        if (!_finCatsLoaded) icuLoadFinCategories().then(() => icuSetFinCategory(finCatId, finState));
-        icuSetFinCategory(finCatId, finState);
+        // The financial category is intentionally LEFT BLANK: the user must choose the
+        // patient's actual category for this bill (the file value shown above is for
+        // reference only and may be wrong). Saving is blocked until one is chosen.
+        if (!_finCatsLoaded) icuLoadFinCategories();
+        icuSetFinCategory(null, '');
         document.getElementById('icuPatientInfo').classList.remove('hidden');
         icuRenderPreview();
     };
@@ -1071,6 +1091,7 @@ window.icuToggleService = function (id) {
             if (window.showToast) window.showToast('⚠️ يرجى اختيار مريض أولاً قبل التوقيع', 'warning');
             return;
         }
+        if (!icuRequireFinCategory('توقيع الفاتورة')) return;
 
         const signBtn    = document.getElementById('icuSignBtn');
         const origHTML   = signBtn?.innerHTML;
@@ -1382,6 +1403,82 @@ window.icuToggleService = function (id) {
         };
     }
 
+    /* ─── Same patient + same stay period detection ─────────────────────────────
+       A bill is considered to belong to the "same patient" when the national id
+       matches (falls back to the patient name when no national id is present),
+       and to the "same period" when stay_from AND stay_to both match.
+       Bills with no stay dates cannot define a period, so they are never
+       treated as duplicates of each other.
+       Returns the matching saved bills, newest first.
+    ──────────────────────────────────────────────────────────────────────── */
+    async function icuFindSamePeriodBills(state, excludeId) {
+        if (!state.stay_from || !state.stay_to) return [];
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const nid = (state.patient_nid || '').trim();
+        const patientFilter = (nid && nid !== '-')
+            ? `patient_nid=eq.${encodeURIComponent(nid)}`
+            : `patient_name=eq.${encodeURIComponent((state.patient_name || '').trim())}`;
+        let url = `${SUPABASE_URL}/rest/v1/icu_bills?select=id,bill_number,grand_total,created_at,created_by,updated_by` +
+                  `&${patientFilter}&stay_from=eq.${state.stay_from}&stay_to=eq.${state.stay_to}` +
+                  `&order=created_at.desc`;
+        if (excludeId) url += `&id=neq.${encodeURIComponent(excludeId)}`;
+        const res = await fetch(url, { headers });
+        if (!res.ok) throw new Error('تعذر التحقق من الفواتير المكررة (HTTP ' + res.status + ')');
+        return await res.json();
+    }
+
+    const _sameAmount = (a, b) => Math.abs((parseFloat(a) || 0) - (parseFloat(b) || 0)) < 0.005;
+    const _fmtEGP     = v => (parseFloat(v) || 0).toLocaleString('ar-EG', { maximumFractionDigits: 2 }) + ' ج.م';
+
+    /* Decides what to do when saving a NEW bill for a patient/period that
+       already has saved bill(s). Returns 'insert' | 'update' | 'abort'. */
+    function icuResolveSamePeriod(state, existing) {
+        // 1) Exact duplicate (same patient + period + amount) → refuse outright
+        const exact = existing.find(r => _sameAmount(r.grand_total, state.grand_total));
+        if (exact) {
+            const msg = `⛔ لا يمكن حفظ هذه الفاتورة — فاتورة مكررة\n\n` +
+                `يوجد بالفعل فاتورة محفوظة لنفس المريض ونفس فترة الإقامة بنفس المبلغ:\n` +
+                `• رقم الفاتورة: ${exact.bill_number || '-'}\n` +
+                `• الإجمالي: ${_fmtEGP(exact.grand_total)}\n\n` +
+                `لم يتم حفظ أي شيء.`;
+            if (window.showToast) window.showToast('⛔ فاتورة مكررة (نفس المريض ونفس الفترة ونفس المبلغ) — لم يتم الحفظ', 'error');
+            window.alert(msg);
+            return 'abort';
+        }
+
+        // 2) Same patient + period but a different amount → compare against the last submitted bill
+        const last    = existing[0];
+        const oldVal  = parseFloat(last.grand_total) || 0;
+        const newVal  = state.grand_total;
+        const higher  = newVal > oldVal;
+        const header  = `⚠️ يوجد فاتورة سابقة لنفس المريض ونفس فترة الإقامة بمبلغ مختلف\n\n` +
+            `• رقم الفاتورة السابقة: ${last.bill_number || '-'}\n` +
+            `• المبلغ السابق: ${_fmtEGP(oldVal)}\n` +
+            `• المبلغ الجديد: ${_fmtEGP(newVal)}\n\n`;
+        const editTip = `💡 نصيحة: لتصحيح خطأ في فاتورة سابقة، لا تُنشئ فاتورة جديدة — ` +
+            `افتح الفاتورة من «سجل الفواتير المحفوظة» واضغط «تعديل» ثم «حفظ التعديلات» في المرة القادمة.\n\n`;
+
+        let body;
+        if (higher) {
+            body = header + editTip +
+                `المبلغ الجديد أعلى من السابق.\n` +
+                `هل تريد تحديث الفاتورة السابقة (${last.bill_number || '-'}) لتصبح بالمبلغ الجديد ${_fmtEGP(newVal)}؟\n\n` +
+                `«موافق» = تحديث الفاتورة السابقة (بدون إنشاء فاتورة جديدة)\n«إلغاء» = عدم الحفظ`;
+        } else {
+            body = header + editTip +
+                `⚠️⚠️ تحذير إضافي: المبلغ الجديد أقل من المبلغ المسجل سابقاً.\n` +
+                `سيتم تعديل الفاتورة السابقة (${last.bill_number || '-'}) إلى قيمة أقل من قيمتها عند الحفظ الأول ` +
+                `(من ${_fmtEGP(oldVal)} إلى ${_fmtEGP(newVal)}) — تأكد أن هذا مقصود، ويمكنك بدلاً من ذلك فتح الفاتورة السابقة وتعديلها يدوياً.\n\n` +
+                `هل أنت متأكد من تعديل الفاتورة السابقة إلى القيمة الأقل؟\n\n` +
+                `«موافق» = تحديث الفاتورة السابقة\n«إلغاء» = عدم الحفظ`;
+        }
+        if (!window.confirm(body)) {
+            if (window.showToast) window.showToast('تم إلغاء الحفظ — لم يتغير أي شيء', 'info');
+            return 'abort';
+        }
+        return 'update';
+    }
+
     /* ─── Save bill (with automatic retry on bill_number conflict) ─────────── */
     window.icuSaveBill = async function () {
         const ptName = document.getElementById('icuPtName')?.textContent;
@@ -1389,6 +1486,7 @@ window.icuToggleService = function (id) {
             if (window.showToast) window.showToast('⚠️ يرجى اختيار مريض أولاً قبل الحفظ', 'warning');
             return;
         }
+        if (!icuRequireFinCategory('حفظ الفاتورة')) return;
         // Hard stop: never allow a bill to be saved while a checked item still
         // has a zero value — this is exactly the scenario that used to save
         // silently with a wrong (understated) total. Force the user to fix it.
@@ -1415,6 +1513,16 @@ window.icuToggleService = function (id) {
                          || 'غير معروف';
 
             if (_editingBillId) {
+                // Editing is the recommended way to correct a bill — it is allowed to change
+                // the amount freely. It is only refused if it would make this bill an exact
+                // duplicate (same patient + period + amount) of ANOTHER saved bill.
+                const others = await icuFindSamePeriodBills(state, _editingBillId);
+                const clash  = others.find(r => _sameAmount(r.grand_total, state.grand_total));
+                if (clash) {
+                    if (window.showToast) window.showToast('⛔ لا يمكن الحفظ — توجد فاتورة أخرى لنفس المريض والفترة والمبلغ', 'error');
+                    window.alert(`⛔ لا يمكن حفظ التعديلات\n\nيوجد فاتورة أخرى (${clash.bill_number || '-'}) لنفس المريض ونفس فترة الإقامة بنفس المبلغ ${_fmtEGP(clash.grand_total)}.\nسيؤدي الحفظ إلى فاتورة مكررة.`);
+                    return;
+                }
                 const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + _editingBillId, {
                     method: 'PATCH', headers,
                     body: JSON.stringify({
@@ -1424,7 +1532,7 @@ window.icuToggleService = function (id) {
                         stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                         stay_days: state.stay_days, services: state.services,
                         custom_services: state.custom_services, checked_services: state.checked_services,
-                        grand_total: state.grand_total, updated_by: uname,
+                        grand_total: state.grand_total, updated_by: uname, updated_at: new Date().toISOString(),
                     })
                 });
                 if (!res.ok) {
@@ -1442,7 +1550,7 @@ window.icuToggleService = function (id) {
                                 stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                                 stay_days: state.stay_days, services: state.services,
                                 custom_services: state.custom_services, checked_services: state.checked_services,
-                                grand_total: state.grand_total, updated_by: uname,
+                                grand_total: state.grand_total, updated_by: uname, updated_at: new Date().toISOString(),
                             })
                         });
                         if (!retryRes.ok) throw new Error('HTTP ' + retryRes.status);
@@ -1454,6 +1562,31 @@ window.icuToggleService = function (id) {
                 _editingBillId = null;
                 if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
             } else {
+                // ── Duplicate / changed-amount protection for NEW bills ──────────
+                const existing = await icuFindSamePeriodBills(state, null);
+                if (existing.length) {
+                    const decision = icuResolveSamePeriod(state, existing);
+                    if (decision === 'abort') return;
+                    if (decision === 'update') {
+                        const target = existing[0]; // the last submitted bill for this patient + period
+                        const patchRes = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + target.id, {
+                            method: 'PATCH', headers,
+                            body: JSON.stringify({
+                                bill_date: state.bill_date || null,
+                                patient_name: state.patient_name, patient_nid: state.patient_nid,
+                                patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
+                                stay_from: state.stay_from || null, stay_to: state.stay_to || null,
+                                stay_days: state.stay_days, services: state.services,
+                                custom_services: state.custom_services, checked_services: state.checked_services,
+                                grand_total: state.grand_total, updated_by: uname, updated_at: new Date().toISOString(),
+                            })
+                        });
+                        if (!patchRes.ok) throw new Error('HTTP ' + patchRes.status);
+                        if (window.showToast) window.showToast(`✅ تم تحديث الفاتورة السابقة ${target.bill_number || ''} بالمبلغ الجديد (لم تُنشأ فاتورة جديدة)`, 'success');
+                        await icuLoadBillsLog();
+                        return;
+                    }
+                }
                 const doInsert = (billNumber) => fetch(SUPABASE_URL + '/rest/v1/icu_bills', {
                     method: 'POST', headers,
                     body: JSON.stringify({
@@ -1491,7 +1624,7 @@ window.icuToggleService = function (id) {
     window.icuLoadBillsLog = async function () {
         const tbody = document.getElementById('icuBillsLogBody');
         if (!tbody) return;
-        tbody.innerHTML = '<tr><td colspan="10" class="text-center py-8 text-gray-400 text-sm"><i class="ri-loader-4-line animate-spin text-xl block mb-2"></i>جاري التحميل...</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="13" class="text-center py-8 text-gray-400 text-sm"><i class="ri-loader-4-line animate-spin text-xl block mb-2"></i>جاري التحميل...</td></tr>';
         try {
             const headers = window.getHeaders ? window.getHeaders() : {};
             const res     = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?select=*&order=created_at.desc&limit=500', { headers });
@@ -1503,7 +1636,7 @@ window.icuToggleService = function (id) {
             icuRefreshAdminStatus();
         } catch (err) {
             console.error('ICU log load:', err);
-            if (tbody) tbody.innerHTML = '<tr><td colspan="10" class="text-center py-8 text-red-400">❌ ' + err.message + '</td></tr>';
+            if (tbody) tbody.innerHTML = '<tr><td colspan="13" class="text-center py-8 text-red-400">❌ ' + err.message + '</td></tr>';
         }
     };
 
@@ -1535,8 +1668,71 @@ window.icuToggleService = function (id) {
             const matchesUser = !userSel || r.created_by === userSel || r.updated_by === userSel;
             return matchesText && matchesUser;
         });
+        icuApplyLogSort();
         _logPage = 1;
         icuRenderLog();
+    };
+
+    /* ─── Column sorting for the saved-bills table ─────────────────────────────
+       Click a header once = ascending, again = descending.
+         numbers : lowest → highest / highest → lowest
+         dates   : oldest → newest  / newest → oldest
+         text    : A → Z (Arabic alphabet order) / Z → A
+       Empty values are always listed last, whichever direction is chosen.
+    ──────────────────────────────────────────────────────────────────────── */
+    const LOG_SORT_TYPES = {
+        bill_number: 'text', patient_name: 'text', patient_nid: 'text',
+        financial_state: 'text', created_by: 'text', _last_editor: 'text',
+        stay_days: 'number', grand_total: 'number',
+        stay_from: 'date', stay_to: 'date', created_at: 'date', updated_at: 'date',
+    };
+    let _logSortKey = null, _logSortDir = 'asc';
+
+    // The user who last edited the bill — blank if the bill was never edited
+    function icuLastEditor(r) {
+        if (r.updated_at || (r.updated_by && r.updated_by !== r.created_by)) return r.updated_by || '';
+        return '';
+    }
+
+    function icuSortValue(r, key) {
+        const type = LOG_SORT_TYPES[key];
+        const raw  = key === '_last_editor' ? icuLastEditor(r) : r[key];
+        if (raw === null || raw === undefined || raw === '') return null;
+        if (type === 'number') { const n = parseFloat(raw); return Number.isNaN(n) ? null : n; }
+        if (type === 'date')   { const t = new Date(raw).getTime(); return Number.isNaN(t) ? null : t; }
+        return String(raw).replace(/\s+/g, ' ').trim();
+    }
+
+    function icuApplyLogSort() {
+        icuUpdateSortArrows();
+        if (!_logSortKey) return;
+        const key = _logSortKey, type = LOG_SORT_TYPES[key], dir = _logSortDir === 'asc' ? 1 : -1;
+        _logFiltered.sort((a, b) => {
+            const va = icuSortValue(a, key), vb = icuSortValue(b, key);
+            if (va === null && vb === null) return 0;
+            if (va === null) return 1;      // empties always last
+            if (vb === null) return -1;
+            let c;
+            if (type === 'text') c = va.localeCompare(vb, 'ar', { numeric: true, sensitivity: 'base' });
+            else c = va - vb;
+            return c * dir;
+        });
+    }
+
+    function icuUpdateSortArrows() {
+        document.querySelectorAll('#icuBillsLogPanel .icu-sort-th').forEach(th => {
+            const arrow = th.querySelector('.icu-sort-arrow');
+            if (!arrow) return;
+            const active = th.getAttribute('data-sort-key') === _logSortKey;
+            arrow.textContent = active ? (_logSortDir === 'asc' ? '▲' : '▼') : '';
+            th.classList.toggle('bg-indigo-50', active);
+        });
+    }
+
+    window.icuSortLog = function (key) {
+        if (_logSortKey === key) _logSortDir = (_logSortDir === 'asc') ? 'desc' : 'asc';
+        else { _logSortKey = key; _logSortDir = 'asc'; }
+        icuFilterLog();
     };
 
     /* ─── Summary stats for the currently filtered result set ──────────────────
@@ -1637,7 +1833,7 @@ window.icuToggleService = function (id) {
         const slice = _logFiltered.slice(start, start + LOG_PAGE_SIZE);
 
         if (!slice.length) {
-            tbody.innerHTML = '<tr><td colspan="10" class="text-center py-10 text-gray-400 text-sm">لا توجد فواتير محفوظة</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="13" class="text-center py-10 text-gray-400 text-sm">لا توجد فواتير محفوظة</td></tr>';
             const pg = document.getElementById('icuLogPager');
             if (pg) pg.classList.add('hidden');
             return;
@@ -1649,6 +1845,7 @@ window.icuToggleService = function (id) {
             const rowBg    = editing ? 'bg-amber-50 border-r-4 border-amber-400' : (idx%2===0?'bg-white':'bg-slate-50');
             const tfmt     = (parseFloat(r.grand_total)||0).toLocaleString('ar-EG');
             const saved    = r.created_at ? new Date(r.created_at).toLocaleDateString('ar-EG') : '-';
+            const edited   = r.updated_at ? new Date(r.updated_at).toLocaleString('ar-EG') : '-';
             const sfrom    = r.stay_from  ? new Date(r.stay_from).toLocaleDateString('ar-EG')  : '-';
             const sto      = r.stay_to    ? new Date(r.stay_to).toLocaleDateString('ar-EG')    : '-';
             const editBtnCls = editing ? 'bg-amber-500 text-white' : 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200';
@@ -1670,8 +1867,11 @@ window.icuToggleService = function (id) {
                 <td class="px-4 py-3 text-gray-600">${sto}</td>
                 <td class="px-4 py-3 text-center font-semibold text-blue-700">${r.stay_days??'-'}</td>
                 <td class="px-4 py-3 font-bold text-emerald-700">${tfmt}</td>
+                <td class="px-4 py-3 text-xs"><span class="${r.financial_state ? 'bg-indigo-50 text-indigo-700' : 'bg-red-50 text-red-500'} px-2 py-0.5 rounded">${r.financial_state||'غير محدد'}</span></td>
                 <td class="px-4 py-3 text-gray-500 text-xs">${saved}</td>
-                <td class="px-4 py-3 text-gray-500 text-xs">${r.updated_by||r.created_by||'-'}</td>
+                <td class="px-4 py-3 text-gray-700 text-xs font-medium">${r.created_by||'-'}</td>
+                <td class="px-4 py-3 text-gray-500 text-xs">${icuLastEditor(r)||'-'}</td>
+                <td class="px-4 py-3 text-gray-500 text-xs">${edited}</td>
                 <td class="px-4 py-3"><div class="flex gap-2 items-center justify-center">${editBtn}${delBtn}</div></td>
             </tr>`;
         }).join('');
@@ -1769,7 +1969,10 @@ window.icuToggleService = function (id) {
                 'عدد أيام الإقامة':  r.stay_days || 0,
                 'الإجمالي (ج.م)':    parseFloat(r.grand_total) || 0,
                 'تاريخ الحفظ':       r.created_at ? new Date(r.created_at).toLocaleString('ar-EG') : '',
-                'بواسطة':            r.updated_by || r.created_by || '',
+                'الحالة المالية':    r.financial_state || '',
+                'حُفظت بواسطة':      r.created_by || '',
+                'آخر تعديل بواسطة':  icuLastEditor(r),
+                'تاريخ آخر تعديل':   r.updated_at ? new Date(r.updated_at).toLocaleString('ar-EG') : '',
             }));
 
             const detailRows = [];
@@ -1959,6 +2162,7 @@ window.icuToggleService = function (id) {
                     deleted_by:       deleterId,
                     deleted_by_name:  deleterName,
                     deletion_reason:  reason,
+                    deleted_at:       new Date().toISOString(),
                 };
                 const archiveRes = await fetch(SUPABASE_URL + '/rest/v1/icu_bills_deleted', {
                     method: 'POST', headers: archiveHeaders, body: JSON.stringify(archiveRow)
