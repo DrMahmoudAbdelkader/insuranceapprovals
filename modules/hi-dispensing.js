@@ -533,8 +533,8 @@
         const input = $('serviceItemSearchInput'), hint = $('hiSearchHint');
         const name = _typeFilter ? _typeNames[_typeFilter] : '';
         const ui = name ? catUI(name) : null;
-        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — جزء من الاسم · استخدم * عند الشك: sod*100` : 'ابحث في كل الخدمات — جزء من الاسم (عربي/إنجليزي) · استخدم * عند الشك: sod*100';
-        if (hint) hint.textContent = (ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.') + '  ✱ نجمة (*) = «أي شيء هنا»: sod*100 ← يبدأ بـ sod ويحوي 100 بعده · *0.9*100 ← يحوي 0.9 ثم 100 بعده (لا يبدأ بهما بالضرورة).';
+        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — جزء من الاسم · استخدم * عند الشك: ` : 'ابحث في كل الخدمات — جزء من الاسم (عربي/إنجليزي) · استخدم * عند الشك: ';
+        if (hint) hint.textContent = (ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.') + ' ';
     }
 
     // ── category cards (replace the long <select> and the old chip tabs) ─────
