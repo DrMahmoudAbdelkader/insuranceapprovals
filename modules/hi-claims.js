@@ -39,14 +39,14 @@
     const NO_DISCOUNT_AR = ['دواء', 'ادوية', 'أدوية', 'أدويه', 'صيدل', 'مستهلك', 'مستلزم'];
     const NO_DISCOUNT_EN = /\b(medications?|medicines?|drugs?|pharmacy|consumables?|supplies)\b/i;
     
-    // ── one-off «صنف آخر» lines and stay periods (purchases.custom_item_name / custom_category / stay_from / stay_to) ──
-    // A custom line has no catalogue item: its category decides the group it is printed under (and the discount rule).
-    // medication / consumables reuse the catalogue type names so they MERGE with the ordinary medication / consumables group.
-    const CUSTOM_TYPE_NAME = { medication: 'Medication', consumables: 'Consumables', other: 'خدمات أخرى' };
+    // ── one-off «صنف آخر» lines and stay periods (purchases.custom_item_name / custom_type_id / stay_from / stay_to) ──
+    // A custom line has no catalogue item: its custom_type_id (a real service_types row) decides the group it is printed and discounted under,
+    // exactly like a catalogue item of that type.
     function purchaseTypeName(p) {
-        if (p.custom_category) return CUSTOM_TYPE_NAME[p.custom_category] || 'خدمات أخرى';
+        if (p.custom_type_id) return p.custom_type?.type_name || 'أخرى';
         return p.service_items_backup?.service_types?.type_name || 'أخرى';
     }
+    function purchaseTypeId(p) { return p.custom_type_id || p.service_items_backup?.type_id || 'unknown'; }
     function purchaseItemName(p) {
         return p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
     }
@@ -240,7 +240,7 @@
             const allPurchases = await window.fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/purchases` +
                 `?select=id,quantity,unit_price,service_date,approval_id,is_refunded,` +
-                `custom_item_name,custom_category,stay_from,stay_to,` +
+                `custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,` +
                 `service_items_backup(item_name,type_id,service_types(type_name))` +
                 `&service_date=gte.${encodeURIComponent(dateFrom)}&service_date=lte.${encodeURIComponent(dateTo)}` +
                 `&is_refunded=neq.true&claim_id=is.null&order=approval_id.asc,id.asc`,
@@ -271,8 +271,7 @@
                 const purchasesByType = {};
                 for (const p of purchases) {
                     const typeName = purchaseTypeName(p);
-                    // grouped by category NAME (not type id) so a custom «أدوية»/«مستلزمات» line lands in the same group as catalogue medication/consumables
-                    const typeId = typeName;
+                    const typeId = purchaseTypeId(p);          // same service category id as catalogue items → one group per category
                     const itemTotal = U.round2(U.num(p.quantity) * U.num(p.unit_price));
                     totalValue = U.round2(totalValue + itemTotal);
                     if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };

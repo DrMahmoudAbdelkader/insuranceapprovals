@@ -20,8 +20,8 @@
  *   • display: «&amp;» in old names is shown as «&»; a price-less service says so and asks for a manual price.
  *
  * WHAT CHANGED IN v4.2
- *   • «صنف آخر» — a last row in the service list lets the user type a one-off item name + pick its category (أدوية / مستلزمات / أخرى).
- *     It is NOT added to the catalogue: it is saved only on its own purchases row (service_item_id = NULL, custom_item_name, custom_category)
+ *   • «صنف آخر» — a last row in the service list lets the user type a one-off item name + pick one of the real service categories (service_types).
+ *     It is NOT added to the catalogue: it is saved only on its own purchases row (service_item_id = NULL, custom_item_name, custom_type_id → service_types.id)
  *     and is printed on the claim like any other item, grouped under the chosen category.
  *   • STAY PERIOD — for every service of the «رسوم اقامه» category (accommodation, monitor, infusion pump, oxygen, ventilator…) an optional
  *     «تحديد فترة الإقامة (من – إلى)» switch opens two date fields. Quantity = number of days (read-only, derived from the dates), the price
@@ -66,11 +66,11 @@
 
     // ── v4.2: one-off «صنف آخر» + stay period ───────────────────────────────
     const CUSTOM_ID = 'custom';                                   // value of #selectedServiceItemId while a one-off item is being entered
-    const CUSTOM_CATS = {                                         // custom_category (stored) → label shown to the user
-        medication:  { label: 'أدوية' },
-        consumables: { label: 'مستلزمات' },
-        other:       { label: 'أخرى' }
-    };
+    // the category of a one-off item is ALWAYS one of the real service categories (service_types.id) — it is what the claim groups and counts it under
+    function customTypeList() {
+        return Object.keys(_typeNames).map(id => ({ id, name: _typeNames[id], label: catUI(_typeNames[id]).label, order: _typeOrder[id] == null ? 999 : _typeOrder[id] }))
+            .sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label, 'ar'));
+    }
     const STAY_TYPE_NAMES = ['رسوم اقامه'];                       // service_types.type_name whose services may carry a from–to period
     const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
     let _custom = false;                                          // true while «صنف آخر» is the selected entry
@@ -159,7 +159,7 @@
         const hq = cols => `${SUPABASE_URL}/rest/v1/purchases?select=${cols}` +
             `&approval_id=eq.${U.intId(approvalId)}&order=service_date.desc,id.desc&limit=1000`;
         let rows;
-        try { rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at,custom_item_name,custom_category,stay_from,stay_to'), H)).data || []; }
+        try { rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at,custom_item_name,custom_type_id,stay_from,stay_to'), H)).data || []; }
         catch (e) { if (e?.response?.status !== 400) throw e; rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at'), H)).data || []; }   // columns not migrated yet
         if (!rows.length) return [];
 
@@ -183,7 +183,7 @@
             } catch (e) { console.warn('history: user names lookup failed', e); }
         }
         return rows.map(r => ({
-            item: (r.custom_item_name ? clean(r.custom_item_name) + ' (صنف آخر' + (CUSTOM_CATS[r.custom_category] ? ' · ' + CUSTOM_CATS[r.custom_category].label : '') + ')'
+            item: (r.custom_item_name ? clean(r.custom_item_name) + ' (صنف آخر' + (_typeNames[String(r.custom_type_id)] ? ' · ' + catUI(_typeNames[String(r.custom_type_id)]).label : '') + ')'
                    : (names[r.service_item_id] || ('#' + r.service_item_id))) +
                 (r.stay_from && r.stay_to ? ` — إقامة ${r.stay_from} ← ${r.stay_to}` : ''),
             qty: r.quantity, price: r.unit_price, date: r.service_date,
@@ -552,7 +552,7 @@
                 <li><b>اختر نوع الخدمة</b> من البطاقات (أو «كل الخدمات»).</li>
                 <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter.</li>
                 <li>إذا كان سعر الخدمة يتغير حسب <b>درجة الإقامة / تصنيف العملية / درجة الطبيب</b> ستظهر لك خطوة «اختر الدرجة» — اختر ما ينطبق على المريض.</li>
-                <li>خدمة غير موجودة بالقائمة؟ اختر آخر سطر <b>«➕ صنف آخر»</b> واكتب اسمها وتصنيفها (أدوية / مستلزمات / أخرى) — تُسجَّل على هذا الصرف فقط.</li>
+                <li>خدمة غير موجودة بالقائمة؟ اختر آخر سطر <b>«➕ صنف آخر»</b> واكتب اسمها واختر تصنيفها من تصنيفات الخدمات — تُسجَّل على هذا الصرف فقط.</li>
                 <li>خدمات <b>الإقامة والمرافق</b> (إقامة، مونيتور، مضخة، أكسجين، تنفس صناعي…): فعّل «تحديد فترة الإقامة» وأدخل <b>من – إلى</b> فتُحسب الأيام والإجمالي (السعر = سعر اليوم الواحد).</li>
                 <li>راجع <b>الكمية والسعر</b> ثم اضغط «إضافة»، وبعد الانتهاء راجع السلة والتاريخ ثم <b>حفظ</b>.</li>
             </ol></div>` : '';
@@ -929,7 +929,7 @@
             <label for="hiCustomName">اسم الصنف</label>
             <input type="text" id="hiCustomName" maxlength="200" autocomplete="off" placeholder="اكتب اسم الصنف كما يظهر في المطالبة" value="${e(typed || '')}">
             <label style="margin-top:10px">التصنيف (يُدرج الصنف تحته في المطالبة)</label>
-            <div class="pe-cu-cats">${Object.keys(CUSTOM_CATS).map(k => `<label><input type="radio" name="hiCustomCat" value="${k}"> ${e(CUSTOM_CATS[k].label)}</label>`).join('')}</div>
+            <select id="hiCustomType"><option value="">— اختر تصنيف الخدمة —</option>${customTypeList().map(t => `<option value="${e(t.id)}">${e(t.label)}${t.label !== t.name ? ' (' + e(t.name) + ')' : ''}</option>`).join('')}</select>
             <div class="pe-note" style="margin-top:8px">أدخل <b>السعر</b> و<b>الكمية</b> في الخانتين أعلاه ثم اضغط «إضافة».</div>
         </div>`;
         box.style.display = 'block';
@@ -1059,16 +1059,16 @@
         // ── one-off «صنف آخر» ───────────────────────────────────────────
         if ($('selectedServiceItemId').value === CUSTOM_ID) {
             const name = clean($('hiCustomName') && $('hiCustomName').value);
-            const catEl = document.querySelector('input[name="hiCustomCat"]:checked');
-            const catKey = catEl ? catEl.value : '';
+            const typeId = U.intId($('hiCustomType') && $('hiCustomType').value);
+            const typeName = typeId !== null ? _typeNames[String(typeId)] : null;
             if (!name)                         { U.toast('اكتب اسم الصنف', 'error'); if ($('hiCustomName')) $('hiCustomName').focus(); return; }
-            if (!CUSTOM_CATS[catKey])          { U.toast('اختر تصنيف الصنف (أدوية / مستلزمات / أخرى)', 'error'); return; }
+            if (!typeName)                     { U.toast('اختر تصنيف الخدمة من القائمة — إلزامي ليُدرج الصنف تحته في المطالبة', 'error'); return; }
             if (!(quantity0 > 0))              { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
             if (!(price > 0))                  { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
-            const same = items.find(i => !i.service_item_id && i.custom_category === catKey && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price);
+            const same = items.find(i => !i.service_item_id && i.custom_type_id === typeId && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price);
             if (same) { same.quantity += quantity0; same.total = U.round2(same.quantity * same.unit_price); }
-            else items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_category: catKey, quantity: quantity0, unit_price: price,
-                              total: U.round2(quantity0 * price), list_price: null, type_name: CUSTOM_CATS[catKey].label, stay_from: null, stay_to: null });
+            else items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_type_id: typeId, quantity: quantity0, unit_price: price,
+                              total: U.round2(quantity0 * price), list_price: null, type_name: catUI(typeName).label, stay_from: null, stay_to: null });
             return afterAdd();
         }
 
@@ -1097,7 +1097,7 @@
             items.push({
                 service_item_id: itemId, item_name: itemName, quantity, unit_price: price, total: U.round2(quantity * price),
                 list_price: (cat && cat._price > 0) ? cat._price : null, type_name: (cat && cat._type) ? catUI(cat._type).label : '',
-                custom_item_name: null, custom_category: null, stay_from: st ? st.from : null, stay_to: st ? st.to : null
+                custom_item_name: null, custom_type_id: null, stay_from: st ? st.from : null, stay_to: st ? st.to : null
             });
         }
         afterAdd();
@@ -1155,7 +1155,7 @@
             total += item.total; qty += item.quantity;
             const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
             return `<tr class="border-b pe-line">
-                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_category ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
+                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
                     ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
@@ -1234,7 +1234,7 @@
             const uid = window.currentUser?.user?.id || null;
             // every row of one bulk insert must carry the same keys; the v4.2 columns are sent only when a line needs them
             // (so ordinary dispensing keeps working even before the SQL migration has been applied)
-            const needsExt = items.some(i => i.custom_category || i.stay_from);
+            const needsExt = items.some(i => i.custom_type_id || i.stay_from);
             const purchases = items.map(item => {
                 const row = {
                     approval_id:     approvalId,
@@ -1246,7 +1246,7 @@
                 };
                 if (needsExt) {
                     row.custom_item_name = item.custom_item_name || null;
-                    row.custom_category  = item.custom_category || null;
+                    row.custom_type_id   = item.custom_type_id || null;
                     row.stay_from        = item.stay_from || null;
                     row.stay_to          = item.stay_to || null;
                 }
@@ -1273,7 +1273,7 @@
         } catch (e) {
             console.error('Submit error:', e);
             const raw = String(U.errMsg(e) || '');
-            if (/custom_item_name|custom_category|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
+            if (/custom_item_name|custom_type_id|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
                 U.toast('تعذر الحفظ: نفّذ ملف hi_custom_items_and_stay_periods.sql في قاعدة البيانات أولاً (' + raw + ')', 'error');
             else U.toast('خطأ في حفظ البيانات: ' + raw, 'error');
         } finally {

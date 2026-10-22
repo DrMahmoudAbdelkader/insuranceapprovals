@@ -151,7 +151,7 @@
         let url = `${SUPABASE_URL}/rest/v1/purchases` +
             `?select=id,quantity,unit_price,service_date,approval_id,` +
             `approvals!inner(approval_number,issue_date,expiry_date,patient_id),` +
-            `custom_item_name,custom_category,stay_from,stay_to,` +
+            `custom_item_name,custom_type_id,stay_from,stay_to,` +
             `service_items_backup(item_name)` +
             `&claim_id=is.null&is_refunded=neq.true` +
             `&order=service_date.desc,id.desc`;
