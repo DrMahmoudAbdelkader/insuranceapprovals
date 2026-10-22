@@ -192,47 +192,58 @@
         }));
     }
 
-    function closeHistoryDialog() { const d = $('hiHistOverlay'); if (d) d.remove(); }
-    async function showApprovalHistory(approvalId) {
-        closeHistoryDialog();
-        if (!approvalId) return;
+    // ── v4.3: previous dispensings on the chosen approval — shown ON DEMAND in a panel under the approval (no popup) ──
+    function ensureHistBox() {
+        let box = $('hiHistBox');
+        if (!box) {
+            const d = $('approvalDescription'); if (!d || !d.parentNode) return null;
+            box = document.createElement('div'); box.id = 'hiHistBox'; box.dir = 'rtl';
+            d.parentNode.insertBefore(box, d.nextSibling);
+        }
+        return box;
+    }
+    const HIST_BTN_TXT = '📜 عرض الصرف السابق على هذه الموافقة';
+    function resetHistory(approvalId) {              // called when the approval (or patient) changes: button only, panel closed
+        _histSeq++;
+        const box = ensureHistBox(); if (!box) return;
+        box.innerHTML = approvalId
+            ? `<button type="button" class="pe-histbtn" data-act="togglehist" data-aid="${U.escapeHtml(approvalId)}">${HIST_BTN_TXT}</button><div id="hiHistPanel"></div>`
+            : '';
+    }
+    async function toggleHistory(btn) {
+        const panel = $('hiHistPanel'); if (!btn || !panel) return;
+        if (panel.innerHTML) { panel.innerHTML = ''; btn.textContent = HIST_BTN_TXT; _histSeq++; return; }   // second press hides it
+        await loadHistoryPanel(btn.dataset.aid);
+        if ($('hiHistPanel') && $('hiHistPanel').innerHTML) btn.textContent = '🔼 إخفاء الصرف السابق';
+    }
+    async function loadHistoryPanel(approvalId) {
+        const panel = $('hiHistPanel'); if (!panel || !approvalId) return;
         const my = ++_histSeq;
+        panel.innerHTML = '<div class="pe-hint">جارٍ تحميل الصرف السابق…</div>';
         let rows;
         try { rows = await fetchPurchaseHistory(approvalId); }
-        catch (e) { console.error('history error', e); U.toast('تعذر تحميل سجل الصرف السابق: ' + U.errMsg(e), 'error'); return; }
-        if (my !== _histSeq) return;                                  // user picked another approval meanwhile
-        if (!rows.length) { U.toast('لا توجد مشتريات سابقة مسجلة على هذه الموافقة', 'info'); return; }
+        catch (e) { console.error('history error', e); if (my === _histSeq) panel.innerHTML = '<div class="pe-hint" style="color:#dc2626">تعذر تحميل سجل الصرف السابق: ' + U.escapeHtml(U.errMsg(e)) + '</div>'; return; }
+        if (my !== _histSeq) return;                                  // user picked another approval / closed the panel meanwhile
+        if (!rows.length) { panel.innerHTML = '<div class="pe-hint">لا يوجد صرف سابق مسجَّل على هذه الموافقة</div>'; return; }
         const e = U.escapeHtml;
         const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
-        const ov = document.createElement('div');
-        ov.id = 'hiHistOverlay'; ov.dir = 'rtl';
-        ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
-        ov.innerHTML = `
-          <div role="dialog" aria-modal="true" style="background:#fff;border-radius:18px;max-width:860px;width:100%;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 30px 60px -20px rgba(15,23,42,.5)">
-            <div style="padding:16px 20px;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;gap:10px">
-              <div><div style="font-weight:800;font-size:16px;color:#0f172a">سجل الصرف السابق على هذه الموافقة</div>
-                   <div style="font-size:12.5px;color:#64748b;margin-top:2px">${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))}</div></div>
-              <button type="button" data-hist-close style="border:0;background:#f1f5f9;border-radius:10px;padding:8px 14px;font-weight:700;cursor:pointer">إغلاق ✕</button>
-            </div>
-            <div style="overflow:auto;padding:0 8px 8px">
-              <table style="width:100%;border-collapse:collapse;font-size:13px">
-                <thead><tr style="position:sticky;top:0;background:#f8fafc;text-align:right">
-                  <th style="padding:10px 8px">اسم الصنف</th><th style="padding:10px 8px;text-align:center">الكمية</th>
-                  <th style="padding:10px 8px;text-align:center">تاريخ الصرف</th><th style="padding:10px 8px">المستخدم المسجِّل</th>
-                  <th style="padding:10px 8px;text-align:center">وقت التسجيل</th></tr></thead>
-                <tbody>${rows.map(r => `<tr style="border-top:1px solid #e2e8f0">
-                  <td style="padding:8px">${e(r.item)}</td>
-                  <td style="padding:8px;text-align:center;font-weight:700">${e(r.qty)}</td>
-                  <td style="padding:8px;text-align:center">${e(r.date || '—')}</td>
-                  <td style="padding:8px">${e(r.by)}</td>
-                  <td style="padding:8px;text-align:center;color:#64748b;font-size:12px">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
-                </tbody></table>
-            </div>
+        panel.innerHTML = `
+          <div class="pe-hist">
+            <div class="pe-hist-top"><b>سجل الصرف السابق على هذه الموافقة</b>
+              <span>${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
+            <div class="pe-hist-scroll"><table>
+              <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>تاريخ الصرف</th><th>المستخدم المسجِّل</th><th>وقت التسجيل</th></tr></thead>
+              <tbody>${rows.map(r => `<tr>
+                <td>${e(r.item)}</td>
+                <td class="c"><b>${e(r.qty)}</b></td>
+                <td class="c">${e(U.money(U.num(r.price), 2))}</td>
+                <td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td>
+                <td class="c">${e(r.date || '—')}</td>
+                <td>${e(r.by)}</td>
+                <td class="c m">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
+              </tbody></table></div>
           </div>`;
-        ov.addEventListener('click', ev => { if (ev.target === ov || (ev.target.closest && ev.target.closest('[data-hist-close]'))) closeHistoryDialog(); });
-        document.body.appendChild(ov);
     }
-    document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeHistoryDialog(); });
 
     // ── styles (scoped to this screen) ───────────────────────────────────────
     function injectStyles() {
@@ -356,6 +367,17 @@
         #hiCartSummary button{margin-inline-start:auto;border:0;background:transparent;color:#dc2626;font-weight:700;font-size:12px;cursor:pointer}
         #cartTotal{font-weight:900;font-size:20px;color:#047857}
 
+        .pe-histbtn{margin-top:8px;border:1.5px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:12px;padding:8px 14px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
+        .pe-histbtn:hover{background:#e0e7ff}
+        .pe-hist{margin-top:10px;border:1px solid #e2e8f0;border-radius:14px;background:#fff;overflow:hidden}
+        .pe-hist-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12.5px;color:#64748b}
+        .pe-hist-top b{color:#0f172a;font-size:13.5px}
+        .pe-hist-scroll{max-height:380px;overflow:auto}
+        .pe-hist table{width:100%;border-collapse:collapse;font-size:12.5px}
+        .pe-hist th{position:sticky;top:0;background:#f1f5f9;padding:8px;text-align:right;font-weight:800;color:#334155;white-space:nowrap}
+        .pe-hist td{padding:7px 8px;border-top:1px solid #eef2f6;vertical-align:top}
+        .pe-hist td.c,.pe-hist th:nth-child(n+2):nth-child(-n+5){text-align:center}
+        .pe-hist td.m{color:#64748b;font-size:11.5px;white-space:nowrap}
         #hiReady{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0 8px;font-size:12px}
         #hiReady .pe-rd{border-radius:999px;padding:3px 11px;font-weight:700;background:#f1f5f9;color:#64748b}
         #hiReady .pe-rd.ok{background:#d1fae5;color:#065f46}
@@ -511,8 +533,8 @@
         const input = $('serviceItemSearchInput'), hint = $('hiSearchHint');
         const name = _typeFilter ? _typeNames[_typeFilter] : '';
         const ui = name ? catUI(name) : null;
-        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — اكتب جزءًا من الاسم…` : 'ابحث في كل الخدمات — اكتب جزءًا من الاسم (عربي أو إنجليزي)…';
-        if (hint) hint.textContent = ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.';
+        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — جزء من الاسم · استخدم * عند الشك: sod*100` : 'ابحث في كل الخدمات — جزء من الاسم (عربي/إنجليزي) · استخدم * عند الشك: sod*100';
+        if (hint) hint.textContent = (ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.') + '  ✱ نجمة (*) = «أي شيء هنا»: sod*100 ← يبدأ بـ sod ويحوي 100 بعده · *0.9*100 ← يحوي 0.9 ثم 100 بعده (لا يبدأ بهما بالضرورة).';
     }
 
     // ── category cards (replace the long <select> and the old chip tabs) ─────
@@ -550,7 +572,7 @@
             <div class="pe-guide-top"><span>💡 كيف أضيف الخدمات؟</span><button type="button" data-act="hideguide">إخفاء الإرشادات</button></div>
             <ol>
                 <li><b>اختر نوع الخدمة</b> من البطاقات (أو «كل الخدمات»).</li>
-                <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter.</li>
+                <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter. غير متأكد من الكتابة؟ ضع <b>*</b> مكان الجزء المجهول: <b>sod*100</b> (يبدأ بـ sod ثم 100 بعده) · <b>*0.9*100</b> (يحوي 0.9 ثم 100 بعده، دون أن يبدأ بهما).</li>
                 <li>إذا كان سعر الخدمة يتغير حسب <b>درجة الإقامة / تصنيف العملية / درجة الطبيب</b> ستظهر لك خطوة «اختر الدرجة» — اختر ما ينطبق على المريض.</li>
                 <li>خدمة غير موجودة بالقائمة؟ اختر آخر سطر <b>«➕ صنف آخر»</b> واكتب اسمها واختر تصنيفها من تصنيفات الخدمات — تُسجَّل على هذا الصرف فقط.</li>
                 <li>خدمات <b>الإقامة والمرافق</b> (إقامة، مونيتور، مضخة، أكسجين، تنفس صناعي…): فعّل «تحديد فترة الإقامة» وأدخل <b>من – إلى</b> فتُحسب الأيام والإجمالي (السعر = سعر اليوم الواحد).</li>
@@ -625,6 +647,7 @@
         relabelDispenseDate();
         window.cartItems = [];
         _lastVariant = ''; _ddView = null;
+        resetHistory('');
         renderCartTable();
         if ($('purchaseDate') && !$('purchaseDate').value) $('purchaseDate').value = U.localISODate();   // convenience: default to today
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
@@ -674,7 +697,7 @@
         const opt = sel.options[sel.selectedIndex];
         descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') + (opt.dataset.expired ? '\n⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط' : '') : '';
         updateReady();
-        showApprovalHistory(sel.value);          // dialog with the entries already saved on this approval
+        resetHistory(sel.value);                 // v4.3: just a «عرض الصرف السابق» button — the details open only when it is pressed
     }
 
     // ── Service dropdown: list step, then (compound prices only) the variants step ──
@@ -686,9 +709,55 @@
         return s.split(re).map((part, i) => (i % 2 ? `<mark>${e(part)}</mark>` : e(part))).join('');
     }
 
+    // v4.3 — WILDCARD SEARCH.  «*» in the query = "anything may be here (or nothing)".
+    //   sod*100      → name STARTS with «sod», and later contains «100» (not necessarily right after it)
+    //   *0.9*100     → name contains «0.9» (anywhere, not at the start) and, after it, «100»
+    //   sod*0.9*100  → any number of wildcards; the pieces must appear in the order typed
+    //   a wildcard-free query keeps the old behaviour (words in any order).  Only «*» is a wildcard — «%» (and every other character) is searched literally; write \* to search for a literal star.
+    function parseWild(term) {
+        const raw = String(term == null ? '' : term);
+        if (!/(^|[^\\])\*/.test(raw)) return null;                 // no (unescaped) wildcard
+        const segs = []; let cur = '', lead = false, i = 0;
+        for (; i < raw.length; i++) {
+            const c = raw[i];
+            if (c === '\\' && raw[i + 1] === '*') { cur += raw[++i]; continue; }
+            if (c === '*') { if (!segs.length && !cur.trim()) lead = true; if (cur.trim()) segs.push(norm(cur)); cur = ''; continue; }
+            cur += c;
+        }
+        if (cur.trim()) segs.push(norm(cur));
+        return segs.length ? { segs, anchored: !lead } : { segs: [], anchored: false };
+    }
+    function wildMatch(hay, w) {                                      // → span of the match (smaller = tighter) or -1
+        let pos = 0, start = -1;
+        for (let k = 0; k < w.segs.length; k++) {
+            const seg = w.segs[k];
+            const p = (k === 0 && w.anchored) ? (hay.startsWith(seg) ? 0 : -1) : hay.indexOf(seg, pos);
+            if (p < 0) return -1;
+            if (k === 0) start = p;
+            pos = p + seg.length;
+        }
+        return pos - start;
+    }
+    function searchTokens(term) {                                     // pieces to highlight in the results
+        const w = parseWild(term);
+        if (w) return w.segs;
+        return norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
+    }
+
     function searchItems(term, typeId) {
         let list = window.allServiceItemsForSearch || [];
         if (typeId) list = list.filter(i => String(i.type_id) === String(typeId));
+        const w = parseWild(term);
+        if (w) {
+            if (!w.segs.length) return list;                          // only stars typed → everything
+            const hits = [];
+            for (const i of list) {
+                const span = wildMatch(i._n || norm(i.item_name), w);
+                if (span >= 0) hits.push([span, i]);
+            }
+            hits.sort((a, b) => a[0] - b[0]);                         // tightest match first; ties keep the alphabetical order
+            return hits.map(x => x[1]);
+        }
         const n = norm(term);
         if (!n) return list;
         const toks = n.split(' ');
@@ -799,7 +868,7 @@
         const term = searchInput.value.trim();
         const filtered = searchItems(term, _typeFilter);
         const entries = toEntries(filtered);
-        const tokens = norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
+        const tokens = searchTokens(term);
 
         if (entries.length) {
             const shown = entries.slice(0, MAX_DROPDOWN);
@@ -1267,6 +1336,7 @@
             $('purchaseDate').value = '';
             $('purchaseApproval').innerHTML = '<option value="">اختر الموافقة</option>';
             if ($('approvalDescription')) $('approvalDescription').innerText = '';
+            resetHistory('');
             if ($('hiInsuranceBar')) $('hiInsuranceBar').innerHTML = '';
             hideQuote();
             window.selectedPatientForPurchase = null;
@@ -1310,6 +1380,7 @@
                 const a = act.dataset.act, idx = parseInt(act.dataset.idx, 10);
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
                 if (a === 'back')      { backOneStep(); return; }
+                if (a === 'togglehist') { toggleHistory(act); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
@@ -1405,5 +1476,5 @@
     injectStyles();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.2 — one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();
