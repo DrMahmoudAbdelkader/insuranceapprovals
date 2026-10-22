@@ -19,6 +19,15 @@
  *     save button, and a confirmation when any line price was changed from the proposed one.
  *   • display: «&amp;» in old names is shown as «&»; a price-less service says so and asks for a manual price.
  *
+ * WHAT CHANGED IN v4.2
+ *   • «صنف آخر» — a last row in the service list lets the user type a one-off item name + pick its category (أدوية / مستلزمات / أخرى).
+ *     It is NOT added to the catalogue: it is saved only on its own purchases row (service_item_id = NULL, custom_item_name, custom_category)
+ *     and is printed on the claim like any other item, grouped under the chosen category.
+ *   • STAY PERIOD — for every service of the «رسوم اقامه» category (accommodation, monitor, infusion pump, oxygen, ventilator…) an optional
+ *     «تحديد فترة الإقامة (من – إلى)» switch opens two date fields. Quantity = number of days (read-only, derived from the dates), the price
+ *     entered/proposed is the price of ONE day, the line total = days × day price. The period is saved on the row (stay_from, stay_to) and printed on the claim.
+ *   Needs hi_custom_items_and_stay_periods.sql (new purchases columns) to be run once.
+ *
  * KEPT FROM v3: paged catalogue loading (the API returns max 1000 rows per request) · single cart state (window.cartItems) · double-submit
  *   lock · save-vs-dashboard error separation · approval re-check at submit · same item at a different price = separate line · escaping +
  *   delegated handlers · mandatory insurance dialog · search that ignores diacritics / alef / ya / ta-marbuta variants.
@@ -55,6 +64,17 @@
     };
     const ALL_UI = { label: 'كل الخدمات', icon: '📚' };
 
+    // ── v4.2: one-off «صنف آخر» + stay period ───────────────────────────────
+    const CUSTOM_ID = 'custom';                                   // value of #selectedServiceItemId while a one-off item is being entered
+    const CUSTOM_CATS = {                                         // custom_category (stored) → label shown to the user
+        medication:  { label: 'أدوية' },
+        consumables: { label: 'مستلزمات' },
+        other:       { label: 'أخرى' }
+    };
+    const STAY_TYPE_NAMES = ['رسوم اقامه'];                       // service_types.type_name whose services may carry a from–to period
+    const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+    let _custom = false;                                          // true while «صنف آخر» is the selected entry
+
     let _submitting = false;
     let _typeFilter = '';       // '' = all categories
     let _activeIdx = -1;        // keyboard highlight in the dropdown
@@ -70,6 +90,14 @@
     // ── small helpers ────────────────────────────────────────────────────────
     const clean = s => String(s == null ? '' : s).replace(/&amp;/gi, '&').replace(/\s{2,}/g, ' ').trim();
     const catUI = name => CATEGORY_UI[String(name || '').trim()] || { label: name || '', icon: '📁', hint: '' };
+    const isStayItem = it => !!it && STAY_TYPE_NAMES.includes(String(it._type || '').trim());
+    function isoToUtc(d) { const m = ISO_RE.test(d || '') ? d.split('-').map(Number) : null; return m ? Date.UTC(m[0], m[1] - 1, m[2]) : NaN; }
+    // days of stay: to − from (the discharge day is not a day of stay); «شامل» also counts the discharge day; a same-day stay counts as 1
+    function stayDays(from, to, inclusive) {
+        const a = isoToUtc(from), b = isoToUtc(to);
+        if (isNaN(a) || isNaN(b) || b < a) return 0;
+        return Math.max(1, Math.round((b - a) / 86400000) + (inclusive ? 1 : 0));
+    }
     function storageGet(k) { try { return window.localStorage.getItem(k); } catch (_) { return null; } }
     function storageSet(k, v) { try { window.localStorage.setItem(k, v); } catch (_) { /* private mode — ignore */ } }
 
@@ -128,9 +156,11 @@
     let _histSeq = 0;
     async function fetchPurchaseHistory(approvalId) {
         const H = { headers: window.getHeaders() };
-        const rows = (await axios.get(
-            `${SUPABASE_URL}/rest/v1/purchases?select=id,service_item_id,quantity,unit_price,service_date,created_by,created_at` +
-            `&approval_id=eq.${U.intId(approvalId)}&order=service_date.desc,id.desc&limit=1000`, H)).data || [];
+        const hq = cols => `${SUPABASE_URL}/rest/v1/purchases?select=${cols}` +
+            `&approval_id=eq.${U.intId(approvalId)}&order=service_date.desc,id.desc&limit=1000`;
+        let rows;
+        try { rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at,custom_item_name,custom_category,stay_from,stay_to'), H)).data || []; }
+        catch (e) { if (e?.response?.status !== 400) throw e; rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at'), H)).data || []; }   // columns not migrated yet
         if (!rows.length) return [];
 
         // item names: from the loaded catalogue first, the rest from the DB
@@ -153,7 +183,9 @@
             } catch (e) { console.warn('history: user names lookup failed', e); }
         }
         return rows.map(r => ({
-            item: names[r.service_item_id] || ('#' + r.service_item_id),
+            item: (r.custom_item_name ? clean(r.custom_item_name) + ' (صنف آخر' + (CUSTOM_CATS[r.custom_category] ? ' · ' + CUSTOM_CATS[r.custom_category].label : '') + ')'
+                   : (names[r.service_item_id] || ('#' + r.service_item_id))) +
+                (r.stay_from && r.stay_to ? ` — إقامة ${r.stay_from} ← ${r.stay_to}` : ''),
             qty: r.quantity, price: r.unit_price, date: r.service_date,
             at: r.created_at,
             by: r.created_by ? (users[r.created_by] || ('مستخدم ' + String(r.created_by).slice(0, 8))) : '—'
@@ -256,6 +288,19 @@
         .pe-catmeta button:hover{background:#e2e8f0}
         .pe-catmeta.err{color:#b91c1c}
 
+        .pe-custom-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 11px;border-radius:10px;cursor:pointer;margin:4px 0 0;border:1.5px dashed #a5b4fc;background:#f8faff;color:#3730a3;font-weight:800;font-size:13px}
+        .pe-custom-row small{display:block;font-weight:600;color:#64748b;font-size:11px}
+        .pe-custom-row:hover,.pe-custom-row.is-active{background:#eef2ff}
+        #hiCustomBox .pe-cu,#hiStayBox .pe-st{border:1px solid #c7d2fe;background:linear-gradient(180deg,#eef2ff,#f8faff);border-radius:14px;padding:12px 14px;font-size:12.5px;line-height:1.8;color:#1e293b}
+        #hiCustomBox .pe-cu-title{font-weight:800;color:#3730a3;margin-bottom:8px}
+        #hiCustomBox .pe-cu-cats{display:flex;gap:8px;flex-wrap:wrap}
+        #hiCustomBox .pe-cu-cats label,#hiStayBox .pe-st-tog{display:inline-flex!important;align-items:center;gap:6px;margin:0!important;padding:7px 12px;border:1.5px solid #e2e8f0;border-radius:10px;background:#fff;cursor:pointer;font-weight:700!important;color:#334155!important}
+        #hiCustomBox .pe-cu-cats input,#hiStayBox .pe-st-tog input{width:auto!important}
+        #hiStayBox .pe-st-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0 8px}
+        #hiStayBox #hiStaySum{margin-top:8px;font-weight:700;color:#047857}
+        #hiStayBox #hiStaySum.bad{color:#b45309}
+        #cartItemsBody .pe-ln-tag{display:inline-block;font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:#fef3c7;color:#92400e;margin-inline-start:6px}
+        #cartItemsBody .pe-ln-stay{display:block;font-size:11px;color:#047857;font-weight:700}
         .pe-item-row,.pe-group-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:9px 11px;border-radius:10px;cursor:pointer;margin:0}
         .pe-item-row:hover,.pe-item-row.is-active,.pe-group-row:hover,.pe-group-row.is-active{background:#eef2ff}
         .pe-group-row{border-inline-start:3px solid #6366f1}
@@ -507,6 +552,8 @@
                 <li><b>اختر نوع الخدمة</b> من البطاقات (أو «كل الخدمات»).</li>
                 <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter.</li>
                 <li>إذا كان سعر الخدمة يتغير حسب <b>درجة الإقامة / تصنيف العملية / درجة الطبيب</b> ستظهر لك خطوة «اختر الدرجة» — اختر ما ينطبق على المريض.</li>
+                <li>خدمة غير موجودة بالقائمة؟ اختر آخر سطر <b>«➕ صنف آخر»</b> واكتب اسمها وتصنيفها (أدوية / مستلزمات / أخرى) — تُسجَّل على هذا الصرف فقط.</li>
+                <li>خدمات <b>الإقامة والمرافق</b> (إقامة، مونيتور، مضخة، أكسجين، تنفس صناعي…): فعّل «تحديد فترة الإقامة» وأدخل <b>من – إلى</b> فتُحسب الأيام والإجمالي (السعر = سعر اليوم الواحد).</li>
                 <li>راجع <b>الكمية والسعر</b> ثم اضغط «إضافة»، وبعد الانتهاء راجع السلة والتاريخ ثم <b>حفظ</b>.</li>
             </ol></div>` : '';
         const meta = _loadInfo.error
@@ -712,6 +759,10 @@
         </div>`;
     }
 
+    function customRowHtml() {
+        return `<div class="pe-custom-row pe-row" role="option" data-custom="1"><div>➕ صنف آخر<small>غير موجود بالقائمة — أكتب اسمه وتصنيفه ويُسجَّل على هذا الصرف فقط</small></div><span>‹</span></div>`;
+    }
+
     function setActive(idx) {
         const dd = $('serviceItemsDropdown'); if (!dd) return;
         const rows = dd.querySelectorAll('.pe-row');
@@ -754,9 +805,9 @@
             const shown = entries.slice(0, MAX_DROPDOWN);
             dropdown.innerHTML = shown.map(en => en.kind === 'group' ? groupRowHtml(en, tokens) : itemRowHtml(en.item, tokens)).join('') +
                 (entries.length > shown.length
-                    ? `<div class="pe-hint">يوجد ${entries.length - shown.length} نتيجة أخرى — أكمل الكتابة أو اختر نوع الخدمة لتضييق النتائج</div>` : '');
+                    ? `<div class="pe-hint">يوجد ${entries.length - shown.length} نتيجة أخرى — أكمل الكتابة أو اختر نوع الخدمة لتضييق النتائج</div>` : '') + customRowHtml();
         } else {
-            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>';
+            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>' + customRowHtml();
         }
         _activeIdx = -1;
         dropdown.classList.remove('hidden');
@@ -854,7 +905,84 @@
         pi.addEventListener('input', () => { pi.dataset.auto = '0'; updatePriceNote(); });
         return box;
     }
-    function hideQuote() { const b = $('hiQuoteBox'); if (b) { b.style.display = 'none'; b.innerHTML = ''; } _listPrice = null; _quoteItem = null; }
+    function hideQuote() { const b = $('hiQuoteBox'); if (b) { b.style.display = 'none'; b.innerHTML = ''; } _listPrice = null; _quoteItem = null; hideExtras(); }
+
+    // ── v4.2 extra panels under the price field: «صنف آخر» form + stay period ──
+    function extraBox(id) {
+        let b = $(id); if (b) return b;
+        const q = quoteBox(), pi = $('cartPrice'); if (!q || !pi) return null;
+        b = document.createElement('div');
+        b.id = id; b.dir = 'rtl'; b.style.cssText = 'grid-column:1/-1;width:100%;margin:8px 0;display:none';
+        q.parentNode.insertBefore(b, q.nextSibling);
+        return b;
+    }
+    function hideExtras() {
+        _custom = false;
+        ['hiCustomBox', 'hiStayBox'].forEach(id => { const b = $(id); if (b) { b.style.display = 'none'; b.innerHTML = ''; } });
+        const q = $('cartQuantity'); if (q) q.readOnly = false;
+    }
+    function showCustomBox(typed) {
+        const box = extraBox('hiCustomBox'); if (!box) return;
+        const e = U.escapeHtml;
+        box.innerHTML = `<div class="pe-cu">
+            <div class="pe-cu-title">➕ صنف آخر — يُسجَّل على هذا الصرف فقط ولا يُضاف إلى قائمة الخدمات</div>
+            <label for="hiCustomName">اسم الصنف</label>
+            <input type="text" id="hiCustomName" maxlength="200" autocomplete="off" placeholder="اكتب اسم الصنف كما يظهر في المطالبة" value="${e(typed || '')}">
+            <label style="margin-top:10px">التصنيف (يُدرج الصنف تحته في المطالبة)</label>
+            <div class="pe-cu-cats">${Object.keys(CUSTOM_CATS).map(k => `<label><input type="radio" name="hiCustomCat" value="${k}"> ${e(CUSTOM_CATS[k].label)}</label>`).join('')}</div>
+            <div class="pe-note" style="margin-top:8px">أدخل <b>السعر</b> و<b>الكمية</b> في الخانتين أعلاه ثم اضغط «إضافة».</div>
+        </div>`;
+        box.style.display = 'block';
+    }
+    function showStayBox() {
+        const box = extraBox('hiStayBox'); if (!box) return;
+        box.innerHTML = `<div class="pe-st">
+            <label class="pe-st-tog"><input type="checkbox" id="hiStayOn"> 🛏️ تحديد فترة الإقامة (من – إلى) — السعر المُدخل هو سعر <b>اليوم الواحد</b></label>
+            <div id="hiStayFields" style="display:none">
+                <div class="pe-st-grid">
+                    <div><label for="hiStayFrom">من تاريخ</label><input type="date" id="hiStayFrom"></div>
+                    <div><label for="hiStayTo">إلى تاريخ</label><input type="date" id="hiStayTo"></div>
+                </div>
+                <label class="pe-st-tog"><input type="checkbox" id="hiStayIncl"> احتساب يوم الخروج أيضًا (شامل اليومين)</label>
+                <div id="hiStaySum"></div>
+            </div>
+        </div>`;
+        box.style.display = 'block';
+    }
+    function readStay() {
+        const on = !!($('hiStayOn') && $('hiStayOn').checked);
+        if (!on) return null;
+        const from = $('hiStayFrom').value, to = $('hiStayTo').value, incl = !!$('hiStayIncl').checked;
+        return { from, to, incl, days: stayDays(from, to, incl) };
+    }
+    function updateStay() {
+        const on = !!($('hiStayOn') && $('hiStayOn').checked);
+        const f = $('hiStayFields'); if (f) f.style.display = on ? 'block' : 'none';
+        const qty = $('cartQuantity'), sum = $('hiStaySum');
+        if (!on) { if (qty) qty.readOnly = false; if (sum) sum.textContent = ''; return; }
+        const st = readStay(), price = U.num($('cartPrice') && $('cartPrice').value);
+        if (qty) { qty.readOnly = true; if (st.days > 0) qty.value = String(st.days); }
+        if (!sum) return;
+        const bad = !st.from || !st.to || st.days <= 0;
+        sum.classList.toggle('bad', bad);
+        if (st.from && st.to && st.to < st.from) { sum.textContent = '⚠ تاريخ النهاية قبل تاريخ البداية'; return; }
+        sum.innerHTML = bad ? 'اختر تاريخ البداية وتاريخ النهاية لحساب المدة.'
+            : `مدة الإقامة: <b>${st.days}</b> يوم` + (price > 0 ? ` × ${U.money(price, 2)} = <b>${U.money(U.round2(st.days * price), 2)}</b> ج.م` : ' — أدخل سعر اليوم الواحد');
+    }
+
+    function selectCustomItem() {
+        const inp = $('serviceItemSearchInput');
+        const typed = clean(inp.value);
+        hideQuote();                                                   // clears any previous quote / stay panel and resets _custom
+        $('selectedServiceItemId').value = CUSTOM_ID;
+        $('serviceItemsDropdown').classList.add('hidden');
+        _ddView = null; _ddPath = [];
+        _custom = true;
+        inp.value = 'صنف آخر (يدوي)';
+        const pi = $('cartPrice'); if (pi) { pi.value = ''; delete pi.dataset.auto; }
+        showCustomBox(typed === 'صنف آخر (يدوي)' ? '' : typed);
+        const n = $('hiCustomName'); if (n) n.focus();
+    }
     function updatePriceNote() {
         const el = $('hiQuoteDelta'); if (!el) return;
         const cur = U.num($('cartPrice') && $('cartPrice').value);
@@ -905,6 +1033,7 @@
         $('selectedServiceItemId').value = id;
         $('serviceItemsDropdown').classList.add('hidden');
         _ddView = null; _ddPath = [];
+        hideExtras();
         if (it && it._gk && it.variant_label) { const pr = splitVariant(it.variant_label); _lastVariant = pr[pr.length - 1]; }     // remember the grade chosen for the next compound-price service
         let p = it ? it._price : price;
         const listPrice = (p !== undefined && p !== null && p !== '' && U.num(p) > 0) ? U.num(p) : null;
@@ -916,36 +1045,66 @@
             else { priceInput.value = ''; priceInput.dataset.auto = '1'; }
         }
         renderQuote(it);
+        if (isStayItem(it)) showStayBox();                                   // optional from–to period for accommodation-type services
         if (listPrice === null && priceInput) priceInput.focus();
         else if ($('cartQuantity')) $('cartQuantity').focus();
     }
 
     // ── Cart ─────────────────────────────────────────────────────────────────
     function addItemToCart() {
-        const itemId   = U.intId($('selectedServiceItemId').value);
-        const quantity = parseInt($('cartQuantity').value, 10);
+        const quantity0 = parseInt($('cartQuantity').value, 10);
         const price    = U.round2($('cartPrice').value);
+        const items = cart();
+
+        // ── one-off «صنف آخر» ───────────────────────────────────────────
+        if ($('selectedServiceItemId').value === CUSTOM_ID) {
+            const name = clean($('hiCustomName') && $('hiCustomName').value);
+            const catEl = document.querySelector('input[name="hiCustomCat"]:checked');
+            const catKey = catEl ? catEl.value : '';
+            if (!name)                         { U.toast('اكتب اسم الصنف', 'error'); if ($('hiCustomName')) $('hiCustomName').focus(); return; }
+            if (!CUSTOM_CATS[catKey])          { U.toast('اختر تصنيف الصنف (أدوية / مستلزمات / أخرى)', 'error'); return; }
+            if (!(quantity0 > 0))              { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
+            if (!(price > 0))                  { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
+            const same = items.find(i => !i.service_item_id && i.custom_category === catKey && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price);
+            if (same) { same.quantity += quantity0; same.total = U.round2(same.quantity * same.unit_price); }
+            else items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_category: catKey, quantity: quantity0, unit_price: price,
+                              total: U.round2(quantity0 * price), list_price: null, type_name: CUSTOM_CATS[catKey].label, stay_from: null, stay_to: null });
+            return afterAdd();
+        }
+
+        const itemId   = U.intId($('selectedServiceItemId').value);
         const cat      = (window.allServiceItemsForSearch || []).find(i => i.id === itemId);
         const itemName = clean((cat && cat.item_name) || $('serviceItemSearchInput').value);   // the catalogue name of the chosen id, never stale text
 
         if (itemId === null || !itemName)    { U.toast('اختر خدمة من القائمة أولاً (الخطوة 2)', 'error'); return; }
+
+        // ── optional stay period: quantity = number of days, price = price of ONE day ──
+        const st = isStayItem(cat) ? readStay() : null;
+        if (st) {
+            if (!ISO_RE.test(st.from) || !ISO_RE.test(st.to)) { U.toast('حدد تاريخ بداية ونهاية فترة الإقامة', 'error'); return; }
+            if (st.to < st.from)                               { U.toast('تاريخ نهاية الإقامة قبل تاريخ البداية', 'error'); return; }
+        }
+        const quantity = st ? st.days : quantity0;
         if (!(quantity > 0))                 { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
         if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
 
-        const items = cart();
-        // merge only when it is the same item AT THE SAME PRICE
-        const existing = items.find(i => i.service_item_id === itemId && U.round2(i.unit_price) === price);
+        // merge only when it is the same item AT THE SAME PRICE (a line with a stay period is never merged: its dates are part of it)
+        const existing = st ? null : items.find(i => i.service_item_id === itemId && !i.stay_from && U.round2(i.unit_price) === price);
         if (existing) {
             existing.quantity += quantity;
             existing.total = U.round2(existing.quantity * existing.unit_price);
         } else {
             items.push({
                 service_item_id: itemId, item_name: itemName, quantity, unit_price: price, total: U.round2(quantity * price),
-                list_price: (cat && cat._price > 0) ? cat._price : null, type_name: (cat && cat._type) ? catUI(cat._type).label : ''
+                list_price: (cat && cat._price > 0) ? cat._price : null, type_name: (cat && cat._type) ? catUI(cat._type).label : '',
+                custom_item_name: null, custom_category: null, stay_from: st ? st.from : null, stay_to: st ? st.to : null
             });
         }
-        renderCartTable();
+        afterAdd();
+    }
 
+    function afterAdd() {
+        renderCartTable();
         $('cartQuantity').value = '1';
         $('cartPrice').value = ''; delete $('cartPrice').dataset.auto;
         $('serviceItemSearchInput').value = '';
@@ -996,11 +1155,12 @@
             total += item.total; qty += item.quantity;
             const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
             return `<tr class="border-b pe-line">
-                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}</td>
-                <td class="p-2 text-center"><span class="pe-step">
+                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_category ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
+                    ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
+                <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
                     <input type="number" min="1" step="1" class="pe-line-qty" data-idx="${idx}" value="${U.escapeHtml(item.quantity)}">
-                    <button type="button" data-act="inc" data-idx="${idx}" aria-label="زيادة">+</button></span></td>
+                    <button type="button" data-act="inc" data-idx="${idx}" aria-label="زيادة">+</button></span>`}</td>
                 <td class="p-2 text-center"><input type="number" min="0" step="0.01" class="pe-price-in pe-line-price" data-idx="${idx}" value="${U.escapeHtml(item.unit_price)}">
                     ${edited ? `<span class="pe-edited">⚠ المقترح ${U.money(item.list_price, 2)}</span>` : ''}</td>
                 <td class="p-2 text-center font-semibold">${U.money(item.total, 2)}</td>
@@ -1020,7 +1180,10 @@
 
     function updateLine(idx, patch) {
         const it = cart()[idx]; if (!it) return;
-        if (patch.quantity !== undefined) { const q = parseInt(patch.quantity, 10); if (q > 0) it.quantity = q; }
+        if (patch.quantity !== undefined) {
+            if (it.stay_from) { U.toast('كمية بند الإقامة تُحسب من الفترة — احذف البند وأضفه بفترة جديدة', 'info'); renderCartTable(); return; }
+            const q = parseInt(patch.quantity, 10); if (q > 0) it.quantity = q;
+        }
         if (patch.unit_price !== undefined) { const p = U.round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); }
         it.total = U.round2(it.quantity * it.unit_price);
         renderCartTable();
@@ -1069,14 +1232,26 @@
             const hb = $('hiInsuranceBar'); if (hb) HI.mountBar(hb, window.selectedPatientForPurchase);
 
             const uid = window.currentUser?.user?.id || null;
-            const purchases = items.map(item => ({
-                approval_id:     approvalId,
-                service_item_id: item.service_item_id,
-                quantity:        item.quantity,
-                unit_price:      item.unit_price,
-                service_date:    serviceDate,
-                created_by:      uid
-            }));
+            // every row of one bulk insert must carry the same keys; the v4.2 columns are sent only when a line needs them
+            // (so ordinary dispensing keeps working even before the SQL migration has been applied)
+            const needsExt = items.some(i => i.custom_category || i.stay_from);
+            const purchases = items.map(item => {
+                const row = {
+                    approval_id:     approvalId,
+                    service_item_id: item.service_item_id || null,
+                    quantity:        item.quantity,
+                    unit_price:      item.unit_price,
+                    service_date:    serviceDate,
+                    created_by:      uid
+                };
+                if (needsExt) {
+                    row.custom_item_name = item.custom_item_name || null;
+                    row.custom_category  = item.custom_category || null;
+                    row.stay_from        = item.stay_from || null;
+                    row.stay_to          = item.stay_to || null;
+                }
+                return row;
+            });
 
             // one request = one transaction: all lines are saved or none are
             await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, purchases,
@@ -1097,7 +1272,10 @@
             window.selectedPatientForPurchase = null;
         } catch (e) {
             console.error('Submit error:', e);
-            U.toast('خطأ في حفظ البيانات: ' + U.errMsg(e), 'error');
+            const raw = String(U.errMsg(e) || '');
+            if (/custom_item_name|custom_category|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
+                U.toast('تعذر الحفظ: نفّذ ملف hi_custom_items_and_stay_periods.sql في قاعدة البيانات أولاً (' + raw + ')', 'error');
+            else U.toast('خطأ في حفظ البيانات: ' + raw, 'error');
         } finally {
             _submitting = false;
             if (btn) { btn.disabled = false; btn.classList.remove('opacity-50'); btn.innerHTML = btnHtml; }
@@ -1118,6 +1296,7 @@
             const t = ev.target; if (!t || !t.closest) return;
             const p = t.closest('.pe-patient-row');
             if (p) { selectPatientForPurchase(p.dataset.id, p.dataset.name, p.dataset.nid); return; }
+            if (t.closest('.pe-custom-row')) { selectCustomItem(); return; }
             const g = t.closest('.pe-group-row');
             if (g) { openGroup(g.dataset.gk); return; }
             const vs = t.closest('.pe-vstep-row');
@@ -1156,6 +1335,9 @@
             if (t.classList.contains('pe-line-qty'))   updateLine(parseInt(t.dataset.idx, 10), { quantity: t.value });
             if (t.classList.contains('pe-line-price')) updateLine(parseInt(t.dataset.idx, 10), { unit_price: t.value });
             if (t.id === 'purchaseApproval' || t.id === 'purchaseDate') updateReady();
+            if (t.id === 'hiStayOn' || t.id === 'hiStayFrom' || t.id === 'hiStayTo' || t.id === 'hiStayIncl') {
+                updateStay();
+            }
         });
 
         document.addEventListener('input', ev => {
@@ -1169,6 +1351,8 @@
                 }
             }
             if (t && t.id === 'purchaseDate') updateReady();
+            if (t && t.id === 'cartPrice' && $('hiStayOn')) updateStay();
+            if (t && (t.id === 'hiStayFrom' || t.id === 'hiStayTo')) updateStay();
         });
 
         document.addEventListener('keydown', ev => {
@@ -1183,7 +1367,8 @@
                     const row = rows[_activeIdx >= 0 ? _activeIdx : 0];
                     if (row) {
                         ev.preventDefault();
-                        if (row.dataset.gk) openGroup(row.dataset.gk);
+                        if (row.dataset.custom) selectCustomItem();
+                        else if (row.dataset.gk) openGroup(row.dataset.gk);
                         else if (row.dataset.vi !== undefined) stepGroup(parseInt(row.dataset.vi, 10));
                         else selectServiceItem(row.dataset.id, row.dataset.name, row.dataset.price === '' ? undefined : row.dataset.price);
                     }
@@ -1220,5 +1405,5 @@
     injectStyles();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.1 — admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.2 — one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();

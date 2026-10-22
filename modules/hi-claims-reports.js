@@ -151,6 +151,7 @@
         let url = `${SUPABASE_URL}/rest/v1/purchases` +
             `?select=id,quantity,unit_price,service_date,approval_id,` +
             `approvals!inner(approval_number,issue_date,expiry_date,patient_id),` +
+            `custom_item_name,custom_category,stay_from,stay_to,` +
             `service_items_backup(item_name)` +
             `&claim_id=is.null&is_refunded=neq.true` +
             `&order=service_date.desc,id.desc`;
@@ -213,9 +214,9 @@
                             <td class="p-3">${esc(p.patient?.name || 'غير معروف')}</td>
                             <td class="p-3 font-mono">${esc(p.patient?.national_id || '-')}</td>
                             <td class="p-3 font-mono">${esc(p.approvals?.approval_number || '-')}</td>
-                            <td class="p-3">${esc(p.service_items_backup?.item_name || '-')}</td>
-                            <td class="p-3 text-center">${esc(p.quantity)}</td>
-                            <td class="p-3 text-center">${fmt(p.unit_price)}</td>
+                            <td class="p-3">${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}${p.custom_item_name ? ' <span class="text-xs text-amber-700">(صنف آخر)</span>' : ''}${p.stay_from && p.stay_to ? `<div class="text-xs text-green-700">فترة الإقامة: ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</td>
+                            <td class="p-3 text-center">${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</td>
+                            <td class="p-3 text-center">${fmt(p.unit_price)}${p.stay_from ? ' / يوم' : ''}</td>
                             <td class="p-3 text-center">${fmt(num(p.quantity) * num(p.unit_price))} ج.م</td>
                             <td class="p-3">${esc(p.service_date || '-')}</td>
                         </tr>

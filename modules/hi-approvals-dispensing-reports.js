@@ -106,7 +106,7 @@
                 document.getElementById('reportTitle').textContent = 'تقرير الموافقات';
 
             } else if (currentReportType === 'purchases') {
-                let url = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,approvals(approval_number,patients(name,national_id)),service_items_backup(item_name),profiles(full_name)`;
+                let url = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,custom_item_name,custom_category,stay_from,stay_to,approvals(approval_number,patients(name,national_id)),service_items_backup(item_name),profiles(full_name)`;
                 url += '&is_refunded=neq.true';           // refunded rows are not real spend
                 if (startDate) url += `&service_date=gte.${encodeURIComponent(startDate)}`;
                 if (endDate)   url += `&service_date=lte.${encodeURIComponent(endDate)}`;
@@ -119,7 +119,8 @@
                     'المريض':            p.approvals?.patients?.name,
                     'الرقم القومي':      p.approvals?.patients?.national_id,
                     'رقم الموافقة':      p.approvals?.approval_number,
-                    'الصنف':             p.service_items_backup?.item_name,
+                    'الصنف':             p.custom_item_name ? p.custom_item_name + ' (صنف آخر)' : p.service_items_backup?.item_name,
+                    'فترة الإقامة':      (p.stay_from && p.stay_to) ? `${p.stay_from} ← ${p.stay_to}` : '',
                     'الكمية':            p.quantity,
                     'سعر الوحدة':        p.unit_price,
                     'الإجمالي':          round2(num(p.quantity) * num(p.unit_price)).toFixed(2),
@@ -128,7 +129,7 @@
                 document.getElementById('reportTitle').textContent = 'تقرير المشتريات والصرف';
 
             } else if (currentReportType === 'items') {
-                let url = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,service_item_id,approvals(patients(name,national_id)),service_items_backup(item_name),profiles(full_name)`;
+                let url = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,service_item_id,custom_item_name,custom_category,stay_from,stay_to,approvals(patients(name,national_id)),service_items_backup(item_name),profiles(full_name)`;
                 url += '&is_refunded=neq.true';
                 if (itemId)    url += `&service_item_id=eq.${encodeURIComponent(itemId)}`;
                 if (startDate) url += `&service_date=gte.${encodeURIComponent(startDate)}`;
@@ -138,9 +139,10 @@
                 const r = await getCapped(url);
                 truncated = r.truncated;
                 results = r.rows.map(p => ({
-                    'الصنف':        p.service_items_backup?.item_name,
+                    'الصنف':        p.custom_item_name ? p.custom_item_name + ' (صنف آخر)' : p.service_items_backup?.item_name,
                     'تاريخ الصرف': p.service_date,
                     'المريض':       p.approvals?.patients?.name,
+                    'فترة الإقامة': (p.stay_from && p.stay_to) ? `${p.stay_from} ← ${p.stay_to}` : '',
                     'الكمية':       p.quantity,
                     'الإجمالي':     round2(num(p.quantity) * num(p.unit_price)).toFixed(2),
                     'بواسطة':       p.profiles?.full_name || ''

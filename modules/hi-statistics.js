@@ -51,7 +51,9 @@
     /* ══════════════════ PURE AGGREGATION (unit-tested in smoke-test.js) ══════════════════
      * ctx: { purchases, approvals:[], patients:[], claims:[], claimPurchases:[], claimApprovals:[], users:{}, from, to, today,
      *        backlogPurchases:[], backlogApprovals:[], snapshot:{active,expiring30,expired}, rules:{pct,discounted} }          */
-    const catOf = p => p.service_items_backup?.service_types?.type_name || 'أخرى';
+    // one-off «صنف آخر» lines: medication / consumables join the catalogue groups of the same name, «أخرى» → «خدمات أخرى»
+    const CUSTOM_CAT = { medication: 'Medication', consumables: 'Consumables', other: 'خدمات أخرى' };
+    const catOf = p => p.custom_category ? (CUSTOM_CAT[p.custom_category] || 'خدمات أخرى') : (p.service_items_backup?.service_types?.type_name || 'أخرى');
     const gross = p => r2(num(p.quantity) * num(p.unit_price));
 
     // discount is applied per (approval × category) group exactly like the final invoice does
@@ -112,7 +114,7 @@
             const pk = ap ? ap.patient_id : 'x';
             let P = pats.get(pk); if (!P) { P = { id: pk, name: pt?.name || 'غير معروف', national_id: pt?.national_id || '', law, approvals: new Set(), count: 0, gross: 0 }; pats.set(pk, P); }
             P.approvals.add(p.approval_id); P.count++; P.gross = r2(P.gross + g);
-            const ik = p.service_items_backup?.item_name || 'غير معروف';
+            const ik = p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
             let I = items.get(ik); if (!I) { I = { name: ik, cat: catOf(p), qty: 0, gross: 0, count: 0 }; items.set(ik, I); }
             I.qty += num(p.quantity); I.gross = r2(I.gross + g); I.count++;
         });
@@ -170,7 +172,7 @@
         const m = /\/(\d+)$/.exec(r.headers?.['content-range'] || ''); return m ? Number(m[1]) : null;
     }
     const fetchIn = (t, c, ids, s) => (U && U.fetchIn ? U.fetchIn(t, c, ids, s) : Promise.resolve([]));
-    const PSEL = 'id,quantity,unit_price,service_date,approval_id,claim_id,claim_status,is_refunded,service_items_backup(item_name,type_id,service_types(type_name))';
+    const PSEL = 'id,quantity,unit_price,service_date,approval_id,claim_id,claim_status,is_refunded,custom_item_name,custom_category,stay_from,stay_to,service_items_backup(item_name,type_id,service_types(type_name))';
 
     let _seq = 0, _last = null;
     async function fetchAndAggregate(from, to, seq) {
@@ -179,7 +181,7 @@
             getAll(`${SUPABASE_URL}/rest/v1/purchases?select=${PSEL}&service_date=gte.${enc(from)}&service_date=lte.${enc(to)}&order=id.asc`),
             getAll(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,patient_id&issue_date=lte.${enc(to)}&expiry_date=gte.${enc(from)}&order=id.asc`),
             getAll(`${SUPABASE_URL}/rest/v1/financial_claims?select=*&generated_at=gte.${enc(from)}&generated_at=lt.${enc(addDays(to, 1))}&order=generated_at.desc,id.desc`),
-            getAll(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,approval_id,service_items_backup(item_name,type_id,service_types(type_name))&claim_id=is.null&is_refunded=neq.true&order=id.asc`),
+            getAll(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,approval_id,custom_item_name,custom_category,service_items_backup(item_name,type_id,service_types(type_name))&claim_id=is.null&is_refunded=neq.true&order=id.asc`),
             countOf(`status=eq.active&expiry_date=gte.${today}`).catch(() => null),
             countOf(`status=eq.active&expiry_date=gte.${today}&expiry_date=lte.${addDays(today, 30)}`).catch(() => null),
             countOf(`or=(status.eq.expired,expiry_date.lt.${today})`).catch(() => null),

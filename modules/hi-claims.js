@@ -39,6 +39,17 @@
     const NO_DISCOUNT_AR = ['دواء', 'ادوية', 'أدوية', 'أدويه', 'صيدل', 'مستهلك', 'مستلزم'];
     const NO_DISCOUNT_EN = /\b(medications?|medicines?|drugs?|pharmacy|consumables?|supplies)\b/i;
     
+    // ── one-off «صنف آخر» lines and stay periods (purchases.custom_item_name / custom_category / stay_from / stay_to) ──
+    // A custom line has no catalogue item: its category decides the group it is printed under (and the discount rule).
+    // medication / consumables reuse the catalogue type names so they MERGE with the ordinary medication / consumables group.
+    const CUSTOM_TYPE_NAME = { medication: 'Medication', consumables: 'Consumables', other: 'خدمات أخرى' };
+    function purchaseTypeName(p) {
+        if (p.custom_category) return CUSTOM_TYPE_NAME[p.custom_category] || 'خدمات أخرى';
+        return p.service_items_backup?.service_types?.type_name || 'أخرى';
+    }
+    function purchaseItemName(p) {
+        return p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
+    }
     function isDiscountedService(serviceTypeName) {
         const name = String(serviceTypeName || '');
         const excluded = NO_DISCOUNT_AR.some(w => name.includes(w)) || NO_DISCOUNT_EN.test(name);
@@ -229,6 +240,7 @@
             const allPurchases = await window.fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/purchases` +
                 `?select=id,quantity,unit_price,service_date,approval_id,is_refunded,` +
+                `custom_item_name,custom_category,stay_from,stay_to,` +
                 `service_items_backup(item_name,type_id,service_types(type_name))` +
                 `&service_date=gte.${encodeURIComponent(dateFrom)}&service_date=lte.${encodeURIComponent(dateTo)}` +
                 `&is_refunded=neq.true&claim_id=is.null&order=approval_id.asc,id.asc`,
@@ -258,12 +270,16 @@
                 let totalValue = 0;
                 const purchasesByType = {};
                 for (const p of purchases) {
-                    const typeName = p.service_items_backup?.service_types?.type_name || 'أخرى';
-                    const typeId = p.service_items_backup?.type_id || 'unknown';
+                    const typeName = purchaseTypeName(p);
+                    // grouped by category NAME (not type id) so a custom «أدوية»/«مستلزمات» line lands in the same group as catalogue medication/consumables
+                    const typeId = typeName;
                     const itemTotal = U.round2(U.num(p.quantity) * U.num(p.unit_price));
                     totalValue = U.round2(totalValue + itemTotal);
                     if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };
-                    purchasesByType[typeId].items.push({ item_name: p.service_items_backup?.item_name || 'غير معروف', quantity: p.quantity, unit_price: p.unit_price, total: itemTotal, service_date: p.service_date || '-' });
+                    purchasesByType[typeId].items.push({
+                        item_name: purchaseItemName(p), quantity: p.quantity, unit_price: p.unit_price, total: itemTotal, service_date: p.service_date || '-',
+                        stay_from: p.stay_from || '', stay_to: p.stay_to || ''          // stay line: quantity = days, unit_price = ONE day
+                    });
                     purchasesByType[typeId].subtotal = U.round2(purchasesByType[typeId].subtotal + itemTotal);
                 }
                 const totals = applyDiscounts(purchasesByType);
@@ -613,9 +629,10 @@
                 <tbody>`;
             
             for (const item of typeData.items) {
-                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}</td>
-                <td style="border: 1px solid #ddd; padding: 4px;">${item.quantity}</td>
-                <td style="border: 1px solid #ddd; padding: 4px;">${fmt(item.unit_price)}</td>
+                const stay = item.stay_from && item.stay_to;
+                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}${stay ? `<div style="font-size: 7px; color: #444;">فترة الإقامة: من ${esc(item.stay_from)} إلى ${esc(item.stay_to)}</div>` : ''}</td>
+                <td style="border: 1px solid #ddd; padding: 4px;">${item.quantity}${stay ? ' يوم' : ''}</td>
+                <td style="border: 1px solid #ddd; padding: 4px;">${fmt(item.unit_price)}${stay ? ' / يوم' : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${item.service_date || '-'}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${fmt(item.total)}</td></tr>`;
             }

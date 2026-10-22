@@ -286,8 +286,8 @@
                                 <td class="p-3">${esc(p.approvals?.patients?.name || '-')}</td>
                                 <td class="p-3">${esc(p.approvals?.patients?.national_id || '-')}</td>
                                 <td class="p-3 font-mono">${esc(p.approvals?.approval_number || '-')}</td>
-                                <td class="p-3">${esc(p.service_items_backup?.item_name || '-')}</td>
-                                <td class="p-3">${esc(p.quantity)}</td>
+                                <td class="p-3">${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}${p.custom_item_name ? ' <span class="text-xs text-amber-700">(صنف آخر)</span>' : ''}${p.stay_from && p.stay_to ? `<div class="text-xs text-green-700">إقامة: ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</td>
+                                <td class="p-3">${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</td>
                                 <td class="p-3">${fmt(p.unit_price)}</td>
                                 <td class="p-3">${fmt(round2(num(p.quantity) * num(p.unit_price)))} ج.م</td>
                                 <td class="p-3">${esc(p.service_date || '-')}</td>
@@ -322,8 +322,9 @@
                 <div><strong>المريض:</strong> ${esc(purchase.approvals?.patients?.name)}</div>
                 <div><strong>الرقم القومي:</strong> ${esc(purchase.approvals?.patients?.national_id || '-')}</div>
                 <div><strong>رقم الموافقة:</strong> ${esc(purchase.approvals?.approval_number)}</div>
-                <div><strong>الصنف:</strong> ${esc(purchase.service_items_backup?.item_name)}</div>
-                <div><strong>الكمية:</strong> ${esc(purchase.quantity)}</div>
+                <div><strong>الصنف:</strong> ${esc(purchase.custom_item_name || purchase.service_items_backup?.item_name)}${purchase.custom_item_name ? ' (صنف آخر)' : ''}</div>
+                ${purchase.stay_from && purchase.stay_to ? `<div><strong>فترة الإقامة:</strong> ${esc(purchase.stay_from)} ← ${esc(purchase.stay_to)}</div>` : ''}
+                <div><strong>الكمية:</strong> ${esc(purchase.quantity)}${purchase.stay_from ? ' يوم' : ''}</div>
                 <div><strong>السعر:</strong> ${fmt(purchase.unit_price)} ج.م</div>
                 <div><strong>الإجمالي:</strong> ${fmt(round2(num(purchase.quantity) * num(purchase.unit_price)))} ج.م</div>
                 <div><strong>تاريخ الخدمة:</strong> ${esc(purchase.service_date)}</div>
