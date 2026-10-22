@@ -250,7 +250,9 @@
             (caByClaimId[ca.claim_id] = caByClaimId[ca.claim_id] || []).push(ca);
         });
 
-        const userIds = [...new Set(claims.map(c => c.generated_by).filter(Boolean))];
+        // legacy rows may hold a non-uuid generated_by (e.g. "9"); profiles.id is uuid, so such values must not reach the IN() filter
+            const isUuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v));
+            const userIds = [...new Set(claims.map(c => c.generated_by).filter(isUuid))];
         const userNameMap = {};
         (await fetchIn('profiles', 'id', userIds, 'id,full_name')).forEach(u => { userNameMap[u.id] = u.full_name; });
         if (seq !== _reportSeq) return;

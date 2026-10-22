@@ -199,7 +199,7 @@
             fetchIn('claim_approvals', 'claim_id', claims.map(c => c.id), 'claim_id,approval_id,approval_status_at_claim,total_value'),
             Promise.resolve([]),
         ]);
-        const uids = [...new Set(claims.map(c => c.generated_by).filter(Boolean))];
+        const uids = [...new Set(claims.map(c => c.generated_by).filter(v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v))))];
         const userMap = {}; if (uids.length) { try { const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uids.map(enc).join(',')})`, { headers: hdrs() }); (r.data || []).forEach(u => { userMap[u.id] = u.full_name; }); } catch (_) {} }
         if (seq !== _seq) return null;
         const data = aggregate({ purchases, approvals, patients, claims, claimPurchases, claimApprovals, users: userMap, from, to, today, backlogPurchases, backlogApprovals: approvals, snapshot: { active, expiring30, expired }, rules: rules() });

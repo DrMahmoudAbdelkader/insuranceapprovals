@@ -150,7 +150,9 @@
             if (seq !== _seq) return;
 
             // lookups throw on failure -> the user sees an error instead of a silently incomplete archive
-            const userIds = [...new Set(data.map(c => c.generated_by).filter(Boolean))];
+            // legacy rows may hold a non-uuid generated_by (e.g. "9"); profiles.id is uuid, so such values must not reach the IN() filter
+            const isUuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v));
+            const userIds = [...new Set(data.map(c => c.generated_by).filter(isUuid))];
             const userMap = {};
             (await fetchIn('profiles', 'id', userIds, 'id,full_name')).forEach(u => { userMap[u.id] = u.full_name; });
 

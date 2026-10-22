@@ -22,6 +22,12 @@
  *   - Sidebar: user name / titles are HTML-escaped (full_name is user data), retry loops are bounded (a user with zero
  *     visible modules used to re-fetch their profile every 500 ms forever), concurrent renders are serialised.
  *   - window._rcmResetSession() drops role/grant caches (call on logout / user switch).
+ *
+ * v5.2 PATCH NOTES (activity log)
+ *   - New OWNER-ONLY tab "activitymonitor" (modules/activity-monitor.js) in its own sidebar group. Visibility and
+ *     navigation are decided ONLY by _isOwner(); roles / AccessControl grants cannot widen it. The database
+ *     (activity_overview RPC + RLS) enforces the same rule.
+ *   - navigateTo() reports module opens and refused attempts to modules/activity-tracker.js (user_activity_log).
  */
 
 (function () {
@@ -65,6 +71,7 @@
         hiPatientInsuranceData: false,
         insuranceApprovals: false,
         hiStatistics: false,
+        activityMonitor: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -178,6 +185,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="settings_group"].rcm-group-header,
 .rcm-group[data-g="settings_group"] .rcm-group-header { border-right-color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-header { border-right-color: #dc2626; }
+.rcm-group[data-g="owner_audit_group"] .rcm-group-header { border-right-color: #0e7490; }
 
 .rcm-group-icon {
     font-size: 18px;
@@ -194,6 +202,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="archive_group"] .rcm-group-icon { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-icon { color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-icon { color: #dc2626; }
+.rcm-group[data-g="owner_audit_group"] .rcm-group-icon { color: #0e7490; }
 
 .rcm-group-label {
     flex: 1;
@@ -213,6 +222,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="archive_group"] .rcm-group-label { color: #475569; }
 .rcm-group[data-g="settings_group"] .rcm-group-label { color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-label { color: #dc2626; }
+.rcm-group[data-g="owner_audit_group"] .rcm-group-label { color: #0e7490; }
 
 .rcm-chevron {
     font-size: 16px;
@@ -262,6 +272,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="archive_group"] .rcm-item.active  { background:#f1f5f9; color:#1e293b; border-right-color:#475569; font-weight:600; }
 .rcm-group[data-g="settings_group"] .rcm-item.active { background:#fce7f3; color:#9d174d; border-right-color:#db2777; font-weight:600; }
 .rcm-group[data-g="case_management_group"] .rcm-item.active { background:#fee2e2; color:#991b1b; border-right-color:#dc2626; font-weight:600; }
+.rcm-group[data-g="owner_audit_group"] .rcm-item.active { background:#cffafe; color:#155e75; border-right-color:#0e7490; font-weight:600; }
 
 .rcm-item-icon {
     font-size: 18px;
@@ -364,6 +375,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         return window.currentUser?.user?.id === OWNER_USER_ID;
     }
 
+    /* Activity log hooks (modules/activity-tracker.js). Never allowed to break navigation. */
+    function _trackDenied(id) { try { window.ActivityTracker && window.ActivityTracker.denied(id); } catch (_) {} }
+    function _trackOpen(id)   { try { window.ActivityTracker && window.ActivityTracker.moduleOpen(id); } catch (_) {} }
+
     const _esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     /* ─── Role cache ────────────────────────────────────────────────────────── */
@@ -433,6 +448,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // ONLY to users whose profiles.is_case_management_pm = true (see _canSeeCmAnalytics). Admin gets no bypass.
         // The database must enforce the same rule.
         { id: 'casemanagementanalytics', title: 'Case Management Analytics', icon: 'ri-bar-chart-box-line', allowedRoles: ['admin','manager','supervisor','staff','user','viewer','dept_viewer','rcm_authorizer'] },
+        // OWNER-ONLY: shown and openable solely when _isOwner() is true (see navigateTo / _renderSidebar). allowedRoles [] so
+        // it fails CLOSED for everyone else if anything above is bypassed.
+        { id: 'activitymonitor', title: 'سجل نشاط المستخدمين', icon: 'ri-pulse-line', allowedRoles: [] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -523,6 +541,13 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icon: 'ri-clipboard-line',
             ids: ['casemanagement','casemanagementanalytics'],
         },
+        // Owner-only audit tab: user activity, shared-login and heavy-usage detection.
+        {
+            id: 'owner_audit_group',
+            label: 'المراقبة (المالك فقط)',
+            icon: 'ri-pulse-line',
+            ids: ['activitymonitor'],
+        },
     ];
 
     /* A module added to SIDEBAR_BUTTONS but forgotten in NAV_GROUPS would
@@ -570,6 +595,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
+            activitymonitor: 'activityMonitorSection',
         };
         return MAP[id] || `${id}Section`;
     }
@@ -654,18 +680,23 @@ html, body { overflow: hidden !important; height: 100% !important; }
         const known = SIDEBAR_BUTTONS.find(b => b.id === id);
         if (!known) return false;
         // Owner-only page: block typed URLs / bookmarks / #userManagement for everyone else.
-        if (id === 'userManagement' && !_isOwner()) return false;
+        if (id === 'userManagement' && !_isOwner()) { _trackDenied(id); return false; }
+        if (id === 'activitymonitor' && !_isOwner()) { _trackDenied(id); return false; }
         // Per-user grant check: blocks typed URLs / bookmarks / #hash for any
         // module this user was not granted. Falls back to the first allowed
         // module so a refused hash never leaves a blank screen.
-        if (window.AccessControl) {
+        if (id === 'activitymonitor') {
+            // owner verified just above: role lists and AccessControl grants do not apply to this module
+        } else if (window.AccessControl) {
             if (!window.AccessControl.canAccess(id)) {
+                _trackDenied(id);
                 if (window.showToast) window.showToast('⛔ غير مصرح لك بفتح هذه الوحدة', 'error');
                 const fallback = SIDEBAR_BUTTONS.find(b => b.id !== id && window.AccessControl.canAccess(b.id));
                 return fallback ? navigateTo(fallback.id) : false;
             }
         } else if (!known.allowedRoles.includes(currentUserRole || window.currentUserRole)) {
             // access-control.js failed to load: enforce the plain role list here too (the sidebar already hides these)
+            _trackDenied(id);
             if (window.showToast) window.showToast('⛔ غير مصرح لك بفتح هذه الوحدة', 'error');
             return false;
         }
@@ -708,6 +739,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
         if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
+        if (id === 'activitymonitor' && window.loadActivityMonitor) window.loadActivityMonitor();
+        _trackOpen(id);
         return id;
     }
 
@@ -822,6 +855,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
                 : b.allowedRoles.includes(currentUserRole)).map(b => b.id)
         );
         if (visibleIds.has('userManagement') && !_isOwner()) visibleIds.delete('userManagement');
+        if (_isOwner()) visibleIds.add('activitymonitor'); else visibleIds.delete('activitymonitor');   // owner-only, never by role/grant
         if (!visibleIds.size) {
             // profile/grants may simply not be loaded yet -> a few bounded retries, then tell the user instead of spinning
             if (_sidebarRetries++ < SIDEBAR_MAX_RETRIES) { setTimeout(renderSidebar, 500); return; }
@@ -1044,9 +1078,11 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
+            ['activityMonitor',        'modules/activity-monitor.js'],
         ];
 
-        await Promise.all(mods.map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
+        // activity-monitor.js is the owner's tool: other users never even download it (the database is the real lock)
+        await Promise.all(mods.filter(([n]) => n !== 'activityMonitor' || _isOwner()).map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
 
         // pdf.js needs its worker script pointed at explicitly (it doesn't
         // infer this from its own <script src>). Must happen after the
@@ -1118,6 +1154,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
+            if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');
 
             await renderSidebar();
 

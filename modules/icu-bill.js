@@ -296,12 +296,38 @@
                         <option value="">كل المستخدمين</option>
                     </select>
                     <button onclick="icuExportBillsExcel()" class="bg-green-600 hover:bg-green-500 text-white px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition">
-                        <i class="ri-file-excel-2-line"></i> تصدير Excel
+                        <i class="ri-file-excel-2-line"></i> تصدير Excel (المعروض)
                     </button>
                     <button onclick="icuLoadBillsLog()" class="bg-slate-600 hover:bg-slate-500 text-white px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition">
                         <i class="ri-refresh-line"></i> تحديث
                     </button>
                 </div>
+            </div>
+            <div id="icuLogFilterBar" class="px-5 py-3 bg-slate-100 border-b border-slate-200 flex flex-wrap items-end gap-x-5 gap-y-3 text-xs text-slate-700">
+                <div>
+                    <div class="font-semibold mb-1">📅 تاريخ الدخول (من)</div>
+                    <div class="flex items-center gap-1.5">
+                        <span>من</span><input type="date" id="icuFltFromA" onchange="icuFilterLog()" class="px-2 py-1 rounded-lg border border-slate-300 bg-white outline-none focus:ring-2 focus:ring-teal-400">
+                        <span>إلى</span><input type="date" id="icuFltFromB" onchange="icuFilterLog()" class="px-2 py-1 rounded-lg border border-slate-300 bg-white outline-none focus:ring-2 focus:ring-teal-400">
+                    </div>
+                </div>
+                <div>
+                    <div class="font-semibold mb-1">📅 تاريخ الخروج (إلى)</div>
+                    <div class="flex items-center gap-1.5">
+                        <span>من</span><input type="date" id="icuFltToA" onchange="icuFilterLog()" class="px-2 py-1 rounded-lg border border-slate-300 bg-white outline-none focus:ring-2 focus:ring-teal-400">
+                        <span>إلى</span><input type="date" id="icuFltToB" onchange="icuFilterLog()" class="px-2 py-1 rounded-lg border border-slate-300 bg-white outline-none focus:ring-2 focus:ring-teal-400">
+                    </div>
+                </div>
+                <div>
+                    <div class="font-semibold mb-1">🏷️ الحالة المالية (للفاتورة)</div>
+                    <select id="icuFltFin" onchange="icuFilterLog()" class="px-2 py-1 rounded-lg border border-slate-300 bg-white w-48 outline-none focus:ring-2 focus:ring-teal-400">
+                        <option value="">كل الحالات المالية</option>
+                    </select>
+                </div>
+                <button onclick="icuClearLogFilters()" class="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 flex items-center gap-1">
+                    <i class="ri-close-circle-line"></i> مسح الفلاتر
+                </button>
+                <div class="text-slate-500 mr-auto">ملاحظة: «تصدير Excel» يصدّر الفواتير المعروضة في الجدول حسب الفلاتر والترتيب المختار (كل الصفحات).</div>
             </div>
             <div id="icuLogSummaryBar" class="px-5 py-3 bg-teal-50 border-b border-teal-100 hidden">
                 <div class="flex flex-wrap gap-x-6 gap-y-2 items-center text-sm">
@@ -343,18 +369,18 @@
                 <table class="w-full text-sm" dir="rtl">
                     <thead>
                         <tr class="bg-slate-50 border-b text-slate-600 text-xs">
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="bill_number" onclick="icuSortLog('bill_number')">رقم الفاتورة <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_name" onclick="icuSortLog('patient_name')">المريض <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_nid" onclick="icuSortLog('patient_nid')">الرقم القومي <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_from" onclick="icuSortLog('stay_from')">تاريخ الدخول (من) <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_to" onclick="icuSortLog('stay_to')">تاريخ الخروج (إلى) <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_days" onclick="icuSortLog('stay_days')">الأيام <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="grand_total" onclick="icuSortLog('grand_total')">الإجمالي (ج.م) <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="financial_state" onclick="icuSortLog('financial_state')">الحالة المالية (للفاتورة) <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_at" onclick="icuSortLog('created_at')">تاريخ الحفظ <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_by" onclick="icuSortLog('created_by')">حُفظت بواسطة <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="_last_editor" onclick="icuSortLog('_last_editor')">آخر تعديل بواسطة <span class="icu-sort-arrow text-indigo-600"></span></th>
-                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="updated_at" onclick="icuSortLog('updated_at')">تاريخ آخر تعديل <span class="icu-sort-arrow text-indigo-600"></span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="bill_number" onclick="icuSortLog('bill_number')">رقم الفاتورة <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_name" onclick="icuSortLog('patient_name')">المريض <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="patient_nid" onclick="icuSortLog('patient_nid')">الرقم القومي <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_from" onclick="icuSortLog('stay_from')">تاريخ الدخول (من) <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_to" onclick="icuSortLog('stay_to')">تاريخ الخروج (إلى) <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="stay_days" onclick="icuSortLog('stay_days')">الأيام <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="grand_total" onclick="icuSortLog('grand_total')">الإجمالي (ج.م) <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="financial_state" onclick="icuSortLog('financial_state')">الحالة المالية (للفاتورة) <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_at" onclick="icuSortLog('created_at')">تاريخ الحفظ <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="created_by" onclick="icuSortLog('created_by')">حُفظت بواسطة <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="_last_editor" onclick="icuSortLog('_last_editor')">آخر تعديل بواسطة <span class="icu-sort-arrow text-gray-300">↕</span></th>
+                            <th class="icu-sort-th px-4 py-3 text-right font-semibold cursor-pointer select-none hover:bg-slate-100" data-sort-key="updated_at" onclick="icuSortLog('updated_at')">تاريخ آخر تعديل <span class="icu-sort-arrow text-gray-300">↕</span></th>
                             <th class="px-4 py-3 text-center font-semibold">إجراءات</th>
                         </tr>
                     </thead>
@@ -1632,6 +1658,7 @@ window.icuToggleService = function (id) {
             _logAllRows = await res.json();
             _logPage = 1;
             icuPopulateUserFilter();
+            icuPopulateFinFilter();
             icuFilterLog();
             icuRefreshAdminStatus();
         } catch (err) {
@@ -1656,6 +1683,29 @@ window.icuToggleService = function (id) {
         if (current && names.has(current)) sel.value = current;
     }
 
+    // Fill the "financial category" filter with the categories actually used on saved bills
+    function icuPopulateFinFilter() {
+        const sel = document.getElementById('icuFltFin');
+        if (!sel) return;
+        const current = sel.value;
+        const names = new Set();
+        let hasNone = false;
+        _logAllRows.forEach(r => { const n = (r.financial_state || '').trim(); if (n) names.add(n); else hasNone = true; });
+        const sorted = Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
+        sel.innerHTML = '';
+        const addOpt = (value, text) => { const o = document.createElement('option'); o.value = value; o.textContent = text; sel.appendChild(o); };
+        addOpt('', 'كل الحالات المالية');
+        sorted.forEach(n => addOpt(n, n));
+        if (hasNone) addOpt('__none__', 'غير محدد');
+        if (current && (names.has(current) || (current === '__none__' && hasNone))) sel.value = current;
+    }
+
+    window.icuClearLogFilters = function () {
+        ['icuLogSearch', 'icuLogUserFilter', 'icuFltFromA', 'icuFltFromB', 'icuFltToA', 'icuFltToB', 'icuFltFin']
+            .forEach(id => { const e = document.getElementById(id); if (e) e.value = ''; });
+        icuFilterLog();
+    };
+
     window.icuFilterLog = function () {
         const q       = ((document.getElementById('icuLogSearch') || {}).value || '').trim().toLowerCase();
         const userSel = (document.getElementById('icuLogUserFilter') || {}).value || '';
@@ -1666,7 +1716,20 @@ window.icuToggleService = function (id) {
                 (r.patient_nid  || '').includes(q) ||
                 (r.patient_file || '').toLowerCase().includes(q);
             const matchesUser = !userSel || r.created_by === userSel || r.updated_by === userSel;
-            return matchesText && matchesUser;
+            const g = id => ((document.getElementById(id) || {}).value || '');
+            const day = v => (v ? String(v).slice(0, 10) : '');
+            const inRange = (val, a, b) => {
+                if (!a && !b) return true;
+                const v = day(val);
+                if (!v) return false;               // no date → can't be inside a chosen range
+                return (!a || v >= a) && (!b || v <= b);
+            };
+            const finSel = g('icuFltFin');
+            const rowFin = (r.financial_state || '').trim();
+            const matchesFin = !finSel || (finSel === '__none__' ? !rowFin : rowFin === finSel);
+            return matchesText && matchesUser && matchesFin &&
+                   inRange(r.stay_from, g('icuFltFromA'), g('icuFltFromB')) &&
+                   inRange(r.stay_to,   g('icuFltToA'),   g('icuFltToB'));
         });
         icuApplyLogSort();
         _logPage = 1;
@@ -1724,7 +1787,8 @@ window.icuToggleService = function (id) {
             const arrow = th.querySelector('.icu-sort-arrow');
             if (!arrow) return;
             const active = th.getAttribute('data-sort-key') === _logSortKey;
-            arrow.textContent = active ? (_logSortDir === 'asc' ? '▲' : '▼') : '';
+            arrow.textContent = active ? (_logSortDir === 'asc' ? '▲' : '▼') : '↕';
+            arrow.className   = 'icu-sort-arrow ' + (active ? 'text-indigo-600' : 'text-gray-300');
             th.classList.toggle('bg-indigo-50', active);
         });
     }
@@ -1849,6 +1913,10 @@ window.icuToggleService = function (id) {
             const sfrom    = r.stay_from  ? new Date(r.stay_from).toLocaleDateString('ar-EG')  : '-';
             const sto      = r.stay_to    ? new Date(r.stay_to).toLocaleDateString('ar-EG')    : '-';
             const editBtnCls = editing ? 'bg-amber-500 text-white' : 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200';
+            const viewBtn  = `<button onclick="icuViewBill('${r.id}')"
+                class="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-700 hover:bg-emerald-200 text-xs font-medium transition flex items-center gap-1"
+                title="عرض تفاصيل الفاتورة فقط (بدون تعديل)">
+                <i class="ri-eye-line"></i> عرض</button>`;
             const editBtn  = `<button onclick="icuLoadBillForEdit('${r.id}')"
                 class="px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${editBtnCls}"
                 title="${editing?'إلغاء التعديل':'تحميل للتعديل'}">
@@ -1872,7 +1940,7 @@ window.icuToggleService = function (id) {
                 <td class="px-4 py-3 text-gray-700 text-xs font-medium">${r.created_by||'-'}</td>
                 <td class="px-4 py-3 text-gray-500 text-xs">${icuLastEditor(r)||'-'}</td>
                 <td class="px-4 py-3 text-gray-500 text-xs">${edited}</td>
-                <td class="px-4 py-3"><div class="flex gap-2 items-center justify-center">${editBtn}${delBtn}</div></td>
+                <td class="px-4 py-3"><div class="flex gap-2 items-center justify-center">${viewBtn}${editBtn}${delBtn}</div></td>
             </tr>`;
         }).join('');
 
@@ -1994,6 +2062,25 @@ window.icuToggleService = function (id) {
             const ws2 = XLSX.utils.json_to_sheet(detailRows);
             XLSX.utils.book_append_sheet(wb, ws1, 'البيانات العامة');
             XLSX.utils.book_append_sheet(wb, ws2, 'تفصيل الأصناف');
+
+            // Third sheet: documents exactly which filters / sort produced this file
+            const gv  = id => ((document.getElementById(id) || {}).value || '');
+            const gt  = id => { const e = document.getElementById(id); return (e && e.selectedOptions && e.selectedOptions[0] && e.value) ? e.selectedOptions[0].textContent : ''; };
+            const sortLabel = _logSortKey
+                ? ((document.querySelector(`#icuBillsLogPanel .icu-sort-th[data-sort-key="${_logSortKey}"]`) || {}).textContent || _logSortKey).replace(/[▲▼↕]/g, '').trim() +
+                  (_logSortDir === 'asc' ? ' (تصاعدي)' : ' (تنازلي)')
+                : 'الأحدث حفظاً (الافتراضي)';
+            const info = [
+                { 'البند': 'عدد الفواتير المصدّرة',  'القيمة': _logFiltered.length },
+                { 'البند': 'إجمالي المبلغ (ج.م)',     'القيمة': _logFiltered.reduce((s, r) => s + (parseFloat(r.grand_total) || 0), 0) },
+                { 'البند': 'بحث نصي',                'القيمة': gv('icuLogSearch') || 'بدون' },
+                { 'البند': 'المستخدم',                'القيمة': gt('icuLogUserFilter') || 'الكل' },
+                { 'البند': 'الحالة المالية',           'القيمة': gt('icuFltFin') || 'الكل' },
+                { 'البند': 'تاريخ الدخول من - إلى',    'القيمة': (gv('icuFltFromA') || gv('icuFltFromB')) ? `${gv('icuFltFromA') || '…'}  →  ${gv('icuFltFromB') || '…'}` : 'بدون' },
+                { 'البند': 'تاريخ الخروج من - إلى',    'القيمة': (gv('icuFltToA') || gv('icuFltToB')) ? `${gv('icuFltToA') || '…'}  →  ${gv('icuFltToB') || '…'}` : 'بدون' },
+                { 'البند': 'الترتيب',                 'القيمة': sortLabel },
+            ];
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(info), 'الفلاتر المطبقة');
             const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
             XLSX.writeFile(wb, `فواتير_العناية_المركزة_${stamp}.xlsx`);
             if (window.showToast) window.showToast('✅ تم تصدير ' + _logFiltered.length + ' فاتورة إلى Excel', 'success');
@@ -2001,6 +2088,81 @@ window.icuToggleService = function (id) {
             console.error('ICU excel export error:', err);
             if (window.showToast) window.showToast('❌ فشل التصدير: ' + err.message, 'error');
         }
+    };
+
+    /* ─── View-only popup for a saved bill (nothing here can change data) ─────── */
+    const _vEsc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    window.icuCloseViewBill = function () {
+        const m = document.getElementById('icuViewBillModal');
+        if (m) m.remove();
+        document.removeEventListener('keydown', _icuViewEsc);
+    };
+    function _icuViewEsc(e) { if (e.key === 'Escape') window.icuCloseViewBill(); }
+
+    window.icuViewBill = function (id) {
+        const row = _logAllRows.find(r => r.id === id);
+        if (!row) return;
+        window.icuCloseViewBill();
+
+        const d  = v => v ? new Date(v).toLocaleDateString('ar-EG') : '-';
+        const dt = v => v ? new Date(v).toLocaleString('ar-EG') : '-';
+        const money = v => (parseFloat(v) || 0).toLocaleString('ar-EG', { maximumFractionDigits: 2 }) + ' ج.م';
+        const lines = Array.isArray(row.services) ? row.services : [];
+        const itemsHtml = lines.length
+            ? lines.map((l, i) => `<tr class="${i % 2 ? 'bg-slate-50' : 'bg-white'} border-b border-gray-100">
+                    <td class="px-3 py-2 text-gray-400 text-xs w-10">${i + 1}</td>
+                    <td class="px-3 py-2">${_vEsc(l.name)}</td>
+                    <td class="px-3 py-2 font-semibold text-emerald-700 whitespace-nowrap">${money(l.value)}</td>
+                </tr>`).join('')
+            : '<tr><td colspan="3" class="px-3 py-6 text-center text-gray-400">لا توجد بنود محفوظة</td></tr>';
+        const lastEditor = icuLastEditor(row);
+        const field = (label, value) => `<div class="bg-slate-50 rounded-lg px-3 py-2">
+                <div class="text-[11px] text-gray-500 mb-0.5">${label}</div>
+                <div class="text-sm font-medium text-gray-800 break-words">${value || '-'}</div></div>`;
+
+        const wrap = document.createElement('div');
+        wrap.id = 'icuViewBillModal';
+        wrap.className = 'fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-3';
+        wrap.setAttribute('dir', 'rtl');
+        wrap.onclick = e => { if (e.target === wrap) window.icuCloseViewBill(); };
+        wrap.innerHTML = `
+            <div class="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between px-5 py-3 bg-emerald-600 text-white">
+                    <div class="font-bold flex items-center gap-2"><i class="ri-eye-line"></i> عرض الفاتورة (للقراءة فقط) — ${_vEsc(row.bill_number || '-')}</div>
+                    <button onclick="icuCloseViewBill()" class="text-white/90 hover:text-white text-xl leading-none" title="إغلاق">✕</button>
+                </div>
+                <div class="p-5 overflow-y-auto space-y-4">
+                    <div class="grid grid-cols-2 md:grid-cols-3 gap-2">
+                        ${field('المريض', _vEsc(row.patient_name))}
+                        ${field('الرقم القومي', _vEsc(row.patient_nid))}
+                        ${field('رقم الملف', _vEsc(row.patient_file))}
+                        ${field('الحالة المالية (للفاتورة)', _vEsc(row.financial_state) || '<span class="text-red-500">غير محدد</span>')}
+                        ${field('تاريخ الدخول', d(row.stay_from))}
+                        ${field('تاريخ الخروج', d(row.stay_to))}
+                        ${field('عدد الأيام', _vEsc(row.stay_days ?? '-'))}
+                        ${field('تاريخ الفاتورة', d(row.bill_date))}
+                        ${field('تاريخ الحفظ', dt(row.created_at))}
+                        ${field('حُفظت بواسطة', _vEsc(row.created_by))}
+                        ${field('آخر تعديل بواسطة', _vEsc(lastEditor))}
+                        ${field('تاريخ آخر تعديل', row.updated_at ? dt(row.updated_at) : '-')}
+                    </div>
+                    <div class="border rounded-xl overflow-hidden">
+                        <table class="w-full text-sm"><thead><tr class="bg-slate-100 text-slate-600 text-xs">
+                            <th class="px-3 py-2 text-right">#</th><th class="px-3 py-2 text-right">البند</th><th class="px-3 py-2 text-right">القيمة</th>
+                        </tr></thead><tbody>${itemsHtml}</tbody></table>
+                    </div>
+                    <div class="flex items-center justify-between bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3">
+                        <span class="font-semibold text-emerald-800">الإجمالي</span>
+                        <span class="text-xl font-bold text-emerald-700">${money(row.grand_total)}</span>
+                    </div>
+                </div>
+                <div class="px-5 py-3 border-t bg-slate-50 flex justify-end">
+                    <button onclick="icuCloseViewBill()" class="px-4 py-2 rounded-lg bg-gray-200 hover:bg-gray-300 text-sm font-medium">إغلاق</button>
+                </div>
+            </div>`;
+        document.body.appendChild(wrap);
+        document.addEventListener('keydown', _icuViewEsc);
     };
 
     window.icuLoadBillForEdit = function (id) {
