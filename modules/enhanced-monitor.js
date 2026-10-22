@@ -18,6 +18,26 @@
     let editingOrderId = null;
     let cartItems = [];
 
+    // ============ DISPENSING DATE (v-dispensing-date) ============
+    // New entries must be dated on/after this day; the date can never be in the future
+    // (the SMC submission script rejects future dispensing dates).
+    const EM_DISPENSING_MIN_DATE = '2026-10-22';
+    let emSessionDispensingDate = '';   // set once by the user, kept after each save
+    let emEditOriginalDate = '';        // the date the order had when it was opened for edit
+
+    function emTodayLocal() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+    function emFmtDate(iso) {
+        if (!iso) return '—';
+        const p = String(iso).slice(0, 10).split('-');
+        return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : iso;
+    }
+    function emOnDispensingDateChange(v) {
+        if (!editingOrderId) emSessionDispensingDate = v || '';
+    }
+
     // ============ TABS / SORT / FILTER / SELECTION STATE (Pending vs Registered) ============
     let emAllOrders = [];            // full fetched dataset (both pending + registered/completed)
     let emCurrentTab = 'pending';    // 'pending' | 'registered'
@@ -174,6 +194,16 @@
                     </div>
                 </div>
 
+                <!-- Dispensing date: set once, applies to every service in the cart -->
+                <div class="grid md:grid-cols-2 gap-6 mt-4">
+                    <div>
+                        <label class="block text-sm font-medium mb-2">تاريخ الصرف *</label>
+                        <input type="date" id="emDispensingDate" max="${emTodayLocal()}"
+                               class="w-full p-3 border rounded-xl" onchange="emOnDispensingDateChange(this.value)">
+                        <div class="text-xs text-gray-500 mt-1">يُطبَّق على كل الخدمات في السلة، ويبقى محفوظاً بعد الحفظ لتسجيل قرارات أخرى بنفس التاريخ (من ${EM_DISPENSING_MIN_DATE.split('-').reverse().join('/')} فصاعداً)</div>
+                    </div>
+                </div>
+
                 <!-- Cart Section -->
                 <div class="mt-6 border rounded-xl p-4 bg-gray-50">
                     <h3 class="font-bold mb-3">🛒 سلة الخدمات</h3>
@@ -276,11 +306,11 @@
                                 </select>
                             </div>
                             <div class="flex items-center gap-1">
-                                <label class="text-xs text-gray-500 whitespace-nowrap">من:</label>
+                                <label class="text-xs text-gray-500 whitespace-nowrap">صرف من:</label>
                                 <input type="date" id="enhancedDecreeFilterFrom" class="p-1.5 border rounded-lg text-sm">
                             </div>
                             <div class="flex items-center gap-1">
-                                <label class="text-xs text-gray-500 whitespace-nowrap">إلى:</label>
+                                <label class="text-xs text-gray-500 whitespace-nowrap">صرف إلى:</label>
                                 <input type="date" id="enhancedDecreeFilterTo" class="p-1.5 border rounded-lg text-sm">
                             </div>
                             <div class="flex items-center gap-1">
@@ -631,7 +661,7 @@
                         <div class="text-sm text-gray-500 mt-1">
                             ${order.items?.map(i => `• ${escapeHtml(i.service_item_name)} (${i.quantity} × ${i.unit_price.toLocaleString()}) = ${i.total_value.toLocaleString()} ج.م`).join('<br>') || 'لا توجد خدمات'}
                         </div>
-                        <div class="text-xs text-gray-400 mt-1">تاريخ التسجيل: ${new Date(order.created_at).toLocaleDateString('ar-EG')}</div>
+                        <div class="text-xs text-gray-400 mt-1">تاريخ التسجيل: ${new Date(order.created_at).toLocaleDateString('ar-EG')} — تاريخ الصرف: ${emFmtDate(order.dispensing_date)}</div>
                         <div class="text-xs text-gray-400">تم بواسطة: ${escapeHtml(createdByName)}</div>
                     </div>
                 `;
@@ -874,6 +904,25 @@
             return;
         }
 
+        // ── dispensing date (required) ──
+        const dispensingDate = (document.getElementById('emDispensingDate')?.value || '').trim();
+        if (!dispensingDate) {
+            window.showToast('الرجاء تحديد تاريخ الصرف', 'error');
+            return;
+        }
+        if (dispensingDate > emTodayLocal()) {
+            window.showToast('تاريخ الصرف لا يمكن أن يكون في المستقبل', 'error');
+            return;
+        }
+        // Editing an old order and leaving its date untouched keeps it (even if older than the minimum).
+        const keepOwnDate = !!(editingOrderId && emEditOriginalDate && dispensingDate === emEditOriginalDate);
+        if (!keepOwnDate && dispensingDate < EM_DISPENSING_MIN_DATE) {
+            window.showToast(`تاريخ الصرف يجب أن يكون ${EM_DISPENSING_MIN_DATE.split('-').reverse().join('/')} أو بعده`, 'error');
+            return;
+        }
+        const itemDateOf = (item) => (keepOwnDate && item.dispensing_date) ? item.dispensing_date : dispensingDate;
+        const orderDate = cartItems.map(itemDateOf).sort().pop();   // latest dispensing date among the lines
+
         const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
@@ -926,7 +975,8 @@
                 service_type_name: item.service_type_name,
                 quantity: item.quantity,
                 unit_price: item.unit_price,
-                total_value: item.total_value
+                total_value: item.total_value,
+                dispensing_date: itemDateOf(item)
             }));
 
             const insertItems = (orderId) => axios.post(
@@ -941,6 +991,7 @@
                     patient_id: parseInt(patientId),
                     decree_number: decreeNumber,
                     notes: notes || null,
+                    dispensing_date: orderDate,
                     updated_at: new Date().toISOString()
                 }, { headers: headers });
 
@@ -972,6 +1023,7 @@
                     patient_id: parseInt(patientId),
                     decree_number: decreeNumber,
                     notes: notes || null,
+                    dispensing_date: orderDate,
                     current_status: 'closed',
                     status: 'pending',
                     created_by: userId
@@ -1067,6 +1119,7 @@
                     'الرقم القومي':     order.patients?.national_id || '-',
                     'رقم القرار':       order.decree_number,
                     'حالة التسجيل':     statusLabel,
+                    'تاريخ الصرف':      order.dispensing_date || '-',
                     'الخدمة':           '-',
                     'نوع الخدمة':       '-',
                     'الكمية':           '-',
@@ -1084,6 +1137,7 @@
                         'الرقم القومي':     idx === 0 ? (order.patients?.national_id || '-') : '',
                         'رقم القرار':       idx === 0 ? order.decree_number : '',
                         'حالة التسجيل':     idx === 0 ? statusLabel : '',
+                        'تاريخ الصرف':      item.dispensing_date || order.dispensing_date || '-',
                         'الخدمة':           item.service_item_name || '-',
                         'نوع الخدمة':       item.service_type_name || '-',
                         'الكمية':           item.quantity,
@@ -1168,8 +1222,8 @@
                 while (true) {
                     let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
                     q += searchFilter;
-                    if (fromDate) q += `&created_at=gte.${fromDate}T00:00:00`;
-                    if (toDate)   q += `&created_at=lte.${toDate}T23:59:59`;
+                    if (fromDate) q += `&dispensing_date=gte.${fromDate}`;
+                    if (toDate)   q += `&dispensing_date=lte.${toDate}`;
                     const chunk = await axios.get(q, { headers });
                     const rows = chunk.data || [];
                     orders = orders.concat(rows);
@@ -1330,6 +1384,7 @@
             case 'decree_number': return (order.decree_number || '').toString();
             case 'total_value': return order.total_value || 0;
             case 'item_count': return order.item_count || 0;
+            case 'dispensing_date': return (order.dispensing_date || '').toString();
             case 'created_by_name': return (order.created_by_name || '').toString();
             case 'created_at':
             default: return order.created_at ? new Date(order.created_at).getTime() : 0;
@@ -1487,6 +1542,7 @@
                             <th class="p-3 text-right">الحالة</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('item_count')">عدد الخدمات ${emSortIcon('item_count')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('total_value')">القيمة الإجمالية ${emSortIcon('total_value')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('dispensing_date')">تاريخ الصرف ${emSortIcon('dispensing_date')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_at')">تاريخ التسجيل ${emSortIcon('created_at')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_by_name')">تم بواسطة ${emSortIcon('created_by_name')}</th>
                             <th class="p-3 text-right">إجراءات</th>
@@ -1494,7 +1550,7 @@
                     </thead>
                     <tbody>
                         ${orders.length === 0 ? `
-                            <tr><td colspan="9" class="text-center text-gray-400 py-8">
+                            <tr><td colspan="10" class="text-center text-gray-400 py-8">
                                 ${isPendingTab ? 'لا توجد خدمات قيد الانتظار' : 'لا توجد خدمات مسجلة بعد'}
                             </td></tr>
                         ` : orders.map(order => `
@@ -1514,6 +1570,7 @@
                                 </td>
                                 <td class="p-3">${order.item_count || 0}</td>
                                 <td class="p-3">${(order.total_value || 0).toLocaleString()} ج.م<\/td>
+                                <td class="p-3 whitespace-nowrap">${emFmtDate(order.dispensing_date)}</td>
                                 <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
                                 <td class="p-3">${escapeHtml(order.created_by_name || 'غير معروف')}<\/td>
                                 <td class="p-3 whitespace-nowrap">
@@ -1572,6 +1629,7 @@
                         <td class="p-2 border">${escapeHtml(item.service_item_name) || '-'}</td>
                         <td class="p-2 border">${escapeHtml(item.service_type_name) || '-'}</td>
                         <td class="p-2 border">${item.quantity}</td>
+                        <td class="p-2 border whitespace-nowrap">${emFmtDate(item.dispensing_date || order.dispensing_date)}</td>
                         <td class="p-2 border">${item.unit_price.toLocaleString()} ج.م</td>
                         <td class="p-2 border">${item.total_value.toLocaleString()} ج.م</td>
                       </tr>
@@ -1605,6 +1663,7 @@
                         <div><strong>رقم القرار:</strong> ${escapeHtml(order.decree_number)}</div>
                         <div><strong>الحالة:</strong> ${order.current_status === 'open' ? '🟢 مفتوح' : '🔴 مغلق'}</div>
                         <div><strong>تاريخ التسجيل:</strong> ${new Date(order.created_at).toLocaleDateString('ar-EG')}</div>
+                        <div><strong>تاريخ الصرف:</strong> ${emFmtDate(order.dispensing_date)}</div>
                         ${order.notes ? `<div class="col-span-2"><strong>ملاحظات:</strong> ${escapeHtml(order.notes)}</div>` : ''}
                     </div>
 
@@ -1612,10 +1671,10 @@
                     <div class="overflow-x-auto">
                         <table class="w-full text-sm border">
                             <thead class="bg-gray-100">
-                                <tr><th class="p-2 border">الخدمة</th><th class="p-2 border">النوع</th><th class="p-2 border">الكمية</th><th class="p-2 border">سعر الوحدة</th><th class="p-2 border">الإجمالي</th></tr>
+                                <tr><th class="p-2 border">الخدمة</th><th class="p-2 border">النوع</th><th class="p-2 border">الكمية</th><th class="p-2 border">تاريخ الصرف</th><th class="p-2 border">سعر الوحدة</th><th class="p-2 border">الإجمالي</th></tr>
                             </thead>
-                            <tbody>${itemsHtml || '<tr><td colspan="5" class="text-center p-2">لا توجد خدمات</td>'}</tbody>
-                            <tfoot><tr class="bg-gray-50 font-bold"><td colspan="4" class="p-2 border">الإجمالي</td><td class="p-2 border">${grandTotal.toLocaleString()} ج.م</td></tr></tfoot>
+                            <tbody>${itemsHtml || '<tr><td colspan="6" class="text-center p-2">لا توجد خدمات</td></tr>'}</tbody>
+                            <tfoot><tr class="bg-gray-50 font-bold"><td colspan="5" class="p-2 border">الإجمالي</td><td class="p-2 border">${grandTotal.toLocaleString()} ج.م</td></tr></tfoot>
                         </table>
                     </div>
                 </div>
@@ -1657,7 +1716,13 @@
             document.getElementById('emDecreeNumber').value = order.decree_number;
             document.getElementById('emMonitorNotes').value = order.notes || '';
 
+            const itemDates = itemsRes.data.map(i => i.dispensing_date).filter(Boolean).sort();
+            emEditOriginalDate = order.dispensing_date || (itemDates.length ? itemDates[itemDates.length - 1] : '');
+            const dateEl = document.getElementById('emDispensingDate');
+            if (dateEl) dateEl.value = emEditOriginalDate;
+
             cartItems = itemsRes.data.map(item => ({
+                dispensing_date: item.dispensing_date || null,
                 service_item_id: item.service_item_id,
                 service_item_name: item.service_item_name,
                 service_type_id: item.service_type_id,
@@ -1866,6 +1931,7 @@
 
     function cancelEdit() {
         editingOrderId = null;
+        emEditOriginalDate = '';
         document.getElementById('emEditModeIndicator').classList.add('hidden');
         const saveBtn = document.getElementById('saveMonitorBtn');
         if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> تسجيل الخدمات للمتابعة';
@@ -1889,6 +1955,9 @@
         cartItems = [];
         renderCartTable();
         cancelEdit();
+        // The dispensing date is deliberately NOT cleared: it is set once and reused for the next entries.
+        const dateEl = document.getElementById('emDispensingDate');
+        if (dateEl) dateEl.value = emSessionDispensingDate;
     }
 
     function setupClickOutside() {
@@ -1939,6 +2008,7 @@
             window.editOrder = editOrder;
             window.markDecreeCompletedEnhanced = markDecreeCompletedEnhanced;
             window.cancelEdit = cancelEdit;
+            window.emOnDispensingDateChange = emOnDispensingDateChange;
             window.clearMonitorFormEnhanced = clearMonitorFormEnhanced;
             window.checkExistingServicesForDecree = checkExistingServicesForDecree;
             window.searchExistingSubmissions = searchExistingSubmissions;

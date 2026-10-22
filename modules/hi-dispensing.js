@@ -99,6 +99,109 @@
         return 'الخيار المناسب';
     }
 
+
+    // ══ v4.1 · EXPIRED APPROVALS (admins only) + PAST-ENTRIES DIALOG + ONE DISPENSING DATE PER SUBMISSION ══
+    // Admin = profiles.role === 'admin' (window.currentUserRole, set by permissions.js / loader.js / index.html) OR the app owner account.
+    const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';   // same id as shared-utils.js / loader.js
+    const USER_TABLE   = 'profiles';                       // auth uid → display name
+    const USER_NAME_COLS = ['full_name', 'username', 'email'];   // first non-empty column is shown
+    function isAdminUser() {
+        try {
+            if (window.AccessControl && typeof window.AccessControl.isOwner === 'function' && window.AccessControl.isOwner()) return true;
+            if (window.currentUser && window.currentUser.user && window.currentUser.user.id === OWNER_USER_ID) return true;
+            const role = window.currentUserRole || storageGet('_cachedUserRole');
+            return role === 'admin';
+        } catch (_) { return false; }
+    }
+    const approvalIsExpired = (a, today) => !!a && (a.status !== 'active' || (a.expiry_date && a.expiry_date < today));
+
+    function relabelDispenseDate() {
+        const inp = $('purchaseDate'); if (!inp) return;
+        let lb = document.querySelector('label[for="purchaseDate"]');
+        if (!lb && inp.parentNode) lb = inp.parentNode.querySelector('label');
+        if (lb && !lb.dataset.hiRelabeled) {
+            lb.textContent = 'تاريخ الصرف الفعلي (يُطبَّق على كل الأصناف المختارة)';
+            lb.dataset.hiRelabeled = '1';
+        }
+    }
+
+    let _histSeq = 0;
+    async function fetchPurchaseHistory(approvalId) {
+        const H = { headers: window.getHeaders() };
+        const rows = (await axios.get(
+            `${SUPABASE_URL}/rest/v1/purchases?select=id,service_item_id,quantity,unit_price,service_date,created_by,created_at` +
+            `&approval_id=eq.${U.intId(approvalId)}&order=service_date.desc,id.desc&limit=1000`, H)).data || [];
+        if (!rows.length) return [];
+
+        // item names: from the loaded catalogue first, the rest from the DB
+        const names = {};
+        (window.allServiceItemsForSearch || []).forEach(i => { names[i.id] = clean(i.item_name); });
+        const missing = [...new Set(rows.map(r => r.service_item_id))].filter(id => id != null && !(id in names));
+        if (missing.length) {
+            try {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/service_items_backup?select=id,item_name&id=in.(${missing.join(',')})&limit=1000`, H);
+                (r.data || []).forEach(i => { names[i.id] = clean(i.item_name); });
+            } catch (e) { console.warn('history: item names lookup failed', e); }
+        }
+        // submitting users (best effort — falls back to a short uid)
+        const users = {};
+        const uids = [...new Set(rows.map(r => r.created_by).filter(Boolean))];
+        if (uids.length && USER_TABLE) {
+            try {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/${USER_TABLE}?select=*&id=in.(${uids.join(',')})&limit=1000`, H);
+                (r.data || []).forEach(u => { users[u.id] = USER_NAME_COLS.map(c => u[c]).find(Boolean) || ''; });
+            } catch (e) { console.warn('history: user names lookup failed', e); }
+        }
+        return rows.map(r => ({
+            item: names[r.service_item_id] || ('#' + r.service_item_id),
+            qty: r.quantity, price: r.unit_price, date: r.service_date,
+            at: r.created_at,
+            by: r.created_by ? (users[r.created_by] || ('مستخدم ' + String(r.created_by).slice(0, 8))) : '—'
+        }));
+    }
+
+    function closeHistoryDialog() { const d = $('hiHistOverlay'); if (d) d.remove(); }
+    async function showApprovalHistory(approvalId) {
+        closeHistoryDialog();
+        if (!approvalId) return;
+        const my = ++_histSeq;
+        let rows;
+        try { rows = await fetchPurchaseHistory(approvalId); }
+        catch (e) { console.error('history error', e); U.toast('تعذر تحميل سجل الصرف السابق: ' + U.errMsg(e), 'error'); return; }
+        if (my !== _histSeq) return;                                  // user picked another approval meanwhile
+        if (!rows.length) { U.toast('لا توجد مشتريات سابقة مسجلة على هذه الموافقة', 'info'); return; }
+        const e = U.escapeHtml;
+        const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
+        const ov = document.createElement('div');
+        ov.id = 'hiHistOverlay'; ov.dir = 'rtl';
+        ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
+        ov.innerHTML = `
+          <div role="dialog" aria-modal="true" style="background:#fff;border-radius:18px;max-width:860px;width:100%;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 30px 60px -20px rgba(15,23,42,.5)">
+            <div style="padding:16px 20px;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;gap:10px">
+              <div><div style="font-weight:800;font-size:16px;color:#0f172a">سجل الصرف السابق على هذه الموافقة</div>
+                   <div style="font-size:12.5px;color:#64748b;margin-top:2px">${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))}</div></div>
+              <button type="button" data-hist-close style="border:0;background:#f1f5f9;border-radius:10px;padding:8px 14px;font-weight:700;cursor:pointer">إغلاق ✕</button>
+            </div>
+            <div style="overflow:auto;padding:0 8px 8px">
+              <table style="width:100%;border-collapse:collapse;font-size:13px">
+                <thead><tr style="position:sticky;top:0;background:#f8fafc;text-align:right">
+                  <th style="padding:10px 8px">اسم الصنف</th><th style="padding:10px 8px;text-align:center">الكمية</th>
+                  <th style="padding:10px 8px;text-align:center">تاريخ الصرف</th><th style="padding:10px 8px">المستخدم المسجِّل</th>
+                  <th style="padding:10px 8px;text-align:center">وقت التسجيل</th></tr></thead>
+                <tbody>${rows.map(r => `<tr style="border-top:1px solid #e2e8f0">
+                  <td style="padding:8px">${e(r.item)}</td>
+                  <td style="padding:8px;text-align:center;font-weight:700">${e(r.qty)}</td>
+                  <td style="padding:8px;text-align:center">${e(r.date || '—')}</td>
+                  <td style="padding:8px">${e(r.by)}</td>
+                  <td style="padding:8px;text-align:center;color:#64748b;font-size:12px">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
+                </tbody></table>
+            </div>
+          </div>`;
+        ov.addEventListener('click', ev => { if (ev.target === ov || (ev.target.closest && ev.target.closest('[data-hist-close]'))) closeHistoryDialog(); });
+        document.body.appendChild(ov);
+    }
+    document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeHistoryDialog(); });
+
     // ── styles (scoped to this screen) ───────────────────────────────────────
     function injectStyles() {
         if ($('hiDispStyle')) return;
@@ -472,6 +575,7 @@
         window.selectedPatientForPurchase = id;
         $('purchasePatientResults').classList.add('hidden');
         $('purchaseForm').classList.remove('hidden');
+        relabelDispenseDate();
         window.cartItems = [];
         _lastVariant = ''; _ddView = null;
         renderCartTable();
@@ -487,18 +591,21 @@
         selectApproval.innerHTML = '<option value="">جاري التحميل...</option>';
         try {
             const today = U.localISODate();
-            // only approvals that are still valid today (status can lag until updateExpiredApprovals runs)
+            // normal users: only approvals still valid today (status can lag until updateExpiredApprovals runs)
+            // admins: ALL approvals of the patient, expired ones are tagged and may receive late purchases
+            const admin = isAdminUser();
             const res = await axios.get(
-                `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,expiry_date` +
-                `&patient_id=eq.${U.intId(id)}&status=eq.active` +
-                `&or=(expiry_date.is.null,expiry_date.gte.${today})&order=issue_date.desc,id.desc`,
+                `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,expiry_date,status` +
+                `&patient_id=eq.${U.intId(id)}` +
+                (admin ? '' : `&status=eq.active&or=(expiry_date.is.null,expiry_date.gte.${today})`) +
+                `&order=issue_date.desc,id.desc`,
                 { headers: window.getHeaders() }
             );
             const rows = res.data || [];
             if (rows.length) {
                 selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' + rows.map(a =>
-                    `<option value="${U.escapeHtml(a.id)}" data-desc="${U.escapeHtml(a.description || '')}">` +
-                    `${U.escapeHtml(a.approval_number)} - ${U.escapeHtml(a.description || 'بدون وصف')}` +
+                    `<option value="${U.escapeHtml(a.id)}" data-desc="${U.escapeHtml(a.description || '')}" data-expired="${approvalIsExpired(a, today) ? '1' : ''}">` +
+                    `${approvalIsExpired(a, today) ? '⛔ منتهية · ' : ''}${U.escapeHtml(a.approval_number)} - ${U.escapeHtml(a.description || 'بدون وصف')}` +
                     `${a.expiry_date ? ' (ينتهي ' + U.escapeHtml(a.expiry_date) + ')' : ''}</option>`).join('');
                 if (rows.length === 1) { selectApproval.value = String(rows[0].id); onApprovalChange(); }   // convenience
             } else {
@@ -518,8 +625,9 @@
         const descDiv = $('approvalDescription');
         if (!sel || !descDiv) { updateReady(); return; }
         const opt = sel.options[sel.selectedIndex];
-        descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') : '';
+        descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') + (opt.dataset.expired ? '\n⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط' : '') : '';
         updateReady();
+        showApprovalHistory(sel.value);          // dialog with the entries already saved on this approval
     }
 
     // ── Service dropdown: list step, then (compound prices only) the variants step ──
@@ -867,7 +975,7 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap, 'اختيار الموافقة') + pill(/^\d{4}-\d{2}-\d{2}$/.test(dt || ''), 'تاريخ الخدمة') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+            pill(!!ap, 'اختيار الموافقة') + pill(/^\d{4}-\d{2}-\d{2}$/.test(dt || ''), 'تاريخ الصرف الفعلي') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
     }
 
     function renderCartTable() {
@@ -926,7 +1034,7 @@
         const items       = cart();
 
         if (approvalId === null)        { U.toast('اختر الموافقة', 'error'); return; }
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الخدمة', 'error'); return; }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الصرف الفعلي', 'error'); return; }
         if (!items.length)              { U.toast('أضف أصنافاً', 'error'); return; }
         if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
         const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
@@ -942,9 +1050,15 @@
             // the approval may have expired / been cancelled since it was selected
             const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,expiry_date&id=eq.${approvalId}`, { headers: window.getHeaders() });
             const ap = chk.data && chk.data[0];
-            if (!ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < serviceDate)) {
-                U.toast('هذه الموافقة لم تعد سارية في تاريخ الخدمة المحدد', 'error');
-                return;
+            const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < serviceDate);
+            if (lapsed) {
+                // only admins may record purchases on an expired approval (a cancelled one is never allowed)
+                const cancelled = !ap || /^(cancel+ed|rejected|deleted)$/i.test(String(ap.status || ''));
+                if (!isAdminUser() || cancelled) {
+                    U.toast(cancelled ? 'هذه الموافقة ملغاة ولا يمكن التسجيل عليها' : 'هذه الموافقة لم تعد سارية في تاريخ الخدمة المحدد — التسجيل على الموافقات المنتهية للمسؤولين فقط', 'error');
+                    return;
+                }
+                if (!confirm('⚠ هذه الموافقة منتهية. ستسجَّل المشتريات عليها بصلاحية المسؤول. هل تريد المتابعة؟')) return;
             }
 
             // first dispensing for a health-insurance patient who still has no الرقم التأميني / قانون الانتفاع: mandatory dialog.
@@ -1104,6 +1218,7 @@
     window.refreshServiceCatalog      = refreshServiceCatalog;
 
     injectStyles();
+    relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4 — unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.1 — admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();
