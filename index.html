@@ -2,6 +2,8 @@
 <html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Cache-Control" content="no-cache, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>RCM Daily Submissions And Transactions</title>
     <script src="https://cdn.tailwindcss.com"></script>
@@ -451,6 +453,7 @@
     // Called by SessionManager once the user has been idle for a full hour.
     // This is the ONLY path that should force the login screen back up.
     function handleSessionExpired() {
+        try { window.ActivityTracker && window.ActivityTracker.logoutNow('idle_expired'); } catch (_) {}   // activity log (token still present)
         if (typeof window.stopKeepAlive === 'function') window.stopKeepAlive();
         localStorage.clear();
         location.hash = '';
@@ -509,6 +512,10 @@
             _applyProfileToUI(profile);
             await _bootAppShell();
             _touchActivity(true);
+            try {   // activity log (tracker script loads just after this block, so wait for it if needed)
+                if (window.ActivityTracker) window.ActivityTracker.sessionRestore();
+                else window.addEventListener('load', function () { try { window.ActivityTracker && window.ActivityTracker.sessionRestore(); } catch (_) {} });
+            } catch (_) {}
             console.log('✅ Session restored — refresh kept the user logged in');
 
         } catch (e) {
@@ -542,6 +549,7 @@
             window.currentUser = currentUser;
             localStorage.setItem('_cachedUserId', currentUser.user.id);
             _touchActivity(true);
+            try { window.ActivityTracker && window.ActivityTracker.login(); } catch (_) {}   // activity log (right after auth, so it is recorded even if the app shell fails to boot)
 
             _updateConnecting('جاري تحميل ملف المستخدم…');
 
@@ -1661,6 +1669,7 @@
     }
     
     function logout() {
+        try { window.ActivityTracker && window.ActivityTracker.logoutNow('manual'); } catch (_) {}   // activity log (must run BEFORE localStorage.clear)
         if (typeof window.stopKeepAlive === 'function') window.stopKeepAlive();
         localStorage.clear();
         location.reload();
@@ -1702,11 +1711,14 @@
     attemptSessionRestore();
 </script>
 <!-- SHARED UTILITIES - Must be loaded before all other module scripts -->
-<script src="modules/shared-utils.js" onerror="alert('CRITICAL: modules/shared-utils.js failed to load — window.isAppOwner and other shared helpers are unavailable. Check that the file exists on the server at this exact path/case.'); console.error('shared-utils.js failed to load');"></script>
-<script src="modules/session_manager.js"></script>
-<script src="modules/app_cache.js"></script>
-<script src="modules/keepalive.js"></script>
-<script src="modules/router.js"></script>
-<script src="modules/loader.js"></script>
+<!-- ACTIVITY LOG: first, so every request of the session is counted -->
+<script src="modules/activity-tracker.js?v=20261022"></script>
+<script>try { ActivityTracker.init({ supabaseUrl: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY }); } catch (e) { console.warn('activity tracker not started', e); }</script>
+<script src="modules/shared-utils.js?v=20261022" onerror="alert('CRITICAL: modules/shared-utils.js failed to load — window.isAppOwner and other shared helpers are unavailable. Check that the file exists on the server at this exact path/case.'); console.error('shared-utils.js failed to load');"></script>
+<script src="modules/session_manager.js?v=20261022"></script>
+<script src="modules/app_cache.js?v=20261022"></script>
+<script src="modules/keepalive.js?v=20261022"></script>
+<script src="modules/router.js?v=20261022"></script>
+<script src="modules/loader.js?v=20261022"></script>
 </body>
 </html>
