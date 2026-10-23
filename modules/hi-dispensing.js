@@ -675,7 +675,7 @@
         const opt = sel.options[sel.selectedIndex];
         descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') + (opt.dataset.expired ? '\n⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط' : '') : '';
         updateReady();
-        showApprovalHistory(sel.value);          // dialog with the entries already saved on this approval
+        closeHistoryDialog();                    // v5: the previous-dispensing history opens ONLY when its button is clicked (never as an automatic popup)
         v5OnApproval(sel.value);
     }
 
@@ -1485,10 +1485,23 @@
         const wrap = mountSearchWrap(); if (!wrap || !wrap.parentNode) return null;
         p = document.createElement('div'); p.id = 'hiV5Panel'; p.dir = 'rtl'; p.style.display = 'none';
         p.innerHTML = `<div id="hiV5Draft"></div>
-            <div class="v5-row"><button type="button" class="v5-btn" data-v5="last">↻ تكرار آخر صرف</button><button type="button" class="v5-btn" data-v5="bundles">📦 حزم جاهزة</button></div>
+            <div class="v5-row"><button type="button" class="v5-btn" id="hiV5HistBtn" data-v5="history" style="display:none">🕘 سجل الصرف السابق</button><button type="button" class="v5-btn" data-v5="last">↻ تكرار آخر صرف</button><button type="button" class="v5-btn" data-v5="bundles">📦 حزم جاهزة</button></div>
             <div id="hiV5Chips"></div>`;
         wrap.parentNode.insertBefore(p, wrap);
         return p;
+    }
+    // shows the «سجل الصرف السابق» button (with the number of saved lines) only when this approval already has dispensing
+    async function v5HistoryCount(ap, seq) {
+        const b = $('hiV5HistBtn'); if (!b) return;
+        b.style.display = 'none';
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id&approval_id=eq.${U.intId(ap)}&limit=1`,
+                { headers: { ...window.getHeaders(), Prefer: 'count=exact', Range: '0-0', 'Range-Unit': 'items' } });
+            if (seq !== _v5Seq) return;
+            const m = /\/(\d+)$/.exec(String((r.headers && r.headers['content-range']) || ''));
+            const n = m ? parseInt(m[1], 10) : (r.data || []).length;
+            if (n > 0) { b.textContent = `🕘 سجل الصرف السابق (${n})`; b.style.display = ''; }
+        } catch (_) { if (seq === _v5Seq) { b.textContent = '🕘 سجل الصرف السابق'; b.style.display = ''; } }   // the count is decoration only
     }
     async function v5OnApproval(ap) {
         _v5Approval = ap || '';
@@ -1497,6 +1510,7 @@
         if (!_v5Approval) { p.style.display = 'none'; return; }
         p.style.display = '';
         v5RenderDraftBanner();
+        v5HistoryCount(_v5Approval, seq);
         const chips = $('hiV5Chips'); if (chips) chips.innerHTML = '';
         try {
             const rows = await v5Rpc('hi_frequent_items', { p_approval_id: parseInt(_v5Approval, 10), p_limit: 10 });
@@ -1630,7 +1644,8 @@
         const t = ev.target && ev.target.closest ? ev.target.closest('[data-v5],[data-act="clear"]') : null; if (!t) return;
         if (t.dataset.act === 'clear') { setTimeout(() => { if (!cart().length && _v5Approval) { v5DropDraft(_v5Approval); v5RenderDraftBanner(); } }, 0); return; }
         const a = t.dataset.v5, idx = parseInt(t.dataset.idx, 10);
-        if (a === 'last') v5LastSessions();
+        if (a === 'history') showApprovalHistory(_v5Approval);
+        else if (a === 'last') v5LastSessions();
         else if (a === 'bundles') v5Bundles();
         else if (a === 'chip') { try { await ensureCatalog(); } catch (_) { return; } const it = (window.allServiceItemsForSearch || []).find(i => String(i.id) === String(t.dataset.id)); if (it) selectServiceItem(it.id, it.item_name, it._price); }
         else if (a === 'draft-restore') {
