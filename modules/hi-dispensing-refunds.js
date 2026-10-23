@@ -1,474 +1,340 @@
-/* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «مرتجع صرف» · formerly refunds.js ══ */
+/* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «مرتجع صرف» · v2 ══ */
 /**
- * Refunds Module - Process refunds with obligatory reason
- * Patched: no inline-JS/HTML injection (names/ids never go into onclick strings),
- * PostgREST filter values sanitised + URL-encoded, patients!inner so name search really filters,
- * stale selected-patient bug fixed, race-safe refund (is_refunded=false guard + rollback of the
- * refund record), claim only flagged when still 'claimed', permission check, double-submit guard,
- * results capped/paged, local helpers instead of a private escapeHtml.
+ * Refunds v2
+ *  • partial refunds BY QUANTITY (return 1 of 5) — a stay period can only be refunded whole
+ *  • claimed purchases are LOCKED: they are shown (with their claim number) but can never be refunded
+ *  • one atomic server call (hi_refund_purchase) instead of three client requests + manual rollback
+ *  • redesigned screen: status tabs, results grouped per approval, refund drawer with live totals
+ * Needs: hi_workflow_v5.sql
  */
-
-(function() {
-    console.log('🔄 Refunds Module loading...');
-
+(function () {
+    'use strict';
     window.refundsModuleReady = false;
 
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
-    const U = window.RCM;                                   // shared-utils.js (optional here: every helper has a fallback)
-    const esc = v => (U && U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
+    const U = window.RCM;
+    const esc = v => (U && U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
     const num = v => (U && U.num ? U.num(v) : (Number(v) || 0));
     const round2 = v => (U && U.round2 ? U.round2(v) : Math.round((Number(v) + Number.EPSILON) * 100) / 100);
-    const fmt = v => (U && U.money ? U.money(v) : num(v).toLocaleString());
+    const fmt = v => (U && U.money ? U.money(v) : num(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
     const errMsg = e => (U && U.errMsg ? U.errMsg(e) : (e?.response?.data?.message || e?.message || ''));
-    const getHeaders = () => ({ ...(window.getHeaders ? window.getHeaders() : {}), 'Content-Type': 'application/json' });
-    const userId = () => (U && U.userId ? U.userId() : window.currentUser?.user?.id) || null;
+    const hdr = () => ({ ...(window.getHeaders ? window.getHeaders() : {}), 'Content-Type': 'application/json' });
+    const toast = (m, t) => { if (window.showToast) window.showToast(m, t || 'info'); };
+    const $ = id => document.getElementById(id);
 
-    const MAX_ROWS = 500;                                   // refund search is a lookup, not a report
+    const MAX_ROWS = 500;
+    const REASONS = [
+        ['wrong_entry', 'إدخال خاطئ (كمية/سعر/صنف)'], ['accidental_submit', 'تم الإدخال عن طريق الخطأ'], ['duplicate', 'إدخال مكرر'],
+        ['expired_approval', 'موافقة منتهية عند التسجيل'], ['patient_cancelled', 'إلغاء من المريض'], ['insurance_rejection', 'رفض من التأمين'], ['other', 'سبب آخر']
+    ];
 
-    let currentRefundPurchase = null;
-    let selectedRefundPatientId = null;
-    let selectedRefundLabel = '';
-    let refundSearchDebounceTimer = null;
-    let patientSearchSeq = 0;
-    let purchaseSearchSeq = 0;
-    let purchaseRows = [];                                  // rows currently on screen (buttons carry an index only)
-    let _refunding = false;
+    let mode = 'open';                       // open | claimed | refunded
+    let rows = [];                           // purchases currently on screen
+    let claimNo = {};                        // claim id → claim number
+    let current = null;                      // purchase being refunded
+    let patientId = null, patientLabel = '';
+    let pSeq = 0, sSeq = 0, busy = false, debounce = null;
 
     function canRefund() {
         if (window.AccessControl && window.AccessControl.canAccess) return window.AccessControl.canAccess('refunds');
         return typeof window.hasPermission === 'function' ? window.hasPermission('refund_purchase') : false;
     }
+    const filterValue = s => encodeURIComponent(String(s || '').replace(/[,()*%\\"]/g, ' ').trim());
 
-    // Value that is placed inside a PostgREST filter: drop the characters that have meaning in the
-    // filter grammar (, ( ) * % \ ") then URL-encode.
-    function filterValue(s) {
-        return encodeURIComponent(String(s || '').replace(/[,()*%\\"]/g, ' ').trim());
+    function injectStyles() {
+        if ($('rfStyle')) return;
+        const st = document.createElement('style'); st.id = 'rfStyle';
+        st.textContent = `
+        #refundsSection .rf-wrap{max-width:1100px;margin:0 auto}
+        .rf-hero{background:linear-gradient(135deg,#be123c,#e11d48);color:#fff;border-radius:18px;padding:18px 22px;margin-bottom:14px}
+        .rf-hero h2{font-size:21px;font-weight:800;margin:0}.rf-hero p{opacity:.9;font-size:13px;margin:4px 0 0}
+        .rf-panel{background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:14px;margin-bottom:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+        .rf-filters{display:grid;grid-template-columns:2fr 1.3fr 1fr auto;gap:10px;align-items:end}
+        @media(max-width:800px){.rf-filters{grid-template-columns:1fr 1fr}}
+        .rf-filters label{display:block;font-size:12px;font-weight:700;color:#475569;margin-bottom:4px}
+        .rf-in{width:100%;border:1px solid #cbd5e1;border-radius:11px;padding:9px 12px;font-size:14px;background:#fff}
+        .rf-in:focus{outline:2px solid #fda4af;border-color:#e11d48}
+        .rf-btn{border:0;border-radius:11px;padding:10px 18px;font-weight:800;cursor:pointer;background:#e11d48;color:#fff}
+        .rf-btn:hover{background:#be123c}.rf-btn:disabled{opacity:.5;cursor:not-allowed}
+        .rf-btn.sec{background:#e2e8f0;color:#334155}.rf-btn.sec:hover{background:#cbd5e1}
+        .rf-tabs{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}
+        .rf-tab{border:1px solid #e2e8f0;background:#f8fafc;border-radius:999px;padding:6px 14px;font-size:13px;font-weight:700;cursor:pointer;color:#475569}
+        .rf-tab.on{background:#fff1f2;border-color:#e11d48;color:#be123c}
+        .rf-grp{background:#fff;border:1px solid #e5e7eb;border-radius:14px;margin-bottom:10px;overflow:hidden}
+        .rf-gh{background:#f8fafc;padding:10px 14px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-bottom:1px solid #e5e7eb}
+        .rf-gh b{font-size:14px}.rf-gh span{font-size:12px;color:#64748b}
+        .rf-row{display:grid;grid-template-columns:2.4fr .8fr .9fr 1fr 1fr auto;gap:8px;padding:9px 14px;border-bottom:1px solid #f1f5f9;align-items:center;font-size:13px}
+        .rf-row:last-child{border-bottom:0}
+        @media(max-width:800px){.rf-row{grid-template-columns:1fr 1fr}}
+        .rf-it{font-weight:700}.rf-tag{display:inline-block;font-size:11px;border-radius:999px;padding:1px 8px;margin-inline-start:6px;background:#fef3c7;color:#92400e}
+        .rf-lock{background:#f1f5f9;color:#475569;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+        .rf-do{border:1px solid #fecdd3;background:#fff1f2;color:#be123c;border-radius:9px;padding:5px 14px;font-weight:800;cursor:pointer}
+        .rf-do:hover{background:#ffe4e6}
+        .rf-empty{text-align:center;color:#94a3b8;padding:36px 0;font-size:14px}
+        .rf-pick{position:absolute;z-index:60;background:#fff;border:1px solid #e2e8f0;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.15);width:100%;max-height:230px;overflow:auto;margin-top:4px}
+        .rf-pick div.rf-pi{padding:9px 12px;cursor:pointer;border-bottom:1px solid #f1f5f9}.rf-pick div.rf-pi:hover{background:#fff1f2}
+        .rf-ovl{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9998;display:none;align-items:center;justify-content:center;padding:12px}
+        .rf-ovl.on{display:flex}
+        .rf-card{background:#fff;border-radius:18px;width:520px;max-width:100%;max-height:92vh;overflow:auto;box-shadow:0 25px 60px rgba(0,0,0,.35)}
+        .rf-ch{background:#fff1f2;padding:14px 18px;border-bottom:1px solid #fecdd3;border-radius:18px 18px 0 0}.rf-ch h3{margin:0;font-size:17px;font-weight:800;color:#9f1239}
+        .rf-cb{padding:16px 18px}
+        .rf-det{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.8}
+        .rf-qty{display:flex;align-items:center;gap:8px;margin:6px 0}
+        .rf-qty button.s{width:34px;height:34px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;font-size:18px;font-weight:800;cursor:pointer}
+        .rf-qty input{width:90px;text-align:center;font-size:18px;font-weight:800;border:2px solid #e11d48;border-radius:10px;padding:5px}
+        .rf-sum{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+        .rf-sum div{background:#fff1f2;border-radius:11px;padding:8px 10px;font-size:12px;color:#9f1239}.rf-sum b{display:block;font-size:16px;margin-top:2px}
+        .rf-sum div.k{background:#f0fdf4;color:#166534}
+        .rf-rs{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}
+        .rf-rs label{border:1px solid #e2e8f0;border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer;background:#fff}
+        .rf-rs input{display:none}.rf-rs label:has(input:checked){background:#e11d48;color:#fff;border-color:#e11d48}
+        .rf-note{font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:6px 10px;margin:6px 0}
+        .rf-foot{display:flex;gap:8px;padding:12px 18px;border-top:1px solid #f1f5f9}.rf-foot button{flex:1}
+        .rf-recent summary{cursor:pointer;font-weight:800;font-size:14px;color:#475569}
+        .rf-recent table{width:100%;font-size:12.5px;margin-top:8px;border-collapse:collapse}.rf-recent td,.rf-recent th{padding:5px 8px;border-bottom:1px solid #f1f5f9;text-align:right}`;
+        document.head.appendChild(st);
     }
 
     function createRefundsSection() {
-        const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
-        if (!mainContainer) return false;
-
-        if (document.getElementById('refundsSection')) return true;
-
-        const refundsSection = document.createElement('div');
-        refundsSection.id = 'refundsSection';
-        refundsSection.className = 'section hidden';
-        refundsSection.innerHTML = `
-            <div class="bg-white rounded-xl shadow p-6">
-                <h2 class="text-2xl font-bold mb-6">تسجيل مرتجع صرف - Refund Request</h2>
-
-                <div class="grid md:grid-cols-4 gap-4 mb-6">
-                    <div>
-                        <label class="block text-sm font-medium mb-2">بحث عن مريض</label>
-                        <div class="relative">
-                            <input type="text" id="refundPatientSearch"
-                                   placeholder="أدخل الاسم أو الرقم القومي"
-                                   class="w-full p-3 border rounded-xl"
-                                   autocomplete="off"
-                                   onkeyup="searchPatientsForRefund()"
-                                   onfocus="searchPatientsForRefund()">
-                            <div id="refundPatientResults" class="absolute z-50 w-full mt-1 border rounded-xl max-h-48 overflow-y-auto hidden bg-white shadow-lg"></div>
-                        </div>
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">رقم الموافقة</label>
-                        <input type="text" id="refundApprovalSearch" placeholder="رقم الموافقة" class="w-full p-3 border rounded-xl">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">من تاريخ</label>
-                        <input type="date" id="refundDateFrom" class="w-full p-3 border rounded-xl">
-                    </div>
-                    <div class="flex items-end">
-                        <button onclick="searchPurchasesForRefund()" class="bg-indigo-600 text-white px-4 py-3 rounded-xl w-full hover:bg-indigo-700 transition">بحث</button>
-                    </div>
-                </div>
-
-                <div id="refundResults" class="overflow-x-auto">
-                    <div class="text-center text-gray-400 py-8">ابحث عن عملية صرف</div>
-                </div>
+        const main = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
+        if (!main) return false;
+        if ($('refundsSection')) return true;
+        injectStyles();
+        const sec = document.createElement('div');
+        sec.id = 'refundsSection'; sec.className = 'section hidden'; sec.dir = 'rtl';
+        sec.innerHTML = `
+        <div class="rf-wrap">
+          <div class="rf-hero"><h2>↩ مرتجع صرف</h2><p>يمكن ارتجاع الصرف <b>غير المُطالَب به</b> فقط — كليًا أو بكمية جزئية. البنود الداخلة في مطالبة مقفلة ولا تُعدَّل.</p></div>
+          <div class="rf-panel">
+            <div class="rf-filters">
+              <div style="position:relative"><label>المريض (الاسم أو الرقم القومي)</label>
+                <input id="refundPatientSearch" class="rf-in" autocomplete="off" placeholder="اكتب حرفين على الأقل…">
+                <div id="refundPatientResults" class="rf-pick hidden"></div></div>
+              <div><label>رقم الموافقة</label><input id="refundApprovalSearch" class="rf-in" placeholder="رقم الموافقة"></div>
+              <div><label>من تاريخ</label><input id="refundDateFrom" type="date" class="rf-in"></div>
+              <div><button type="button" class="rf-btn" data-rf="search">بحث</button></div>
             </div>
-
-            <!-- Refund Modal -->
-            <div id="refundModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50">
-                <div class="bg-white rounded-xl p-6 w-[500px] max-w-[95vw] max-h-[90vh] overflow-y-auto">
-                    <h3 class="font-bold text-lg mb-4">تأكيد الارتجاع</h3>
-                    <div id="refundPurchaseDetails" class="mb-4 p-3 bg-gray-50 rounded"></div>
-
-                    <label class="block text-sm font-medium mb-2">سبب الارتجاع *</label>
-                    <select id="refundReason" class="w-full p-2 border rounded mb-3" onchange="toggleOtherReason()">
-                        <option value="">اختر السبب</option>
-                        <option value="wrong_entry">إدخال خاطئ (كمية/سعر/صنف)</option>
-                        <option value="expired_approval">موافقة منتهية عند التسجيل</option>
-                        <option value="accidental_submit">تم الإدخال عن طريق الخطأ</option>
-                        <option value="duplicate">إدخال مكرر</option>
-                        <option value="patient_cancelled">إلغاء من المريض</option>
-                        <option value="insurance_rejection">رفض من التأمين</option>
-                        <option value="other">سبب آخر</option>
-                    </select>
-
-                    <div id="otherReasonDiv" class="hidden mb-3">
-                        <label class="block text-sm font-medium mb-2">توضيح السبب *</label>
-                        <textarea id="refundOtherReason" rows="2" class="w-full p-2 border rounded" placeholder="الرجاء توضيح سبب الارتجاع..."></textarea>
-                    </div>
-
-                    <label class="block text-sm font-medium mb-2">ملاحظات إضافية</label>
-                    <textarea id="refundNotes" rows="2" class="w-full p-2 border rounded mb-4" placeholder="أي تفاصيل إضافية..."></textarea>
-
-                    <div class="flex gap-2">
-                        <button id="refundConfirmBtn" onclick="confirmRefund()" class="bg-red-600 text-white px-4 py-2 rounded flex-1 hover:bg-red-700 transition">تأكيد الارتجاع</button>
-                        <button onclick="closeRefundModal()" class="bg-gray-300 px-4 py-2 rounded flex-1 hover:bg-gray-400 transition">إلغاء</button>
-                    </div>
-                </div>
+            <div class="rf-tabs" id="rfTabs">
+              <button type="button" class="rf-tab on" data-rf="tab" data-m="open">قابل للارتجاع</button>
+              <button type="button" class="rf-tab" data-rf="tab" data-m="claimed">🔒 مُطالَب به (مقفل)</button>
+              <button type="button" class="rf-tab" data-rf="tab" data-m="refunded">تم ارتجاعه</button>
             </div>
-        `;
-
-        // Sidebar button is owned by loader.js (access-control aware). The old injection used a selector
-        // that never matched the real sidebar and bypassed permissions, so it was removed.
-        mainContainer.appendChild(refundsSection);
+          </div>
+          <div id="refundResults"><div class="rf-empty">ابحث عن مريض أو رقم موافقة لعرض الصرف</div></div>
+          <div class="rf-panel rf-recent" id="rfRecent" style="display:none"></div>
+        </div>
+        <div id="refundModal" class="rf-ovl"><div class="rf-card">
+          <div class="rf-ch"><h3>تأكيد الارتجاع</h3></div>
+          <div class="rf-cb">
+            <div id="refundPurchaseDetails" class="rf-det"></div>
+            <div style="margin-top:12px;font-weight:800;font-size:13px">الكمية المرتجعة</div>
+            <div class="rf-qty"><button type="button" class="s" data-rf="qminus">−</button><input id="refundQty" type="number" min="1" step="1"><button type="button" class="s" data-rf="qplus">+</button>
+              <button type="button" class="rf-btn sec" style="padding:6px 12px" data-rf="qall">الكل</button></div>
+            <div id="rfStayNote" class="rf-note" style="display:none">بند الإقامة يُرتجع كاملًا فقط.</div>
+            <div class="rf-sum"><div>قيمة المرتجع<b id="rfAmt">0.00</b></div><div class="k">المتبقي بعد الارتجاع<b id="rfRem">—</b></div></div>
+            <div style="font-weight:800;font-size:13px">سبب الارتجاع *</div>
+            <div class="rf-rs" id="rfReasons">${REASONS.map(([v, l]) => `<label><input type="radio" name="refundReason" value="${v}">${l}</label>`).join('')}</div>
+            <div id="otherReasonDiv" style="display:none"><textarea id="refundOtherReason" rows="2" class="rf-in" placeholder="وضّح سبب الارتجاع…"></textarea></div>
+            <textarea id="refundNotes" rows="2" class="rf-in" style="margin-top:8px" placeholder="ملاحظات إضافية (اختياري)"></textarea>
+          </div>
+          <div class="rf-foot"><button type="button" id="refundConfirmBtn" class="rf-btn" data-rf="confirm">تأكيد الارتجاع</button><button type="button" class="rf-btn sec" data-rf="close">إلغاء</button></div>
+        </div></div>`;
+        main.appendChild(sec);
         return true;
     }
 
-    // ── Patient search ────────────────────────────────────────────────────
+    // ── patient picker ────────────────────────────────────────────────────
     function searchPatientsForRefund() {
-        const input = document.getElementById('refundPatientSearch');
-        const resultsDiv = document.getElementById('refundPatientResults');
-        const searchTerm = input.value.trim();
-
-        // typing after a patient was picked means the pick is no longer what the box says
-        if (selectedRefundPatientId && input.value !== selectedRefundLabel) {
-            selectedRefundPatientId = null;
-            selectedRefundLabel = '';
-        }
-
-        if (searchTerm.length < 2) {
-            resultsDiv.classList.add('hidden');
-            return;
-        }
-        if (searchTerm === selectedRefundLabel) return;     // focus on an already-selected patient
-
-        clearTimeout(refundSearchDebounceTimer);
-        refundSearchDebounceTimer = setTimeout(async () => {
-            const seq = ++patientSearchSeq;
-            const v = filterValue(searchTerm);
-            if (!v) return;
-
+        const input = $('refundPatientSearch'), box = $('refundPatientResults'); if (!input || !box) return;
+        const term = input.value.trim();
+        if (patientId && input.value !== patientLabel) { patientId = null; patientLabel = ''; }
+        if (term.length < 2) { box.classList.add('hidden'); return; }
+        if (term === patientLabel) return;
+        clearTimeout(debounce);
+        debounce = setTimeout(async () => {
+            const seq = ++pSeq, v = filterValue(term); if (!v) return;
             try {
-                const query = `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id` +
-                    `&or=(name.ilike.*${v}*,national_id.ilike.*${v}*)&order=name.asc&limit=10`;
-                const response = await axios.get(query, { headers: getHeaders() });
-                if (seq !== patientSearchSeq) return;       // a newer search already answered
-
-                const rows = response.data || [];
-                if (!rows.length) {
-                    resultsDiv.innerHTML = '<div class="p-3 text-gray-500 text-center">لا توجد نتائج</div>';
-                    resultsDiv.classList.remove('hidden');
-                    return;
-                }
-
-                resultsDiv.innerHTML = rows.map(patient => `
-                    <div class="p-3 hover:bg-indigo-50 cursor-pointer border-b refund-patient-item"
-                         data-id="${esc(patient.id)}" data-name="${esc(patient.name)}" data-nid="${esc(patient.national_id || '')}">
-                        <div class="font-medium">${esc(patient.name)}</div>
-                        <div class="text-sm text-gray-500">
-                            ${patient.national_id ? `الرقم القومي: ${esc(patient.national_id)}` : 'لا يوجد رقم قومي'}
-                        </div>
-                    </div>
-                `).join('');
-                resultsDiv.classList.remove('hidden');
-            } catch(e) {
-                if (seq !== patientSearchSeq) return;
-                console.error('Patient search error:', e);
-                let m = 'خطأ في البحث';
-                if (e.response?.status === 400) m = 'خطأ في صيغة البحث';
-                else if (e.response?.status === 401) m = 'يرجى تسجيل الدخول مرة أخرى';
-                else if (e.code === 'ERR_NETWORK') m = 'خطأ في الاتصال بالخادم. يرجى التحقق من الاتصال بالإنترنت';
-                resultsDiv.innerHTML = `<div class="p-3 text-red-500 text-center">${esc(m)}</div>`;
-                resultsDiv.classList.remove('hidden');
-            }
-        }, 400);
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id&or=(name.ilike.*${v}*,national_id.ilike.*${v}*)&order=name.asc&limit=10`, { headers: hdr() });
+                if (seq !== pSeq) return;
+                const list = r.data || [];
+                box.innerHTML = list.length ? list.map(p => `<div class="rf-pi" data-rf="pick" data-id="${esc(p.id)}" data-name="${esc(p.name)}" data-nid="${esc(p.national_id || '')}"><b>${esc(p.name)}</b><div style="font-size:12px;color:#64748b">${p.national_id ? esc(p.national_id) : 'بدون رقم قومي'}</div></div>`).join('')
+                    : '<div style="padding:10px;color:#94a3b8;text-align:center">لا توجد نتائج</div>';
+                box.classList.remove('hidden');
+            } catch (e) { if (seq === pSeq) { box.innerHTML = `<div style="padding:10px;color:#dc2626">${esc(errMsg(e) || 'خطأ في البحث')}</div>`; box.classList.remove('hidden'); } }
+        }, 350);
     }
-
-    function selectRefundPatient(patientId, patientName, nationalId) {
-        selectedRefundPatientId = patientId;
-        selectedRefundLabel = nationalId ? `${patientName} (${nationalId})` : patientName;
-        document.getElementById('refundPatientSearch').value = selectedRefundLabel;
-        document.getElementById('refundPatientResults').classList.add('hidden');
-        if (window.showToast) window.showToast(`تم اختيار المريض: ${esc(patientName)}`, 'success');
+    function selectRefundPatient(id, name, nid) {
+        patientId = id; patientLabel = nid ? `${name} (${nid})` : name;
+        $('refundPatientSearch').value = patientLabel; $('refundPatientResults').classList.add('hidden');
         searchPurchasesForRefund();
     }
 
-    // ── Purchases search ──────────────────────────────────────────────────
+    // ── search ────────────────────────────────────────────────────────────
     async function searchPurchasesForRefund() {
-        const patientText = document.getElementById('refundPatientSearch').value.trim();
-        const approvalNumber = document.getElementById('refundApprovalSearch').value.trim();
-        const dateFrom = document.getElementById('refundDateFrom').value;
-        const container = document.getElementById('refundResults');
-
-        if (!selectedRefundPatientId && patientText.length < 3 && !approvalNumber) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">يرجى البحث عن مريض أو رقم موافقة أولاً</div>';
-            return;
-        }
-
-        const seq = ++purchaseSearchSeq;
-        container.innerHTML = '<div class="text-center text-gray-400 py-8">جاري البحث...</div>';
-
+        const text = $('refundPatientSearch').value.trim(), apNo = $('refundApprovalSearch').value.trim(), from = $('refundDateFrom').value;
+        const box = $('refundResults');
+        if (!patientId && text.length < 3 && !apNo) { box.innerHTML = '<div class="rf-empty">اختر مريضًا أو اكتب رقم الموافقة أولًا</div>'; return; }
+        const seq = ++sSeq;
+        box.innerHTML = '<div class="rf-empty">جاري البحث…</div>';
         try {
-            // patients!inner is what makes the name filter drop non-matching purchases
-            // (without it PostgREST keeps the purchase and just nulls the embedded patient)
-            let query = `${SUPABASE_URL}/rest/v1/purchases?select=*,` +
-                `approvals!inner(approval_number,patient_id,patients!inner(id,name,national_id)),service_items_backup(item_name)` +
-                `&is_refunded=neq.true&order=service_date.desc,id.desc&limit=${MAX_ROWS}`;
-
-            if (selectedRefundPatientId) {
-                query += `&approvals.patient_id=eq.${encodeURIComponent(selectedRefundPatientId)}`;
-            } else if (patientText.length >= 3) {
-                const v = filterValue(patientText);
-                if (v) query += `&approvals.patients.name=ilike.*${v}*`;
+            let q = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,custom_item_name,stay_from,stay_to,claim_id,is_refunded,refund_id,` +
+                `approvals!inner(id,approval_number,patient_id,patients!inner(id,name,national_id)),service_items_backup(item_name)&order=service_date.desc,id.desc&limit=${MAX_ROWS}`;
+            if (mode === 'open') q += '&is_refunded=neq.true&claim_id=is.null';
+            else if (mode === 'claimed') q += '&is_refunded=neq.true&claim_id=not.is.null';
+            else q += '&is_refunded=eq.true';
+            if (patientId) q += `&approvals.patient_id=eq.${encodeURIComponent(patientId)}`;
+            else if (text.length >= 3) { const v = filterValue(text); if (v) q += `&approvals.patients.name=ilike.*${v}*`; }
+            if (apNo) { const a = filterValue(apNo); if (a) q += `&approvals.approval_number=ilike.*${a}*`; }
+            if (from) q += `&service_date=gte.${encodeURIComponent(from)}`;
+            const r = await axios.get(q, { headers: hdr() });
+            if (seq !== sSeq) return;
+            rows = r.data || [];
+            claimNo = {};
+            const ids = [...new Set(rows.map(p => p.claim_id).filter(Boolean))];
+            if (ids.length) {
+                try {
+                    const c = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,claim_number&id=in.(${ids.map(encodeURIComponent).join(',')})`, { headers: hdr() });
+                    (c.data || []).forEach(x => { claimNo[x.id] = x.claim_number; });
+                } catch (_) { /* claim numbers are decoration only */ }
             }
-            if (approvalNumber) {
-                const a = filterValue(approvalNumber);
-                if (a) query += `&approvals.approval_number=ilike.*${a}*`;
-            }
-            if (dateFrom) query += `&service_date=gte.${encodeURIComponent(dateFrom)}`;
-
-            const response = await axios.get(query, { headers: getHeaders() });
-            if (seq !== purchaseSearchSeq) return;
-
-            displayRefundResults(response.data || []);
-        } catch(e) {
-            if (seq !== purchaseSearchSeq) return;
-            console.error('Search error:', e);
-            let m = 'خطأ في البحث';
-            if (e.response?.status === 400) m = 'خطأ في صيغة البحث';
-            else if (e.response?.status === 401) m = 'يرجى تسجيل الدخول مرة أخرى';
-            else if (e.code === 'ERR_NETWORK') m = 'خطأ في الاتصال بالخادم. تأكد من اتصالك بالإنترنت';
-            else if (errMsg(e)) m = errMsg(e);
-
-            if (window.showToast) window.showToast(esc(m), 'error');
-            container.innerHTML = `<div class="text-center text-red-500 py-8">${esc(m)}</div>`;
+            if (seq !== sSeq) return;
+            render();
+        } catch (e) {
+            if (seq !== sSeq) return;
+            console.error('refund search', e);
+            box.innerHTML = `<div class="rf-empty" style="color:#dc2626">${esc(errMsg(e) || 'خطأ في البحث')}</div>`;
         }
     }
 
-    function displayRefundResults(purchases) {
-        const container = document.getElementById('refundResults');
-        purchaseRows = purchases || [];
-
-        if (!purchaseRows.length) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد فاتورة قابلة للارتجاع</div>';
-            return;
-        }
-
-        const canDo = canRefund();
-        const capped = purchaseRows.length >= MAX_ROWS
-            ? `<div class="mb-3 p-2 bg-amber-50 text-amber-700 rounded text-sm">تم عرض أول ${MAX_ROWS} نتيجة فقط — ضيّق البحث (رقم الموافقة أو التاريخ).</div>` : '';
-
-        container.innerHTML = `
-            ${capped}
-            <div class="overflow-x-auto">
-                <table class="w-full text-sm border">
-                    <thead class="bg-gray-100">
-                        <tr>
-                            <th class="p-3 border text-right">المريض</th>
-                            <th class="p-3 border text-right">الرقم القومي</th>
-                            <th class="p-3 border text-right">رقم الموافقة</th>
-                            <th class="p-3 border text-right">الصنف</th>
-                            <th class="p-3 border text-right">الكمية</th>
-                            <th class="p-3 border text-right">سعر الوحدة</th>
-                            <th class="p-3 border text-right">الإجمالي</th>
-                            <th class="p-3 border text-right">تاريخ الخدمة</th>
-                            <th class="p-3 border text-right">إجراءات</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${purchaseRows.map((p, i) => `
-                            <tr class="border-b hover:bg-gray-50">
-                                <td class="p-3">${esc(p.approvals?.patients?.name || '-')}</td>
-                                <td class="p-3">${esc(p.approvals?.patients?.national_id || '-')}</td>
-                                <td class="p-3 font-mono">${esc(p.approvals?.approval_number || '-')}</td>
-                                <td class="p-3">${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}${p.custom_item_name ? ' <span class="text-xs text-amber-700">(صنف آخر)</span>' : ''}${p.stay_from && p.stay_to ? `<div class="text-xs text-green-700">إقامة: ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</td>
-                                <td class="p-3">${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</td>
-                                <td class="p-3">${fmt(p.unit_price)}</td>
-                                <td class="p-3">${fmt(round2(num(p.quantity) * num(p.unit_price)))} ج.م</td>
-                                <td class="p-3">${esc(p.service_date || '-')}</td>
-                                <td class="p-3">
-                                    ${canDo
-                                        ? `<button data-idx="${i}" onclick="openRefundModal(${i})" class="bg-red-500 text-white px-3 py-1 rounded text-xs hover:bg-red-600 transition">استرجاع</button>`
-                                        : '-'}
-                                </td>
-                            </tr>
-                        `).join('')}
-                    </tbody>
-                </table>
-            </div>
-        `;
+    function render() {
+        const box = $('refundResults');
+        if (!rows.length) { box.innerHTML = `<div class="rf-empty">${mode === 'open' ? 'لا يوجد صرف قابل للارتجاع' : mode === 'claimed' ? 'لا يوجد صرف مُطالَب به' : 'لا توجد مرتجعات'}</div>`; return; }
+        const groups = new Map();
+        rows.forEach((p, i) => { const k = p.approvals?.id; if (!groups.has(k)) groups.set(k, []); groups.get(k).push([p, i]); });
+        const can = canRefund();
+        const cap = rows.length >= MAX_ROWS ? `<div class="rf-note">تم عرض أول ${MAX_ROWS} نتيجة — ضيّق البحث بالتاريخ أو رقم الموافقة.</div>` : '';
+        box.innerHTML = cap + [...groups.values()].map(list => {
+            const a = list[0][0].approvals || {}, pt = a.patients || {};
+            const sum = list.reduce((s, [p]) => s + round2(num(p.quantity) * num(p.unit_price)), 0);
+            return `<div class="rf-grp"><div class="rf-gh"><div><b>${esc(pt.name || '-')}</b> <span>· ${esc(pt.national_id || '')}</span></div>
+                <span>موافقة <b style="font-family:monospace">${esc(a.approval_number || '-')}</b> · ${list.length} بند · ${fmt(sum)} ج.م</span></div>
+                ${list.map(([p, i]) => rowHtml(p, i, can)).join('')}</div>`;
+        }).join('');
+    }
+    function rowHtml(p, i, can) {
+        const name = p.custom_item_name || p.service_items_backup?.item_name || '-';
+        const total = round2(num(p.quantity) * num(p.unit_price));
+        let act;
+        if (mode === 'open') act = can ? `<button type="button" class="rf-do" data-rf="open" data-i="${i}">ارتجاع</button>` : '<span class="rf-lock">لا صلاحية</span>';
+        else if (mode === 'claimed') act = `<span class="rf-lock">🔒 ${esc(claimNo[p.claim_id] || 'مطالبة #' + p.claim_id)}</span>`;
+        else act = '<span class="rf-lock">مُرتجع</span>';
+        return `<div class="rf-row"><div class="rf-it">${esc(name)}${p.custom_item_name ? '<span class="rf-tag">صنف آخر</span>' : ''}${p.stay_from ? `<div style="font-size:11px;color:#64748b;font-weight:400">🛏️ ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</div>
+            <div>${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</div><div>${fmt(p.unit_price)}</div><div><b>${fmt(total)}</b></div><div>${esc(p.service_date || '-')}</div><div>${act}</div></div>`;
     }
 
-    // Accepts the row index (new) or a purchase object (kept for any external caller)
-    function openRefundModal(ref) {
-        if (!canRefund()) {
-            if (window.showToast) window.showToast('غير مصرح لك بتسجيل المرتجعات', 'error');
-            return;
-        }
-        const purchase = (typeof ref === 'number') ? purchaseRows[ref] : ref;
-        if (!purchase) return;
-        currentRefundPurchase = purchase;
-
-        const claimNote = purchase.claim_id
-            ? '<div class="mt-2 p-2 bg-amber-50 text-amber-700 rounded text-xs">تنبيه: هذه العملية ضمن مطالبة مالية، وسيتم تعليم المطالبة كمعدّلة.</div>' : '';
-
-        document.getElementById('refundPurchaseDetails').innerHTML = `
-            <div class="space-y-2">
-                <div><strong>المريض:</strong> ${esc(purchase.approvals?.patients?.name)}</div>
-                <div><strong>الرقم القومي:</strong> ${esc(purchase.approvals?.patients?.national_id || '-')}</div>
-                <div><strong>رقم الموافقة:</strong> ${esc(purchase.approvals?.approval_number)}</div>
-                <div><strong>الصنف:</strong> ${esc(purchase.custom_item_name || purchase.service_items_backup?.item_name)}${purchase.custom_item_name ? ' (صنف آخر)' : ''}</div>
-                ${purchase.stay_from && purchase.stay_to ? `<div><strong>فترة الإقامة:</strong> ${esc(purchase.stay_from)} ← ${esc(purchase.stay_to)}</div>` : ''}
-                <div><strong>الكمية:</strong> ${esc(purchase.quantity)}${purchase.stay_from ? ' يوم' : ''}</div>
-                <div><strong>السعر:</strong> ${fmt(purchase.unit_price)} ج.م</div>
-                <div><strong>الإجمالي:</strong> ${fmt(round2(num(purchase.quantity) * num(purchase.unit_price)))} ج.م</div>
-                <div><strong>تاريخ الخدمة:</strong> ${esc(purchase.service_date)}</div>
-            </div>${claimNote}
-        `;
-
-        document.getElementById('refundReason').value = '';
-        document.getElementById('refundOtherReason').value = '';
-        document.getElementById('refundNotes').value = '';
-        document.getElementById('otherReasonDiv').classList.add('hidden');
-
-        const modal = document.getElementById('refundModal');
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
+    // ── refund drawer ─────────────────────────────────────────────────────
+    function openRefundModal(i) {
+        if (!canRefund()) { toast('غير مصرح لك بتسجيل مرتجع', 'error'); return; }
+        const p = rows[i]; if (!p) return;
+        if (p.claim_id) { toast('هذا الصرف مُطالَب به ولا يمكن ارتجاعه', 'error'); return; }
+        current = p;
+        const name = p.custom_item_name || p.service_items_backup?.item_name || '-';
+        $('refundPurchaseDetails').innerHTML = `<b>${esc(p.approvals?.patients?.name || '-')}</b> · موافقة ${esc(p.approvals?.approval_number || '-')}<br>
+            الصنف: <b>${esc(name)}</b> · التاريخ: ${esc(p.service_date)}<br>الكمية المسجلة: <b>${esc(p.quantity)}</b> × ${fmt(p.unit_price)} = <b>${fmt(round2(num(p.quantity) * num(p.unit_price)))} ج.م</b>`;
+        const q = $('refundQty'); q.max = p.quantity; q.step = Number.isInteger(num(p.quantity)) ? '1' : 'any'; q.value = p.quantity; q.disabled = !!p.stay_from;
+        $('rfStayNote').style.display = p.stay_from ? '' : 'none';
+        document.querySelectorAll('input[name="refundReason"]').forEach(r => { r.checked = false; });
+        $('refundOtherReason').value = ''; $('refundNotes').value = ''; $('otherReasonDiv').style.display = 'none';
+        calc(); $('refundModal').classList.add('on');
+        setTimeout(() => { const f = document.querySelector('input[name="refundReason"]'); if (f && f.focus) f.focus(); }, 50);
     }
-
+    function closeRefundModal() { $('refundModal').classList.remove('on'); current = null; }
     function toggleOtherReason() {
-        const reason = document.getElementById('refundReason').value;
-        document.getElementById('otherReasonDiv').classList.toggle('hidden', reason !== 'other');
+        const v = (document.querySelector('input[name="refundReason"]:checked') || {}).value;
+        $('otherReasonDiv').style.display = v === 'other' ? '' : 'none';
     }
-
+    function calc() {
+        if (!current) return;
+        const max = num(current.quantity); let q = num($('refundQty').value);
+        if (!(q > 0)) q = 0; if (q > max) q = max;
+        $('rfAmt').textContent = fmt(round2(q * num(current.unit_price))) + ' ج.م';
+        $('rfRem').textContent = q >= max ? 'لا شيء (ارتجاع كامل)' : (round2(max - q)) + ' × ' + fmt(current.unit_price);
+    }
     async function confirmRefund() {
-        if (_refunding) return;
-        const reason = document.getElementById('refundReason').value;
-        const otherReason = document.getElementById('refundOtherReason').value.trim();
-        const notes = document.getElementById('refundNotes').value.trim();
-        const toast = (m, t) => { if (window.showToast) window.showToast(m, t); };
-
-        if (!canRefund()) return toast('غير مصرح لك بتسجيل المرتجعات', 'error');
-        if (!reason) return toast('الرجاء اختيار سبب الارتجاع', 'error');
-        if (reason === 'other' && !otherReason) return toast('الرجاء توضيح سبب الارتجاع', 'error');
-
-        const purchase = currentRefundPurchase;               // keep a local copy: the modal can close while awaiting
-        if (!purchase) return toast('حدث خطأ، يرجى المحاولة مرة أخرى', 'error');
-
-        _refunding = true;
-        const btn = document.getElementById('refundConfirmBtn');
-        if (btn) btn.disabled = true;
-
-        const headers = { ...getHeaders(), Prefer: 'return=representation' };
-        const nowIso = new Date().toISOString();
-        let refundId = null;
-
+        if (busy || !current) return;
+        if (!canRefund()) { toast('غير مصرح لك بتسجيل مرتجع', 'error'); return; }
+        const reason = (document.querySelector('input[name="refundReason"]:checked') || {}).value;
+        const other = $('refundOtherReason').value.trim(), notes = $('refundNotes').value.trim();
+        const max = num(current.quantity), q = current.stay_from ? max : num($('refundQty').value);
+        if (!reason) { toast('اختر سبب الارتجاع', 'error'); return; }
+        if (reason === 'other' && !other) { toast('وضّح سبب الارتجاع', 'error'); return; }
+        if (!(q > 0) || q > max) { toast(`الكمية يجب أن تكون بين 1 و ${max}`, 'error'); return; }
+        const btn = $('refundConfirmBtn'); busy = true; btn.disabled = true; const old = btn.textContent; btn.textContent = '⏳ جارٍ الحفظ…';
         try {
-            // 1) refund record
-            const refundResponse = await axios.post(
-                `${SUPABASE_URL}/rest/v1/purchase_refunds`,
-                {
-                    purchase_id: purchase.id,
-                    refund_reason: reason === 'other' ? otherReason : reason,
-                    refund_reason_other: reason === 'other' ? otherReason : null,
-                    refunded_by: userId(),
-                    original_quantity: purchase.quantity,
-                    original_unit_price: purchase.unit_price,
-                    original_total: round2(num(purchase.quantity) * num(purchase.unit_price)),
-                    notes: notes || null,
-                    refunded_at: nowIso
-                },
-                { headers }
-            );
-            const rd = refundResponse.data;
-            refundId = Array.isArray(rd) ? rd[0]?.id : rd?.id;
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_refund_purchase`,
+                { p_purchase_id: current.id, p_quantity: q, p_reason: reason, p_reason_other: reason === 'other' ? other : null, p_notes: notes || null }, { headers: hdr() });
+            const d = r.data || {};
+            toast(d.full ? 'تم ارتجاع الصرف بالكامل' : `تم ارتجاع ${d.refunded_quantity} — المتبقي ${d.remaining_quantity}`, 'success');
+            closeRefundModal(); loadRecent();
+            await searchPurchasesForRefund();
+        } catch (e) {
+            const m = String(errMsg(e) || '');
+            toast(e?.response?.status === 404 && /hi_refund_purchase|PGRST202/.test(m) ? 'نفّذ ملف hi_workflow_v5.sql في قاعدة البيانات أولًا' : 'تعذر الارتجاع: ' + m, 'error');
+        } finally { busy = false; btn.disabled = false; btn.textContent = old; }
+    }
 
-            // 2) flag the purchase — only if it is STILL un-refunded (two users / double click)
-            const upd = await axios.patch(
-                `${SUPABASE_URL}/rest/v1/purchases?id=eq.${encodeURIComponent(purchase.id)}&is_refunded=neq.true`,
-                { is_refunded: true, refund_id: refundId || null, refunded_at: nowIso, claim_status: 'refunded' },
-                { headers }
-            );
-            if (!(upd.data || []).length) {
-                throw Object.assign(new Error('تم استرجاع هذه العملية بالفعل بواسطة مستخدم آخر'), { _already: true });
-            }
+    // ── recent refunds (audit glance) — optional, silently skipped if the relationship is missing ──
+    async function loadRecent() {
+        const box = $('rfRecent'); if (!box) return;
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchase_refunds?select=id,refund_reason,refunded_quantity,original_quantity,refunded_total,original_total,refunded_at,purchases(service_date,custom_item_name,service_items_backup(item_name),approvals(approval_number,patients(name)))&order=refunded_at.desc&limit=8`, { headers: hdr() });
+            const list = r.data || []; if (!list.length) { box.style.display = 'none'; return; }
+            const lbl = Object.fromEntries(REASONS);
+            box.style.display = '';
+            box.innerHTML = `<details><summary>آخر المرتجعات (${list.length})</summary><table><thead><tr><th>المريض</th><th>الصنف</th><th>الكمية</th><th>القيمة</th><th>السبب</th><th>التاريخ</th></tr></thead><tbody>${list.map(x => {
+                const p = x.purchases || {};
+                return `<tr><td>${esc(p.approvals?.patients?.name || '-')}</td><td>${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}</td>
+                <td>${esc(x.refunded_quantity ?? x.original_quantity)}</td><td>${fmt(x.refunded_total ?? x.original_total)}</td><td>${esc(lbl[x.refund_reason] || x.refund_reason)}</td><td>${esc((x.refunded_at || '').slice(0, 10))}</td></tr>`; }).join('')}</tbody></table></details>`;
+        } catch (_) { box.style.display = 'none'; }
+    }
 
-            // 3) claim bookkeeping: only an open ('claimed') claim becomes 'modified';
-            //    a closed/approved claim is never silently re-opened from here
-            if (purchase.claim_id) {
-                try {
-                    await axios.patch(
-                        `${SUPABASE_URL}/rest/v1/financial_claims?id=eq.${encodeURIComponent(purchase.claim_id)}&status=eq.claimed`,
-                        { status: 'modified' },
-                        { headers: { ...headers, Prefer: 'return=minimal' } }
-                    );
-                } catch (ce) {
-                    console.error('Refund saved but claim flag failed', ce);
-                    toast('تم الارتجاع لكن تعذّر تعليم المطالبة كمعدّلة — راجعها يدوياً', 'warning');
+    function wire() {
+        document.addEventListener('click', e => {
+            const t = e.target.closest ? e.target.closest('[data-rf]') : null;
+            if (t) {
+                const a = t.dataset.rf;
+                if (a === 'search') searchPurchasesForRefund();
+                else if (a === 'tab') { mode = t.dataset.m; document.querySelectorAll('#rfTabs .rf-tab').forEach(b => b.classList.toggle('on', b === t)); searchPurchasesForRefund(); }
+                else if (a === 'pick') selectRefundPatient(t.dataset.id, t.dataset.name, t.dataset.nid);
+                else if (a === 'open') openRefundModal(parseInt(t.dataset.i, 10));
+                else if (a === 'close') closeRefundModal();
+                else if (a === 'confirm') confirmRefund();
+                else if (a === 'qminus' || a === 'qplus' || a === 'qall') {
+                    if (!current || current.stay_from) return;
+                    const q = $('refundQty'), max = num(current.quantity); let v = num(q.value) || 1;
+                    v = a === 'qall' ? max : a === 'qplus' ? v + 1 : v - 1; q.value = Math.max(1, Math.min(max, v)); calc();
                 }
-            }
-
-            toast('تم تسجيل العملية بنجاح', 'success');
-            closeRefundModal();
-
-            selectedRefundPatientId = null;
-            selectedRefundLabel = '';
-            document.getElementById('refundPatientSearch').value = '';
-            purchaseRows = [];
-            document.getElementById('refundResults').innerHTML = '<div class="text-center text-gray-400 py-8">ابحث عن عملية صرف لاسترجاعها</div>';
-
-        } catch(e) {
-            console.error('Refund error:', e);
-            // undo the refund record so there is never a refund row for a purchase that stayed active
-            if (refundId) {
-                try {
-                    await axios.delete(`${SUPABASE_URL}/rest/v1/purchase_refunds?id=eq.${encodeURIComponent(refundId)}`,
-                        { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
-                } catch (re) { console.error('refund rollback failed', re); }
-            }
-            toast(e._already ? e.message : ('خطأ في معالجة الاسترجاع: ' + esc(errMsg(e) || '')), 'error');
-        } finally {
-            _refunding = false;
-            if (btn) btn.disabled = false;
-        }
-    }
-
-    function closeRefundModal() {
-        const modal = document.getElementById('refundModal');
-        if (modal) {
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-        }
-        currentRefundPurchase = null;
-    }
-
-    // Delegated click handler for the patient dropdown (no inline JS built from patient data)
-    function setupClickListeners() {
-        document.addEventListener('click', function(e) {
-            const item = e.target.closest && e.target.closest('.refund-patient-item');
-            if (item) {
-                selectRefundPatient(item.dataset.id, item.dataset.name, item.dataset.nid);
                 return;
             }
-            const searchInput = document.getElementById('refundPatientSearch');
-            const resultsDiv = document.getElementById('refundPatientResults');
-            if (searchInput && resultsDiv && !searchInput.contains(e.target) && !resultsDiv.contains(e.target)) {
-                resultsDiv.classList.add('hidden');
-            }
+            const box = $('refundPatientResults'), inp = $('refundPatientSearch');
+            if (box && inp && !box.contains(e.target) && e.target !== inp) box.classList.add('hidden');
+            if (e.target && e.target.id === 'refundModal') closeRefundModal();
         });
+        document.addEventListener('input', e => {
+            if (e.target.id === 'refundPatientSearch') searchPatientsForRefund();
+            else if (e.target.id === 'refundQty') calc();
+        });
+        document.addEventListener('change', e => { if (e.target.name === 'refundReason') toggleOtherReason(); });
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && $('refundModal') && $('refundModal').classList.contains('on')) closeRefundModal();
+            if (e.key === 'Enter' && (e.target.id === 'refundApprovalSearch' || e.target.id === 'refundDateFrom')) searchPurchasesForRefund();
+        });
+        document.addEventListener('focusin', e => { if (e.target.id === 'refundPatientSearch') searchPatientsForRefund(); });
     }
 
     function init() {
-        console.log('🔄 Initializing Refunds Module...');
-
         try {
             createRefundsSection();
-
             window.searchPatientsForRefund = searchPatientsForRefund;
             window.selectRefundPatient = selectRefundPatient;
             window.searchPurchasesForRefund = searchPurchasesForRefund;
@@ -476,21 +342,10 @@
             window.confirmRefund = confirmRefund;
             window.closeRefundModal = closeRefundModal;
             window.toggleOtherReason = toggleOtherReason;
-
-            setupClickListeners();
-
-            console.log('✅ Refunds Module ready');
+            wire(); loadRecent();
             window.refundsModuleReady = true;
-
-        } catch(e) {
-            console.error('❌ Refunds Module failed:', e);
-            window.refundsModuleReady = false;
-        }
+            console.log('✅ Refunds v2 ready (partial refunds · claimed lines locked · atomic server call)');
+        } catch (e) { console.error('❌ Refunds module failed:', e); window.refundsModuleReady = false; }
     }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();

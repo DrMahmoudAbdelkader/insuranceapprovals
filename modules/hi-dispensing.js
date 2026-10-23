@@ -148,7 +148,7 @@
         let lb = document.querySelector('label[for="purchaseDate"]');
         if (!lb && inp.parentNode) lb = inp.parentNode.querySelector('label');
         if (lb && !lb.dataset.hiRelabeled) {
-            lb.textContent = 'تاريخ الصرف الفعلي (يُطبَّق على كل الأصناف المختارة)';
+            lb.textContent = 'تاريخ الصرف الفعلي (يُطبَّق على كل البنود — ويمكن تحديد تاريخ مختلف لأي بند من السلة)';
             lb.dataset.hiRelabeled = '1';
         }
     }
@@ -192,58 +192,47 @@
         }));
     }
 
-    // ── v4.3: previous dispensings on the chosen approval — shown ON DEMAND in a panel under the approval (no popup) ──
-    function ensureHistBox() {
-        let box = $('hiHistBox');
-        if (!box) {
-            const d = $('approvalDescription'); if (!d || !d.parentNode) return null;
-            box = document.createElement('div'); box.id = 'hiHistBox'; box.dir = 'rtl';
-            d.parentNode.insertBefore(box, d.nextSibling);
-        }
-        return box;
-    }
-    const HIST_BTN_TXT = '📜 عرض الصرف السابق على هذه الموافقة';
-    function resetHistory(approvalId) {              // called when the approval (or patient) changes: button only, panel closed
-        _histSeq++;
-        const box = ensureHistBox(); if (!box) return;
-        box.innerHTML = approvalId
-            ? `<button type="button" class="pe-histbtn" data-act="togglehist" data-aid="${U.escapeHtml(approvalId)}">${HIST_BTN_TXT}</button><div id="hiHistPanel"></div>`
-            : '';
-    }
-    async function toggleHistory(btn) {
-        const panel = $('hiHistPanel'); if (!btn || !panel) return;
-        if (panel.innerHTML) { panel.innerHTML = ''; btn.textContent = HIST_BTN_TXT; _histSeq++; return; }   // second press hides it
-        await loadHistoryPanel(btn.dataset.aid);
-        if ($('hiHistPanel') && $('hiHistPanel').innerHTML) btn.textContent = '🔼 إخفاء الصرف السابق';
-    }
-    async function loadHistoryPanel(approvalId) {
-        const panel = $('hiHistPanel'); if (!panel || !approvalId) return;
+    function closeHistoryDialog() { const d = $('hiHistOverlay'); if (d) d.remove(); }
+    async function showApprovalHistory(approvalId) {
+        closeHistoryDialog();
+        if (!approvalId) return;
         const my = ++_histSeq;
-        panel.innerHTML = '<div class="pe-hint">جارٍ تحميل الصرف السابق…</div>';
         let rows;
         try { rows = await fetchPurchaseHistory(approvalId); }
-        catch (e) { console.error('history error', e); if (my === _histSeq) panel.innerHTML = '<div class="pe-hint" style="color:#dc2626">تعذر تحميل سجل الصرف السابق: ' + U.escapeHtml(U.errMsg(e)) + '</div>'; return; }
-        if (my !== _histSeq) return;                                  // user picked another approval / closed the panel meanwhile
-        if (!rows.length) { panel.innerHTML = '<div class="pe-hint">لا يوجد صرف سابق مسجَّل على هذه الموافقة</div>'; return; }
+        catch (e) { console.error('history error', e); U.toast('تعذر تحميل سجل الصرف السابق: ' + U.errMsg(e), 'error'); return; }
+        if (my !== _histSeq) return;                                  // user picked another approval meanwhile
+        if (!rows.length) { U.toast('لا توجد مشتريات سابقة مسجلة على هذه الموافقة', 'info'); return; }
         const e = U.escapeHtml;
         const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
-        panel.innerHTML = `
-          <div class="pe-hist">
-            <div class="pe-hist-top"><b>سجل الصرف السابق على هذه الموافقة</b>
-              <span>${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
-            <div class="pe-hist-scroll"><table>
-              <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>تاريخ الصرف</th><th>المستخدم المسجِّل</th><th>وقت التسجيل</th></tr></thead>
-              <tbody>${rows.map(r => `<tr>
-                <td>${e(r.item)}</td>
-                <td class="c"><b>${e(r.qty)}</b></td>
-                <td class="c">${e(U.money(U.num(r.price), 2))}</td>
-                <td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td>
-                <td class="c">${e(r.date || '—')}</td>
-                <td>${e(r.by)}</td>
-                <td class="c m">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
-              </tbody></table></div>
+        const ov = document.createElement('div');
+        ov.id = 'hiHistOverlay'; ov.dir = 'rtl';
+        ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
+        ov.innerHTML = `
+          <div role="dialog" aria-modal="true" style="background:#fff;border-radius:18px;max-width:860px;width:100%;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 30px 60px -20px rgba(15,23,42,.5)">
+            <div style="padding:16px 20px;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;gap:10px">
+              <div><div style="font-weight:800;font-size:16px;color:#0f172a">سجل الصرف السابق على هذه الموافقة</div>
+                   <div style="font-size:12.5px;color:#64748b;margin-top:2px">${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))}</div></div>
+              <button type="button" data-hist-close style="border:0;background:#f1f5f9;border-radius:10px;padding:8px 14px;font-weight:700;cursor:pointer">إغلاق ✕</button>
+            </div>
+            <div style="overflow:auto;padding:0 8px 8px">
+              <table style="width:100%;border-collapse:collapse;font-size:13px">
+                <thead><tr style="position:sticky;top:0;background:#f8fafc;text-align:right">
+                  <th style="padding:10px 8px">اسم الصنف</th><th style="padding:10px 8px;text-align:center">الكمية</th>
+                  <th style="padding:10px 8px;text-align:center">تاريخ الصرف</th><th style="padding:10px 8px">المستخدم المسجِّل</th>
+                  <th style="padding:10px 8px;text-align:center">وقت التسجيل</th></tr></thead>
+                <tbody>${rows.map(r => `<tr style="border-top:1px solid #e2e8f0">
+                  <td style="padding:8px">${e(r.item)}</td>
+                  <td style="padding:8px;text-align:center;font-weight:700">${e(r.qty)}</td>
+                  <td style="padding:8px;text-align:center">${e(r.date || '—')}</td>
+                  <td style="padding:8px">${e(r.by)}</td>
+                  <td style="padding:8px;text-align:center;color:#64748b;font-size:12px">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
+                </tbody></table>
+            </div>
           </div>`;
+        ov.addEventListener('click', ev => { if (ev.target === ov || (ev.target.closest && ev.target.closest('[data-hist-close]'))) closeHistoryDialog(); });
+        document.body.appendChild(ov);
     }
+    document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeHistoryDialog(); });
 
     // ── styles (scoped to this screen) ───────────────────────────────────────
     function injectStyles() {
@@ -367,17 +356,6 @@
         #hiCartSummary button{margin-inline-start:auto;border:0;background:transparent;color:#dc2626;font-weight:700;font-size:12px;cursor:pointer}
         #cartTotal{font-weight:900;font-size:20px;color:#047857}
 
-        .pe-histbtn{margin-top:8px;border:1.5px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:12px;padding:8px 14px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
-        .pe-histbtn:hover{background:#e0e7ff}
-        .pe-hist{margin-top:10px;border:1px solid #e2e8f0;border-radius:14px;background:#fff;overflow:hidden}
-        .pe-hist-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12.5px;color:#64748b}
-        .pe-hist-top b{color:#0f172a;font-size:13.5px}
-        .pe-hist-scroll{max-height:380px;overflow:auto}
-        .pe-hist table{width:100%;border-collapse:collapse;font-size:12.5px}
-        .pe-hist th{position:sticky;top:0;background:#f1f5f9;padding:8px;text-align:right;font-weight:800;color:#334155;white-space:nowrap}
-        .pe-hist td{padding:7px 8px;border-top:1px solid #eef2f6;vertical-align:top}
-        .pe-hist td.c,.pe-hist th:nth-child(n+2):nth-child(-n+5){text-align:center}
-        .pe-hist td.m{color:#64748b;font-size:11.5px;white-space:nowrap}
         #hiReady{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0 8px;font-size:12px}
         #hiReady .pe-rd{border-radius:999px;padding:3px 11px;font-weight:700;background:#f1f5f9;color:#64748b}
         #hiReady .pe-rd.ok{background:#d1fae5;color:#065f46}
@@ -533,8 +511,8 @@
         const input = $('serviceItemSearchInput'), hint = $('hiSearchHint');
         const name = _typeFilter ? _typeNames[_typeFilter] : '';
         const ui = name ? catUI(name) : null;
-        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — جزء من الاسم · استخدم * عند الشك: ` : 'ابحث في كل الخدمات — جزء من الاسم (عربي/إنجليزي) · استخدم * عند الشك: ';
-        if (hint) hint.textContent = (ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.') + ' ';
+        if (input) input.placeholder = ui ? `ابحث داخل «${ui.label}» — اكتب جزءًا من الاسم…` : 'ابحث في كل الخدمات — اكتب جزءًا من الاسم (عربي أو إنجليزي)…';
+        if (hint) hint.textContent = ui ? (ui.hint || '') : 'اكتب كلمة أو أكثر بأي ترتيب، أو اختر نوع الخدمة من الأعلى لتضييق البحث.';
     }
 
     // ── category cards (replace the long <select> and the old chip tabs) ─────
@@ -572,7 +550,7 @@
             <div class="pe-guide-top"><span>💡 كيف أضيف الخدمات؟</span><button type="button" data-act="hideguide">إخفاء الإرشادات</button></div>
             <ol>
                 <li><b>اختر نوع الخدمة</b> من البطاقات (أو «كل الخدمات»).</li>
-                <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter. غير متأكد من الكتابة؟ ضع <b>*</b> مكان الجزء المجهول: <b>sod*100</b> (يبدأ بـ sod ثم 100 بعده) · <b>*0.9*100</b> (يحوي 0.9 ثم 100 بعده، دون أن يبدأ بهما).</li>
+                <li><b>اكتب جزءًا من اسم الخدمة</b> واختر من القائمة بالماوس أو بالأسهم وزر Enter.</li>
                 <li>إذا كان سعر الخدمة يتغير حسب <b>درجة الإقامة / تصنيف العملية / درجة الطبيب</b> ستظهر لك خطوة «اختر الدرجة» — اختر ما ينطبق على المريض.</li>
                 <li>خدمة غير موجودة بالقائمة؟ اختر آخر سطر <b>«➕ صنف آخر»</b> واكتب اسمها واختر تصنيفها من تصنيفات الخدمات — تُسجَّل على هذا الصرف فقط.</li>
                 <li>خدمات <b>الإقامة والمرافق</b> (إقامة، مونيتور، مضخة، أكسجين، تنفس صناعي…): فعّل «تحديد فترة الإقامة» وأدخل <b>من – إلى</b> فتُحسب الأيام والإجمالي (السعر = سعر اليوم الواحد).</li>
@@ -647,9 +625,9 @@
         relabelDispenseDate();
         window.cartItems = [];
         _lastVariant = ''; _ddView = null;
-        resetHistory('');
         renderCartTable();
-        if ($('purchaseDate') && !$('purchaseDate').value) $('purchaseDate').value = U.localISODate();   // convenience: default to today
+        if ($('purchaseDate')) $('purchaseDate').value = '';   // v5: NO default — the dispensing date must be entered deliberately
+        v5OnApproval('');
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
 
         // insurance number + usufruct law of this patient (health-insurance patients only) with a deliberate edit button
@@ -697,7 +675,8 @@
         const opt = sel.options[sel.selectedIndex];
         descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') + (opt.dataset.expired ? '\n⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط' : '') : '';
         updateReady();
-        resetHistory(sel.value);                 // v4.3: just a «عرض الصرف السابق» button — the details open only when it is pressed
+        showApprovalHistory(sel.value);          // dialog with the entries already saved on this approval
+        v5OnApproval(sel.value);
     }
 
     // ── Service dropdown: list step, then (compound prices only) the variants step ──
@@ -709,55 +688,9 @@
         return s.split(re).map((part, i) => (i % 2 ? `<mark>${e(part)}</mark>` : e(part))).join('');
     }
 
-    // v4.3 — WILDCARD SEARCH.  «*» in the query = "anything may be here (or nothing)".
-    //   sod*100      → name STARTS with «sod», and later contains «100» (not necessarily right after it)
-    //   *0.9*100     → name contains «0.9» (anywhere, not at the start) and, after it, «100»
-    //   sod*0.9*100  → any number of wildcards; the pieces must appear in the order typed
-    //   a wildcard-free query keeps the old behaviour (words in any order).  Only «*» is a wildcard — «%» (and every other character) is searched literally; write \* to search for a literal star.
-    function parseWild(term) {
-        const raw = String(term == null ? '' : term);
-        if (!/(^|[^\\])\*/.test(raw)) return null;                 // no (unescaped) wildcard
-        const segs = []; let cur = '', lead = false, i = 0;
-        for (; i < raw.length; i++) {
-            const c = raw[i];
-            if (c === '\\' && raw[i + 1] === '*') { cur += raw[++i]; continue; }
-            if (c === '*') { if (!segs.length && !cur.trim()) lead = true; if (cur.trim()) segs.push(norm(cur)); cur = ''; continue; }
-            cur += c;
-        }
-        if (cur.trim()) segs.push(norm(cur));
-        return segs.length ? { segs, anchored: !lead } : { segs: [], anchored: false };
-    }
-    function wildMatch(hay, w) {                                      // → span of the match (smaller = tighter) or -1
-        let pos = 0, start = -1;
-        for (let k = 0; k < w.segs.length; k++) {
-            const seg = w.segs[k];
-            const p = (k === 0 && w.anchored) ? (hay.startsWith(seg) ? 0 : -1) : hay.indexOf(seg, pos);
-            if (p < 0) return -1;
-            if (k === 0) start = p;
-            pos = p + seg.length;
-        }
-        return pos - start;
-    }
-    function searchTokens(term) {                                     // pieces to highlight in the results
-        const w = parseWild(term);
-        if (w) return w.segs;
-        return norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
-    }
-
     function searchItems(term, typeId) {
         let list = window.allServiceItemsForSearch || [];
         if (typeId) list = list.filter(i => String(i.type_id) === String(typeId));
-        const w = parseWild(term);
-        if (w) {
-            if (!w.segs.length) return list;                          // only stars typed → everything
-            const hits = [];
-            for (const i of list) {
-                const span = wildMatch(i._n || norm(i.item_name), w);
-                if (span >= 0) hits.push([span, i]);
-            }
-            hits.sort((a, b) => a[0] - b[0]);                         // tightest match first; ties keep the alphabetical order
-            return hits.map(x => x[1]);
-        }
         const n = norm(term);
         if (!n) return list;
         const toks = n.split(' ');
@@ -868,7 +801,7 @@
         const term = searchInput.value.trim();
         const filtered = searchItems(term, _typeFilter);
         const entries = toEntries(filtered);
-        const tokens = searchTokens(term);
+        const tokens = norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
 
         if (entries.length) {
             const shown = entries.slice(0, MAX_DROPDOWN);
@@ -878,8 +811,8 @@
         } else {
             dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>' + customRowHtml();
         }
-        _activeIdx = -1;
         dropdown.classList.remove('hidden');
+        setActive(0);                                  // v5: first match is pre-selected → type, Enter
     }
     const filterServiceItemsDropdown = U.debounce(showServiceItemsDropdown, 150);
 
@@ -1048,7 +981,7 @@
         _ddView = null; _ddPath = [];
         _custom = true;
         inp.value = 'صنف آخر (يدوي)';
-        const pi = $('cartPrice'); if (pi) { pi.value = ''; delete pi.dataset.auto; }
+        const pi = $('cartPrice'); if (pi) { pi.value = ''; delete pi.dataset.auto; pi.readOnly = false; }
         showCustomBox(typed === 'صنف آخر (يدوي)' ? '' : typed);
         const n = $('hiCustomName'); if (n) n.focus();
     }
@@ -1113,6 +1046,11 @@
             if (listPrice !== null) { priceInput.value = listPrice; priceInput.dataset.auto = '1'; }   // proposal only; cartPrice stays editable
             else { priceInput.value = ''; priceInput.dataset.auto = '1'; }
         }
+        if (priceInput) {                                                    // v5: a catalogue price is fixed; only price-less services are typed
+            priceInput.readOnly = listPrice !== null;
+            priceInput.title = listPrice !== null ? 'السعر ثابت من قائمة الأسعار ولا يمكن تعديله' : '';
+            if (listPrice !== null) { priceInput.value = listPrice; priceInput.dataset.auto = '1'; }
+        }
         renderQuote(it);
         if (isStayItem(it)) showStayBox();                                   // optional from–to period for accommodation-type services
         if (listPrice === null && priceInput) priceInput.focus();
@@ -1122,7 +1060,7 @@
     // ── Cart ─────────────────────────────────────────────────────────────────
     function addItemToCart() {
         const quantity0 = parseInt($('cartQuantity').value, 10);
-        const price    = U.round2($('cartPrice').value);
+        let price      = U.round2($('cartPrice').value);
         const items = cart();
 
         // ── one-off «صنف آخر» ───────────────────────────────────────────
@@ -1134,7 +1072,7 @@
             if (!typeName)                     { U.toast('اختر تصنيف الخدمة من القائمة — إلزامي ليُدرج الصنف تحته في المطالبة', 'error'); return; }
             if (!(quantity0 > 0))              { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
             if (!(price > 0))                  { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
-            const same = items.find(i => !i.service_item_id && i.custom_type_id === typeId && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price);
+            const same = items.find(i => !i.service_item_id && i.custom_type_id === typeId && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price && !i.service_date);
             if (same) { same.quantity += quantity0; same.total = U.round2(same.quantity * same.unit_price); }
             else items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_type_id: typeId, quantity: quantity0, unit_price: price,
                               total: U.round2(quantity0 * price), list_price: null, type_name: catUI(typeName).label, stay_from: null, stay_to: null });
@@ -1143,6 +1081,7 @@
 
         const itemId   = U.intId($('selectedServiceItemId').value);
         const cat      = (window.allServiceItemsForSearch || []).find(i => i.id === itemId);
+        if (cat && cat._price > 0) price = U.round2(cat._price);      // v5: the list price is authoritative (the server enforces it too)
         const itemName = clean((cat && cat.item_name) || $('serviceItemSearchInput').value);   // the catalogue name of the chosen id, never stale text
 
         if (itemId === null || !itemName)    { U.toast('اختر خدمة من القائمة أولاً (الخطوة 2)', 'error'); return; }
@@ -1158,7 +1097,7 @@
         if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
 
         // merge only when it is the same item AT THE SAME PRICE (a line with a stay period is never merged: its dates are part of it)
-        const existing = st ? null : items.find(i => i.service_item_id === itemId && !i.stay_from && U.round2(i.unit_price) === price);
+        const existing = st ? null : items.find(i => i.service_item_id === itemId && !i.stay_from && !i.service_date && U.round2(i.unit_price) === price);
         if (existing) {
             existing.quantity += quantity;
             existing.total = U.round2(existing.quantity * existing.unit_price);
@@ -1175,7 +1114,7 @@
     function afterAdd() {
         renderCartTable();
         $('cartQuantity').value = '1';
-        $('cartPrice').value = ''; delete $('cartPrice').dataset.auto;
+        $('cartPrice').value = ''; delete $('cartPrice').dataset.auto; $('cartPrice').readOnly = false;
         $('serviceItemSearchInput').value = '';
         $('selectedServiceItemId').value = '';
         hideQuote();
@@ -1203,35 +1142,37 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap, 'اختيار الموافقة') + pill(/^\d{4}-\d{2}-\d{2}$/.test(dt || ''), 'تاريخ الصرف الفعلي') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+            pill(!!ap, 'اختيار الموافقة') + pill(n ? cart().every(l => ISO_RE.test(l.service_date || dt || '')) : ISO_RE.test(dt || ''), 'تاريخ الصرف لكل بند') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
     }
 
     function renderCartTable() {
-        injectStyles();
+        injectStyles(); v5Style();
         const tbody = $('cartItemsBody');
         if (!tbody) return;
         const items = cart();
         const sum = cartSummary();
+        const hd = v5HeaderDate();
         if (!items.length) {
             tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">🛒 السلة فارغة — اختر نوع الخدمة ثم ابحث عنها وأضفها</td></tr>';
             $('cartTotal').innerText = '0.00';
             if (sum) sum.innerHTML = '';
-            updateReady();
+            updateReady(); v5RenderDraftBanner();
             return;
         }
         let total = 0, qty = 0;
         tbody.innerHTML = items.map((item, idx) => {
             total += item.total; qty += item.quantity;
-            const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
+            const locked = v5Lock(item);
+            const dateCtl = `<div class="pe-ln-dt"><input type="date" class="pe-line-date ${item.service_date ? '' : 'is-default'}" data-idx="${idx}" value="${U.escapeHtml(item.service_date || hd || '')}" title="تاريخ صرف هذا البند">
+                ${!item.stay_from ? `<button type="button" class="v5-act" data-v5="datedown" data-idx="${idx}" title="تطبيق هذا التاريخ على البنود التالية">⤓ للتالي</button><button type="button" class="v5-act" data-v5="repeat" data-idx="${idx}" title="تكرار البند لعدة أيام متتالية">↻ أيام</button>` : ''}</div>`;
             return `<tr class="border-b pe-line">
                 <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
-                    ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
+                    ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}${dateCtl}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
                     <input type="number" min="1" step="1" class="pe-line-qty" data-idx="${idx}" value="${U.escapeHtml(item.quantity)}">
                     <button type="button" data-act="inc" data-idx="${idx}" aria-label="زيادة">+</button></span>`}</td>
-                <td class="p-2 text-center"><input type="number" min="0" step="0.01" class="pe-price-in pe-line-price" data-idx="${idx}" value="${U.escapeHtml(item.unit_price)}">
-                    ${edited ? `<span class="pe-edited">⚠ المقترح ${U.money(item.list_price, 2)}</span>` : ''}</td>
+                <td class="p-2 text-center"><input type="number" min="0" step="0.01" class="pe-price-in pe-line-price" data-idx="${idx}" value="${U.escapeHtml(item.unit_price)}" ${locked ? 'readonly title="السعر ثابت من قائمة الأسعار"' : ''}></td>
                 <td class="p-2 text-center font-semibold">${U.money(item.total, 2)}</td>
                 <td class="p-2 text-center"><button type="button" class="pe-del" data-act="del" data-idx="${idx}" aria-label="حذف"><i class="ri-delete-bin-line"></i></button></td>
             </tr>`;
@@ -1240,6 +1181,7 @@
         if (sum) sum.innerHTML = `<span class="pe-pill">البنود: <b>${items.length}</b></span><span class="pe-pill">إجمالي الكميات: <b>${qty}</b></span>
             <button type="button" data-act="clear">تفريغ السلة</button>`;
         updateReady();
+        v5SaveDraft();
     }
 
     function removeCartItem(idx) {
@@ -1249,11 +1191,15 @@
 
     function updateLine(idx, patch) {
         const it = cart()[idx]; if (!it) return;
+        if (patch.service_date !== undefined) { it.service_date = ISO_RE.test(patch.service_date || '') ? patch.service_date : null; renderCartTable(); return; }
         if (patch.quantity !== undefined) {
             if (it.stay_from) { U.toast('كمية بند الإقامة تُحسب من الفترة — احذف البند وأضفه بفترة جديدة', 'info'); renderCartTable(); return; }
             const q = parseInt(patch.quantity, 10); if (q > 0) it.quantity = q;
         }
-        if (patch.unit_price !== undefined) { const p = U.round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); }
+        if (patch.unit_price !== undefined) {
+            if (v5Lock(it)) { U.toast('السعر ثابت من قائمة الأسعار ولا يمكن تعديله', 'info'); renderCartTable(); return; }
+            const p = U.round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error');
+        }
         it.total = U.round2(it.quantity * it.unit_price);
         renderCartTable();
     }
@@ -1266,11 +1212,13 @@
         const items       = cart();
 
         if (approvalId === null)        { U.toast('اختر الموافقة', 'error'); return; }
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الصرف الفعلي', 'error'); return; }
         if (!items.length)              { U.toast('أضف أصنافاً', 'error'); return; }
-        if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
-        const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
-        if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
+        const effDate = i => i.service_date || serviceDate;
+        const noDate = items.filter(i => !ISO_RE.test(effDate(i) || '')).length;
+        if (noDate) { U.toast(`حدد تاريخ الصرف الفعلي — ${noDate} بند بلا تاريخ`, 'error'); if (!ISO_RE.test(serviceDate || '') && $('purchaseDate')) $('purchaseDate').focus(); return; }
+        const lastDate = items.map(effDate).sort().slice(-1)[0];
+        const future = items.filter(i => effDate(i) > U.localISODate()).length;
+        if (future && !confirm(`${future} بند بتاريخ في المستقبل. هل تريد المتابعة؟`)) return;
 
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]');
         const btnHtml = btn ? btn.innerHTML : '';
@@ -1282,7 +1230,7 @@
             // the approval may have expired / been cancelled since it was selected
             const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,expiry_date&id=eq.${approvalId}`, { headers: window.getHeaders() });
             const ap = chk.data && chk.data[0];
-            const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < serviceDate);
+            const lapsed = !ap || !/^(active|expired)$/i.test(String(ap.status || '')) || (ap.expiry_date && ap.expiry_date < lastDate);
             if (lapsed) {
                 // only admins may record purchases on an expired approval (a cancelled one is never allowed)
                 const cancelled = !ap || /^(cancel+ed|rejected|deleted)$/i.test(String(ap.status || ''));
@@ -1300,32 +1248,19 @@
             if (!(await HI.ensureForPatient(window.selectedPatientForPurchase))) { U.toast('لم يتم حفظ الصرف: الرقم التأميني وقانون الانتفاع إلزاميان للمريض', 'error'); return; }
             const hb = $('hiInsuranceBar'); if (hb) HI.mountBar(hb, window.selectedPatientForPurchase);
 
-            const uid = window.currentUser?.user?.id || null;
-            // every row of one bulk insert must carry the same keys; the v4.2 columns are sent only when a line needs them
-            // (so ordinary dispensing keeps working even before the SQL migration has been applied)
-            const needsExt = items.some(i => i.custom_type_id || i.stay_from);
-            const purchases = items.map(item => {
-                const row = {
-                    approval_id:     approvalId,
-                    service_item_id: item.service_item_id || null,
-                    quantity:        item.quantity,
-                    unit_price:      item.unit_price,
-                    service_date:    serviceDate,
-                    created_by:      uid
-                };
-                if (needsExt) {
-                    row.custom_item_name = item.custom_item_name || null;
-                    row.custom_type_id   = item.custom_type_id || null;
-                    row.stay_from        = item.stay_from || null;
-                    row.stay_to          = item.stay_to || null;
-                }
-                return row;
-            });
-
-            // one request = one transaction: all lines are saved or none are
-            await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, purchases,
-                { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
+            // v5: ONE server call validates everything (dates, locked prices, claimed approval, duplicates) and saves all lines or none
+            const lines = items.map(i => ({
+                service_item_id: i.service_item_id || null, custom_item_name: i.custom_item_name || null, custom_type_id: i.custom_type_id || null,
+                quantity: i.quantity, unit_price: i.unit_price, service_date: effDate(i), stay_from: i.stay_from || null, stay_to: i.stay_to || null
+            }));
+            let res = await v5Rpc('hi_save_dispensing', { p_approval_id: approvalId, p_lines: lines, p_allow_duplicates: false });
+            if (res && res.ok === false && res.code === 'DUPLICATES') {
+                if (!(await v5ConfirmDuplicates(res.duplicates || []))) { U.toast('لم يتم الحفظ — راجع البنود المكررة', 'info'); return; }
+                res = await v5Rpc('hi_save_dispensing', { p_approval_id: approvalId, p_lines: lines, p_allow_duplicates: true });
+            }
+            if (!res || res.ok !== true) throw new Error('تعذر الحفظ');
             saved = true;
+            v5DropDraft(String(approvalId));
 
             U.toast(`تم تسجيل ${items.length} صنف بنجاح`, 'success');
             window.cartItems = [];
@@ -1336,14 +1271,16 @@
             $('purchaseDate').value = '';
             $('purchaseApproval').innerHTML = '<option value="">اختر الموافقة</option>';
             if ($('approvalDescription')) $('approvalDescription').innerText = '';
-            resetHistory('');
             if ($('hiInsuranceBar')) $('hiInsuranceBar').innerHTML = '';
             hideQuote();
             window.selectedPatientForPurchase = null;
+            v5OnApproval('');
         } catch (e) {
             console.error('Submit error:', e);
             const raw = String(U.errMsg(e) || '');
-            if (/custom_item_name|custom_type_id|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
+            if (e?.response?.status === 404 && /hi_save_dispensing|PGRST202/.test(raw))
+                U.toast('نفّذ ملف hi_workflow_v5.sql في قاعدة البيانات أولاً', 'error');
+            else if (/custom_item_name|custom_type_id|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
                 U.toast('تعذر الحفظ: نفّذ ملف hi_custom_items_and_stay_periods.sql في قاعدة البيانات أولاً (' + raw + ')', 'error');
             else U.toast('خطأ في حفظ البيانات: ' + raw, 'error');
         } finally {
@@ -1380,7 +1317,6 @@
                 const a = act.dataset.act, idx = parseInt(act.dataset.idx, 10);
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
                 if (a === 'back')      { backOneStep(); return; }
-                if (a === 'togglehist') { toggleHistory(act); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
@@ -1460,6 +1396,283 @@
         catch (e) { renderTypeBar(); U.toast('تعذر تحديث القائمة: ' + U.errMsg(e), 'error'); }
     }
 
+
+    // ════════════════════════════════════════════════════════════════════════════════════════════════
+    // v5 — server-side saving, per-line dates, locked prices, duplicate warning, drafts, repeat-last,
+    //      frequent items, ready-made bundles, keyboard shortcuts.   (needs hi_workflow_v5.sql)
+    // ════════════════════════════════════════════════════════════════════════════════════════════════
+    const V5_TTL = 7 * 24 * 3600 * 1000;
+    let _v5Approval = '', _v5Seq = 0;
+
+    function v5Rpc(name, body) {
+        return axios.post(`${SUPABASE_URL}/rest/v1/rpc/${name}`, body || {}, { headers: { ...window.getHeaders(), 'Content-Type': 'application/json' } }).then(r => r.data);
+    }
+    function v5AddDays(iso, n) { const d = new Date(isoToUtc(iso) + n * 86400000); return d.toISOString().slice(0, 10); }
+    function v5Lock(item) { return !!item && item.list_price != null && !item.custom_type_id; }   // catalogue price is fixed
+    function v5HeaderDate() { const e = $('purchaseDate'); return e ? e.value : ''; }
+    function v5Money(n) { return U.money(n, 2); }
+
+    function v5Style() {
+        if ($('hiV5Style')) return;
+        const st = document.createElement('style'); st.id = 'hiV5Style';
+        st.textContent = `
+        #hiV5Panel{margin:8px 0 12px}
+        #hiV5Panel .v5-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+        #hiV5Panel button.v5-btn{border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;font-weight:700;border-radius:10px;padding:7px 12px;font-size:13px;cursor:pointer}
+        #hiV5Panel button.v5-btn:hover{background:#e0e7ff}
+        #hiV5Chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+        #hiV5Chips .v5-lbl{font-size:12px;color:#64748b;font-weight:700}
+        #hiV5Chips button{border:1px solid #cbd5e1;background:#fff;border-radius:999px;padding:4px 11px;font-size:12px;cursor:pointer}
+        #hiV5Chips button:hover{background:#f1f5f9;border-color:#6366f1}
+        #hiV5Chips button b{color:#6366f1;margin-inline-start:4px}
+        .v5-draft{background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+        .v5-draft button{border-radius:8px;padding:3px 10px;font-weight:700;cursor:pointer;border:1px solid #d97706;background:#fff;color:#92400e}
+        .v5-ovl{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:12px}
+        .v5-card{background:#fff;border-radius:16px;width:760px;max-width:100%;max-height:90vh;overflow:auto;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+        .v5-card h3{font-size:17px;font-weight:800;margin:0 0 10px}
+        .v5-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+        .v5-bun{border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;cursor:pointer;background:#fff;text-align:right}
+        .v5-bun:hover{border-color:#6366f1;background:#f8faff}
+        .v5-bun.sug{border-color:#f59e0b;background:#fffbeb}
+        .v5-bun .n{font-weight:800}.v5-bun .m{font-size:12px;color:#64748b;margin-top:3px}
+        .v5-tbl{width:100%;border-collapse:collapse;font-size:13px}.v5-tbl td,.v5-tbl th{border-bottom:1px solid #eef2f7;padding:6px 8px;text-align:right}
+        .v5-tbl input[type=number]{width:70px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px}
+        .v5-foot{display:flex;gap:8px;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap}
+        .v5-foot button{border-radius:10px;padding:8px 16px;font-weight:800;cursor:pointer;border:0}
+        .v5-pri{background:#4f46e5;color:#fff}.v5-sec{background:#e2e8f0;color:#334155}.v5-warn{background:#d97706;color:#fff}
+        .pe-line-date{border:1px solid #cbd5e1;border-radius:8px;padding:2px 6px;font-size:12px;margin-top:4px}
+        .pe-line-date.is-default{color:#94a3b8}
+        .v5-act{border:0;background:transparent;color:#4f46e5;font-size:11px;font-weight:700;cursor:pointer;padding:2px 4px}
+        .v5-act:hover{text-decoration:underline}`;
+        document.head.appendChild(st);
+    }
+
+    function v5Dialog(html) {
+        v5Style();
+        const o = document.createElement('div'); o.className = 'v5-ovl'; o.dir = 'rtl';
+        o.innerHTML = `<div class="v5-card">${html}</div>`;
+        document.body.appendChild(o);
+        const close = () => o.remove();
+        o.addEventListener('mousedown', ev => { if (ev.target === o) close(); });
+        return { el: o, card: o.firstElementChild, close };
+    }
+
+    // ── draft per approval (survives refresh) ──
+    function v5DraftKey(ap) { return `hiDraft:${(window.currentUser && window.currentUser.user && window.currentUser.user.id) || 'u'}:${ap}`; }
+    function v5SaveDraft() {
+        const ap = $('purchaseApproval') && $('purchaseApproval').value;
+        if (!ap || !cart().length) return;
+        storageSet(v5DraftKey(ap), JSON.stringify({ t: Date.now(), date: v5HeaderDate(), items: cart() }));
+    }
+    function v5ReadDraft(ap) {
+        try { const d = JSON.parse(storageGet(v5DraftKey(ap)) || 'null'); if (d && Array.isArray(d.items) && d.items.length && Date.now() - d.t < V5_TTL) return d; } catch (_) { /* ignore */ }
+        return null;
+    }
+    function v5DropDraft(ap) { try { window.localStorage.removeItem(v5DraftKey(ap)); } catch (_) { /* ignore */ } }
+    function v5RenderDraftBanner() {
+        const box = $('hiV5Draft'); if (!box) return;
+        const d = _v5Approval && !cart().length ? v5ReadDraft(_v5Approval) : null;
+        if (!d) { box.innerHTML = ''; return; }
+        const when = new Date(d.t).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' });
+        box.innerHTML = `<div class="v5-draft">📝 <span>مسودة محفوظة لهذه الموافقة — <b>${d.items.length}</b> بند (${U.escapeHtml(when)})</span>
+            <button type="button" data-v5="draft-restore">استرجاع</button><button type="button" data-v5="draft-drop">حذف المسودة</button></div>`;
+    }
+
+    // ── panel (draft banner · repeat · bundles · frequent chips) ──
+    function v5MountPanel() {
+        v5Style();
+        let p = $('hiV5Panel'); if (p) return p;
+        const wrap = mountSearchWrap(); if (!wrap || !wrap.parentNode) return null;
+        p = document.createElement('div'); p.id = 'hiV5Panel'; p.dir = 'rtl'; p.style.display = 'none';
+        p.innerHTML = `<div id="hiV5Draft"></div>
+            <div class="v5-row"><button type="button" class="v5-btn" data-v5="last">↻ تكرار آخر صرف</button><button type="button" class="v5-btn" data-v5="bundles">📦 حزم جاهزة</button></div>
+            <div id="hiV5Chips"></div>`;
+        wrap.parentNode.insertBefore(p, wrap);
+        return p;
+    }
+    async function v5OnApproval(ap) {
+        _v5Approval = ap || '';
+        const p = v5MountPanel(); if (!p) return;
+        const seq = ++_v5Seq;
+        if (!_v5Approval) { p.style.display = 'none'; return; }
+        p.style.display = '';
+        v5RenderDraftBanner();
+        const chips = $('hiV5Chips'); if (chips) chips.innerHTML = '';
+        try {
+            const rows = await v5Rpc('hi_frequent_items', { p_approval_id: parseInt(_v5Approval, 10), p_limit: 10 });
+            if (seq !== _v5Seq || !chips) return;
+            if (!rows || !rows.length) return;
+            chips.innerHTML = '<span class="v5-lbl">الأكثر استخدامًا:</span>' + rows.map(r =>
+                `<button type="button" data-v5="chip" data-id="${U.escapeHtml(r.service_item_id)}" title="${U.escapeHtml(clean(r.item_name))}">${U.escapeHtml(clean(r.item_name).slice(0, 38))}<b>×${U.escapeHtml(r.uses)}</b></button>`).join('');
+        } catch (e) { /* chips are optional — never block dispensing */ console.warn('frequent items unavailable', U.errMsg(e)); }
+    }
+
+    // ── adding lines coming from drafts / last session / bundles ──
+    function v5PushLine(l) {
+        const items = cart(), qty = Number(l.quantity);
+        if (!(qty > 0)) return 'skip';
+        if (l.service_item_id) {
+            const cat = (window.allServiceItemsForSearch || []).find(i => i.id === Number(l.service_item_id));
+            if (!cat) return 'skip';
+            const price = cat._price > 0 ? U.round2(cat._price) : U.round2(l.unit_price || 0);
+            if (!(price > 0)) return 'noprice';
+            const ex = items.find(i => i.service_item_id === cat.id && !i.stay_from && !i.service_date && U.round2(i.unit_price) === price);
+            if (ex) { ex.quantity += qty; ex.total = U.round2(ex.quantity * ex.unit_price); }
+            else items.push({ service_item_id: cat.id, item_name: clean(cat.item_name), quantity: qty, unit_price: price, total: U.round2(qty * price),
+                list_price: cat._price > 0 ? cat._price : null, type_name: cat._type ? catUI(cat._type).label : '', custom_item_name: null, custom_type_id: null, stay_from: null, stay_to: null });
+            return 'ok';
+        }
+        const name = clean(l.custom_item_name || l.item_name), price = U.round2(l.unit_price || 0);
+        const tn = _typeNames[String(l.custom_type_id)];
+        if (!name || !tn || !(price > 0)) return 'skip';
+        items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_type_id: l.custom_type_id, quantity: qty, unit_price: price,
+            total: U.round2(qty * price), list_price: null, type_name: catUI(tn).label, stay_from: null, stay_to: null });
+        return 'ok';
+    }
+    function v5Report(res, source) {
+        const ok = res.filter(r => r === 'ok').length, bad = res.length - ok;
+        U.toast(`${source}: أُضيف ${ok} بند${bad ? ` — تعذّر ${bad} (صنف غير متاح أو بلا سعر)` : ''}`, bad ? 'warning' : 'success');
+        renderCartTable();
+    }
+
+    async function v5LastSessions() {
+        if (!_v5Approval) { U.toast('اختر الموافقة أولاً', 'error'); return; }
+        let sessions;
+        try { await ensureCatalog(); sessions = await v5Rpc('hi_last_sessions', { p_approval_id: parseInt(_v5Approval, 10), p_limit: 5 }); }
+        catch (e) { U.toast('تعذر تحميل آخر صرف: ' + U.errMsg(e), 'error'); return; }
+        if (!sessions || !sessions.length) { U.toast('لا يوجد صرف سابق على هذه الموافقة', 'info'); return; }
+        const d = v5Dialog(`<h3>↻ تكرار صرف سابق</h3><div style="font-size:12px;color:#64748b;margin-bottom:8px">تُنسخ الأصناف والكميات إلى السلة بأسعار القائمة الحالية، ثم تحدّد تاريخ الصرف. بنود الإقامة لا تُنسخ.</div>
+            ${sessions.map((s, i) => `<div class="v5-bun" style="margin-bottom:8px" data-i="${i}"><div class="n">📅 ${U.escapeHtml(s.service_date)} — ${s.lines.length} بند</div>
+                <div class="m">${U.escapeHtml(s.lines.slice(0, 4).map(l => clean(l.item_name) + ' ×' + l.quantity).join(' · '))}${s.lines.length > 4 ? ' …' : ''}</div></div>`).join('')}
+            <div class="v5-foot"><span></span><button class="v5-sec" type="button" data-close>إغلاق</button></div>`);
+        d.card.addEventListener('click', ev => {
+            if (ev.target.closest('[data-close]')) { d.close(); return; }
+            const row = ev.target.closest('.v5-bun'); if (!row) return;
+            const s = sessions[parseInt(row.dataset.i, 10)];
+            if (cart().length && !confirm('ستُضاف الأصناف إلى السلة الحالية. متابعة؟')) return;
+            d.close();
+            v5Report(s.lines.map(v5PushLine), 'تكرار الصرف');
+        });
+    }
+
+    async function v5Bundles() {
+        if (!_v5Approval) { U.toast('اختر الموافقة أولاً', 'error'); return; }
+        let list;
+        try { await ensureCatalog(); list = await v5Rpc('hi_bundles_for_approval', { p_approval_id: parseInt(_v5Approval, 10) }); }
+        catch (e) { U.toast('تعذر تحميل الحزم: ' + U.errMsg(e), 'error'); return; }
+        if (!list || !list.length) { U.toast('لا توجد حزم معرّفة بعد', 'info'); return; }
+        const d = v5Dialog('');
+        const showList = () => {
+            d.card.innerHTML = `<h3>📦 حزم جاهزة</h3><div class="v5-grid">${list.map((b, i) => {
+                const tot = b.items.reduce((s, it) => s + (it.active && it.list_price ? it.quantity * it.list_price : 0), 0);
+                return `<div class="v5-bun ${b.suggested ? 'sug' : ''}" data-i="${i}"><div class="n">${b.suggested ? '⭐ ' : ''}${U.escapeHtml(b.name)}</div>
+                    <div class="m">${b.items.length} صنف · ${v5Money(tot)} ج.م${b.note ? '<br>' + U.escapeHtml(b.note) : ''}</div></div>`; }).join('')}</div>
+                <div class="v5-foot"><span style="font-size:12px;color:#64748b">⭐ مقترحة لوصف هذه الموافقة</span><button class="v5-sec" type="button" data-close>إغلاق</button></div>`;
+        };
+        const showBundle = i => {
+            const b = list[i];
+            d.card.innerHTML = `<h3>📦 ${U.escapeHtml(b.name)}</h3>${b.note ? `<div style="font-size:12px;color:#64748b;margin-bottom:8px">${U.escapeHtml(b.note)}</div>` : ''}
+                <table class="v5-tbl"><thead><tr><th></th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead><tbody>${b.items.map((it, j) => {
+                    const ok = it.active && it.list_price > 0;
+                    return `<tr style="${ok ? '' : 'opacity:.45'}"><td><input type="checkbox" data-j="${j}" ${ok ? 'checked' : 'disabled'}></td><td>${U.escapeHtml(clean(it.item_name))}${ok ? '' : ' <i style="font-size:11px">(غير متاح / بلا سعر)</i>'}</td>
+                    <td><input type="number" min="1" step="1" data-q="${j}" value="${U.escapeHtml(it.quantity)}"></td><td>${ok ? v5Money(it.list_price) : '—'}</td><td data-t="${j}">${ok ? v5Money(it.quantity * it.list_price) : '—'}</td></tr>`; }).join('')}</tbody></table>
+                <div class="v5-foot"><span id="v5BunTot" style="font-weight:800"></span><span><button class="v5-sec" type="button" data-back>رجوع</button> <button class="v5-pri" type="button" data-add>إضافة المحدد للسلة</button></span></div>`;
+            const recalc = () => {
+                let t = 0;
+                b.items.forEach((it, j) => {
+                    const on = d.card.querySelector(`[data-j="${j}"]`), q = d.card.querySelector(`[data-q="${j}"]`), cell = d.card.querySelector(`[data-t="${j}"]`);
+                    const line = on && on.checked ? (parseInt(q.value, 10) || 0) * it.list_price : 0;
+                    if (it.list_price > 0 && cell) cell.textContent = v5Money((parseInt(q.value, 10) || 0) * it.list_price);
+                    t += line;
+                });
+                const el = d.card.querySelector('#v5BunTot'); if (el) el.textContent = 'إجمالي المحدد: ' + v5Money(t) + ' ج.م';
+            };
+            d.card.oninput = recalc; d.card.onchange = recalc; recalc();
+            d.card.onclick = ev => {
+                if (ev.target.closest('[data-back]')) { showList(); wireList(); return; }
+                if (!ev.target.closest('[data-add]')) return;
+                const lines = [];
+                b.items.forEach((it, j) => {
+                    const on = d.card.querySelector(`[data-j="${j}"]`), q = parseInt(d.card.querySelector(`[data-q="${j}"]`).value, 10);
+                    if (on && on.checked && q > 0) lines.push({ service_item_id: it.service_item_id, quantity: q, unit_price: it.list_price });
+                });
+                if (!lines.length) { U.toast('لم يتم تحديد أي صنف', 'error'); return; }
+                d.close(); v5Report(lines.map(v5PushLine), 'الحزمة «' + b.name + '»');
+            };
+        };
+        const wireList = () => {
+            d.card.oninput = null; d.card.onchange = null;
+            d.card.onclick = ev => {
+                if (ev.target.closest('[data-close]')) { d.close(); return; }
+                const c = ev.target.closest('.v5-bun'); if (c) showBundle(parseInt(c.dataset.i, 10));
+            };
+        };
+        showList(); wireList();
+    }
+
+    function v5RepeatLine(idx) {
+        const items = cart(), it = items[idx]; if (!it) return;
+        if (it.stay_from) { U.toast('بند الإقامة له فترته الخاصة — لا يُكرَّر بالأيام', 'info'); return; }
+        const base = it.service_date || v5HeaderDate();
+        if (!ISO_RE.test(base || '')) { U.toast('حدد تاريخ هذا البند أولاً', 'error'); return; }
+        const n = parseInt(prompt('عدد الأيام المتتالية (يشمل هذا اليوم) — مثال: 7', '7'), 10);
+        if (!(n >= 2 && n <= 62)) return;
+        it.service_date = base;
+        const copies = [];
+        for (let k = 1; k < n; k++) copies.push(Object.assign({}, it, { service_date: v5AddDays(base, k) }));
+        items.splice(idx + 1, 0, ...copies);
+        renderCartTable();
+        U.toast(`تم إنشاء ${n} سطرًا بتواريخ متتالية`, 'success');
+    }
+
+    // one delegated listener for everything new (kept separate from the v4 handlers)
+    document.addEventListener('click', async ev => {
+        const t = ev.target && ev.target.closest ? ev.target.closest('[data-v5],[data-act="clear"]') : null; if (!t) return;
+        if (t.dataset.act === 'clear') { setTimeout(() => { if (!cart().length && _v5Approval) { v5DropDraft(_v5Approval); v5RenderDraftBanner(); } }, 0); return; }
+        const a = t.dataset.v5, idx = parseInt(t.dataset.idx, 10);
+        if (a === 'last') v5LastSessions();
+        else if (a === 'bundles') v5Bundles();
+        else if (a === 'chip') { try { await ensureCatalog(); } catch (_) { return; } const it = (window.allServiceItemsForSearch || []).find(i => String(i.id) === String(t.dataset.id)); if (it) selectServiceItem(it.id, it.item_name, it._price); }
+        else if (a === 'draft-restore') {
+            const d = v5ReadDraft(_v5Approval); if (!d) return;
+            window.cartItems = d.items; if (d.date && $('purchaseDate') && !$('purchaseDate').value) $('purchaseDate').value = d.date;
+            renderCartTable(); v5RenderDraftBanner(); U.toast('تم استرجاع المسودة', 'success');
+        }
+        else if (a === 'draft-drop') { v5DropDraft(_v5Approval); v5RenderDraftBanner(); }
+        else if (a === 'repeat') v5RepeatLine(idx);
+        else if (a === 'datedown') {
+            const items = cart(), src = items[idx]; if (!src) return;
+            const d = src.service_date || v5HeaderDate(); if (!ISO_RE.test(d || '')) { U.toast('حدد تاريخ هذا البند أولاً', 'error'); return; }
+            for (let k = idx + 1; k < items.length; k++) if (!items[k].stay_from) items[k].service_date = d;
+            renderCartTable();
+        }
+    });
+    document.addEventListener('change', ev => {
+        const t = ev.target; if (!t || !t.classList) return;
+        if (t.classList.contains('pe-line-date')) updateLine(parseInt(t.dataset.idx, 10), { service_date: t.value });
+        if (t.id === 'purchaseDate') renderCartTable();
+    });
+    // keyboard: select-all on quantity/price, Ctrl+Enter saves, F2 jumps to the search box
+    document.addEventListener('focusin', ev => { const t = ev.target; if (t && (t.id === 'cartQuantity' || t.id === 'cartPrice') && t.select) setTimeout(() => t.select(), 0); });
+    document.addEventListener('keydown', ev => {
+        const form = $('purchaseForm'); if (!form || form.classList.contains('hidden')) return;
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); submitMultiPurchase(); }
+        else if (ev.key === 'F2') { ev.preventDefault(); const s = $('serviceItemSearchInput'); if (s) { s.focus(); s.select(); } }
+    });
+
+    // duplicate warning dialog → Promise<boolean>
+    function v5ConfirmDuplicates(dups) {
+        return new Promise(resolve => {
+            const d = v5Dialog(`<h3>⚠ تنبيه: صنف مسجل بنفس التاريخ</h3>
+                <div style="font-size:13px;color:#475569;margin-bottom:8px">الأصناف التالية سبق تسجيلها على هذه الموافقة بنفس التاريخ. يمكنك المتابعة إن كان التكرار مقصودًا.</div>
+                <table class="v5-tbl"><thead><tr><th>الصنف</th><th>التاريخ</th><th>المسجل سابقًا</th></tr></thead><tbody>${dups.map(x =>
+                    `<tr><td>${U.escapeHtml(clean(x.item))}</td><td>${U.escapeHtml(x.date)}</td><td>${x.where === 'saved' ? 'كمية ' + U.escapeHtml(x.existing_qty) : 'مكرر داخل هذه السلة'}</td></tr>`).join('')}</tbody></table>
+                <div class="v5-foot"><button class="v5-sec" type="button" data-no>رجوع للمراجعة</button><button class="v5-warn" type="button" data-yes>حفظ رغم التكرار</button></div>`);
+            d.card.addEventListener('click', ev => { if (ev.target.closest('[data-yes]')) { d.close(); resolve(true); } else if (ev.target.closest('[data-no]')) { d.close(); resolve(false); } });
+            d.el.addEventListener('mousedown', ev => { if (ev.target === d.el) resolve(false); });
+        });
+    }
+
     // Expose functions globally (names unchanged — index.html inline handlers keep working)
     window.searchPatientsForPurchase  = searchPatientsForPurchase;
     window.selectPatientForPurchase   = selectPatientForPurchase;
@@ -1476,5 +1689,5 @@
     injectStyles();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v5 — server-side save, per-line dates, locked prices, duplicate warning, drafts, repeat-last, bundles; v4.2 — one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();

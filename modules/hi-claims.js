@@ -50,8 +50,18 @@
     function purchaseItemName(p) {
         return p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
     }
+    // v5: the rule lives in service_types.is_discountable (same flag the server uses when it freezes the claim);
+    // the keyword rule below is only the fallback while that column does not exist yet
+    let NON_DISCOUNT_TYPES = null;
+    async function loadDiscountRules() {
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/service_types?select=type_name,is_discountable`, { headers: window.getHeaders ? window.getHeaders() : {} });
+            NON_DISCOUNT_TYPES = new Set((r.data || []).filter(t => t.is_discountable === false).map(t => String(t.type_name || '')));
+        } catch (_) { NON_DISCOUNT_TYPES = null; }
+    }
     function isDiscountedService(serviceTypeName) {
         const name = String(serviceTypeName || '');
+        if (NON_DISCOUNT_TYPES) return !NON_DISCOUNT_TYPES.has(name);
         const excluded = NO_DISCOUNT_AR.some(w => name.includes(w)) || NO_DISCOUNT_EN.test(name);
         return !excluded;
     }
@@ -141,13 +151,13 @@
                 <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
                     <div>
                         <h2 class="text-2xl font-extrabold">المطالبات المالية — التأمين الصحي</h2>
-                        <p class="text-sm text-gray-500 mt-1">تُعرض افتراضيًا مشتريات الموافقات <b>المنتهية</b> فقط. الموافقات السارية استثناء يُفعَّل يدويًا.</p>
+                        <p class="text-sm text-gray-500 mt-1">المطالبة تُبنى على <b>الموافقات المنتهية</b> في تاريخ الاحتساب: تُطالَب <b>كل</b> مشتريات الموافقة (بغض النظر عن تاريخ الصرف). ما يتبقى غير مُطالَب به هو صرف موافقات لم تنتهِ بعد. الموافقات السارية استثناء يُفعَّل يدويًا.</p>
                     </div>
                 </div>
                 <div class="grid md:grid-cols-5 gap-4 mb-4">
-                    <div><label class="block text-xs font-bold text-gray-600 mb-1">من تاريخ (تاريخ الصرف)</label><input type="date" id="claimDateFrom" class="w-full p-2.5 border rounded-xl"></div>
-                    <div><label class="block text-xs font-bold text-gray-600 mb-1">إلى تاريخ</label><input type="date" id="claimDateTo" class="w-full p-2.5 border rounded-xl"></div>
-                    <div><label class="block text-xs font-bold text-gray-600 mb-1">تُعدّ الموافقة منتهية حتى تاريخ</label><input type="date" id="claimAsOf" class="w-full p-2.5 border rounded-xl"></div>
+                    <div><label class="block text-xs font-bold text-gray-600 mb-1">من تاريخ انتهاء الموافقة (اختياري)</label><input type="date" id="claimDateFrom" class="w-full p-2.5 border rounded-xl"></div>
+                    <div><label class="block text-xs font-bold text-gray-600 mb-1">إلى تاريخ (نهاية الفترة)</label><input type="date" id="claimDateTo" class="w-full p-2.5 border rounded-xl"></div>
+                    <div><label class="block text-xs font-bold text-gray-600 mb-1">تاريخ الاحتساب — تُطالَب الموافقات المنتهية قبله</label><input type="date" id="claimAsOf" class="w-full p-2.5 border rounded-xl"></div>
                     <div><label class="block text-xs font-bold text-gray-600 mb-1">نوع المطالبة</label>
                         <select id="claimType" class="w-full p-2.5 border rounded-xl">
                             <option value="both">كلا الفاتورتين (Detailed + Final)</option>
@@ -193,7 +203,7 @@
     function wireClaimsUi() {
         const today = U ? U.localISODate() : new Date().toISOString().slice(0, 10);
         const m = U && U.monthBounds ? U.monthBounds() : null;
-        if ($('claimDateFrom') && m) { $('claimDateFrom').value = m.first; $('claimDateTo').value = m.last; }
+        if ($('claimDateFrom') && m) { $('claimDateTo').value = m.last; }      // v5: «من» is optional (approval expiry), left empty
         V.asOf = defaultAsOf($('claimDateTo')?.value || today); if ($('claimAsOf')) $('claimAsOf').value = V.asOf;
         $('claimDateTo')?.addEventListener('change', () => { if (!V.asOfTouched) { V.asOf = defaultAsOf($('claimDateTo').value); $('claimAsOf').value = V.asOf; } });
         $('claimAsOf')?.addEventListener('change', () => { V.asOfTouched = true; V.asOf = $('claimAsOf').value || defaultAsOf($('claimDateTo').value); if (currentApprovals.length) { applyAsOf(); pruneSelection(); renderClaimsView(); } });
@@ -228,8 +238,8 @@
         const dateFrom = $('claimDateFrom').value;
         const dateTo = $('claimDateTo').value;
         const resultsEl = $('approvalsForClaimResults');
-        if (!dateFrom || !dateTo) { window.showToast('الرجاء اختيار الفترة الزمنية', 'error'); return; }
-        if (dateFrom > dateTo) { window.showToast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
+        if (!dateTo) { window.showToast('الرجاء اختيار تاريخ نهاية الفترة', 'error'); return; }
+        if (dateFrom && dateFrom > dateTo) { window.showToast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
         V.asOf = $('claimAsOf').value || defaultAsOf(dateTo);
         V.includeActive = $('claimIncludeActive').checked;
 
@@ -237,17 +247,21 @@
         try {
             const headers = window.getHeaders ? window.getHeaders() : {};
             // UNCLAIMED, non-refunded purchases in the service_date range (claim_id IS NULL = never billed twice). Paged: PostgREST caps at 1000.
+            await loadDiscountRules();
             const allPurchases = await window.fetchAllPages(
                 `${SUPABASE_URL}/rest/v1/purchases` +
                 `?select=id,quantity,unit_price,service_date,approval_id,is_refunded,` +
                 `custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,` +
-                `service_items_backup(item_name,type_id,service_types(type_name))` +
-                `&service_date=gte.${encodeURIComponent(dateFrom)}&service_date=lte.${encodeURIComponent(dateTo)}` +
+                `service_items_backup(item_name,type_id,service_types(type_name)),approvals!inner(id)` +
+                // v5: purchases are picked by the APPROVAL's dates, never by the dispensing date:
+                // every unclaimed purchase of an approval that is expired at the as-of date is taken, whenever it was dispensed
+                (V.includeActive ? `&approvals.issue_date=lte.${encodeURIComponent(dateTo)}` : `&approvals.expiry_date=lt.${encodeURIComponent(V.asOf)}`) +
+                (dateFrom ? `&approvals.expiry_date=gte.${encodeURIComponent(dateFrom)}` : '') +
                 `&is_refunded=neq.true&claim_id=is.null&order=approval_id.asc,id.asc`,
                 headers
             );
             if (allPurchases.length === 0) {
-                window.showToast('لا توجد عمليات صرف غير مُطالَب بها في هذه الفترة', 'info');
+                window.showToast('لا توجد مشتريات غير مُطالَب بها لموافقات منتهية قبل تاريخ الاحتساب', 'info');
                 currentApprovals = []; selectedApprovalIds = new Set(); renderClaimsView();
                 return;
             }
@@ -464,6 +478,21 @@
         try { await axios.delete(`${SUPABASE_URL}/rest/v1/financial_claims?id=eq.${claimId}`, { headers: h }); } catch (e) { console.error('rollback claim', e); }
     }
     
+    function groupPurchases(purchases) {
+        let totalValue = 0;
+        const purchasesByType = {};
+        for (const p of purchases) {
+            const typeName = purchaseTypeName(p), typeId = purchaseTypeId(p);
+            const itemTotal = U.round2(U.num(p.quantity) * U.num(p.unit_price));
+            totalValue = U.round2(totalValue + itemTotal);
+            if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };
+            purchasesByType[typeId].items.push({ item_name: purchaseItemName(p), quantity: p.quantity, unit_price: p.unit_price, total: itemTotal,
+                service_date: p.service_date || '-', stay_from: p.stay_from || '', stay_to: p.stay_to || '' });
+            purchasesByType[typeId].subtotal = U.round2(purchasesByType[typeId].subtotal + itemTotal);
+        }
+        return { totalValue, purchasesByType };
+    }
+
     async function generateClaim() {
         if (_generating) return;
         if (selectedApprovalIds.size === 0) {
@@ -496,91 +525,58 @@
                 const names = [...new Set(incomplete.map(a => a.patient_name))].slice(0, 8).join('، ');
                 throw new Error(`بيانات ناقصة (الرقم التأميني / قانون الانتفاع) للمرضى: ${names}${incomplete.length > 8 ? ' ...' : ''} — أكملها أو ألغِ تحديد هذه الموافقات`);
             }
-            const expectedIds = selectedApprovals.flatMap(a => a.purchase_ids || []);
-            if (!expectedIds.length) throw new Error('لا توجد مشتريات للمطالبة');
-            
-            const { claimNumber, sequence, year, month } = await generateClaimNumber();
-            const totalValue = U.round2(selectedApprovals.reduce((sum, a) => sum + a.total_value, 0));
-            
-            const claimResponse = await axios.post(
-                `${SUPABASE_URL}/rest/v1/financial_claims`,
-                {
-                    claim_number: claimNumber,
-                    claim_year: year,
-                    claim_month: month,
-                    claim_sequence: sequence,          // was parsed from the MONTH segment of the number
-                    generated_by: U.userId() || null,
-                    date_from: dateFrom,
-                    date_to: dateTo,
-                    total_value: totalValue,
-                    total_approvals: selectedApprovals.length,
-                    status: 'claimed'
-                },
-                { headers: { ...headers, Prefer: 'return=representation' } }
-            );
-            const cd = claimResponse.data;
-            claimId = Array.isArray(cd) ? cd[0]?.id : cd?.id;
-            if (!claimId) {
-                const f = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id&claim_number=eq.${encodeURIComponent(claimNumber)}`, { headers });
-                claimId = f.data?.[0]?.id;
+            await loadDiscountRules();
+            // v5: ONE atomic server call — claim number, claim, approvals (with frozen gross/discount/net + patient snapshot),
+            // every unclaimed purchase of those approvals, and the final-invoice serials. All of it happens or none of it.
+            const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_create_claim`, {
+                p_approval_ids: selectedApprovals.map(a => a.id), p_cutoff: V.asOf, p_from: dateFrom || null,
+                p_discount_percent: DISCOUNT_PERCENT, p_include_active: V.includeActive
+            }, { headers: { ...headers, 'Content-Type': 'application/json' } });
+            const r = res.data || {};
+            if (!r.ok) throw new Error('تعذر إنشاء المطالبة');
+            const claimNumber = r.claim_number;
+            const totalValue = U.round2(r.gross);
+            currentClaimId = r.claim_id;
+            // From here on the claim EXISTS. The code below only prepares the printout from what the database really claimed.
+            let html = null;
+            try {
+                const purchases = await window.fetchAllPages(
+                    `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,` +
+                    `service_items_backup(item_name,type_id,service_types(type_name))&claim_id=eq.${encodeURIComponent(r.claim_id)}&order=approval_id.asc,id.asc`, headers);
+                const byAp = {}; purchases.forEach(p => (byAp[p.approval_id] = byAp[p.approval_id] || []).push(p));
+                const serialByApproval = {}; (r.serials || []).forEach(x => { serialByApproval[x.approval_id] = x.serial; });
+                const drift = [];
+                for (const a of selectedApprovals) {
+                    const list = byAp[a.id] || [];
+                    const g = groupPurchases(list);
+                    a.total_value = g.totalValue; a.purchases_by_type = g.purchasesByType; a.purchases_count = list.length;
+                    a.net_total = applyDiscounts(g.purchasesByType).net;
+                    a.final_serial = serialByApproval[a.id];
+                    if (a.final_serial == null) throw new Error('تعذر قراءة الرقم المسلسل للفاتورة النهائية');
+                    const frozen = (r.approvals || []).find(x => Number(x.approval_id) === Number(a.id));
+                    if (frozen && Math.abs(U.num(frozen.net) - a.net_total) > 0.01) drift.push(a.approval_number);
+                }
+                if (drift.length) window.showToast('تنبيه: اختلاف في حساب الخصم بين الطباعة وما سُجّل في المطالبة للموافقات: ' + drift.slice(0, 5).join('، ') + ' — راجع قاعدة الخصم (is_discountable)', 'error');
+                html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType);
+            } catch (pe) {
+                console.error('claim print preparation failed', pe);
+                window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} لكن تعذر تجهيز الطباعة: ${U.errMsg(pe)}`, 'error');
             }
-            if (!claimId) throw new Error('Could not get claim ID');
-            currentClaimId = claimId;
-            
-            await axios.post(
-                `${SUPABASE_URL}/rest/v1/claim_approvals`,
-                selectedApprovals.map(a => ({
-                    claim_id: claimId,
-                    approval_id: a.id,
-                    approval_status_at_claim: a.isExpired ? 'expired' : 'active',
-                    total_value: a.total_value
-                })),
-                { headers: { ...headers, Prefer: 'return=minimal' } }
-            );
-            
-            // Stamp EXACTLY the purchases that were displayed (previously re-queried per approval, which
-            // picked up rows added after the search and rows already claimed elsewhere). The filter
-            // claim_id=is.null makes it atomic: if someone else claimed one meanwhile, it is not touched
-            // and the count below no longer matches -> everything is rolled back.
-            let claimed = 0;
-            for (const part of U.chunk(expectedIds, 120)) {
-                const r = await axios.patch(
-                    `${SUPABASE_URL}/rest/v1/purchases?id=in.(${part.join(',')})&claim_id=is.null&is_refunded=eq.false`,
-                    { claim_id: claimId, claim_status: 'claimed' },
-                    { headers: { ...headers, Prefer: 'return=representation' } }
-                );
-                claimed += (r.data || []).length;
-            }
-            if (claimed !== expectedIds.length) {
-                await rollbackClaim(claimId, headers);
-                claimId = null;
-                throw new Error('تغيّرت بعض عمليات الصرف أثناء الإنشاء (تمت مطالبتها أو استردادها). أعد البحث وحاول مرة أخرى.');
-            }
-            
-            // One final invoice per approval, each with a globally unique serial (DB sequence + UNIQUE constraint)
-            const sr = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/allocate_final_invoice_serials`,
-                { p_claim_id: claimId, p_approval_ids: selectedApprovals.map(a => a.id) }, { headers });
-            const serialByApproval = {};
-            (sr.data || []).forEach(r => { serialByApproval[r.approval_id] = r.serial; });
-            for (const a of selectedApprovals) {
-                a.final_serial = serialByApproval[a.id];
-                if (a.final_serial == null) throw new Error('تعذر توليد الرقم المسلسل للفاتورة النهائية');
-            }
-            
-            const html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType);
-            if (printWindow) U.writeAndPrint(printWindow, html);
-            window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} بنجاح`, 'success');
-            
+            if (html && printWindow) U.writeAndPrint(printWindow, html);
+            else if (printWindow && !printWindow.closed) printWindow.close();
+            if (html) window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} بنجاح`, 'success');
+            return finishClaim();
         } catch(e) {
             console.error('Claim generation error:', e);
-            if (claimId) await rollbackClaim(claimId, headers);
             if (printWindow && !printWindow.closed) printWindow.close();
-            window.showToast('خطأ في إنشاء المطالبة: ' + U.errMsg(e), 'error');
+            const m = String(U.errMsg(e) || '');
+            window.showToast(e?.response?.status === 404 && /hi_create_claim|PGRST202/.test(m) ? 'نفّذ ملف hi_workflow_v5.sql في قاعدة البيانات أولاً' : 'خطأ في إنشاء المطالبة: ' + m, 'error');
         } finally {
             _generating = false;
         }
         await searchApprovalsForClaim();
     }
+    async function finishClaim() { _generating = false; await searchApprovalsForClaim(); }
     
     function generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber) {
         let html = `<div class="page-break" style="border: 1px solid #ddd; margin-bottom: 15px; padding: 10px; border-radius: 5px;">

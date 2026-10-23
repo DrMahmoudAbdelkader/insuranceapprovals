@@ -475,6 +475,16 @@
         try {
             const dup = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id&approval_number=eq.${encodeURIComponent(v.value)}&limit=1`, { headers: hdrs() });
             if (dup.data && dup.data.length) { err('رقم الموافقة مسجل بالفعل'); return; }
+            // v5: warn (never block) when this patient already has an approval covering the same dates
+            try {
+                const ov = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_overlapping_approvals`,
+                    { p_patient_id: parseInt(pid, 10), p_issue: issue, p_expiry: expiry, p_exclude: null }, { headers: hdrs() });
+                const list = ov.data || [];
+                if (list.length) {
+                    const txt = list.slice(0, 5).map(a => `• ${a.approval_number} (${a.issue_date} ← ${a.expiry_date})${a.description ? ' — ' + a.description : ''}`).join('\n');
+                    if (!confirm(`⚠ لهذا المريض موافقة أخرى تتداخل مع نفس الفترة:\n${txt}\n\nهل تريد الحفظ رغم التداخل؟`)) return;
+                }
+            } catch (_) { /* optional safeguard — never blocks saving */ }
             const HI = window.HIPatientInsurance;
             if (!HI) { err('وحدة بيانات التأمين غير محمّلة — أعد تحميل الصفحة'); return; }
             if (!(await HI.ensureForPatient(pid))) { err('لم يتم حفظ الموافقة: بيانات التأمين الإلزامية لم تُستكمل'); return; }
