@@ -79,7 +79,7 @@
 
     let _submitting = false;
     let _edit = null;           // v4.4: {approvalId, date, rows:{id→original row}} while a past dispensing is recalled for editing; null = normal new dispensing
-    let _histRows = [];         // rows of the history panel currently shown (source for «استدعاء»)
+    let _histGroups = [];       // previous dispensings (bills) of the history panel currently shown — source for «استدعاء»
     let _typeFilter = '';       // '' = all categories
     let _activeIdx = -1;        // keyboard highlight in the dropdown
     let _typeNames = {};        // id -> name (fresh)
@@ -232,33 +232,39 @@
         if (my !== _histSeq) return;                                  // user picked another approval / closed the panel meanwhile
         if (!rows.length) { panel.innerHTML = '<div class="pe-hint">لا يوجد صرف سابق مسجَّل على هذه الموافقة</div>'; return; }
         const e = U.escapeHtml;
-        _histRows = rows;
         const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
-        const byDate = {}; rows.forEach(r => { const d = r.date || ''; byDate[d] = (byDate[d] || 0) + 1; });
-        const recallBar = Object.keys(byDate).sort().reverse().map(d =>
-            `<button type="button" class="pe-recall" data-act="recall" data-date="${e(d)}">✏️ استدعاء وتعديل صرف ${e(d || 'بدون تاريخ')} (${byDate[d]} بند)</button>`).join('');
+        // one «bill» = the rows saved by ONE submission (same تاريخ الصرف + same وقت التسجيل); newest first
+        const gmap = {};
+        rows.forEach(r => { const k = (r.date || '') + '|' + (r.at || ''); (gmap[k] = gmap[k] || { date: r.date || '', at: r.at || '', by: r.by, rows: [] }).rows.push(r); });
+        _histGroups = Object.values(gmap).sort((x, y) => (y.date.localeCompare(x.date)) || (y.at.localeCompare(x.at)));
+        const detail = g => `<table>
+              <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
+              <tbody>${g.rows.map(r => `<tr><td>${e(r.item)}</td><td class="c"><b>${e(r.qty)}</b></td><td class="c">${e(U.money(U.num(r.price), 2))}</td><td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td></tr>`).join('')}</tbody></table>`;
+        const lines = _histGroups.map((g, gi) => {
+            const gt = g.rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
+            return `<div class="pe-bill">
+              <div class="pe-bill-head" data-act="togglebill" data-gi="${gi}">
+                <span class="pe-bill-arrow">◂</span>
+                <b>${e(g.date || 'بدون تاريخ')}</b>
+                <span>${g.rows.length} بند</span>
+                <span>${e(U.money(gt, 2))} ج.م</span>
+                <span class="m">${e(g.by)} · ${e(g.at ? String(g.at).replace('T', ' ').slice(0, 16) : '—')}</span>
+                <button type="button" class="pe-recall" data-act="recall" data-gi="${gi}">✏️ استدعاء وتعديل</button>
+              </div>
+              <div class="pe-bill-body" id="hiBill${gi}" style="display:none">${detail(g)}</div>
+            </div>`;
+        }).join('');
         panel.innerHTML = `
           <div class="pe-hist">
             <div class="pe-hist-top"><b>سجل الصرف السابق على هذه الموافقة</b>
-              <span>${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
-            <div class="pe-recallbar">${recallBar}</div>
-            <div class="pe-hist-scroll"><table>
-              <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>تاريخ الصرف</th><th>المستخدم المسجِّل</th><th>وقت التسجيل</th></tr></thead>
-              <tbody>${rows.map(r => `<tr>
-                <td>${e(r.item)}</td>
-                <td class="c"><b>${e(r.qty)}</b></td>
-                <td class="c">${e(U.money(U.num(r.price), 2))}</td>
-                <td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td>
-                <td class="c">${e(r.date || '—')}</td>
-                <td>${e(r.by)}</td>
-                <td class="c m">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
-              </tbody></table></div>
+              <span>${_histGroups.length} صرف · ${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
+            <div class="pe-hist-scroll">${lines}</div>
           </div>`;
     }
 
 
     // ══ v4.4 · RECALL A PAST DISPENSING → remove / add / change lines → save right away ══
-    // «استدعاء» loads the saved purchases rows of ONE dispensing date of the chosen approval into the cart (each line remembers its row id).
+    // «استدعاء» loads the saved purchases rows of ONE previous submission (bill) of the chosen approval into the cart (each line remembers its row id).
     // On save the cart is compared with what was loaded: removed lines are DELETED, changed lines (qty / price / date) are PATCHED, new lines are INSERTED.
     function editBanner() {
         let el = $('hiEditBanner');
@@ -278,11 +284,13 @@
         editBanner();
         if (was) renderCartTable();
     }
-    function recallPurchases(date) {
-        const rows = _histRows.filter(r => (r.date || '') === (date || ''));
-        if (!rows.length) { U.toast('لا توجد بنود لهذا التاريخ', 'warning'); return; }
+    function recallPurchases(gi) {
+        const g = _histGroups[gi];
+        const rows = g ? g.rows : [];
+        const date = g ? g.date : '';
+        if (!rows.length) { U.toast('لا توجد بنود لهذا الصرف', 'warning'); return; }
         const cur = cart();
-        if (cur.length && !confirm('السلة الحالية فيها بنود لم تُحفظ، وسيتم استبدالها بالصرف المستدعى. هل تريد المتابعة؟')) return;
+        if (cur.length && !confirm(_edit ? 'أنت تعدّل صرفًا آخر ولم تحفظ تعديلاته — سيتم تجاهلها واستدعاء هذا الصرف بدلاً منه. هل تريد المتابعة؟' : 'السلة الحالية فيها بنود لم تُحفظ، وسيتم استبدالها بالصرف المستدعى. هل تريد المتابعة؟')) return;
         const approvalId = U.intId($('purchaseApproval') && $('purchaseApproval').value);
         if (approvalId === null) { U.toast('اختر الموافقة أولاً', 'error'); return; }
         const catById = {}; (window.allServiceItemsForSearch || []).forEach(i => { catById[i.id] = i; });
@@ -298,7 +306,7 @@
                 custom_item_name: r.custom_item_name, custom_type_id: r.custom_type_id, stay_from: r.stay_from, stay_to: r.stay_to
             };
         });
-        _edit = { approvalId, date: date || '', rows: orig };
+        _edit = { approvalId, date: date || '', at: g.at || null, rows: orig };
         if ($('purchaseDate') && date) $('purchaseDate').value = date;
         editBanner();
         renderCartTable();
@@ -337,6 +345,7 @@
                 const needsExt = fresh.some(i => i.custom_type_id || i.stay_from);
                 const rows = fresh.map(item => {
                     const row = { approval_id: approvalId, service_item_id: item.service_item_id || null, quantity: item.quantity, unit_price: item.unit_price, service_date: serviceDate, created_by: uid };
+                    if (_edit.at) row.created_at = _edit.at;          // keep the added lines inside the SAME bill in the history
                     if (needsExt) { row.custom_item_name = item.custom_item_name || null; row.custom_type_id = item.custom_type_id || null; row.stay_from = item.stay_from || null; row.stay_to = item.stay_to || null; }
                     return row;
                 });
@@ -495,7 +504,14 @@
 
         .pe-histbtn{margin-top:8px;border:1.5px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:12px;padding:8px 14px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
         .pe-histbtn:hover{background:#e0e7ff}
-        .pe-recallbar{display:flex;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid #e2e8f0;background:#fffbeb}
+        .pe-bill{border-bottom:1px solid #e2e8f0}
+        .pe-bill-head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:9px 14px;cursor:pointer;font-size:13px;background:#fff}
+        .pe-bill-head:hover{background:#f8fafc}
+        .pe-bill-head .m{color:#64748b;font-size:12px}
+        .pe-bill-head .pe-recall{margin-inline-start:auto}
+        .pe-bill-arrow{display:inline-block;transition:transform .12s;color:#64748b}
+        .pe-bill.open .pe-bill-arrow{transform:rotate(-90deg)}
+        .pe-bill-body{padding:4px 14px 12px;background:#f8fafc;overflow:auto}
         .pe-recall{border:1.5px solid #fcd34d;background:#fef3c7;color:#92400e;border-radius:10px;padding:6px 12px;font-weight:800;font-size:12.5px;cursor:pointer}
         .pe-recall:hover{background:#fde68a}
         #hiEditBanner{margin:10px 0;padding:10px 14px;border:2px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:12px;font-size:13px;font-weight:700;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
@@ -1531,7 +1547,8 @@
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
                 if (a === 'back')      { backOneStep(); return; }
                 if (a === 'togglehist') { toggleHistory(act); return; }
-                if (a === 'recall')    { recallPurchases(act.dataset.date); return; }
+                if (a === 'recall')    { ev.stopPropagation(); recallPurchases(parseInt(act.dataset.gi, 10)); return; }
+                if (a === 'togglebill') { const bill = act.closest('.pe-bill'), body = $('hiBill' + act.dataset.gi); if (bill && body) { const open = body.style.display === 'none'; body.style.display = open ? 'block' : 'none'; bill.classList.toggle('open', open); } return; }
                 if (a === 'canceledit') { exitEdit(true); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
