@@ -511,6 +511,11 @@
     // Task 5: this is the frontend complement to the backend dedup in
     // decree_submission_prepare.py's pending_review_by_patient dict.
     let smcReviewGroupsByPatient = new Map();
+    // Ghost rows: review attempts that can never be acted on (a 'linked'
+    // row whose primary is gone, a stale attempt on a case that already
+    // moved on, a superseded older attempt). They are kept OUT of
+    // smcReviewRows and offered for one-click bulk cleanup instead.
+    let smcOrphanReviewRows = [];
     let smcFinalizing = false;
 
     // Batch document review (label many files back-to-back, upload later).
@@ -1230,6 +1235,9 @@
         if (action === 'smc-finalize-approved-all') {
             finalizeApprovedCases(smcReviewRows.filter(r => r.kind === 'approved_pending_finalize').map(r => Number(r.caseId)));
         }
+        if (action === 'smc-clear-orphans') {
+            clearOrphanReviewRows();
+        }
         if (action === 'smc-dismiss-review') {
             const btn = event.target.closest('[data-attempt-id]');
             dismissReviewAttempt(Number(btn?.dataset.attemptId), Number(btn?.dataset.caseId));
@@ -1938,6 +1946,7 @@
                 smcRevenueLinks = new Map();
                 smcOtherCases = [];
                 smcReviewRows = [];
+                smcOrphanReviewRows = [];
                 smcSelectedIds.clear();
                 renderSmcSubmissionPanel();
                 return;
@@ -1951,6 +1960,28 @@
                 ? await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=in.(${reviewCaseIds.join(',')})`, { headers: getHeaders() })
                 : { data: [] };
             const reviewCaseById = Object.fromEntries((reviewCasesRes.data || []).map(c => [c.id, c]));
+
+            // FIX (ghost rows #1): the attempts query above returns EVERY
+            // attempt in a review status, not just each case's latest one.
+            // A retry creates a new attempt, but the older one keeps its
+            // 'pending_review' / 'awaiting_linked_review' / 'approved'
+            // value forever, so it kept rendering as a dead row. Look up
+            // each case's newest attempt (id + number only — tiny payload)
+            // and treat every older attempt as superseded.
+            const latestAttemptByCase = {};
+            if (reviewCaseIds.length) {
+                const latestRes = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,attempt_number&case_id=in.(${reviewCaseIds.join(',')})&order=attempt_number.desc`,
+                    { headers: getHeaders() });
+                (latestRes.data || []).forEach(x => {
+                    if (!(x.case_id in latestAttemptByCase)) latestAttemptByCase[x.case_id] = x.id;
+                });
+            }
+            // FIX (ghost rows #2): only SUBMITTED was treated as "finished".
+            // Cases that ended CLOSED / CANCELLED / ADMIN_LETTER /
+            // FINAL_DECLINED (or were sent back to READY_TO_SUBMIT) kept
+            // their review attempt and showed up here forever.
+            const SMC_REVIEW_DEAD_CASE_STATUSES = new Set(['SUBMITTED', 'CLOSED', 'CANCELLED', 'ADMIN_LETTER', 'FINAL_DECLINED', 'READY_TO_SUBMIT']);
 
             const patientIds = [...new Set([
                 ...rawCases.map(c => c.patient_id),
@@ -2006,7 +2037,10 @@
                     // finalize.py nor prepare.py ever revisits
                     // document_review_status once a case is SUBMITTED.
                     const c = reviewCaseById[a.case_id];
-                    return c && c.case_status !== 'SUBMITTED';
+                    if (!c || SMC_REVIEW_DEAD_CASE_STATUSES.has(c.case_status)) return false;
+                    // superseded by a newer attempt on the same case
+                    if (latestAttemptByCase[a.case_id] && latestAttemptByCase[a.case_id] !== a.id) return false;
+                    return true;
                 })
                 .map(a => {
                     const c = reviewCaseById[a.case_id];
@@ -2048,6 +2082,27 @@
                 // if it does. 'linked'/'approved_pending_finalize' rows
                 // don't need one (nothing left to review for either).
                 .filter(r => r.kind !== 'primary' || r.reviewUrl);
+
+            // FIX (ghost rows #3): a 'linked' row only means something while
+            // its primary/approved row is on screen. The filter above drops
+            // a primary with no review_url, and primaries disappear once
+            // approved+finalized — leaving their linked siblings behind
+            // saying "waiting for patient's document" with nothing to
+            // review. Those orphans are moved out of the queue and offered
+            // for bulk cleanup.
+            smcOrphanReviewRows = [];
+            {
+                const liveCaseIds = new Set(smcReviewRows.filter(r => r.kind !== 'linked').map(r => Number(r.caseId)));
+                const liveKeys = new Set(smcReviewRows.filter(r => r.kind !== 'linked').map(r => r.nationalId || `patient:${r.patientName}`));
+                smcReviewRows = smcReviewRows.filter(r => {
+                    if (r.kind !== 'linked') return true;
+                    const hasPrimary = r.linkedPrimaryCaseId != null
+                        ? liveCaseIds.has(Number(r.linkedPrimaryCaseId))
+                        : liveKeys.has(r.nationalId || `patient:${r.patientName}`);
+                    if (!hasPrimary) smcOrphanReviewRows.push(r);
+                    return hasPrimary;
+                });
+            }
 
             // Defensive UI deduplication for legacy duplicate attempts: only
             // one actual document-review card is shown per patient. Sibling
@@ -2119,7 +2174,7 @@
         const root = getSection()?.querySelector('#smcReviewResults');
         const wrap = getSection()?.querySelector('#smcReviewSection');
         if (!root || !wrap) return;
-        if (!smcReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
+        if (!smcReviewRows.length && !smcOrphanReviewRows.length) { wrap.classList.add('hidden'); root.innerHTML = ''; return; }
         wrap.classList.remove('hidden');
 
         const primaryCount = smcReviewRows.filter(r => r.kind === 'primary' && r.reviewUrl && !smcFinishedDocs.has(Number(r.caseId))).length;
@@ -2133,6 +2188,10 @@
         // a second button sends all of them to finalize in one go.
         const controlsHtml = `
             <div class="flex items-center gap-2 flex-wrap mb-2">
+                ${smcOrphanReviewRows.length > 0 ? `
+                    <button data-action="smc-clear-orphans" title="طلبات عالقة بلا مستند للمراجعة — إزالتها دفعة واحدة" class="px-3 py-1.5 rounded-lg text-sm bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-semibold">
+                        <i class="ri-brush-2-line"></i> تنظيف الصفوف العالقة (${smcOrphanReviewRows.length})
+                    </button>` : ''}
                 ${primaryCount > 0 ? `
                     <button data-action="smc-master-review" class="px-3 py-1.5 rounded-lg text-sm bg-indigo-700 text-white hover:bg-indigo-800 font-semibold">
                         <i class="ri-key-2-line"></i> مراجعة الكل بالتتابع (${primaryCount})
@@ -2741,6 +2800,32 @@
         } catch (error) {
             showSmcMessage(`تعذر إزالة محاولة المراجعة: ${escapeHtml(error.response?.data?.message || error.message)}`, 'error');
         }
+    }
+
+    // One-click cleanup for ghost rows (see smcOrphanReviewRows). Uses the
+    // same SECURITY DEFINER cancel_review_attempt() as the per-row X button,
+    // so it is safe for any case state: it always clears the attempt and
+    // only resets the case when it is genuinely stuck in PENDING/DRAFT.
+    async function clearOrphanReviewRows() {
+        const rows = smcOrphanReviewRows.slice();
+        if (!rows.length) return;
+        if (!global.confirm(`سيتم إزالة ${rows.length} طلب عالق لا يحتوي على مستند للمراجعة. الطلبات التي لا تزال معلّقة ستعود إلى قائمة الجاهزين للإرسال، وغيرها لن تتغير حالتها. هل تريد المتابعة؟`)) return;
+        let ok = 0, failed = 0;
+        for (let i = 0; i < rows.length; i += 5) {
+            await Promise.all(rows.slice(i, i + 5).map(async (r) => {
+                try {
+                    await axios.post(`${SUPABASE_URL}/rest/v1/rpc/cancel_review_attempt`,
+                        { p_attempt_id: r.attemptId, p_case_id: r.caseId }, { headers: getHeaders() });
+                    smcFinishedDocs.delete(Number(r.caseId));
+                    ok += 1;
+                } catch (e) {
+                    failed += 1;
+                    console.warn('[smc-submissions] orphan cleanup failed', r.caseId, e);
+                }
+            }));
+        }
+        toast(failed ? `تمت إزالة ${ok} وتعذّرت ${failed}` : `تمت إزالة ${ok} صف عالق`, failed ? 'partial' : 'success');
+        await loadSmcSubmissionData();
     }
 
     // Kept for compatibility with older callers; approval no longer
