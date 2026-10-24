@@ -1,6 +1,8 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.4 — «✏️ استدعاء وتعديل»: recall a past dispensing (one date of the chosen approval) from the history panel, remove / add / change lines, save right away
+ *        (new lines are INSERTED, changed qty/price/date PATCHED, removed lines DELETED on the purchases table).
  * v4 — drop-in replacement for v3 (same file name, same global function names, same element ids → index.html is unchanged).
  *
  * WHAT CHANGED IN v4
@@ -76,6 +78,8 @@
     let _custom = false;                                          // true while «صنف آخر» is the selected entry
 
     let _submitting = false;
+    let _edit = null;           // v4.4: {approvalId, date, rows:{id→original row}} while a past dispensing is recalled for editing; null = normal new dispensing
+    let _histRows = [];         // rows of the history panel currently shown (source for «استدعاء»)
     let _typeFilter = '';       // '' = all categories
     let _activeIdx = -1;        // keyboard highlight in the dropdown
     let _typeNames = {};        // id -> name (fresh)
@@ -187,6 +191,8 @@
                    : (names[r.service_item_id] || ('#' + r.service_item_id))) +
                 (r.stay_from && r.stay_to ? ` — إقامة ${r.stay_from} ← ${r.stay_to}` : ''),
             qty: r.quantity, price: r.unit_price, date: r.service_date,
+            id: r.id, service_item_id: r.service_item_id, custom_item_name: r.custom_item_name || null, custom_type_id: r.custom_type_id || null,
+            stay_from: r.stay_from || null, stay_to: r.stay_to || null, name: r.custom_item_name ? clean(r.custom_item_name) : (names[r.service_item_id] || ('#' + r.service_item_id)),
             at: r.created_at,
             by: r.created_by ? (users[r.created_by] || ('مستخدم ' + String(r.created_by).slice(0, 8))) : '—'
         }));
@@ -226,11 +232,16 @@
         if (my !== _histSeq) return;                                  // user picked another approval / closed the panel meanwhile
         if (!rows.length) { panel.innerHTML = '<div class="pe-hint">لا يوجد صرف سابق مسجَّل على هذه الموافقة</div>'; return; }
         const e = U.escapeHtml;
+        _histRows = rows;
         const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
+        const byDate = {}; rows.forEach(r => { const d = r.date || ''; byDate[d] = (byDate[d] || 0) + 1; });
+        const recallBar = Object.keys(byDate).sort().reverse().map(d =>
+            `<button type="button" class="pe-recall" data-act="recall" data-date="${e(d)}">✏️ استدعاء وتعديل صرف ${e(d || 'بدون تاريخ')} (${byDate[d]} بند)</button>`).join('');
         panel.innerHTML = `
           <div class="pe-hist">
             <div class="pe-hist-top"><b>سجل الصرف السابق على هذه الموافقة</b>
               <span>${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
+            <div class="pe-recallbar">${recallBar}</div>
             <div class="pe-hist-scroll"><table>
               <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>تاريخ الصرف</th><th>المستخدم المسجِّل</th><th>وقت التسجيل</th></tr></thead>
               <tbody>${rows.map(r => `<tr>
@@ -243,6 +254,119 @@
                 <td class="c m">${e(r.at ? String(r.at).replace('T', ' ').slice(0, 16) : '—')}</td></tr>`).join('')}
               </tbody></table></div>
           </div>`;
+    }
+
+
+    // ══ v4.4 · RECALL A PAST DISPENSING → remove / add / change lines → save right away ══
+    // «استدعاء» loads the saved purchases rows of ONE dispensing date of the chosen approval into the cart (each line remembers its row id).
+    // On save the cart is compared with what was loaded: removed lines are DELETED, changed lines (qty / price / date) are PATCHED, new lines are INSERTED.
+    function editBanner() {
+        let el = $('hiEditBanner');
+        if (!_edit) { if (el) el.remove(); return; }
+        if (!el) {
+            const body = $('cartItemsBody'); const table = body && body.closest('table'); if (!table) return;
+            el = document.createElement('div'); el.id = 'hiEditBanner'; el.dir = 'rtl';
+            table.parentNode.insertBefore(el, table);
+        }
+        el.innerHTML = `<span>✏️ وضع تعديل صرف سابق بتاريخ <b>${U.escapeHtml(_edit.date || '—')}</b> — احذف أو أضف أو عدّل البنود ثم اضغط حفظ، وسيُطبَّق التعديل على السجل مباشرة</span>
+            <button type="button" data-act="canceledit">إلغاء التعديل</button>`;
+    }
+    function exitEdit(clearCart) {
+        const was = !!_edit;
+        _edit = null;
+        if (was && clearCart) window.cartItems = [];
+        editBanner();
+        if (was) renderCartTable();
+    }
+    function recallPurchases(date) {
+        const rows = _histRows.filter(r => (r.date || '') === (date || ''));
+        if (!rows.length) { U.toast('لا توجد بنود لهذا التاريخ', 'warning'); return; }
+        const cur = cart();
+        if (cur.length && !confirm('السلة الحالية فيها بنود لم تُحفظ، وسيتم استبدالها بالصرف المستدعى. هل تريد المتابعة؟')) return;
+        const approvalId = U.intId($('purchaseApproval') && $('purchaseApproval').value);
+        if (approvalId === null) { U.toast('اختر الموافقة أولاً', 'error'); return; }
+        const catById = {}; (window.allServiceItemsForSearch || []).forEach(i => { catById[i.id] = i; });
+        const orig = {};
+        window.cartItems = rows.slice().reverse().map(r => {
+            const cat = r.service_item_id != null ? catById[r.service_item_id] : null;
+            const typeName = r.custom_type_id ? _typeNames[String(r.custom_type_id)] : (cat && cat._type);
+            orig[r.id] = { quantity: U.num(r.qty), unit_price: U.round2(r.price), service_date: r.date };
+            return {
+                _pid: r.id,
+                service_item_id: r.service_item_id || null, item_name: r.name, quantity: U.num(r.qty), unit_price: U.round2(r.price),
+                total: U.round2(U.num(r.qty) * U.num(r.price)), list_price: null, type_name: typeName ? catUI(typeName).label : '',
+                custom_item_name: r.custom_item_name, custom_type_id: r.custom_type_id, stay_from: r.stay_from, stay_to: r.stay_to
+            };
+        });
+        _edit = { approvalId, date: date || '', rows: orig };
+        if ($('purchaseDate') && date) $('purchaseDate').value = date;
+        editBanner();
+        renderCartTable();
+        U.toast(`تم استدعاء ${rows.length} بند — عدّل ثم اضغط حفظ`, 'info');
+        const f = $('purchaseForm'); if (f && f.scrollIntoView) f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    // save of a recalled dispensing: insert new → patch changed → delete removed (a failure never loses data that was not meant to go)
+    async function saveEditedPurchases(approvalId, serviceDate, items) {
+        const H = window.getHeaders();
+        const base = `${SUPABASE_URL}/rest/v1/purchases`;
+        const kept = new Set(items.filter(i => i._pid != null).map(i => i._pid));
+        const delIds = Object.keys(_edit.rows).map(Number).filter(id => !kept.has(id));
+        const dateChanged = serviceDate !== _edit.date;
+        const patches = items.filter(i => i._pid != null).map(i => {
+            const o = _edit.rows[i._pid]; const body = {};
+            if (U.num(i.quantity) !== o.quantity) body.quantity = i.quantity;
+            if (U.round2(i.unit_price) !== o.unit_price) body.unit_price = i.unit_price;
+            if (dateChanged) body.service_date = serviceDate;
+            return Object.keys(body).length ? { id: i._pid, body } : null;
+        }).filter(Boolean);
+        const fresh = items.filter(i => i._pid == null);
+        if (!delIds.length && !patches.length && !fresh.length) { U.toast('لا توجد تغييرات للحفظ', 'info'); return false; }
+
+        const parts = [];
+        if (fresh.length) parts.push(`إضافة ${fresh.length}`);
+        if (patches.length) parts.push(`تعديل ${patches.length}`);
+        if (delIds.length) parts.push(`حذف ${delIds.length}`);
+        if (!confirm(`سيتم تطبيق التعديل مباشرة على السجل المحفوظ: ${parts.join(' · ')}.\nهل تريد المتابعة؟`)) return false;
+        if (!items.length && !confirm('⚠ ستُحذف كل بنود هذا الصرف نهائيًا. هل أنت متأكد؟')) return false;
+
+        const uid = window.currentUser?.user?.id || null;
+        const done = [];
+        try {
+            if (fresh.length) {
+                const needsExt = fresh.some(i => i.custom_type_id || i.stay_from);
+                const rows = fresh.map(item => {
+                    const row = { approval_id: approvalId, service_item_id: item.service_item_id || null, quantity: item.quantity, unit_price: item.unit_price, service_date: serviceDate, created_by: uid };
+                    if (needsExt) { row.custom_item_name = item.custom_item_name || null; row.custom_type_id = item.custom_type_id || null; row.stay_from = item.stay_from || null; row.stay_to = item.stay_to || null; }
+                    return row;
+                });
+                await axios.post(base, rows, { headers: { ...H, Prefer: 'return=minimal' } });
+                done.push('الإضافة');
+            }
+            for (const pt of patches) {
+                const r = await axios.patch(`${base}?id=eq.${U.intId(pt.id)}`, pt.body, { headers: { ...H, Prefer: 'return=representation' } });
+                if (!r.data || !r.data.length) throw new Error('لم يُسمح بتعديل السطر #' + pt.id + ' (صلاحيات)');
+            }
+            if (patches.length) done.push('التعديل');
+            if (delIds.length) {
+                const r = await axios.delete(`${base}?id=in.(${delIds.map(U.intId).join(',')})`, { headers: { ...H, Prefer: 'return=representation' } });
+                if (!r.data || r.data.length !== delIds.length) throw new Error(`تم حذف ${(r.data || []).length} من ${delIds.length} فقط (صلاحيات)`);
+                done.push('الحذف');
+            }
+        } catch (e) {
+            console.error('Edit-save error:', e);
+            U.toast('تعذر إكمال حفظ التعديل' + (done.length ? ' (تم تنفيذ: ' + done.join('، ') + ')' : '') + ': ' + U.errMsg(e) + ' — أعد فتح الصرف السابق للتأكد من الحالة الفعلية', 'error');
+            _edit = null; editBanner(); window.cartItems = []; renderCartTable();
+            const btn = $('hiHistPanel') && document.querySelector('[data-act="togglehist"]'); if (btn) { $('hiHistPanel').innerHTML = ''; toggleHistory(btn); }
+            return false;
+        }
+        U.toast('تم حفظ التعديل على الصرف السابق', 'success');
+        _edit = null; editBanner(); window.cartItems = []; _lastVariant = ''; renderCartTable();
+        if ($('purchaseDate')) $('purchaseDate').value = '';
+        updateReady();
+        const btn = document.querySelector('[data-act="togglehist"]');       // refresh the open history panel
+        if (btn && $('hiHistPanel')) { $('hiHistPanel').innerHTML = ''; await toggleHistory(btn); }
+        return true;
     }
 
     // ── styles (scoped to this screen) ───────────────────────────────────────
@@ -371,6 +495,13 @@
 
         .pe-histbtn{margin-top:8px;border:1.5px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:12px;padding:8px 14px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
         .pe-histbtn:hover{background:#e0e7ff}
+        .pe-recallbar{display:flex;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid #e2e8f0;background:#fffbeb}
+        .pe-recall{border:1.5px solid #fcd34d;background:#fef3c7;color:#92400e;border-radius:10px;padding:6px 12px;font-weight:800;font-size:12.5px;cursor:pointer}
+        .pe-recall:hover{background:#fde68a}
+        #hiEditBanner{margin:10px 0;padding:10px 14px;border:2px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:12px;font-size:13px;font-weight:700;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+        #hiEditBanner button{border:1px solid #d97706;background:#fff;color:#92400e;border-radius:8px;padding:4px 12px;font-weight:800;cursor:pointer}
+        .pe-ln-saved{display:inline-block;margin-inline-start:6px;font-size:10.5px;font-weight:800;background:#e0e7ff;color:#3730a3;border-radius:6px;padding:1px 6px}
+        .pe-ln-new{display:inline-block;margin-inline-start:6px;font-size:10.5px;font-weight:800;background:#d1fae5;color:#065f46;border-radius:6px;padding:1px 6px}
         .pe-hist{margin-top:10px;border:1px solid #e2e8f0;border-radius:14px;background:#fff;overflow:hidden}
         .pe-hist-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12.5px;color:#64748b}
         .pe-hist-top b{color:#0f172a;font-size:13.5px}
@@ -647,6 +778,7 @@
         $('purchasePatientResults').classList.add('hidden');
         $('purchaseForm').classList.remove('hidden');
         relabelDispenseDate();
+        _edit = null; editBanner();
         window.cartItems = [];
         _lastVariant = ''; _ddView = null;
         resetHistory('');
@@ -693,6 +825,7 @@
     }
 
     function onApprovalChange() {
+        if (_edit) exitEdit(true);                // a recalled dispensing belongs to ONE approval
         const sel = $('purchaseApproval');
         const descDiv = $('approvalDescription');
         if (!sel || !descDiv) { updateReady(); return; }
@@ -1226,7 +1359,7 @@
         const items = cart();
         const sum = cartSummary();
         if (!items.length) {
-            tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">🛒 السلة فارغة — اختر نوع الخدمة ثم ابحث عنها وأضفها</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">' + (_edit ? '🗑 كل بنود هذا الصرف محذوفة — اضغط حفظ لتأكيد الحذف، أو أضف بنودًا، أو «إلغاء التعديل»' : '🛒 السلة فارغة — اختر نوع الخدمة ثم ابحث عنها وأضفها') + '</td></tr>';
             $('cartTotal').innerText = '0.00';
             if (sum) sum.innerHTML = '';
             updateReady();
@@ -1237,7 +1370,7 @@
             total += item.total; qty += item.quantity;
             const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
             return `<tr class="border-b pe-line">
-                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
+                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
                     ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
@@ -1280,7 +1413,8 @@
 
         if (approvalId === null)        { U.toast('اختر الموافقة', 'error'); return; }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الصرف الفعلي', 'error'); return; }
-        if (!items.length)              { U.toast('أضف أصنافاً', 'error'); return; }
+        if (!items.length && !_edit)    { U.toast('أضف أصنافاً', 'error'); return; }
+        if (_edit && _edit.approvalId !== approvalId) { U.toast('الموافقة المختارة تغيّرت — ألغِ التعديل وأعد الاستدعاء', 'error'); return; }
         if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
         const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
         if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
@@ -1305,6 +1439,9 @@
                 }
                 if (!confirm('⚠ هذه الموافقة منتهية. ستسجَّل المشتريات عليها بصلاحية المسؤول. هل تريد المتابعة؟')) return;
             }
+
+            // v4.4: recalled past dispensing → apply the differences to the saved rows and stop (no new-dispensing flow)
+            if (_edit) { await saveEditedPurchases(approvalId, serviceDate, items); return; }
 
             // first dispensing for a health-insurance patient who still has no الرقم التأميني / قانون الانتفاع: mandatory dialog.
             // Fails CLOSED: without the helper module nothing is saved.
@@ -1394,12 +1531,14 @@
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
                 if (a === 'back')      { backOneStep(); return; }
                 if (a === 'togglehist') { toggleHistory(act); return; }
+                if (a === 'recall')    { recallPurchases(act.dataset.date); return; }
+                if (a === 'canceledit') { exitEdit(true); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
                 if (a === 'inc')   { const l = cart()[idx]; if (l) updateLine(idx, { quantity: l.quantity + 1 }); return; }
                 if (a === 'dec')   { const l = cart()[idx]; if (l && l.quantity > 1) updateLine(idx, { quantity: l.quantity - 1 }); return; }
-                if (a === 'clear') { if (confirm('تفريغ كل الأصناف من السلة؟')) { window.cartItems = []; renderCartTable(); } return; }
+                if (a === 'clear') { if (confirm(_edit ? 'سيُحذف كل بند من الصرف المستدعى عند الحفظ. تفريغ السلة؟' : 'تفريغ كل الأصناف من السلة؟')) { window.cartItems = []; renderCartTable(); } return; }
             }
             // click elsewhere closes the two dropdowns
             const dd = $('serviceItemsDropdown');
@@ -1490,5 +1629,5 @@
     unlockPrice();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.4 — recall & edit past dispensing, v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();
