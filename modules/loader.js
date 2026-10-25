@@ -1051,7 +1051,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['patientBilling',        'modules/patient-billing.js'],
             ['icuBill',               'modules/icu-bill.js'],
             ['orBill',                'modules/or-bill.js'],
-            ['icuRevenueCycle',       'modules/icu-revenue-cycle.js'],
+            ['icuRevenueCycle',       'modules/icu_state_fund_audit.js'],
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
             ['decreeRenewal',         'modules/decree-renewal.js'],
