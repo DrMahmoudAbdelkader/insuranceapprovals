@@ -186,6 +186,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="settings_group"] .rcm-group-header { border-right-color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-header { border-right-color: #dc2626; }
 .rcm-group[data-g="owner_audit_group"] .rcm-group-header { border-right-color: #0e7490; }
+.rcm-group[data-g="audit_pages"] .rcm-group-header { border-right-color: #e11d48; }
 
 .rcm-group-icon {
     font-size: 18px;
@@ -203,6 +204,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="settings_group"] .rcm-group-icon { color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-icon { color: #dc2626; }
 .rcm-group[data-g="owner_audit_group"] .rcm-group-icon { color: #0e7490; }
+.rcm-group[data-g="audit_pages"] .rcm-group-icon { color: #e11d48; }
 
 .rcm-group-label {
     flex: 1;
@@ -223,6 +225,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="settings_group"] .rcm-group-label { color: #db2777; }
 .rcm-group[data-g="case_management_group"] .rcm-group-label { color: #dc2626; }
 .rcm-group[data-g="owner_audit_group"] .rcm-group-label { color: #0e7490; }
+.rcm-group[data-g="audit_pages"] .rcm-group-label { color: #e11d48; }
 
 .rcm-chevron {
     font-size: 16px;
@@ -273,6 +276,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="settings_group"] .rcm-item.active { background:#fce7f3; color:#9d174d; border-right-color:#db2777; font-weight:600; }
 .rcm-group[data-g="case_management_group"] .rcm-item.active { background:#fee2e2; color:#991b1b; border-right-color:#dc2626; font-weight:600; }
 .rcm-group[data-g="owner_audit_group"] .rcm-item.active { background:#cffafe; color:#155e75; border-right-color:#0e7490; font-weight:600; }
+.rcm-group[data-g="audit_pages"] .rcm-item.active { background:#ffe4e6; color:#9f1239; border-right-color:#e11d48; font-weight:600; }
 
 .rcm-item-icon {
     font-size: 18px;
@@ -401,9 +405,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
-        { id: 'icurevenuecycle',  title: 'دورة إيرادات العناية المركزة',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
-        { id: 'revenuecycleledger', title: 'دورة الإيراد الشهرية الكاملة',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
-        { id: 'patientBalances',  title: 'أرصدة المرضى المتقاطعة',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'icurevenuecycle',  title: 'ICU Audit — تدقيق فوترة العناية',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
+        { id: 'patientBalances',  title: 'Patient Balances Across Depts',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'archiveClaims',    title: 'أرشيف المطالبات المغلقة',          icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
@@ -431,9 +435,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
         { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
-        { id: 'dataingest',        title: 'رفع بيانات الأقسام (معمل · أشعة · صيدلية)', icon: 'ri-upload-cloud-2-line', allowedRoles: ['admin','manager'] },
-        { id: 'leakagemonitor',    title: 'مراقب التسرب المالي', icon: 'ri-shield-flash-line', allowedRoles: ['admin','manager'] },
-        { id: 'hisaudit',         title: 'تدقيق HIS الشهري',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
+        { id: 'dataingest',        title: 'Leakage · Data Upload (Lab · RIS · Pharmacy)', icon: 'ri-upload-cloud-2-line', allowedRoles: ['admin','manager'] },
+        { id: 'leakagemonitor',    title: 'Leakage · Monitor', icon: 'ri-shield-flash-line', allowedRoles: ['admin','manager'] },
+        { id: 'hisaudit',         title: 'HIS Item-Code & UOM Audit',              icon: 'ri-search-eye-line', allowedRoles: ['admin','manager'] },
         { id: 'decreevalueleft', title: 'القيمة المتبقية بقرارات المريض', icon: 'ri-wallet-3-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreedailyscan', title: 'متابعة حجز المرضي بالداي كير', icon: 'ri-calendar-check-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'decreeopentracker', title: 'متابعة فتح القرارات المعلقة', icon: 'ri-door-open-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
@@ -497,32 +501,33 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icon: 'ri-capsule-line',
             ids: ['pharmacymapping','pharmacydispensing','dispensingreconciliation'],
         },
-        // Department data uploads (lab + pathology, RIS scan, pharmacy bills) and,
-        // later, the money-leakage monitor that reads that data. Own group because
-        // it serves several departments, not only the pharmacy.
-        {
-            id: 'data_leakage_group',
-            label: 'بيانات الأقسام والتسرب المالي',
-            icon: 'ri-radar-line',
-            ids: ['dataingest','leakagemonitor'],
-        },
         {
             id: 'claims_group',
             label: 'التأمين الصحي',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','refunds','claims','claimsreports','histats'],
+            ids: ['approvals','purchases','refunds','claims','claimsreports'],
         },
         {
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
-            ids: ['revenue','treasurypayslips','revenuestats','icurevenuecycle','patientBalances','revenuecycleledger'],
+            ids: ['revenue','treasurypayslips','revenuestats'],
         },
         {
             id: 'archive_group',
-            label: 'الأرشيف والتقارير والتدقيق',
+            label: 'الأرشيف والتقارير',
             icon: 'ri-archive-line',
-            ids: ['reports','archiveDecrees','archiveClaims','hisaudit'],
+            ids: ['reports','archiveDecrees','archiveClaims'],
+        },
+        // ALL audit / monitoring pages in one tab. Module ids are unchanged (only the titles + this grouping),
+        // so every user's saved grants in إدارة المستخدمين keep working; the permissions panel lists them here too.
+        //   ICU billing audit · monthly revenue vs billing · cross-department balances ·
+        //   leakage (data upload + monitor) · HIS item/UOM audit · health-insurance statistics
+        {
+            id: 'audit_pages',
+            label: 'Audit_Pages',
+            icon: 'ri-shield-check-line',
+            ids: ['icurevenuecycle','revenuecycleledger','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',

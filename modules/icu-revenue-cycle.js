@@ -151,6 +151,106 @@
         return effective(r, today) === 'delayed' ? workDaysAfter(r.next_due_date, today) : 0;
     }
 
+    /* ─── app-side stays (works even before the nightly script has ever run) ───
+     * Source of truth for WHO was discharged from ICU is the app itself:
+     * patient_admissions (ICU department, financial category 4, discharged on/after TRACK_FROM)
+     * + icu_bills. The script's icu_stay_tracking rows (SMC results, stage, delays) are layered
+     * on top; a stay that has no tracking row yet is shown with the app-side deadline only and
+     * flagged "awaiting first SMC check".                                                       */
+    const TRACK_FROM = '2026-07-01';
+    const ICU_DEPT_NAME = 'العناية المركزة';
+    const FIN_CATEGORY_ID = 4;
+    const BILL_DAYS_AFTER_DISCHARGE = 4;     // 3 days department + 1 day RCM (Fridays skipped)
+    const MATCH_TOL_DAYS = 2;
+    let _stayWarn = '';                      // shown above the table when something could not be read
+
+    const digitsOnly = v => String(v == null ? '' : v).replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/\D/g, '');
+    function addWorkDays(iso, n) {
+        const d = new Date(iso + 'T00:00:00Z');
+        while (n > 0) { d.setUTCDate(d.getUTCDate() + 1); if (d.getUTCDay() !== 5) n--; }
+        return d.toISOString().slice(0, 10);
+    }
+    function cairoDateOf(ts) {
+        if (!ts) return null;
+        const dt = new Date(ts);
+        return isNaN(dt) ? null : new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(dt);
+    }
+    function dayDiff(a, b) { return Math.round((new Date(a + 'T00:00:00Z') - new Date(b + 'T00:00:00Z')) / 86400000); }
+
+    async function fetchIcuStays() {
+        const depts = await fetchAll('departments', 'id,name_ar', '');
+        const icu = depts.find(d => String(d.name_ar || '').trim() === ICU_DEPT_NAME);
+        if (!icu) throw new Error(`قسم "${ICU_DEPT_NAME}" غير موجود في جدول الأقسام`);
+        const base = 'id,patient_id,check_in_date,check_out_date,departure_type,patients(name,national_id)';
+        const flt = `department_id=eq.${icu.id}&check_out_date=gte.${TRACK_FROM}`;
+        let rows, catOk = true;
+        try {
+            rows = await fetchAll('patient_admissions', base + ',financial_category_id', flt);
+        } catch (e) {
+            catOk = false;                   // column not created yet -> cannot filter by category
+            rows = await fetchAll('patient_admissions', base, flt);
+        }
+        if (!catOk) _stayWarn = 'عمود financial_category_id غير موجود في patient_admissions - تُعرض كل حالات العناية بدون فلترة الفئة المالية.';
+        return rows.map(r => {
+            const p = Array.isArray(r.patients) ? r.patients[0] : r.patients;
+            return {
+                admission_id: r.id, patient_id: r.patient_id,
+                patient_name: (p && p.name || '').trim(), patient_nid: digitsOnly(p && p.national_id),
+                check_in_date: String(r.check_in_date || '').slice(0, 10), check_out_date: String(r.check_out_date || '').slice(0, 10),
+                departure_type: r.departure_type, financial_category_id: r.financial_category_id == null ? null : Number(r.financial_category_id),
+            };
+        }).filter(r => r.check_in_date && r.check_out_date);
+    }
+
+    async function fetchIcuBills() {
+        return fetchAll('icu_bills', 'id,bill_number,patient_nid,stay_from,stay_to,grand_total,financial_category_id,created_at,updated_at',
+            `created_at=gte.${TRACK_FROM}`);
+    }
+
+    // Stays that qualify (category 4, or bill category 4 when the admission row has none) and are not tracked yet.
+    function buildPendingRows(stays, bills, trackedIds) {
+        const byNid = {};
+        stays.forEach(s => { s._bill = null; (byNid[s.patient_nid] = byNid[s.patient_nid] || []).push(s); });
+        const mine = new Map();
+        bills.forEach(b => {
+            const cands = byNid[digitsOnly(b.patient_nid)] || [];
+            const bf = b.stay_from ? String(b.stay_from).slice(0, 10) : null, bt = b.stay_to ? String(b.stay_to).slice(0, 10) : null;
+            const created = cairoDateOf(b.created_at);
+            let best = null, bestScore = null;
+            cands.forEach(s => {
+                if (bf && dayDiff(bf, s.check_out_date) > MATCH_TOL_DAYS) return;
+                if (bt && dayDiff(bt, s.check_in_date) < -MATCH_TOL_DAYS) return;
+                if (!bf && !bt && created && created < s.check_out_date) return;
+                const score = Math.abs(dayDiff(bt || created || s.check_out_date, s.check_out_date));
+                if (bestScore === null || score < bestScore) { best = s; bestScore = score; }
+            });
+            if (best) { if (!mine.has(best.admission_id)) mine.set(best.admission_id, []); mine.get(best.admission_id).push(b); }
+        });
+        const out = [];
+        stays.forEach(s => {
+            const list = mine.get(s.admission_id) || [];
+            const latest = list.slice().sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))[0] || null;
+            const cat = s.financial_category_id != null ? s.financial_category_id : (latest && latest.financial_category_id != null ? Number(latest.financial_category_id) : null);
+            if (cat !== FIN_CATEGORY_ID && !(cat === null && _stayWarn)) return;
+            if (trackedIds.has(s.admission_id)) return;
+            const createdOn = list.map(b => cairoDateOf(b.created_at)).filter(Boolean).sort()[0] || null;
+            const due = addWorkDays(s.check_out_date, BILL_DAYS_AFTER_DISCHARGE);
+            out.push({
+                admission_id: s.admission_id, patient_id: s.patient_id, patient_name: s.patient_name, patient_nid: s.patient_nid,
+                check_in_date: s.check_in_date, check_out_date: s.check_out_date, departure_type: s.departure_type,
+                icu_bill_number: latest ? latest.bill_number : null, bill_total: latest ? Number(latest.grand_total) || null : null,
+                bill_created_on: createdOn,
+                stage: createdOn ? 'first_request' : 'bill_creation', status: 'open',
+                // without SMC data only the bill deadline is verifiable; a filed request is unknown until the first script check
+                next_due_stage: createdOn ? null : 'bill_creation', next_due_date: createdOn ? null : due,
+                smc_summary: null, requests_count: 0, last_checked_at: null, last_check_ok: null,
+                covered_value: null, billed_value: null, remaining_to_cover: null,
+                _unchecked: true,
+            });
+        });
+        return out;
+    }
+
     /* ─── section ───────────────────────────────────────────────────────────── */
     function createSection() {
         const main = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
@@ -171,7 +271,7 @@
             <div>
                 <h2 class="text-2xl font-bold text-slate-800">
                     <i class="ri-exchange-funds-line text-teal-600"></i>
-                    متابعة فوترة العناية المركزة - نفقة الدولة
+                    ICU Audit - تدقيق فوترة العناية المركزة (نفقة الدولة)
                 </h2>
                 <p class="text-sm text-gray-500 mt-1">
                     الفاتورة في النظام ← طلب القرار على SMC ← فوترة الخدمات تحت القرار ← الاستكمال حتى تغطية كامل الفاتورة
@@ -302,12 +402,16 @@
             tbl.innerHTML = '<div class="text-center text-gray-400 py-12"><i class="ri-loader-4-line animate-spin text-2xl block mb-2"></i> جاري التحميل...</div>';
         }
         try {
-            const [rows, breaches, runs] = await Promise.all([
-                fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst'),
-                fetchAll('icu_stay_breaches', '*', 'order=due_date.desc'),
-                fetchWhere('icu_tracker_runs', 'order=started_at.desc&limit=1'),
+            _stayWarn = '';
+            const [rows, breaches, runs, stays, bills] = await Promise.all([
+                fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst').catch(e => { _stayWarn = 'جداول المتابعة غير جاهزة (' + e.message + ') - شغّل ملف SQL.'; return []; }),
+                fetchAll('icu_stay_breaches', '*', 'order=due_date.desc').catch(() => []),
+                fetchWhere('icu_tracker_runs', 'order=started_at.desc&limit=1').catch(() => []),
+                fetchIcuStays().catch(e => { _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
+                fetchIcuBills().catch(e => { _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة فواتير العناية: ' + e.message; return []; }),
             ]);
-            _rows = rows;
+            const tracked = new Set(rows.map(r => r.admission_id));
+            _rows = rows.concat(buildPendingRows(stays, bills, tracked));
             _breaches = breaches;
             _lastRun = (runs && runs[0]) || null;
             renderAll();
@@ -340,6 +444,9 @@
         let html = `آخر فحص: <b>${fmtDateTime(ts)}</b>`;
         if (_lastRun && _lastRun.ok === false) html += ' <span class="text-red-600 font-semibold">- آخر تشغيل فشل</span>';
         if (failed) html += ` <span class="text-amber-600 font-semibold">- ${failed} حالة لم يكتمل فحصها</span>`;
+        const unchecked = _rows.filter(r => r._unchecked).length;
+        if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول فحص من SMC (المعروض مواعيد التطبيق فقط)</span>`;
+        if (_stayWarn) html += `<div class="text-xs text-red-600 mt-1">${esc(_stayWarn)}</div>`;
         el.innerHTML = html;
     }
 
@@ -429,7 +536,7 @@
             ${slice.map(r => {
                 const e = effective(r, today);
                 const d = delayOf(r, today);
-                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'مُعفى يدوياً' : 'مغلق يدوياً') : (STAGE_LABELS[r.stage] || r.stage || '—');
+                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'مُعفى يدوياً' : 'مغلق يدوياً') : (STAGE_LABELS[r.stage] || r.stage || '—') + (r._unchecked ? ' (بانتظار فحص SMC)' : '');
                 const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ فحص ناقص</div>` : '';
                 return `
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
@@ -529,6 +636,7 @@
     window.ircOverride = function (admId) {
         const r = _rows.find(x => x.admission_id === admId);
         if (!r || !canAct()) return;
+        if (r._unchecked) { toast('الإغلاق/الإعفاء يتاح بعد أول فحص من السكربت لهذه الحالة', 'info'); return; }
         modal(`
             <h3 class="text-lg font-bold mb-1">إغلاق / إعفاء حالة</h3>
             <p class="text-xs text-gray-500 mb-4">${esc(r.patient_name || '')} - ${esc(r.patient_nid || '')}. التأخيرات المسجلة سابقاً تبقى في السجل ولا تتغير.</p>
