@@ -191,7 +191,7 @@
             catOk = false;                   // column not created yet -> cannot filter by category
             rows = await fetchAll('patient_admissions', base, flt);
         }
-        if (!catOk) _stayWarn = 'عمود financial_category_id غير موجود في patient_admissions - تُعرض كل حالات العناية بدون فلترة الفئة المالية.';
+        if (!catOk) _stayWarn = 'تعذر تحديد الفئة المالية للحالات - تُعرض جميع حالات العناية دون تصفية حسب الفئة المالية. يرجى مراجعة مسؤول النظام.';
         return rows.map(r => {
             const p = Array.isArray(r.patients) ? r.patients[0] : r.patients;
             return {
@@ -338,12 +338,12 @@
             <div>
                 <h2 class="text-2xl font-bold text-slate-800">
                     <i class="ri-exchange-funds-line text-teal-600"></i>
-                    ICU Audit - تدقيق فوترة العناية المركزة (نفقة الدولة)
+                    تدقيق فوترة العناية المركزة (نفقة الدولة)
                 </h2>
                 <p class="text-sm text-gray-500 mt-1">
                     الفاتورة في النظام ← طلب القرار على SMC ← فوترة الخدمات تحت القرار ← الاستكمال حتى تغطية كامل الفاتورة
                 </p>
-                <p class="text-xs text-gray-500 mt-1" id="ircLastCheck">آخر فحص: —</p>
+                <p class="text-xs text-gray-500 mt-1" id="ircLastCheck">آخر مراجعة: —</p>
             </div>
             <div class="flex gap-2">
                 <button onclick="ircReload()" class="bg-white border hover:bg-gray-50 text-gray-700 py-2 px-4 rounded-lg text-sm font-semibold flex items-center gap-2">
@@ -361,11 +361,11 @@
             <div class="flex border-b">
                 <button onclick="ircSwitchTab('stays')" id="ircTabStays"
                     class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-teal-500 text-teal-700 bg-teal-50 transition">
-                    <i class="ri-hospital-line"></i> الحالات
+                    <i class="ri-hospital-line"></i> حالات الإقامة
                 </button>
                 <button onclick="ircSwitchTab('breaches')" id="ircTabBreaches"
                     class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:bg-gray-50 transition">
-                    <i class="ri-alarm-warning-line"></i> سجل التأخيرات (التزام المستخدم)
+                    <i class="ri-alarm-warning-line"></i> سجل التأخيرات (الالتزام بالمواعيد)
                 </button>
             </div>
 
@@ -380,7 +380,7 @@
                         <select id="ircStatus" onchange="ircApplyFilters()" class="${inp}">
                             <option value="">الكل</option>
                             <option value="delayed">متأخر</option>
-                            <option value="open">مفتوح في الموعد</option>
+                            <option value="open">مفتوح - ضمن المهلة</option>
                             <option value="closed">مغلق</option>
                             <option value="waived">متابعة موقوفة</option>
                         </select>
@@ -393,11 +393,11 @@
                         </select>
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-gray-600 mb-1">خروج من</label>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">تاريخ الخروج من</label>
                         <input type="date" id="ircFrom" onchange="ircApplyFilters()" class="${inp}">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-gray-600 mb-1">خروج إلى</label>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">تاريخ الخروج إلى</label>
                         <input type="date" id="ircTo" onchange="ircApplyFilters()" class="${inp}">
                     </div>
                 </div>
@@ -422,10 +422,10 @@
                         <label class="block text-xs font-semibold text-gray-600 mb-1">الحالة</label>
                         <select id="ircBStatus" onchange="ircApplyBreachFilters()" class="${inp}">
                             <option value="">الكل</option>
-                            <option value="open">مستمر</option>
-                            <option value="resolved">تم التنفيذ متأخراً</option>
-                            <option value="excused">معذور</option>
-                            <option value="unexcused">غير معذور</option>
+                            <option value="open">قائم (لم يُنفَّذ بعد)</option>
+                            <option value="resolved">نُفّذ بعد الموعد</option>
+                            <option value="excused">مبرَّر</option>
+                            <option value="unexcused">غير مبرَّر</option>
                         </select>
                     </div>
                     <div class="flex items-end">
@@ -472,7 +472,7 @@
             _stayWarn = '';
             _liveOk = { stays: false, bills: false };
             const [rows, breaches, runs, stays, bills] = await Promise.all([
-                fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst').catch(e => { _stayWarn = 'جداول المتابعة غير جاهزة (' + e.message + ') - شغّل ملف SQL.'; return []; }),
+                fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst').catch(e => { _stayWarn = 'جداول المتابعة غير جاهزة (' + e.message + ') - يرجى مراجعة مسؤول النظام لتهيئة الجداول.'; return []; }),
                 fetchAll('icu_stay_breaches', '*', 'order=due_date.desc').catch(() => []),
                 fetchWhere('icu_tracker_runs', 'order=started_at.desc&limit=1').catch(() => []),
                 fetchIcuStays().then(x => { _liveOk.stays = true; return x; }).catch(e => { _liveOk.stays = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
@@ -486,7 +486,7 @@
             renderAll();
         } catch (err) {
             console.error('ICU billing load error:', err);
-            if (tbl) tbl.innerHTML = `<div class="text-center text-red-500 py-10 text-sm">تعذر التحميل: ${esc(err.message)}<br>تأكد من تشغيل ملف SQL الخاص بالجداول.</div>`;
+            if (tbl) tbl.innerHTML = `<div class="text-center text-red-500 py-10 text-sm">تعذر التحميل: ${esc(err.message)}<br>يرجى مراجعة مسؤول النظام للتأكد من تهيئة جداول المتابعة.</div>`;
             toast('❌ تعذر تحميل بيانات متابعة العناية: ' + err.message, 'error');
         } finally {
             _loading = false;
@@ -510,13 +510,13 @@
         _rows.forEach(r => { if (r.last_checked_at && (!latest || r.last_checked_at > latest)) latest = r.last_checked_at; });
         const ts = latest || (_lastRun && (_lastRun.finished_at || _lastRun.started_at));
         const failed = _rows.filter(r => r.last_check_ok === false).length;
-        let html = `آخر فحص: <b>${fmtDateTime(ts)}</b>`;
-        if (_lastRun && _lastRun.ok === false) html += ' <span class="text-red-600 font-semibold">- آخر تشغيل فشل</span>';
-        if (failed) html += ` <span class="text-amber-600 font-semibold">- ${failed} حالة لم يكتمل فحصها</span>`;
+        let html = `آخر مراجعة: <b>${fmtDateTime(ts)}</b>`;
+        if (_lastRun && _lastRun.ok === false) html += ' <span class="text-red-600 font-semibold">- لم تكتمل آخر مراجعة آلية</span>';
+        if (failed) html += ` <span class="text-amber-600 font-semibold">- ${failed} حالة لم تكتمل مراجعتها</span>`;
         const live = _rows.filter(r => r._live).length;
-        if (live) html += ` <span class="text-teal-700 font-semibold">- ${live} حالة حُدّثت الآن من بيانات التطبيق (الإدخال / الفواتير) وسيؤكدها السكربت في فحصه القادم</span>`;
+        if (live) html += ` <span class="text-teal-700 font-semibold">- ${live} حالة حُدّثت الآن من بيانات التطبيق (الإدخال / الفواتير) وستُؤكَّد في المراجعة الآلية القادمة</span>`;
         const unchecked = _rows.filter(r => r._unchecked).length;
-        if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول فحص من SMC (المعروض مواعيد التطبيق فقط)</span>`;
+        if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول مراجعة على SMC (المعروض مواعيد التطبيق فقط)</span>`;
         if (_stayWarn) html += `<div class="text-xs text-red-600 mt-1">${esc(_stayWarn)}</div>`;
         el.innerHTML = html;
     }
@@ -541,7 +541,7 @@
             card(delayed, 'حالات متأخرة', 'red') +
             card(delayDays, 'إجمالي أيام التأخير الجارية', 'amber') +
             card(closed + waived, 'مغلقة / متابعة موقوفة', 'emerald') +
-            card(openBreaches, 'تأخيرات مسجلة غير معذورة (مستمرة)', 'purple');
+            card(openBreaches, 'تأخيرات قائمة غير مبرَّرة', 'purple');
     }
 
     /* ─── stays tab ─────────────────────────────────────────────────────────── */
@@ -600,20 +600,20 @@
                     <th class="p-2">التأخير (أيام)</th>
                     <th class="p-2">قيمة الفاتورة</th><th class="p-2">المغطى بقرارات</th>
                     <th class="p-2">المُفوتر</th><th class="p-2">المتبقي للتغطية</th>
-                    <th class="p-2">الحالة</th><th class="p-2">آخر فحص</th><th class="p-2"></th>
+                    <th class="p-2">الحالة</th><th class="p-2">آخر مراجعة</th><th class="p-2"></th>
                 </tr>
             </thead>
             <tbody>
             ${slice.map(r => {
                 const e = effective(r, today);
                 const d = delayOf(r, today);
-                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة يدوياً' : 'مغلق يدوياً - تم التحصيل') : (STAGE_LABELS[r.stage] || r.stage || '—') + (r._unchecked ? ' (بانتظار فحص SMC)' : '');
-                const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ فحص ناقص</div>` : '';
+                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[r.stage] || r.stage || '—') + (r._unchecked ? ' (بانتظار مراجعة SMC)' : '');
+                const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ مراجعة غير مكتملة</div>` : '';
                 return `
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
                     <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${esc(r.patient_nid || '')}</div></td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
-                    <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وسيؤكدها السكربت في فحصه القادم">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
+                    <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وستُؤكَّد في المراجعة الآلية القادمة">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
                     <td class="p-2 text-xs">${esc(stageTxt)}${failNote}</td>
                     <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[r.next_due_stage] || '')}</div>` : '—'}</td>
@@ -626,7 +626,7 @@
                     <td class="p-2 whitespace-nowrap text-xs text-gray-500">${fmtDateTime(r.last_checked_at)}</td>
                     <td class="p-2 whitespace-nowrap">
                         <button onclick="ircDetails(${Number(r.admission_id)})" class="text-teal-700 hover:underline text-xs">تفاصيل</button>
-                        ${act ? `<button onclick="ircOverride(${Number(r.admission_id)})" class="text-gray-600 hover:underline text-xs mr-2">إغلاق الحاله /تم التحصيل</button>` : ''}
+                        ${act ? `<button onclick="ircOverride(${Number(r.admission_id)})" class="text-gray-600 hover:underline text-xs mr-2">إغلاق الحالة / تم التحصيل</button>` : ''}
                     </td>
                 </tr>`;
             }).join('')}
@@ -681,9 +681,9 @@
                 </div>
                 ${r.last_check_note ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs mb-3">${esc(r.last_check_note)}</div>` : ''}
                 <h4 class="font-bold text-sm mt-3 mb-1">طلبات القرار على SMC</h4>
-                ${t(['رقم الطلب', 'التاريخ', 'الحالة', 'ملاحظة', 'رقم القرار', 'خطاب'],
+                ${t(['رقم الطلب', 'التاريخ', 'الحالة', 'التصنيف', 'رقم القرار', 'تاريخ الخطاب'],
                     reqs.map(q => [esc(q.request_number), fmtDate(q.request_date), esc(q.status_text || ''),
-                        q.is_icu === false ? 'غير عناية' : (q.is_icu ? 'إثبات عناية' : '—'),
+                        q.is_icu === false ? 'غير عناية مركزة' : (q.is_icu ? 'عناية مركزة' : '—'),
                         esc(q.decree_number || '—'), q.letter_date ? fmtDate(q.letter_date) : '—']))}
                 <h4 class="font-bold text-sm mt-4 mb-1">القرارات الصادرة</h4>
                 ${t(['رقم القرار', 'التاريخ', 'القيمة', 'المُفوتر', 'عدد الفواتير'],
@@ -692,11 +692,11 @@
                 ${t(['القرار', 'تاريخ التسجيل', 'القيمة', 'الحالة', 'محتسبة'],
                     recs.map(c => [esc(c.decree_number), fmtDate(c.registered_on), money(c.value), esc(c.status_text || c.status_code || ''), c.counted ? 'نعم' : 'لا (مرفوضة)']))}
                 <h4 class="font-bold text-sm mt-4 mb-1">التأخيرات المسجلة</h4>
-                ${t(['المرحلة', 'المرجع', 'الاستحقاق', 'تم في', 'أيام التأخير', 'الحالة', 'العذر'],
+                ${t(['المرحلة', 'المرجع', 'الاستحقاق', 'تاريخ التنفيذ', 'أيام التأخير', 'الحالة', 'التبرير'],
                     bs.map(b => [esc(STAGE_LABELS[b.stage] || b.stage), esc(b.ref || '—'), fmtDate(b.due_date), fmtDate(b.done_on),
-                        `<b class="text-red-600">${b.delay_days}</b>`, b.status === 'open' ? 'مستمر' : 'منتهٍ',
-                        b.excused ? esc(b.excuse_reason || 'معذور') : '—']))}
-                ${r.manual_status ? `<div class="mt-4 text-xs bg-gray-50 border rounded-lg p-2">تعديل يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : ''}
+                        `<b class="text-red-600">${b.delay_days}</b>`, b.status === 'open' ? 'قائم' : 'نُفّذ بعد الموعد',
+                        b.excused ? esc(b.excuse_reason || 'مبرَّر') : '—']))}
+                ${r.manual_status ? `<div class="mt-4 text-xs bg-gray-50 border rounded-lg p-2">إجراء يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : ''}
             `);
         } catch (err) {
             modal(`<div class="text-red-500 text-sm">${esc(err.message)}</div><button onclick="ircCloseModal()" class="mt-3 px-3 py-1 border rounded">إغلاق</button>`);
@@ -707,15 +707,15 @@
     window.ircOverride = function (admId) {
         const r = _rows.find(x => x.admission_id === admId);
         if (!r || !canAct()) return;
-        if (r._unchecked) { toast('إغلاق الحالة يتاح بعد أول فحص من السكربت لهذه الحالة', 'info'); return; }
+        if (r._unchecked) { toast('يتاح إغلاق الحالة بعد إتمام أول مراجعة آلية لها', 'info'); return; }
         modal(`
             <h3 class="text-lg font-bold mb-1">إغلاق الحالة / تم التحصيل</h3>
             <p class="text-xs text-gray-500 mb-4">${esc(r.patient_name || '')} - ${esc(r.patient_nid || '')}. التأخيرات المسجلة سابقاً تبقى في السجل ولا تتغير.</p>
             <label class="block text-xs font-semibold mb-1">الإجراء</label>
             <select id="ircOvStatus" class="w-full p-2 border rounded-lg text-sm mb-3">
                 <option value="closed">إغلاق الحالة - تم التحصيل</option>
-                <option value="waived">إيقاف المتابعة (لا يُتابع هذا المريض)</option>
-                ${r.manual_status ? '<option value="">إلغاء التعديل اليدوي</option>' : ''}
+                <option value="waived">إيقاف المتابعة (استبعاد هذه الحالة من المتابعة)</option>
+                ${r.manual_status ? '<option value="">إلغاء الإجراء اليدوي</option>' : ''}
             </select>
             <label class="block text-xs font-semibold mb-1">السبب (إلزامي)</label>
             <textarea id="ircOvReason" rows="3" class="w-full p-2 border rounded-lg text-sm mb-4">${esc(r.manual_reason || '')}</textarea>
@@ -778,8 +778,8 @@
             ? `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">${Object.keys(per).map(k => `
                 <div class="border rounded-lg p-2 text-xs">
                     <div class="font-semibold">${esc(STAGE_LABELS[k] || k)}</div>
-                    <div class="text-gray-600">${per[k].n} تأخير · ${per[k].ex} معذور</div>
-                    <div class="text-red-600 font-bold">${per[k].days} يوم (غير معذور)</div>
+                    <div class="text-gray-600">${per[k].n} تأخير · ${per[k].ex} مبرَّر</div>
+                    <div class="text-red-600 font-bold">${per[k].days} يوم (غير مبرَّر)</div>
                 </div>`).join('')}</div>` : '';
         document.getElementById('ircBCount').textContent = `${_breachFiltered.length} سجل`;
         if (!_breachFiltered.length) {
@@ -796,8 +796,8 @@
         <table class="w-full text-sm text-right">
             <thead class="bg-gray-100 text-gray-600 text-xs"><tr>
                 <th class="p-2">المريض</th><th class="p-2">المرحلة</th><th class="p-2">المرجع</th>
-                <th class="p-2">الاستحقاق</th><th class="p-2">تم في</th><th class="p-2">أيام التأخير</th>
-                <th class="p-2">الحالة</th><th class="p-2">اكتُشف</th><th class="p-2">العذر</th><th class="p-2"></th>
+                <th class="p-2">الاستحقاق</th><th class="p-2">تاريخ التنفيذ</th><th class="p-2">أيام التأخير</th>
+                <th class="p-2">الحالة</th><th class="p-2">تاريخ الرصد</th><th class="p-2">التبرير</th><th class="p-2"></th>
             </tr></thead>
             <tbody>
             ${slice.map(b => {
@@ -809,10 +809,10 @@
                     <td class="p-2 whitespace-nowrap">${fmtDate(b.due_date)}</td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(b.done_on)}</td>
                     <td class="p-2 font-bold ${b.excused ? 'text-gray-400 line-through' : 'text-red-600'}">${b.delay_days}</td>
-                    <td class="p-2 text-xs">${b.status === 'open' ? '<span class="text-red-600 font-semibold">مستمر</span>' : 'تم متأخراً'}</td>
+                    <td class="p-2 text-xs">${b.status === 'open' ? '<span class="text-red-600 font-semibold">قائم</span>' : 'نُفّذ بعد الموعد'}</td>
                     <td class="p-2 text-xs whitespace-nowrap">${fmtDateTime(b.first_detected_at)}</td>
-                    <td class="p-2 text-xs max-w-[14rem]">${b.excused ? `<span class="text-emerald-700 font-semibold">معذور</span> - ${esc(b.excuse_reason || '')}<div class="text-gray-500">${esc(b.excused_by || '')} ${fmtDateTime(b.excused_at)}</div>` : '—'}</td>
-                    <td class="p-2 whitespace-nowrap">${act ? `<button onclick="ircExcuse(${Number(b.id)})" class="text-teal-700 hover:underline text-xs">${b.excused ? 'تعديل العذر' : 'قبول عذر'}</button>` : ''}</td>
+                    <td class="p-2 text-xs max-w-[14rem]">${b.excused ? `<span class="text-emerald-700 font-semibold">مبرَّر</span> - ${esc(b.excuse_reason || '')}<div class="text-gray-500">${esc(b.excused_by || '')} ${fmtDateTime(b.excused_at)}</div>` : '—'}</td>
+                    <td class="p-2 whitespace-nowrap">${act ? `<button onclick="ircExcuse(${Number(b.id)})" class="text-teal-700 hover:underline text-xs">${b.excused ? 'تعديل التبرير' : 'اعتماد تبرير'}</button>` : ''}</td>
                 </tr>`;
             }).join('')}
             </tbody>
@@ -824,14 +824,14 @@
         const b = _breaches.find(x => x.id === id);
         if (!b || !canAct()) return;
         modal(`
-            <h3 class="text-lg font-bold mb-1">قبول عذر عن تأخير</h3>
+            <h3 class="text-lg font-bold mb-1">اعتماد تبرير التأخير</h3>
             <p class="text-xs text-gray-500 mb-4">${esc(STAGE_LABELS[b.stage] || b.stage)} - ${b.delay_days} يوم. عدد أيام التأخير الأصلي يبقى مسجلاً كما هو.</p>
             <label class="block text-xs font-semibold mb-1">الإجراء</label>
             <select id="ircExStatus" class="w-full p-2 border rounded-lg text-sm mb-3">
-                <option value="1">قبول العذر</option>
-                ${b.excused ? '<option value="0">إلغاء العذر</option>' : ''}
+                <option value="1">اعتماد التبرير</option>
+                ${b.excused ? '<option value="0">إلغاء التبرير</option>' : ''}
             </select>
-            <label class="block text-xs font-semibold mb-1">سبب العذر (إلزامي عند القبول)</label>
+            <label class="block text-xs font-semibold mb-1">سبب التبرير (إلزامي عند الاعتماد)</label>
             <textarea id="ircExReason" rows="3" class="w-full p-2 border rounded-lg text-sm mb-4">${esc(b.excuse_reason || '')}</textarea>
             <div class="flex gap-2 justify-end">
                 <button onclick="ircCloseModal()" class="px-4 py-2 border rounded-lg text-sm">إلغاء</button>
@@ -841,7 +841,7 @@
     window.ircSaveExcuse = async function (id) {
         const on = document.getElementById('ircExStatus').value === '1';
         const reason = document.getElementById('ircExReason').value.trim();
-        if (on && !reason) { toast('يرجى كتابة سبب العذر', 'error'); return; }
+        if (on && !reason) { toast('يرجى كتابة سبب التبرير', 'error'); return; }
         const body = on
             ? { excused: true, excuse_reason: reason, excused_by: currentUserName(), excused_at: new Date().toISOString() }
             : { excused: false, excuse_reason: null, excused_by: null, excused_at: null };
@@ -884,10 +884,10 @@
                     return {
                         'المريض': s.patient_name || '', 'الرقم القومي': s.patient_nid || '',
                         'المرحلة': STAGE_LABELS[b.stage] || b.stage, 'المرجع': b.ref || '',
-                        'تاريخ الاستحقاق': fmtDate(b.due_date), 'تم في': fmtDate(b.done_on),
-                        'أيام التأخير': b.delay_days, 'الحالة': b.status === 'open' ? 'مستمر' : 'تم متأخراً',
-                        'معذور': b.excused ? 'نعم' : 'لا', 'سبب العذر': b.excuse_reason || '',
-                        'اكتُشف': fmtDateTime(b.first_detected_at),
+                        'تاريخ الاستحقاق': fmtDate(b.due_date), 'تاريخ التنفيذ': fmtDate(b.done_on),
+                        'أيام التأخير': b.delay_days, 'الحالة': b.status === 'open' ? 'قائم' : 'نُفّذ بعد الموعد',
+                        'تأخير مبرَّر': b.excused ? 'نعم' : 'لا', 'سبب التبرير': b.excuse_reason || '',
+                        'تاريخ الرصد': fmtDateTime(b.first_detected_at),
                     };
                 });
             } else {
@@ -899,7 +899,7 @@
                         'تاريخ الدخول': fmtDate(r.check_in_date), 'تاريخ الخروج': fmtDate(r.check_out_date),
                         'رقم الفاتورة': r.icu_bill_number || '', 'تاريخ الفاتورة': fmtDate(r.bill_created_on),
                         'حالة SMC': SMC_LABELS[r.smc_summary] || '', 'عدد الطلبات': r.requests_count || 0,
-                        'المرحلة': r.manual_status ? 'تعديل يدوي' : (STAGE_LABELS[r.stage] || r.stage || ''),
+                        'المرحلة': r.manual_status ? 'إجراء يدوي' : (STAGE_LABELS[r.stage] || r.stage || ''),
                         'الاستحقاق التالي': fmtDate(r.next_due_date), 'نوع الاستحقاق': STAGE_LABELS[r.next_due_stage] || '',
                         'أيام التأخير': delayOf(r, today),
                         'قيمة الفاتورة': r.bill_total == null ? '' : Number(r.bill_total),
@@ -907,7 +907,7 @@
                         'المُفوتر على SMC': r.billed_value == null ? '' : Number(r.billed_value),
                         'المتبقي للتغطية': r.remaining_to_cover == null ? '' : Number(r.remaining_to_cover),
                         'الحالة': { delayed: 'متأخر', open: 'مفتوح', closed: 'مغلق', waived: 'متابعة موقوفة' }[e],
-                        'سبب التعديل اليدوي': r.manual_reason || '', 'آخر فحص': fmtDateTime(r.last_checked_at),
+                        'سبب الإجراء اليدوي': r.manual_reason || '', 'آخر مراجعة': fmtDateTime(r.last_checked_at),
                     };
                 });
             }
