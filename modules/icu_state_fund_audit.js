@@ -163,6 +163,7 @@
     const BILL_DAYS_AFTER_DISCHARGE = 4;     // 3 days department + 1 day RCM (Fridays skipped)
     const MATCH_TOL_DAYS = 2;
     let _stayWarn = '';                      // shown above the table when something could not be read
+    let _liveOk = { stays: false, bills: false };   // live app data was read successfully on the last load
 
     const digitsOnly = v => String(v == null ? '' : v).replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/\D/g, '');
     function addWorkDays(iso, n) {
@@ -207,10 +208,11 @@
             `created_at=gte.${TRACK_FROM}`);
     }
 
-    // Stays that qualify (category 4, or bill category 4 when the admission row has none) and are not tracked yet.
-    function buildPendingRows(stays, bills, trackedIds) {
+    // Link every icu_bill to the stay it belongs to (same patient + overlapping dates). Shared by the
+    // "not tracked yet" rows and the live overlay on tracked rows, so both always agree.
+    function matchBills(stays, bills) {
         const byNid = {};
-        stays.forEach(s => { s._bill = null; (byNid[s.patient_nid] = byNid[s.patient_nid] || []).push(s); });
+        stays.forEach(s => { (byNid[s.patient_nid] = byNid[s.patient_nid] || []).push(s); });
         const mine = new Map();
         bills.forEach(b => {
             const cands = byNid[digitsOnly(b.patient_nid)] || [];
@@ -226,10 +228,75 @@
             });
             if (best) { if (!mine.has(best.admission_id)) mine.set(best.admission_id, []); mine.get(best.admission_id).push(b); }
         });
+        return mine;
+    }
+    function latestBillOf(list) {
+        return list.slice().sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))[0] || null;
+    }
+    function workDaysBetween(startExcl, endIncl) {          // non-Friday days in (start, end]
+        if (!startExcl || !endIncl || endIncl <= startExcl) return 0;
+        let n = 0; const d = new Date(startExcl + 'T00:00:00Z'); const end = new Date(endIncl + 'T00:00:00Z');
+        while (d < end) { d.setUTCDate(d.getUTCDate() + 1); if (d.getUTCDay() !== 5) n++; }
+        return n;
+    }
+
+    /* Overlay the CURRENT admission-module + ICU-bill data on the rows the script wrote earlier.
+     * The script only runs twice a day; without this a bill created after its last run kept showing
+     * "no bill" (and its open bill_creation delay) until the next run.                           */
+    function applyLiveData(rows, stays, bills, breaches) {
+        const mine = matchBills(stays, bills);
+        const stayById = new Map(stays.map(s => [s.admission_id, s]));
+        rows.forEach(r => {
+            if (r._unchecked) return;                       // not-yet-tracked rows are already built from live data
+            const st = stayById.get(r.admission_id);
+            if (st) {
+                if (st.check_in_date && st.check_in_date !== r.check_in_date) { r.check_in_date = st.check_in_date; r._live = true; }
+                if (st.check_out_date && st.check_out_date !== r.check_out_date) { r.check_out_date = st.check_out_date; r._live = true; }
+            }
+            if (!st || !_liveOk.bills) return;              // never wipe bills because a read failed
+            const list = mine.get(r.admission_id) || [];
+            if (list.length) {
+                const latest = latestBillOf(list);
+                const createdOn = list.map(b => cairoDateOf(b.created_at)).filter(Boolean).sort()[0] || null;
+                const total = Number(latest.grand_total) || null;
+                if (r.icu_bill_number !== latest.bill_number || Number(r.bill_total) !== Number(total) || r.bill_created_on !== createdOn) r._live = true;
+                r.icu_bill_number = latest.bill_number; r.bill_total = total; r.bill_created_on = createdOn;
+                if (r.covered_value != null && total != null) r.remaining_to_cover = Math.max(0, Math.round((total - Number(r.covered_value)) * 100) / 100);
+                if (r.stage === 'bill_creation') {            // the bill now exists: move on to the next obligation
+                    r.stage = Number(r.requests_count) > 0 ? 'awaiting_smc' : 'first_request'; r._live = true;
+                }
+                if (r.next_due_stage === 'bill_creation') {
+                    if (Number(r.requests_count) > 0) { r.next_due_stage = null; r.next_due_date = null; }
+                    else r.next_due_stage = 'first_request';  // same deadline (discharge + 4 working days)
+                }
+            } else if (r.icu_bill_number && !r.manual_status) {   // the bill was deleted in the app
+                r.icu_bill_number = null; r.bill_total = null; r.bill_created_on = null; r._live = true;
+                if (r.stage === 'first_request' || r.stage === 'awaiting_smc') {
+                    r.stage = 'bill_creation'; r.next_due_stage = 'bill_creation';
+                    r.next_due_date = addWorkDays(r.check_out_date, BILL_DAYS_AFTER_DISCHARGE);
+                }
+            }
+        });
+        // an open "bill not created" delay whose bill now exists is closed on screen right away
+        const byAdm = new Map(rows.map(r => [r.admission_id, r]));
+        breaches.forEach(b => {
+            if (b.stage !== 'bill_creation' || b.status !== 'open') return;
+            const r = byAdm.get(b.admission_id);
+            if (!r || !r.icu_bill_number || !r.bill_created_on) return;
+            const late = workDaysBetween(b.due_date, r.bill_created_on);
+            b.status = 'resolved'; b.done_on = r.bill_created_on; b.delay_days = late; b._live = true;
+            if (!late) b._hidden = true;                     // created on time: no delay at all
+        });
+        return breaches.filter(b => !b._hidden);
+    }
+
+    // Stays that qualify (category 4, or bill category 4 when the admission row has none) and are not tracked yet.
+    function buildPendingRows(stays, bills, trackedIds) {
+        const mine = matchBills(stays, bills);
         const out = [];
         stays.forEach(s => {
             const list = mine.get(s.admission_id) || [];
-            const latest = list.slice().sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))[0] || null;
+            const latest = latestBillOf(list);
             const cat = s.financial_category_id != null ? s.financial_category_id : (latest && latest.financial_category_id != null ? Number(latest.financial_category_id) : null);
             if (cat !== FIN_CATEGORY_ID && !(cat === null && _stayWarn)) return;
             if (trackedIds.has(s.admission_id)) return;
@@ -403,16 +470,18 @@
         }
         try {
             _stayWarn = '';
+            _liveOk = { stays: false, bills: false };
             const [rows, breaches, runs, stays, bills] = await Promise.all([
                 fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst').catch(e => { _stayWarn = 'جداول المتابعة غير جاهزة (' + e.message + ') - شغّل ملف SQL.'; return []; }),
                 fetchAll('icu_stay_breaches', '*', 'order=due_date.desc').catch(() => []),
                 fetchWhere('icu_tracker_runs', 'order=started_at.desc&limit=1').catch(() => []),
-                fetchIcuStays().catch(e => { _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
-                fetchIcuBills().catch(e => { _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة فواتير العناية: ' + e.message; return []; }),
+                fetchIcuStays().then(x => { _liveOk.stays = true; return x; }).catch(e => { _liveOk.stays = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
+                fetchIcuBills().then(x => { _liveOk.bills = true; return x; }).catch(e => { _liveOk.bills = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة فواتير العناية: ' + e.message; return []; }),
             ]);
             const tracked = new Set(rows.map(r => r.admission_id));
+            const liveStays = _liveOk.stays ? stays : [];
+            _breaches = applyLiveData(rows, liveStays, bills, breaches);   // tracked rows: refresh bills/dates from the app now
             _rows = rows.concat(buildPendingRows(stays, bills, tracked));
-            _breaches = breaches;
             _lastRun = (runs && runs[0]) || null;
             renderAll();
         } catch (err) {
@@ -444,6 +513,8 @@
         let html = `آخر فحص: <b>${fmtDateTime(ts)}</b>`;
         if (_lastRun && _lastRun.ok === false) html += ' <span class="text-red-600 font-semibold">- آخر تشغيل فشل</span>';
         if (failed) html += ` <span class="text-amber-600 font-semibold">- ${failed} حالة لم يكتمل فحصها</span>`;
+        const live = _rows.filter(r => r._live).length;
+        if (live) html += ` <span class="text-teal-700 font-semibold">- ${live} حالة حُدّثت الآن من بيانات التطبيق (الإدخال / الفواتير) وسيؤكدها السكربت في فحصه القادم</span>`;
         const unchecked = _rows.filter(r => r._unchecked).length;
         if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول فحص من SMC (المعروض مواعيد التطبيق فقط)</span>`;
         if (_stayWarn) html += `<div class="text-xs text-red-600 mt-1">${esc(_stayWarn)}</div>`;
@@ -542,7 +613,7 @@
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
                     <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${esc(r.patient_nid || '')}</div></td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
-                    <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
+                    <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وسيؤكدها السكربت في فحصه القادم">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
                     <td class="p-2 text-xs">${esc(stageTxt)}${failNote}</td>
                     <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[r.next_due_stage] || '')}</div>` : '—'}</td>
