@@ -84,6 +84,7 @@
     let _edit = null;           // v4.4: {approvalId, date, rows:{id→original row}} while a past dispensing is recalled for editing; null = normal new dispensing
     let _histGroups = [];       // previous dispensings (bills) of the history panel currently shown — source for «استدعاء»
     let _typeFilter = '';       // '' = all categories
+    let _lastRenderKey = null;  // search term + category of the list on screen (avoids re-rendering — and losing the highlight — on focus/click/keyup)
     let _activeIdx = -1;        // keyboard highlight in the dropdown
     let _typeNames = {};        // id -> name (fresh)
     let _typeOrder = {};        // id -> display_order
@@ -467,6 +468,7 @@
         #cartItemsBody .pe-ln-stay{display:block;font-size:11px;color:#047857;font-weight:700}
         .pe-item-row,.pe-group-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:9px 11px;border-radius:10px;cursor:pointer;margin:0}
         .pe-item-row:hover,.pe-item-row.is-active,.pe-group-row:hover,.pe-group-row.is-active{background:#eef2ff}
+        #serviceItemsDropdown .pe-row.is-active{background:#e0e7ff!important;box-shadow:inset 0 0 0 2px #6366f1}
         .pe-group-row{border-inline-start:3px solid #6366f1}
         .pe-it-name{font-weight:700;font-size:13.5px;color:#0f172a;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
         .pe-it-name mark{background:#fde68a;color:inherit;border-radius:3px;padding:0 1px}
@@ -1009,9 +1011,15 @@
         const dd = $('serviceItemsDropdown'); if (!dd) return;
         const rows = dd.querySelectorAll('.pe-row');
         if (!rows.length) { _activeIdx = -1; return; }
-        _activeIdx = (idx + rows.length) % rows.length;
+        _activeIdx = Math.max(0, Math.min(rows.length - 1, idx < 0 && _activeIdx <= 0 ? rows.length - 1 : idx >= rows.length && _activeIdx >= rows.length - 1 ? 0 : idx));
         rows.forEach((r, i) => r.classList.toggle('is-active', i === _activeIdx));
-        if (rows[_activeIdx].scrollIntoView) rows[_activeIdx].scrollIntoView({ block: 'nearest' });
+        // scroll the dropdown itself (not the page) so the highlighted row is always fully visible
+        const r = rows[_activeIdx];
+        const head = dd.querySelector('.pe-vhead');
+        const topPad = head && getComputedStyle(head).position === 'sticky' ? head.offsetHeight : 0;
+        const rt = r.offsetTop, rb = rt + r.offsetHeight;
+        if (rt - topPad < dd.scrollTop) dd.scrollTop = Math.max(0, rt - topPad - 4);
+        else if (rb > dd.scrollTop + dd.clientHeight) dd.scrollTop = rb - dd.clientHeight + 4;
     }
 
     async function showServiceItemsDropdown(force) {
@@ -1022,6 +1030,8 @@
         if (!searchInput || !dropdown) return;
         // a focus / click event on the search box must NOT throw away the choices step that was just opened
         if (_ddView != null && force !== true && !dropdown.classList.contains('hidden')) return;
+        const _key = searchInput.value.trim() + '|' + (_typeFilter || '');
+        if (force !== true && _ddView == null && !dropdown.classList.contains('hidden') && _key === _lastRenderKey && dropdown.querySelector('.pe-row')) return;
         _ddView = null; _ddPath = [];
 
         if (!window.__purchaseCatalogPromise || !(window.allServiceItemsForSearch || []).length) {
@@ -1052,6 +1062,7 @@
             dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>' + customRowHtml();
         }
         _activeIdx = -1;
+        _lastRenderKey = _key;
         dropdown.classList.remove('hidden');
     }
     const filterServiceItemsDropdown = U.debounce(showServiceItemsDropdown, 150);
@@ -1065,7 +1076,7 @@
         path = Array.isArray(path) ? path : [];
         const depth = groupDepth(arr);
         const lvl = path.length;
-        _ddView = key; _ddPath = path;
+        _ddView = key; _ddPath = path; _lastRenderKey = null;
         const inPath = it => { const pr = variantParts(it, depth); return path.every((v, k) => pr[k] === v); };
         const pool = arr.filter(inPath);
         const isLeaf = lvl >= depth - 1;
@@ -1625,6 +1636,8 @@
                 const open = dd && !dd.classList.contains('hidden');
                 if (ev.key === 'ArrowDown') { ev.preventDefault(); if (!open) showServiceItemsDropdown(); else setActive(_activeIdx + 1); }
                 else if (ev.key === 'ArrowUp' && open) { ev.preventDefault(); setActive(_activeIdx - 1); }
+                else if (ev.key === 'PageDown' && open) { ev.preventDefault(); setActive(Math.min(_activeIdx + 6, dd.querySelectorAll('.pe-row').length - 1)); }
+                else if (ev.key === 'PageUp' && open) { ev.preventDefault(); setActive(Math.max(_activeIdx - 6, 0)); }
                 else if (ev.key === 'Enter' && open) {
                     const rows = dd.querySelectorAll('.pe-row');
                     const row = rows[_activeIdx >= 0 ? _activeIdx : 0];
@@ -1640,7 +1653,7 @@
             } else if ((t.id === 'cartQuantity' || t.id === 'cartPrice') && ev.key === 'Enter') {
                 ev.preventDefault(); addItemToCart();
             }
-        });
+        }, true);
     }
     _wireDelegation();
 
@@ -1648,6 +1661,7 @@
     async function refreshServiceCatalog() {
         const bar = $('hiTypeBar');
         if (bar) { const m = bar.querySelector('.pe-catmeta'); if (m) m.textContent = 'جارٍ التحديث…'; }
+        _lastRenderKey = null;
         try { await ensureCatalog(true); U.toast(`تم تحديث القائمة: ${(window.allServiceItemsForSearch || []).length} صنف`, 'success'); }
         catch (e) { renderTypeBar(); U.toast('تعذر تحديث القائمة: ' + U.errMsg(e), 'error'); }
     }
