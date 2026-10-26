@@ -184,6 +184,15 @@
                          class="mt-1 border rounded-xl max-h-48 overflow-y-auto hidden bg-white shadow-lg z-50 relative"></div>
                 </div>
 
+                <div id="icuPatientLockNote" class="hidden bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-3 text-xs leading-relaxed">
+                    <div class="font-bold mb-1">🔒 المريض مقفل — لا يمكن تغيير مريض فاتورة محفوظة</div>
+                    <div id="icuPatientLockText"></div>
+                    <button id="icuPatientLockDeleteBtn" onclick="icuDeleteEditedBill()"
+                            class="hidden mt-2 px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700 transition text-xs font-medium">
+                        <i class="ri-delete-bin-line"></i> حذف هذه الفاتورة (مريض خاطئ) لإنشاء فاتورة جديدة
+                    </button>
+                </div>
+
                 <div id="icuPatientInfo" class="hidden bg-indigo-50 rounded-xl p-4 text-sm">
                     <div class="grid grid-cols-2 gap-2">
                         <div><span class="text-gray-500">الاسم:</span> <strong id="icuPtName">-</strong></div>
@@ -207,7 +216,7 @@
                         <input type="text" id="icuBillNumber" class="w-full p-2 border rounded-lg text-sm" placeholder="تلقائي / يدوي">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold mb-1 text-gray-600">تاريخ الفاتورة</label>
+                        <label class="block text-xs font-semibold mb-1 text-gray-600">تاريخ طباعة الفاتورة</label>
                         <input type="date" id="icuBillDate" class="w-full p-2 border rounded-lg text-sm">
                     </div>
                 </div>
@@ -582,6 +591,7 @@
     // inline string, so line breaks / quotes / backslashes in names or financial
     // categories cannot break the click.
     window.icuPickPatient = function (id) {
+        if (_icuBlockPatientChange()) return;
         const p = (window._icuPatientResults || {})[id];
         if (!p) return;
         const clean = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
@@ -594,6 +604,7 @@
 
     /* ─── Patient search ────────────────────────────────────────────────────── */
     window.icuSearchPatient = async function () {
+        if (_icuBlockPatientChange()) return;
         const term = document.getElementById('icuPatientSearch').value.trim();
         const drop = document.getElementById('icuPatientDropdown');
         if (term.length < 2) { drop.classList.add('hidden'); return; }
@@ -719,6 +730,7 @@
     }
 
     window.icuSelectPatient = function (id, name, nid, fileNum, finState, finCatId) {
+        if (_icuBlockPatientChange()) return;
         document.getElementById('icuPatientSearch').value = name;
         document.getElementById('icuPatientDropdown').classList.add('hidden');
         document.getElementById('icuPtName').textContent     = name;
@@ -974,7 +986,6 @@ window.icuToggleService = function (id) {
                     <td style="width:50%;padding:3mm;vertical-align:top;border-right:1px solid #dde;">
                         <table style="width:100%;border-collapse:collapse;">
                             <tr><td style="color:#555;padding:1.5mm 0;width:40%;">رقم الفاتورة:</td><td style="font-weight:bold;padding:1.5mm 0;color:#1e3a5f;">${billNo}</td></tr>
-                            <tr><td style="color:#555;padding:1.5mm 0;">تاريخ الفاتورة:</td><td style="font-weight:bold;padding:1.5mm 0;">${dateStr}</td></tr>
                             <tr><td style="color:#555;padding:1.5mm 0;">فترة الإقامة:</td><td style="font-weight:bold;padding:1.5mm 0;">${fromStr} → ${toStr}</td></tr>
                             <tr><td style="color:#555;padding:1.5mm 0;">عدد أيام الإقامة:</td><td style="font-weight:bold;padding:1.5mm 0;color:#1e3a5f;">${days} يوم</td></tr>
                         </table>
@@ -1060,6 +1071,7 @@ window.icuToggleService = function (id) {
             <!-- FOOTER -->
             <div style="text-align:center;margin-top:5mm;font-size:7.5pt;color:#aaa;border-top:1px solid #eee;padding-top:2mm;">
                 هذه الفاتورة صادرة من نظام إدارة الإيرادات — ICU Billing System
+                ${dateStr !== '-' ? `<div style="margin-top:1mm;color:#888;">تاريخ طباعة الفاتورة: ${dateStr}</div>` : ''}
             </div>
         </div>`;
     }
@@ -1356,6 +1368,7 @@ window.icuToggleService = function (id) {
             '<div class="text-center text-gray-400 py-20 text-sm">ابحث عن مريض واملأ البيانات لتظهر المعاينة</div>';
         if (window.showToast) window.showToast('تم تفريغ الفاتورة', 'info');
         _editingBillId = null;
+        icuSetPatientLock(null);
         icuRenderLog();
         const saveBtn = document.getElementById('icuSaveBtn');
         if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
@@ -1364,6 +1377,59 @@ window.icuToggleService = function (id) {
     /* ─── Bills log ─────────────────────────────────────────────────────────── */
     let _logAllRows = [], _logFiltered = [], _logPage = 1;
     let _editingBillId = null, _pendingDeleteId = null;
+
+    /* ─── Patient lock ──────────────────────────────────────────────────────
+       Once a bill has been saved, the patient it belongs to can never be
+       changed from the form. _lockedBillId is the id of the saved bill whose
+       patient is currently loaded in the form (set by "تعديل", cleared by
+       تفريغ / delete). It stays set after a successful edit-save so the form
+       can't be repurposed for another patient until it is reset.
+       A bill created for the wrong patient must be deleted (archived in
+       icu_bills_deleted) and re-created for the right patient.
+    ──────────────────────────────────────────────────────────────────────── */
+    let _lockedBillId = null;
+
+    function _icuBlockPatientChange() {
+        if (_lockedBillId === null) return false;
+        if (window.showToast) window.showToast('🔒 لا يمكن تغيير المريض في فاتورة محفوظة — احذف الفاتورة وأنشئ فاتورة جديدة للمريض الصحيح', 'warning');
+        return true;
+    }
+
+    function icuSetPatientLock(billId) {
+        _lockedBillId = (billId === null || billId === undefined) ? null : billId;
+        const locked = _lockedBillId !== null;
+        const search = document.getElementById('icuPatientSearch');
+        if (search) {
+            search.disabled = locked;
+            search.classList.toggle('bg-gray-100', locked);
+            search.classList.toggle('cursor-not-allowed', locked);
+        }
+        const drop = document.getElementById('icuPatientDropdown');
+        if (drop && locked) drop.classList.add('hidden');
+        const note = document.getElementById('icuPatientLockNote');
+        if (note) note.classList.toggle('hidden', !locked);
+        const txt  = document.getElementById('icuPatientLockText');
+        const btn  = document.getElementById('icuPatientLockDeleteBtn');
+        const admin = icuIsAdmin();
+        if (txt) txt.textContent = admin
+            ? 'يمكنك تعديل البنود والحالة المالية وتواريخ الإقامة وغيرها، لكن لا يمكن تغيير المريض. إذا كانت الفاتورة أُنشئت باختيار مريض خاطئ فاحذفها (تُحفظ نسخة منها في سجل الفواتير المحذوفة) ثم أنشئ فاتورة جديدة للمريض الصحيح.'
+            : 'يمكنك تعديل البنود والحالة المالية وتواريخ الإقامة وغيرها، لكن لا يمكن تغيير المريض. إذا كانت الفاتورة أُنشئت باختيار مريض خاطئ فاطلب من المدير حذفها (تُحفظ نسخة منها في سجل الفواتير المحذوفة) ثم أنشئ فاتورة جديدة للمريض الصحيح.';
+        if (btn) btn.classList.toggle('hidden', !(locked && admin));
+    }
+
+    // Shortcut for admins: opens the normal delete dialog for the bill that is
+    // loaded in the form, with the "wrong patient" reason pre-selected.
+    window.icuDeleteEditedBill = function () {
+        if (_lockedBillId === null) return;
+        const row = _logAllRows.find(r => r.id === _lockedBillId);
+        if (!row) return;
+        window.icuRequestDelete(row.id, row.bill_number || '', row.patient_name || '');
+        const sel = document.getElementById('icuDeleteReasonSelect');
+        if (sel && !document.getElementById('icuDeleteModal').classList.contains('hidden')) {
+            sel.value = 'بيانات مريض غير صحيحة';
+            window.icuHandleReasonSelect();
+        }
+    };
     const LOG_PAGE_SIZE = 15;
 
     // Admin status is cached (it's read synchronously all over the render code)
@@ -1397,6 +1463,7 @@ window.icuToggleService = function (id) {
             _isAdminCached = false;
         }
         icuRenderLog();
+        icuSetPatientLock(_lockedBillId);   // refresh lock note wording / delete shortcut for the resolved role
     }
 
     function icuCollectFormState() {
@@ -1542,19 +1609,27 @@ window.icuToggleService = function (id) {
                 // Editing is the recommended way to correct a bill — it is allowed to change
                 // the amount freely. It is only refused if it would make this bill an exact
                 // duplicate (same patient + period + amount) of ANOTHER saved bill.
-                const others = await icuFindSamePeriodBills(state, _editingBillId);
+                // The patient is NEVER taken from the form here: identity comes from the
+                // stored bill and the PATCH below never writes patient_name / patient_nid /
+                // patient_file, so a bill can't be moved to another patient.
+                const editRow = _logAllRows.find(r => r.id === _editingBillId);
+                if (!editRow) throw new Error('تعذر العثور على الفاتورة المحمّلة للتعديل — حدّث السجل وأعد المحاولة');
+                const checkState = Object.assign({}, state, {
+                    patient_name: editRow.patient_name || '',
+                    patient_nid:  editRow.patient_nid  || '',
+                });
+                const others = await icuFindSamePeriodBills(checkState, _editingBillId);
                 const clash  = others.find(r => _sameAmount(r.grand_total, state.grand_total));
                 if (clash) {
                     if (window.showToast) window.showToast('⛔ لا يمكن الحفظ — توجد فاتورة أخرى لنفس المريض والفترة والمبلغ', 'error');
                     window.alert(`⛔ لا يمكن حفظ التعديلات\n\nيوجد فاتورة أخرى (${clash.bill_number || '-'}) لنفس المريض ونفس فترة الإقامة بنفس المبلغ ${_fmtEGP(clash.grand_total)}.\nسيؤدي الحفظ إلى فاتورة مكررة.`);
                     return;
                 }
-                const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + _editingBillId, {
+                const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + encodeURIComponent(_editingBillId), {
                     method: 'PATCH', headers,
                     body: JSON.stringify({
                         bill_number: state.bill_number, bill_date: state.bill_date || null,
-                        patient_name: state.patient_name, patient_nid: state.patient_nid,
-                        patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
+                        financial_state: state.financial_state, financial_category_id: state.financial_category_id,
                         stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                         stay_days: state.stay_days, services: state.services,
                         custom_services: state.custom_services, checked_services: state.checked_services,
@@ -1562,28 +1637,16 @@ window.icuToggleService = function (id) {
                     })
                 });
                 if (!res.ok) {
-                    if (res.status === 409) {
-                        // Unique-constraint conflict on bill_number: regenerate and retry once.
-                        state.bill_number = await icuGenerateNextBillNumber();
-                        const billNumEl = document.getElementById('icuBillNumber');
-                        if (billNumEl) billNumEl.value = state.bill_number;
-                        const retryRes = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + _editingBillId, {
-                            method: 'PATCH', headers,
-                            body: JSON.stringify({
-                                bill_number: state.bill_number, bill_date: state.bill_date || null,
-                                patient_name: state.patient_name, patient_nid: state.patient_nid,
-                                patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
-                                stay_from: state.stay_from || null, stay_to: state.stay_to || null,
-                                stay_days: state.stay_days, services: state.services,
-                                custom_services: state.custom_services, checked_services: state.checked_services,
-                                grand_total: state.grand_total, updated_by: uname, updated_at: new Date().toISOString(),
-                            })
-                        });
-                        if (!retryRes.ok) throw new Error('HTTP ' + retryRes.status);
-                    } else {
-                        throw new Error('HTTP ' + res.status);
-                    }
+                    // A conflict means the bill number typed in the form already belongs to
+                    // another bill. Do NOT silently replace it with a new number — an existing
+                    // bill's number must only change when the user changes it on purpose.
+                    if (res.status === 409) throw new Error('رقم الفاتورة مستخدم بالفعل في فاتورة أخرى — غيّر الرقم ثم أعد الحفظ');
+                    throw new Error('HTTP ' + res.status);
                 }
+                // PATCH on a row that no longer exists succeeds with an empty result.
+                const patched = await res.json().catch(() => null);
+                if (Array.isArray(patched) && patched.length === 0)
+                    throw new Error('الفاتورة لم تعد موجودة (ربما تم حذفها) — لم يتم حفظ التعديلات');
                 if (window.showToast) window.showToast('✅ تم تحديث الفاتورة بنجاح', 'success');
                 _editingBillId = null;
                 if (saveBtn) saveBtn.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
@@ -1599,8 +1662,7 @@ window.icuToggleService = function (id) {
                             method: 'PATCH', headers,
                             body: JSON.stringify({
                                 bill_date: state.bill_date || null,
-                                patient_name: state.patient_name, patient_nid: state.patient_nid,
-                                patient_file: state.patient_file, financial_state: state.financial_state, financial_category_id: state.financial_category_id,
+                                financial_state: state.financial_state, financial_category_id: state.financial_category_id,
                                 stay_from: state.stay_from || null, stay_to: state.stay_to || null,
                                 stay_days: state.stay_days, services: state.services,
                                 custom_services: state.custom_services, checked_services: state.checked_services,
@@ -2141,7 +2203,7 @@ window.icuToggleService = function (id) {
                         ${field('تاريخ الدخول', d(row.stay_from))}
                         ${field('تاريخ الخروج', d(row.stay_to))}
                         ${field('عدد الأيام', _vEsc(row.stay_days ?? '-'))}
-                        ${field('تاريخ الفاتورة', d(row.bill_date))}
+                        ${field('تاريخ طباعة الفاتورة', d(row.bill_date))}
                         ${field('تاريخ الحفظ', dt(row.created_at))}
                         ${field('حُفظت بواسطة', _vEsc(row.created_by))}
                         ${field('آخر تعديل بواسطة', _vEsc(lastEditor))}
@@ -2170,10 +2232,9 @@ window.icuToggleService = function (id) {
         for (let i = 0; i < _logAllRows.length; i++) { if (_logAllRows[i].id === id) { row = _logAllRows[i]; break; } }
         if (!row) return;
         if (_editingBillId === id) {
-            _editingBillId = null; icuRenderLog();
-            const sb = document.getElementById('icuSaveBtn');
-            if (sb) sb.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
-            if (window.showToast) window.showToast('تم إلغاء وضع التعديل', 'info');
+            // Cancel edit: fully clear the form (also releases the patient lock)
+            // so a loaded bill is never left behind as a half-active "new" form.
+            window.icuResetBill();
             return;
         }
         _editingBillId = id;
@@ -2185,6 +2246,7 @@ window.icuToggleService = function (id) {
         // Restore the category dropdown by id (older bills fall back to the saved name)
         icuSetFinCategory(row.financial_category_id, row.financial_state);
         const pi = document.getElementById('icuPatientInfo'); if (pi) pi.classList.remove('hidden');
+        icuSetPatientLock(row.id);
         setVal('icuBillNumber', row.bill_number); setVal('icuBillDate', row.bill_date);
         setVal('icuStayFrom',   row.stay_from);   setVal('icuStayTo',   row.stay_to);
         SERVICES.filter(s => s.type !== 'stay').forEach(s => {
@@ -2242,7 +2304,7 @@ window.icuToggleService = function (id) {
             customServices.push({ name: item.name, value: item.value||0 });
             const rowEl = document.createElement('div');
             rowEl.id = 'customRow_'+idx; rowEl.className = 'flex gap-2 items-center';
-            rowEl.innerHTML = `<input type="text" placeholder="اسم الخدمة" value="${escQ(item.name)}" class="flex-1 p-2 border rounded-lg text-sm" oninput="icuUpdateCustom(${idx},'name',this.value)">
+            rowEl.innerHTML = `<input type="text" placeholder="اسم الخدمة" value="${escHtml(item.name)}" class="flex-1 p-2 border rounded-lg text-sm" oninput="icuUpdateCustom(${idx},'name',this.value)">
                 <input type="number" min="0" step="0.01" placeholder="القيمة (ج.م)" value="${item.value||0}" class="w-28 p-2 border rounded-lg text-sm" oninput="icuUpdateCustom(${idx},'value',this.value)">
                 <button onclick="icuRemoveCustom(${idx})" class="text-red-400 hover:text-red-600 text-lg leading-none">✕</button>`;
             if (ctr) ctr.appendChild(rowEl);
@@ -2335,10 +2397,10 @@ window.icuToggleService = function (id) {
             // ── Step 2: only now delete the live row ────────────────────────
             const res = await fetch(SUPABASE_URL + '/rest/v1/icu_bills?id=eq.' + idToDelete, { method:'DELETE', headers });
             if (!res.ok) throw new Error('HTTP ' + res.status);
-            if (_editingBillId === idToDelete) {
-                _editingBillId = null;
-                const sb = document.getElementById('icuSaveBtn');
-                if (sb) sb.innerHTML = '<i class="ri-save-line"></i> حفظ السجل';
+            if (_editingBillId === idToDelete || _lockedBillId === idToDelete) {
+                // The form still holds the deleted bill: clear it (and release the
+                // patient lock) so the user starts a clean new bill for the right patient.
+                window.icuResetBill();
             }
             if (window.showToast) window.showToast('🗑️ تم حذف الفاتورة وحفظ نسخة منها في سجل الحذف', 'success');
             await icuLoadBillsLog();
@@ -2372,6 +2434,7 @@ window.icuToggleService = function (id) {
     }
 
     /* ─── Utility ───────────────────────────────────────────────────────────── */
+    function escHtml(s) { return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
     function escQ(s) { return String(s||'').replace(/[\r\n]+/g,' ').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
 
     /* ─── Init ──────────────────────────────────────────────────────────────── */
