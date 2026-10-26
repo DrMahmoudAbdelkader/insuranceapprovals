@@ -322,7 +322,10 @@
                             <td class="p-3">
                                 ${claim.status === 'claimed' && mayClose
                                     ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-emerald-600 text-white px-2 py-1 rounded text-xs">إغلاق</button>`
-                                    : '-'}
+                                    : ''}
+                                ${claim.status === 'claimed' && canVoidClaims()
+                                    ? ` <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="voidClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-red-600 text-white px-2 py-1 rounded text-xs" title="إلغاء المطالبة وإرجاع فواتيرها إلى «غير مطالب بها»">إلغاء المطالبة</button>`
+                                    : ''}
                             </td>
                         </tr>
                     `).join('')}
@@ -330,6 +333,50 @@
             </table>
             </div>
         `;
+    }
+
+    // v6: owner / admin only — undo a claim that is still 'claimed' (e.g. a test claim) so its bills go back to "not claimed".
+    // Same sequence as the claims module's rollbackClaim, but every step is checked and the claim row is only deleted if it is still 'claimed'.
+    const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
+    function canVoidClaims() {
+        try {
+            if (window.AccessControl && typeof window.AccessControl.isOwner === 'function' && window.AccessControl.isOwner()) return true;
+        } catch (_) {}
+        return window.currentUserRole === 'admin' || (window.currentUser && window.currentUser.id === OWNER_USER_ID);
+    }
+    async function voidClaim(claimId, claimNumber) {
+        if (!canVoidClaims()) { window.showToast('إلغاء المطالبة متاح للمالك / المدير فقط', 'error'); return; }
+        const typed = prompt(`سيتم إلغاء المطالبة ${claimNumber} وإرجاع كل فواتيرها إلى «غير مطالب بها» وحذف الفواتير النهائية الخاصة بها.\nللتأكيد اكتب رقم المطالبة كما هو:`);
+        if (typed === null) return;
+        if (String(typed).trim() !== String(claimNumber).trim()) { window.showToast('رقم المطالبة غير مطابق — لم يتم أي إجراء', 'error'); return; }
+        const id = encodeURIComponent(claimId);
+        const h = { ...getHeaders(), Prefer: 'return=representation' };
+        try {
+            const cur = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,status&id=eq.${id}`, { headers: getHeaders() });
+            if (!cur.data || cur.data[0]?.status !== 'claimed') throw new Error('المطالبة لم تعد في حالة «قيد الانتظار» — لا يمكن إلغاؤها');
+            const ca = await axios.get(`${SUPABASE_URL}/rest/v1/claim_approvals?select=approval_id&claim_id=eq.${id}`, { headers: getHeaders() });
+            const approvalIds = (ca.data || []).map(r => r.approval_id).filter(x => x != null);
+            await axios.delete(`${SUPABASE_URL}/rest/v1/final_invoices?claim_id=eq.${id}`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+            await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?claim_id=eq.${id}`, { claim_id: null, claim_status: 'not_claimed' }, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+            await axios.delete(`${SUPABASE_URL}/rest/v1/claim_approvals?claim_id=eq.${id}`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+            const del = await axios.delete(`${SUPABASE_URL}/rest/v1/financial_claims?id=eq.${id}&status=eq.claimed`, { headers: h });
+            if ((del.data || []).length !== 1) throw new Error('تعذر حذف سجل المطالبة (قد تمنع صلاحيات قاعدة البيانات ذلك) — الفواتير أُعيدت لكن السجل باقٍ');
+            // approvals the claim had marked as sent_to_insurance go back to expired / active by their expiry date
+            if (approvalIds.length) {
+                const today = U && U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
+                const aps = await fetchIn('approvals', 'id', approvalIds, 'id,expiry_date,status');
+                for (const a of aps.filter(x => x.status === 'sent_to_insurance')) {
+                    const back = a.expiry_date && a.expiry_date < today ? 'expired' : 'active';
+                    try { await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?id=eq.${a.id}`, { status: back }, { headers: { ...getHeaders(), Prefer: 'return=minimal' } }); } catch (e) { console.warn('approval status restore failed', a.id, e?.message); }
+                }
+            }
+            window.showToast(`تم إلغاء المطالبة ${claimNumber} — الفواتير عادت إلى «غير مطالب بها»`, 'success');
+            await generateClaimsReport();
+        } catch (e) {
+            console.error('voidClaim', e);
+            window.showToast('تعذر إلغاء المطالبة: ' + esc(errMsg(e)), 'error');
+            try { await generateClaimsReport(); } catch (_) {}
+        }
     }
 
     async function closeClaim(claimId, claimNumber) {
@@ -400,6 +447,7 @@
 
             window.generateClaimsReport = generateClaimsReport;
             window.closeClaim = closeClaim;
+            window.voidClaim = voidClaim;
 
             console.log('✅ Claims Reports Module ready');
             window.claimsReportsReady = true;

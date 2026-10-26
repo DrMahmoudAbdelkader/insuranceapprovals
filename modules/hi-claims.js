@@ -50,6 +50,32 @@
     function purchaseItemName(p) {
         return p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
     }
+
+    // ── v6: monthly claim naming ────────────────────────────────────────────────
+    // ONE real claim per month, printed at the start of the month and named after the month it is printed in (NOV-2026, DEC-2026 …).
+    const MONTHS_EN = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    function monthClaimLabel(d) { d = d || new Date(); return `${MONTHS_EN[d.getMonth()]}-${d.getFullYear()}`; }
+    // how many claims already carry this month's label (NOV-2026, NOV-2026-2 …)
+    async function countMonthClaims(label) {
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id&claim_number=ilike.${encodeURIComponent(label)}*`,
+                { headers: { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'count=exact', Range: '0-0', 'Range-Unit': 'items' } });
+            const m = /\/(\d+)$/.exec(r.headers?.['content-range'] || '');
+            return m ? Number(m[1]) : (r.data || []).length;
+        } catch (e) { console.warn('month claim count failed', e?.message); return 0; }
+    }
+    // rename the claim the server just created (CL-2026-11-001) to its monthly name; keeps the server number when the rename is refused
+    async function nameClaimByMonth(claimId, label, existing) {
+        const name = existing > 0 ? `${label}-${existing + 1}` : label;
+        try {
+            const r = await axios.patch(`${SUPABASE_URL}/rest/v1/financial_claims?id=eq.${encodeURIComponent(claimId)}`, { claim_number: name },
+                { headers: { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'return=representation' } });
+            if ((r.data || []).length === 1) return name;
+        } catch (e) { console.warn('claim rename failed', e?.message); }
+        return null;
+    }
+    // a «صنف آخر» line is appended AFTER the catalogue lines of its category (inside the same bill, same subtotal, same discount rule)
+    const isCustomLine = p => !!p.custom_item_name;
     // v5: the rule lives in service_types.is_discountable (same flag the server uses when it freezes the claim);
     // the keyword rule below is only the fallback while that column does not exist yet
     let NON_DISCOUNT_TYPES = null;
@@ -163,9 +189,16 @@
                             <option value="both">كلا الفاتورتين (Detailed + Final)</option>
                             <option value="detailed">تفصيلية فقط (Detailed Invoice)</option>
                             <option value="final">نهائية فقط (Final Invoice)</option>
+                            <option value="report">التقارير الطبية فقط</option>
                         </select></div>
                     <div class="flex items-end"><button onclick="searchApprovalsForClaim()" class="bg-indigo-600 text-white px-6 py-2.5 rounded-xl w-full hover:bg-indigo-700 font-bold"><i class="ri-search-line"></i> بحث</button></div>
                 </div>
+                <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50 text-sm mb-2">المطالبة الحقيقية تُطبع <b>مرة واحدة كل شهر</b> وتُسمّى باسم شهر الطباعة: المطالبة القادمة ستحمل الاسم <b id="claimMonthLabel" dir="ltr">${monthClaimLabel()}</b>.
+                    استخدم زر «معاينة» لتجربة الطباعة دون تسجيل مطالبة.</div>
+                <label class="flex items-center gap-2 p-3 rounded-xl border border-gray-200 cursor-pointer mb-2">
+                    <input type="checkbox" id="claimAttachReport" checked>
+                    <span class="text-sm"><b>إرفاق التقرير الطبي</b> لكل موافقة بعد مستنداتها (يُبنى تلقائيًا من بيانات الصرف)</span>
+                </label>
                 <label class="flex items-start gap-2 p-3 rounded-xl border border-amber-300 bg-amber-50 cursor-pointer mb-2">
                     <input type="checkbox" id="claimIncludeActive" class="mt-1">
                     <span class="text-sm"><b>إدراج الموافقات السارية (استثناء)</b> — مشتريات موافقات لم تنتهِ بعد في تاريخ الاحتساب. لا تُفعّله إلا لمطالبة استثنائية.</span>
@@ -187,6 +220,7 @@
                 <div id="claimActionsPanel" class="hidden mb-4 flex flex-wrap items-center gap-3">
                     <button onclick="selectAllApprovals()" class="bg-gray-600 text-white px-4 py-2 rounded-lg hover:bg-gray-700"><i class="ri-checkbox-line"></i> تحديد المعروض</button>
                     <button onclick="deselectAllApprovals()" class="bg-gray-500 text-white px-4 py-2 rounded-lg hover:bg-gray-600"><i class="ri-checkbox-blank-line"></i> إلغاء التحديد</button>
+                    <button onclick="previewClaim()" class="bg-amber-500 text-white px-5 py-2 rounded-lg hover:bg-amber-600 font-bold" title="طباعة تجريبية — لا تُسجَّل مطالبة ولا تتغير حالة أي صرف"><i class="ri-eye-line"></i> معاينة (بدون تسجيل)</button>
                     <button onclick="generateClaim()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg hover:bg-emerald-700 font-bold"><i class="ri-printer-line"></i> إنشاء المطالبة وطباعتها</button>
                     <span id="claimSelInfo" class="text-sm text-gray-600"></span>
                 </div>
@@ -271,7 +305,7 @@
 
             // chunked IN() lookups that THROW on failure (a missing approval would silently produce a wrong total)
             const approvalMap = {};
-            (await U.fetchIn('approvals', 'id', uniqueApprovalIds, 'id,approval_number,issue_date,expiry_date,patient_id,status')).forEach(a => { approvalMap[a.id] = a; });
+            (await U.fetchIn('approvals', 'id', uniqueApprovalIds, 'id,approval_number,issue_date,expiry_date,patient_id,status,description')).forEach(a => { approvalMap[a.id] = a; });
             const patientIds = [...new Set(Object.values(approvalMap).map(a => a.patient_id).filter(Boolean))];
             const patientMap = {};
             (await U.fetchIn('patients', 'id', patientIds, 'id,name,national_id,insurance_number,usufruct_law')).forEach(p => { patientMap[p.id] = p; });
@@ -281,20 +315,8 @@
                 const approval = approvalMap[approvalId];
                 const patient = approval ? patientMap[approval.patient_id] : null;
                 const purchases = purchasesByApproval[approvalId];
-                let totalValue = 0;
-                const purchasesByType = {};
-                for (const p of purchases) {
-                    const typeName = purchaseTypeName(p);
-                    const typeId = purchaseTypeId(p);          // same service category id as catalogue items → one group per category
-                    const itemTotal = U.round2(U.num(p.quantity) * U.num(p.unit_price));
-                    totalValue = U.round2(totalValue + itemTotal);
-                    if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };
-                    purchasesByType[typeId].items.push({
-                        item_name: purchaseItemName(p), quantity: p.quantity, unit_price: p.unit_price, total: itemTotal, service_date: p.service_date || '-',
-                        stay_from: p.stay_from || '', stay_to: p.stay_to || ''          // stay line: quantity = days, unit_price = ONE day
-                    });
-                    purchasesByType[typeId].subtotal = U.round2(purchasesByType[typeId].subtotal + itemTotal);
-                }
+                // one shared grouping (custom «صنف آخر» lines join the category they were dispensed under, appended after catalogue lines)
+                const { totalValue, purchasesByType } = groupPurchases(purchases);
                 const totals = applyDiscounts(purchasesByType);
                 results.push({
                     id: parseInt(approvalId, 10),
@@ -304,6 +326,7 @@
                     patient_id: approval?.patient_id ?? null,
                     patient_name: patient?.name || 'غير معروف',
                     patient_national_id: patient?.national_id || '-',
+                    description: approval?.description || '',
                     insurance_number: patient?.insurance_number || '',
                     usufruct_law: patient?.usufruct_law || '',
                     total_value: totalValue,
@@ -487,13 +510,18 @@
             totalValue = U.round2(totalValue + itemTotal);
             if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };
             purchasesByType[typeId].items.push({ item_name: purchaseItemName(p), quantity: p.quantity, unit_price: p.unit_price, total: itemTotal,
-                service_date: p.service_date || '-', stay_from: p.stay_from || '', stay_to: p.stay_to || '' });
+                service_date: p.service_date || '-', stay_from: p.stay_from || '', stay_to: p.stay_to || '', is_custom: isCustomLine(p) });
             purchasesByType[typeId].subtotal = U.round2(purchasesByType[typeId].subtotal + itemTotal);
         }
+        // «صنف آخر» lines go after the catalogue lines of their category (same bill, same subtotal, same discount)
+        Object.values(purchasesByType).forEach(t => { t.items = [...t.items.filter(i => !i.is_custom), ...t.items.filter(i => i.is_custom)]; });
         return { totalValue, purchasesByType };
     }
 
-    async function generateClaim() {
+    window.previewClaim = () => generateClaim(true);
+
+    async function generateClaim(preview) {
+        preview = preview === true;                            // onclick passes an Event otherwise
         if (_generating) return;
         if (selectedApprovalIds.size === 0) {
             window.showToast('الرجاء اختيار موافقة واحدة على الأقل', 'error');
@@ -504,19 +532,36 @@
         const selectedApprovals = orderedSelected();           // same order as on screen
         if (!selectedApprovals.length) { window.showToast('لا توجد موافقات مؤهلة ضمن التحديد', 'error'); return; }
         const activeCount = selectedApprovals.filter(a => !a.isExpired).length;
-        if (activeCount && !confirm(`المطالبة تتضمن ${activeCount} موافقة سارية (لم تنتهِ في تاريخ الاحتساب ${V.asOf}). هل تريد المتابعة؟`)) return;
+        if (!preview && activeCount && !confirm(`المطالبة تتضمن ${activeCount} موافقة سارية (لم تنتهِ في تاريخ الاحتساب ${V.asOf}). هل تريد المتابعة؟`)) return;
         const dateFrom = document.getElementById('claimDateFrom').value;
         const dateTo = document.getElementById('claimDateTo').value;
         const claimType = document.getElementById('claimType').value;
+        const withReport = claimType === 'report' || $('claimAttachReport')?.checked !== false;
+        const label = monthClaimLabel();
         
         // open the print window NOW (inside the click) — after an await the popup blocker refuses it
-        const printWindow = U.openPrintWindow('المطالبة المالية');
+        const printWindow = U.openPrintWindow(preview ? 'معاينة المطالبة' : 'المطالبة المالية');
         if (!printWindow) window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error');
         
         _generating = true;
-        window.showToast('جاري إنشاء المطالبة...', 'info');
-        let claimId = null;
+        window.showToast(preview ? 'جاري تجهيز المعاينة (لن تُسجَّل مطالبة)...' : 'جاري إنشاء المطالبة...', 'info');
         const headers = window.getHeaders ? window.getHeaders() : {};
+        
+        // ── PREVIEW: nothing is written — no claim number, no stamping of purchases, no final-invoice serials ──
+        if (preview) {
+            try {
+                const copy = selectedApprovals.map(a => ({ ...a, final_serial: '(معاينة)' }));
+                const total = U.round2(copy.reduce((s, a) => s + a.total_value, 0));
+                const html = buildClaimHtml(copy, `${label} (معاينة)`, dateFrom, dateTo, total, claimType, { preview: true, withReport });
+                if (printWindow) U.writeAndPrint(printWindow, html);
+                window.showToast('هذه معاينة فقط — لم تُسجَّل أي مطالبة', 'info');
+            } catch (e) {
+                console.error('Preview error:', e);
+                if (printWindow && !printWindow.closed) printWindow.close();
+                window.showToast('خطأ في المعاينة: ' + U.errMsg(e), 'error');
+            } finally { _generating = false; }
+            return;
+        }
         
         try {
             // the cover needs both patient values: stop BEFORE anything is created or stamped
@@ -524,6 +569,13 @@
             if (incomplete.length) {
                 const names = [...new Set(incomplete.map(a => a.patient_name))].slice(0, 8).join('، ');
                 throw new Error(`بيانات ناقصة (الرقم التأميني / قانون الانتفاع) للمرضى: ${names}${incomplete.length > 8 ? ' ...' : ''} — أكملها أو ألغِ تحديد هذه الموافقات`);
+            }
+            // one real claim per month: warn when this month's claim already exists
+            const existing = await countMonthClaims(label);
+            if (existing > 0 && !confirm(`توجد بالفعل مطالبة باسم ${label} (عددها ${existing}). المطالبة الحقيقية تُطبع مرة واحدة شهريًا — هل تريد إنشاء مطالبة إضافية باسم ${label}-${existing + 1}؟`)) {
+                if (printWindow && !printWindow.closed) printWindow.close();
+                _generating = false;
+                return;
             }
             await loadDiscountRules();
             // v5: ONE atomic server call — claim number, claim, approvals (with frozen gross/discount/net + patient snapshot),
@@ -534,7 +586,10 @@
             }, { headers: { ...headers, 'Content-Type': 'application/json' } });
             const r = res.data || {};
             if (!r.ok) throw new Error('تعذر إنشاء المطالبة');
-            const claimNumber = r.claim_number;
+            // v6: the claim is named after the month it is printed in (the server number CL-… stays as fallback)
+            const monthName = await nameClaimByMonth(r.claim_id, label, existing);
+            const claimNumber = monthName || r.claim_number;
+            if (!monthName) window.showToast(`تعذر تسمية المطالبة ${label} — بقي رقمها ${r.claim_number}`, 'error');
             const totalValue = U.round2(r.gross);
             currentClaimId = r.claim_id;
             // From here on the claim EXISTS. The code below only prepares the printout from what the database really claimed.
@@ -557,7 +612,7 @@
                     if (frozen && Math.abs(U.num(frozen.net) - a.net_total) > 0.01) drift.push(a.approval_number);
                 }
                 if (drift.length) window.showToast('تنبيه: اختلاف في حساب الخصم بين الطباعة وما سُجّل في المطالبة للموافقات: ' + drift.slice(0, 5).join('، ') + ' — راجع قاعدة الخصم (is_discountable)', 'error');
-                html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType);
+                html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, withReport });
             } catch (pe) {
                 console.error('claim print preparation failed', pe);
                 window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} لكن تعذر تجهيز الطباعة: ${U.errMsg(pe)}`, 'error');
@@ -625,7 +680,7 @@
             
             for (const item of typeData.items) {
                 const stay = item.stay_from && item.stay_to;
-                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}${stay ? `<div style="font-size: 7px; color: #444;">فترة الإقامة: من ${esc(item.stay_from)} إلى ${esc(item.stay_to)}</div>` : ''}</td>
+                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}${item.is_custom ? ' <span style="font-size:7px;color:#555;">(صنف آخر)</span>' : ''}${stay ? `<div style="font-size: 7px; color: #444;">فترة الإقامة: من ${esc(item.stay_from)} إلى ${esc(item.stay_to)}</div>` : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${item.quantity}${stay ? ' يوم' : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${fmt(item.unit_price)}${stay ? ' / يوم' : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${item.service_date || '-'}</td>
@@ -746,7 +801,138 @@
         return html;
     }
     
-    function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType) {
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v6 — automatic medical report (one per approval, printed right after that approval's invoices)
+    //   Built ONLY from the approval's dispensed lines + patient/approval data: identification (name, National ID, age, sex, nationality)
+    //   is derived from the record, dates are real service dates printed DD/MM/YYYY, so none of the manual-typing mistakes can occur.
+    //   Structure follows Insurance_Medical_Report_Template_Spec.md: header, ID table, Diagnosis, [admission], dated encounters, [closing summary], signature + stamp.
+    // ═══════════════════════════════════════════════════════════════════════════
+    const REPORT_CHEMO_RE = /alimta|pemetrex|cisplatin|carboplatin|oxaliplatin|velcade|bortezomib|endoxan|cyclophosph|zometa|zoledron|methotrexate|\bmtx\b|oncovin|vincristin|purinethol|puri-?nethol|mercaptopurin|asparaginase|erwinase|adriamycin|doxorubic|cytosar|cytarabin|gemzar|gemcitab|taxol|paclitax|docetax|taxotere|etoposid|vepesid|ifosfam|fluorouracil|5-?fu|capecitab|xeloda|imatinib|glivec|rituxim|mabthera|herceptin|trastuz|avastin|bevacizum|revlimid|lenalidom|thalidom|bleomycin|dacarbaz|temozolom|irinotecan|vinorelbin|navelbine|vinblastin/i;
+    const REPORT_GROUPS = [
+        ['labs', 'Labs'], ['chemo', 'Chemotherapy'], ['supportive', 'Supportive treatment'], ['blood', 'Blood transfusion'],
+        ['radiology', 'Radiology / Investigations'], ['pathology', 'Pathology'], ['procedures', 'Procedures / Interventions'],
+        ['consult', 'Medical care & consultations'], ['specialty', 'Specialty & therapy services'], ['accommodation', 'Accommodation'], ['other', 'Other services']
+    ];
+    // category (service_types.type_name) → report group; medication is split into chemotherapy / supportive by drug name
+    function reportClassify(typeName, itemName) {
+        const t = String(typeName || '').toLowerCase(), n = String(itemName || '');
+        if (/medicat|دواء|ادوية|أدوية|صيدل/.test(t)) return REPORT_CHEMO_RE.test(n) ? 'chemo' : 'supportive';
+        if (/consumable|مستهلك|مستلزم|suppl/.test(t)) return 'supplies';
+        if (/lab|معمل|تحليل/.test(t)) return 'labs';
+        if (/blood|دم/.test(t)) return 'blood';
+        if (/interven/.test(t)) return 'procedures';
+        if (/patholog|باثولوج|عينات/.test(t)) return 'pathology';
+        if (/scan|radiol|اشعه|أشعة|اشعة/.test(t)) return 'radiology';
+        if (/^o\.?r$|عمليات|جراح/.test(t)) return 'procedures';
+        if (/consult|medical care|استشار|رعاي/.test(t)) return 'consult';
+        if (/specialty|therapy|علاج/.test(t)) return 'specialty';
+        if (/اقام|إقام|accommod|room/.test(t)) return 'accommodation';
+        return 'other';
+    }
+    // Egyptian national ID: d1 century (2→19xx, 3→20xx), d2-7 YYMMDD, d13 odd=male / even=female
+    function parseNationalId(nid, ref) {
+        const s = String(nid || '').replace(/\D/g, '');
+        if (s.length !== 14 || !/^[23]/.test(s)) return { valid: false, age: null, ageText: '', sex: '' };
+        const y = (s[0] === '2' ? 1900 : 2000) + Number(s.slice(1, 3)), m = Number(s.slice(3, 5)), d = Number(s.slice(5, 7));
+        if (m < 1 || m > 12 || d < 1 || d > 31) return { valid: false, age: null, ageText: '', sex: '' };
+        const now = ref || new Date();
+        let age = now.getFullYear() - y;
+        if (now.getMonth() + 1 < m || (now.getMonth() + 1 === m && now.getDate() < d)) age--;
+        if (age < 0 || age > 120) return { valid: false, age: null, ageText: '', sex: '' };
+        return { valid: true, age, ageText: age < 18 ? `${age} year${age === 1 ? '' : 's'}` : String(age), sex: Number(s[12]) % 2 ? 'male' : 'female' };
+    }
+    const dmy = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
+    const cleanName = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+    function buildApprovalReportHtml(approval, logoUrl) {
+        const enc = new Map();                                // service_date → { group → Set(names), supplies }
+        const stays = [];
+        const today = U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
+        for (const t of Object.values(approval.purchases_by_type || {})) {
+            for (const it of t.items) {
+                const date = /^\d{4}-\d{2}-\d{2}/.test(it.service_date) ? it.service_date.slice(0, 10) : '';
+                if (it.stay_from && it.stay_to) stays.push([it.stay_from.slice(0, 10), it.stay_to.slice(0, 10)]);
+                if (!date) continue;
+                const g = reportClassify(t.type_name, it.item_name);
+                if (!enc.has(date)) enc.set(date, { supplies: false, groups: {} });
+                const e = enc.get(date);
+                if (g === 'supplies') { e.supplies = true; continue; }
+                if (g === 'accommodation') continue;          // shown as the admission block, not as a drug/service line
+                (e.groups[g] = e.groups[g] || new Set()).add(cleanName(it.item_name));
+            }
+        }
+        // merge overlapping / touching admission intervals
+        stays.sort((a, b) => a[0].localeCompare(b[0]));
+        const adm = [];
+        for (const [f, t] of stays) {
+            const last = adm[adm.length - 1];
+            if (last && f <= last[1]) { if (t > last[1]) last[1] = t; } else adm.push([f, t]);
+        }
+        const inpatient = adm.length > 0;
+        const dates = [...enc.keys()].sort();
+        if (!inpatient) dates.reverse();                      // outpatient: newest first · inpatient: oldest first
+        const pid = parseNationalId(approval.patient_national_id);
+        const warn = [];
+        if (dates.some(d => d > today)) warn.push('يوجد تاريخ صرف مستقبلي — راجع البيانات');
+        if (!pid.valid) warn.push('الرقم القومي غير صالح — تعذر استنتاج السن والنوع');
+        const diagnosis = cleanName(approval.description) || '—';
+        const idRow = (k, v) => `<td class="k">${k}</td><td>${esc(v || '—')}</td>`;
+        const list = set => [...set].map(esc).join(', ');
+        const encounters = dates.map(d => {
+            const e = enc.get(d);
+            const lines = REPORT_GROUPS.filter(([k]) => e.groups[k] && e.groups[k].size).map(([k, label]) => `<div class="ln"><b>${label}:</b> ${list(e.groups[k])}</div>`).join('');
+            return `<div class="enc"><div class="dt">On ${dmy(d)}</div>${lines}${e.supplies ? '<div class="ln"><b>Medical supplies:</b> consumed</div>' : ''}</div>`;
+        }).join('') || '<div class="ln">No dated services.</div>';
+        // closing summary (inpatient): merged from all encounters
+        let closing = '';
+        if (inpatient) {
+            const all = k => { const s = new Set(); enc.forEach(e => (e.groups[k] || []).forEach(x => s.add(x))); return s; };
+            const drugs = new Set([...all('chemo'), ...all('supportive')]);
+            const anySupplies = [...enc.values()].some(e => e.supplies);
+            closing = `<div class="sum">
+                ${drugs.size ? `<div class="ln"><b>Treatment protocol:</b> ${list(drugs)}</div>` : ''}
+                ${anySupplies ? '<div class="ln"><b>Medical supplies:</b> The patient consumed the required medical supplies during hospitalization.</div>' : ''}
+                ${all('labs').size ? `<div class="ln"><b>Workup:</b> ${list(all('labs'))}</div>` : ''}
+                ${all('radiology').size ? `<div class="ln"><b>Radiology:</b> ${list(all('radiology'))}</div>` : ''}
+            </div>`;
+        }
+        const admission = adm.map(([f, t]) => `<div class="ln">Pt admitted on ${dmy(f)} then discharged on ${dmy(t)}</div>`).join('');
+        return `<div class="page-break mr">
+            <table class="mrwrap"><thead><tr><td class="mrhead">Medical report — ${esc(approval.patient_name)} — ID ${esc(approval.patient_national_id)} — Approval ${esc(approval.approval_number)}</td></tr></thead><tbody><tr><td class="mrbody">
+                <div class="mrlogo"><img src="${logoUrl}" alt="Logo"></div>
+                <h2>Medical report</h2><div class="sub">Health Insurance</div>
+                <table class="mrid"><tr>${idRow('Patient name', approval.patient_name)}${idRow('National ID', approval.patient_national_id)}</tr>
+                    <tr>${idRow('Age', pid.ageText)}${idRow('Sex', pid.sex)}</tr>
+                    <tr>${idRow('Nationality', 'Egyptian')}${idRow('Approval no.', approval.approval_number)}</tr></table>
+                <div class="ln"><b>Diagnosis:</b> ${esc(diagnosis)}</div>
+                ${admission}
+                <div class="ln hd"><b>Pt came to hospital at:</b></div>
+                ${encounters}
+                ${closing}
+                ${warn.length ? `<div class="mrwarn">${warn.map(esc).join(' · ')}</div>` : ''}
+                <div class="mrsign"><div class="sg">DOCTOR signature</div><div class="stamp">GRI-E stamp</div></div>
+            </td></tr></tbody></table></div>`;
+    }
+    const REPORT_CSS = `
+        .mr { direction: ltr; text-align: left; font-family: Arial, 'Segoe UI', sans-serif; font-size: 11px; }
+        .mr table.mrwrap { border: 0; page-break-inside: auto; } .mr .mrwrap > thead { display: table-header-group; }
+        .mr td.mrhead { border: 0; border-bottom: 1px solid #999; font-size: 8px; color: #555; text-align: left; padding: 2px 0; }
+        .mr td.mrbody { border: 0; text-align: left; font-size: 11px; padding: 6px 4px; }
+        .mr .mrlogo { text-align: center; background: #f8f9fa; padding: 5px 0; margin-bottom: 6px; } .mr .mrlogo img { height: 55px; }
+        .mr h2 { text-align: center; margin: 6px 0 0; font-size: 18px; letter-spacing: .5px; }
+        .mr .sub { text-align: center; color: #444; font-size: 11px; margin-bottom: 8px; }
+        .mr table.mrid { margin: 6px 0 10px; page-break-inside: avoid; } .mr table.mrid td { font-size: 11px; padding: 5px 7px; text-align: left; } .mr td.k { background: #eef3f7; font-weight: bold; width: 17%; }
+        .mr .ln { margin: 3px 0; line-height: 1.5; } .mr .ln.hd { margin-top: 10px; }
+        .mr .enc { break-inside: avoid; page-break-inside: avoid; margin: 7px 0 7px 8px; padding-left: 8px; border-left: 3px solid #2c3e50; }
+        .mr .dt { font-weight: bold; color: #2c3e50; } .mr .sum { margin-top: 12px; padding-top: 6px; border-top: 1px dashed #999; }
+        .mr .mrsign { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 28px; break-inside: avoid; page-break-inside: avoid; }
+        .mr .sg { width: 190px; border-top: 1px solid #000; padding-top: 3px; text-align: center; } .mr .stamp { width: 110px; height: 110px; border: 1px dashed #888; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #aaa; font-size: 9px; }
+        .mr .mrwarn { margin-top: 8px; padding: 4px; border: 1px solid #c0392b; color: #c0392b; font-size: 9px; }
+        .pv-mark { position: fixed; top: 40%; left: 0; right: 0; text-align: center; font-size: 80px; font-weight: bold; color: rgba(200,0,0,.12); transform: rotate(-25deg); pointer-events: none; z-index: 9999; }`;
+    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, parseNationalId };
+
+    function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
+        opts = opts || {};
         const logoUrl = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
         const supervisorName = U.userDisplayName();
         const now = new Date().toLocaleDateString('ar-EG');
@@ -803,18 +989,17 @@
                 width: auto;
                 object-fit: contain;
             }
-        </style></head><body>`;
+            ${REPORT_CSS}
+        </style></head><body>${opts.preview ? '<div class="pv-mark">PREVIEW - معاينة</div>' : ''}`;
         
-        if (claimType === 'detailed' || claimType === 'both') {
-            for (const approval of approvals) {
-                printContent += generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber);
-            }
-        }
-        
-        if (claimType === 'final' || claimType === 'both') {
-            for (const approval of approvals) {
-                printContent += generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber);
-            }
+        // per approval, in the on-screen order: detailed invoice → final invoice → medical report; the covers follow
+        const wantDetailed = claimType === 'detailed' || claimType === 'both';
+        const wantFinal = claimType === 'final' || claimType === 'both';
+        const wantReport = opts.withReport !== false || claimType === 'report';
+        for (const approval of approvals) {
+            if (wantDetailed) printContent += generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber);
+            if (wantFinal) printContent += generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber);
+            if (wantReport) printContent += buildApprovalReportHtml(approval, logoUrl);
         }
         
         // Cover letters: one set per usufruct law ("قانون الانتفاع"), max COVER_MAX_ROWS patients per cover
