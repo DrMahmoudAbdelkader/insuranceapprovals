@@ -646,58 +646,355 @@
     window.ircPage = function (d) { _page += d; renderStays(); };
     window.ircBPage = function (d) { _bPage += d; renderBreaches(); };
 
-    /* ─── detail drawer ─────────────────────────────────────────────────────── */
-    function modal(html) {
+    /* ─── detail window ─────────────────────────────────────────────────────── */
+    function modal(html, wide) {
         const host = document.getElementById('ircModalHost');
         host.innerHTML = `
         <div class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onclick="if(event.target===this)ircCloseModal()">
-            <div class="bg-white rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] overflow-y-auto p-6">${html}</div>
+            <div class="bg-white rounded-2xl shadow-xl w-full ${wide ? 'max-w-6xl' : 'max-w-4xl'} max-h-[92vh] overflow-y-auto p-6" dir="rtl">${html}</div>
         </div>`;
     }
     window.ircCloseModal = function () { const h = document.getElementById('ircModalHost'); if (h) h.innerHTML = ''; };
+
+    // Same deadlines as the script (icu_billing_tracker.py)
+    const BILL_UNDER_DECREE_DAYS = 2, CONTINUATION_DAYS = 2, ADMIN_LETTER_DAYS = 1, MONEY_EPS = 0.005;
+
+    const REQ_BUCKET = {
+        pending:      ['bg-amber-100 text-amber-800',    'تحت الدراسة'],
+        final:        ['bg-emerald-100 text-emerald-700', 'قرار نهائي'],
+        admin_letter: ['bg-orange-100 text-orange-700',  'خطاب إداري'],
+        cancelled:    ['bg-red-100 text-red-700',        'ملغي'],
+    };
+
+    const d10 = v => (v ? String(v).slice(0, 10) : null);
+    const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
+    const bar = (p, cls) => `<div class="h-2 bg-gray-200 rounded-full overflow-hidden"><div class="h-2 rounded-full ${cls}" style="width:${p.toFixed(1)}%"></div></div>`;
+    const pill = (cls, txt) => `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${cls}">${txt}</span>`;
+    const secTitle = (icon, text, extra) => `<h4 class="font-bold text-sm text-slate-800 mt-6 mb-2 flex items-center gap-2 border-b pb-1"><i class="${icon} text-teal-600"></i>${text}${extra ? `<span class="mr-auto text-xs font-normal text-gray-500">${extra}</span>` : ''}</h4>`;
+    const fld = (label, value, extra) => `<div class="bg-slate-50 rounded-lg px-3 py-2"><div class="text-[11px] text-gray-500 mb-0.5">${label}</div><div class="text-sm font-medium text-gray-800 break-words ${extra || ''}">${value == null || value === '' ? '—' : value}</div></div>`;
+    const statCard = (label, val, sub, tone) => `<div class="border rounded-xl p-3 ${tone}"><div class="text-[11px] text-gray-600 mb-1">${label}</div><div class="text-lg font-extrabold leading-tight">${val}</div>${sub ? `<div class="text-[11px] text-gray-500 mt-1">${sub}</div>` : ''}</div>`;
+    const miniTable = (heads, rows) => rows.length
+        ? `<div class="overflow-x-auto"><table class="w-full text-xs text-right"><thead><tr>${heads.map(h => `<th class="p-2 bg-gray-100 text-gray-600">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(c => `<tr class="border-b">${c.map(x => `<td class="p-2">${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+        : '<div class="text-xs text-gray-400 py-2">لا يوجد</div>';
+
+    // State of a deadline: done on time / done late / overdue / still within the limit
+    function dueBadge(due, done, today) {
+        if (!due) return '';
+        if (done) {
+            const late = workDaysBetween(due, done);
+            return late ? pill('bg-red-100 text-red-700', `تمت بتأخير ${late} يوم`) : pill('bg-emerald-100 text-emerald-700', 'تمت في الموعد');
+        }
+        if (due < today) return pill('bg-red-100 text-red-700', `متأخرة ${workDaysBetween(due, today)} يوم`);
+        return pill('bg-blue-100 text-blue-700', 'ضمن المهلة');
+    }
+
+    // The script writes its notes / errors in English: show them in Arabic.
+    function translateNote(text) {
+        return String(text || '').split(/;\s*/).filter(Boolean).map(s => {
+            s = s.trim(); let m;
+            if ((m = s.match(/^request (\d+) is final but no decree number found yet$/))) return `الطلب ${m[1]} صدر فيه قرار نهائي ولم يُقرأ رقم القرار بعد`;
+            if ((m = s.match(/^decree (\d+) details not read yet$/))) return `بيانات القرار ${m[1]} لم تُقرأ بعد`;
+            if ((m = s.match(/^decree (\d+) page not readable$/))) return `تعذرت قراءة صفحة القرار ${m[1]}`;
+            if ((m = s.match(/^receipts of decree (\d+) not readable$/))) return `تعذرت قراءة فواتير القرار ${m[1]}`;
+            if ((m = s.match(/^details of request (\d+) not readable$/))) return `تعذرت قراءة تفاصيل الطلب ${m[1]}`;
+            if ((m = s.match(/^facility of request (\d+) not readable$/))) return `تعذرت قراءة الجهة المعالجة للطلب ${m[1]}`;
+            if (s === 'request list could not be read') return 'تعذرت قراءة قائمة الطلبات من SMC';
+            if (s === 'decree portal login failed') return 'تعذر الدخول إلى بوابة القرارات';
+            if ((m = s.match(/^(\d+) request\(s\) after discharge not read yet/))) return `${m[1]} طلب بعد الخروج لم تُقرأ تفاصيله بعد - البحث عن طلبات العناية غير مكتمل ولن تُعتبر الحالة «بدون طلب» قبل قراءتها`;
+            if ((m = s.match(/^decree request (.+) was found carrying admission date (\S+) while the admission module carries (\S+) \((\d+) day\(s\) apart\)$/)))
+                return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} مسجل${m[1].indexOf(',') >= 0 ? 'ة' : ''} على SMC بتاريخ دخول ${fmtDate(m[2])} بينما تاريخ الدخول في النظام ${fmtDate(m[3])} (فرق ${m[4]} يوم)`;
+            if ((m = s.match(/^SMC holds (\d+) different admission dates for ICU requests but the admission module holds only (\d+) period\(s\)$/)))
+                return `يوجد على SMC ${m[1]} تواريخ دخول مختلفة لطلبات العناية بينما النظام يحمل ${m[2]} فترة فقط`;
+            return s;
+        });
+    }
+
+    function buildDetailsHTML(r, reqs, decs, recs, billsRaw, bs) {
+        const today = todayCairo();
+        const eff = effective(r, today);
+        const outD = d10(r.check_out_date), inD = d10(r.check_in_date);
+        const stayDays = (inD && outD) ? Math.max(1, dayDiff(outD, inD)) : null;
+        const billTotal = Number(r.bill_total) > 0 ? Number(r.bill_total) : 0;
+
+        /* ---- app ICU bill(s) linked to this stay (icu-bill module) ---- */
+        const stayObj = { admission_id: r.admission_id, patient_nid: digitsOnly(r.patient_nid), check_in_date: inD, check_out_date: outD };
+        const myBills = billsRaw ? (matchBills([stayObj], billsRaw).get(r.admission_id) || []) : [];
+        const lb = latestBillOf(myBills);
+
+        /* ---- request chain (same ordering as the script) ---- */
+        const chain = reqs.slice().sort((a, b) => String(a.request_date || '').localeCompare(String(b.request_date || ''))
+            || (Number(digitsOnly(a.request_number)) || 0) - (Number(digitsOnly(b.request_number)) || 0));
+        const nextOf = {}; chain.forEach((q, i) => { nextOf[q.request_number] = chain[i + 1] || null; });
+        const reqByNum = {}; chain.forEach(q => { reqByNum[q.request_number] = q; });
+        const decByReq = {}; decs.forEach(d => { if (d.request_number) decByReq[d.request_number] = d; });
+
+        /* ---- decrees, allocation to the bill, billing and continuation (same rules as the script) ---- */
+        const recsBy = {};
+        recs.forEach(c => { (recsBy[c.decree_number] = recsBy[c.decree_number] || []).push(c); });
+        const readable = decs.filter(d => d.decree_date && d.decree_value != null)
+            .sort((a, b) => String(a.decree_date).localeCompare(String(b.decree_date)) || String(a.decree_number).localeCompare(String(b.decree_number)));
+        const unreadDecs = decs.filter(d => !(d.decree_date && d.decree_value != null));
+        let covered = 0;
+        const dc = readable.map((d, idx) => {
+            const value = Number(d.decree_value) || 0;
+            const alloc = billTotal ? Math.min(value, Math.max(0, billTotal - covered)) : 0;
+            covered += alloc;
+            const list = (recsBy[d.decree_number] || []).slice().sort((a, b) => String(a.registered_on || '9999').localeCompare(String(b.registered_on || '9999')) || String(a.receipt_id).localeCompare(String(b.receipt_id)));
+            const counted = list.filter(c => c.counted !== false);
+            const billed = list.length ? counted.reduce((s, c) => s + (Number(c.value) || 0), 0) : (Number(d.receipts_total) || 0);
+            let doneOn = null, cum = 0;
+            if (alloc > MONEY_EPS) for (const c of counted) { cum += Number(c.value) || 0; if (cum >= alloc - MONEY_EPS) { doneOn = d10(c.registered_on); break; } }
+            const dueBill = addWorkDays(d10(d.decree_date), BILL_UNDER_DECREE_DAYS);
+            let cont = null;
+            if (billTotal && covered < billTotal - MONEY_EPS) {
+                const nx = nextOf[d.request_number] || null;
+                cont = { needed: billTotal - covered, due: addWorkDays(d10(d.decree_date), CONTINUATION_DAYS), nextReq: nx, nextDec: nx ? (decByReq[nx.request_number] || null) : null };
+            }
+            return { d, idx, value, alloc, list, billed, doneOn, dueBill, left: Math.max(0, value - billed),
+                     unbilled: Math.max(0, alloc - billed), excess: Math.max(0, value - alloc), cont, coveredAfter: covered };
+        });
+        const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
+        const totalDecree = sum(dc, x => x.value);
+        const billedTotal = sum(dc, x => x.billed);
+        const unusedBalance = sum(dc, x => x.left);
+        const excessTotal = sum(dc, x => x.excess);
+        const unbilledUnder = sum(dc, x => x.unbilled);
+        const remaining = billTotal ? Math.max(0, billTotal - covered) : null;
+
+        /* ---- verdict ---- */
+        let verdict, vTone;
+        if (!billTotal) { verdict = 'لم تُنشأ فاتورة العناية في النظام بعد (أو قيمتها صفر)، لذلك لا يمكن مقارنة القرارات بقيمة الفاتورة.'; vTone = 'bg-red-50 border-red-300 text-red-800'; }
+        else if (!dc.length) { verdict = 'لا يوجد قرار نهائي صادر بعد لهذه الحالة. قيمة الفاتورة كاملة (' + money(billTotal) + ') غير مغطاة بقرار.'; vTone = 'bg-amber-50 border-amber-300 text-amber-800'; }
+        else if (remaining <= MONEY_EPS && unbilledUnder <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، وتمت فوترة كامل المخصص لها على SMC.'; vTone = 'bg-emerald-50 border-emerald-300 text-emerald-800'; }
+        else if (remaining <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، ويتبقى ' + money(unbilledUnder) + ' من المخصص لها لم يُفوتر بعد على SMC.'; vTone = 'bg-blue-50 border-blue-300 text-blue-800'; }
+        else { verdict = 'القرارات الصادرة تغطي ' + money(covered) + ' فقط من الفاتورة، ويتبقى ' + money(remaining) + ' غير مغطى بقرار — مطلوب طلب استكمال' + (unbilledUnder > MONEY_EPS ? '، كما يتبقى ' + money(unbilledUnder) + ' من المخصص للفوترة تحت القرارات الحالية' : '') + '.'; vTone = 'bg-amber-50 border-amber-300 text-amber-800'; }
+
+        /* ---- header ---- */
+        const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[r.stage] || r.stage || '—');
+        const header = `
+            <div class="flex justify-between items-start mb-3">
+                <div>
+                    <h3 class="text-lg font-bold flex items-center gap-2 flex-wrap">${esc(r.patient_name || '')} ${badge(eff)}</h3>
+                    <div class="text-xs text-gray-500 mt-1">الرقم القومي: ${esc(r.patient_nid || '—')}</div>
+                </div>
+                <button onclick="ircCloseModal()" class="text-gray-400 hover:text-gray-700 text-xl"><i class="ri-close-line"></i></button>
+            </div>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+                ${fld('تاريخ الدخول', fmtDate(inD))}
+                ${fld('تاريخ الخروج', fmtDate(outD))}
+                ${fld('مدة الإقامة', stayDays != null ? stayDays + ' يوم' : '—')}
+                ${fld('نوع الخروج', esc(r.departure_type || ''))}
+                ${fld('المرحلة الحالية', esc(stageTxt))}
+                ${fld('الاستحقاق التالي', r.next_due_date ? `${fmtDate(r.next_due_date)}${r.next_due_stage ? ' - ' + esc(STAGE_LABELS[r.next_due_stage] || r.next_due_stage) : ''}` : '—')}
+                ${fld('أيام التأخير الجارية', delayOf(r, today) ? `<b class="text-red-600">${delayOf(r, today)}</b>` : '0')}
+                ${fld('آخر مراجعة آلية', r.last_checked_at ? `${fmtDateTime(r.last_checked_at)} ${r.last_check_ok === false ? pill('bg-amber-100 text-amber-700', 'غير مكتملة') : ''}` : '—')}
+            </div>`;
+
+        /* ---- notices ---- */
+        const notes = translateNote(r.last_check_note);
+        const notices = [
+            r._unchecked ? '<div class="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs">هذه الحالة بانتظار أول مراجعة آلية على SMC؛ لذلك لا تتوفر بعد بيانات الطلبات والقرارات، والمعروض هنا بيانات النظام فقط.</div>' : '',
+            r._live ? '<div class="bg-teal-50 border border-teal-200 rounded-lg p-2 text-xs">تم تحديث بيانات الإقامة/الفاتورة الآن من النظام بعد آخر مراجعة آلية، وستُؤكَّد في المراجعة الآلية القادمة.</div>' : '',
+            notes.length ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs"><div class="font-semibold mb-1">ملاحظات المراجعة الآلية</div><ul class="list-disc pr-5 space-y-0.5">${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>` : '',
+            r.manual_status ? `<div class="bg-gray-50 border rounded-lg p-2 text-xs">إجراء يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : '',
+        ].filter(Boolean);
+
+        /* ---- financial summary ---- */
+        const diff = (v) => { const x = Math.round((v - billTotal) * 100) / 100; return x === 0 ? '<span class="text-emerald-700">مطابق</span>' : (x > 0 ? `<span class="text-blue-700">+${money(x)}</span>` : `<span class="text-red-600">${money(x)}</span>`); };
+        const finance = `
+            ${secTitle('ri-scales-3-line', 'الملخص المالي ومقارنة الفاتورة بالقرارات')}
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+                ${statCard('قيمة فاتورة العناية (بالنظام)', billTotal ? money(billTotal) : '—', lb ? 'فاتورة ' + esc(lb.bill_number || '') : 'لا توجد فاتورة', 'bg-indigo-50 border-indigo-200 text-indigo-800')}
+                ${statCard('إجمالي قيم القرارات الصادرة', dc.length ? money(totalDecree) : '—', dc.length + ' قرار', 'bg-sky-50 border-sky-200 text-sky-800')}
+                ${statCard('المغطى بالقرارات من الفاتورة', billTotal ? money(covered) : '—', billTotal ? pct(covered, billTotal).toFixed(0) + '% من الفاتورة' : '', 'bg-emerald-50 border-emerald-200 text-emerald-800')}
+                ${statCard('المُفوتر على SMC تحت القرارات', dc.length ? money(billedTotal) : '—', dc.length ? sum(dc, x => x.list.filter(c => c.counted !== false).length) + ' فاتورة محتسبة' : '', 'bg-teal-50 border-teal-200 text-teal-800')}
+                ${statCard('رصيد القرارات المتبقي (لم يُفوتر)', dc.length ? money(unusedBalance) : '—', excessTotal > MONEY_EPS ? 'منه ' + money(excessTotal) + ' زيادة عن قيمة الفاتورة' : '', 'bg-purple-50 border-purple-200 text-purple-800')}
+                ${statCard('المتبقي للتغطية (استكمال)', remaining == null ? '—' : money(remaining), remaining > MONEY_EPS ? 'يلزم طلب استكمال' : (remaining === 0 ? 'لا يلزم استكمال' : ''), remaining > MONEY_EPS ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700')}
+            </div>
+            <div class="grid md:grid-cols-2 gap-4 mt-3">
+                <div><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>نسبة تغطية الفاتورة بالقرارات</span><span>${billTotal ? pct(covered, billTotal).toFixed(0) : 0}%</span></div>${bar(pct(covered, billTotal), 'bg-emerald-500')}</div>
+                <div><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>نسبة الفوترة على SMC من قيمة الفاتورة</span><span>${billTotal ? pct(billedTotal, billTotal).toFixed(0) : 0}%</span></div>${bar(pct(billedTotal, billTotal), 'bg-teal-500')}</div>
+            </div>
+            <div class="border rounded-xl p-3 mt-3 text-sm font-medium ${vTone}">${verdict}</div>
+            ${billTotal ? `<div class="mt-3">${miniTable(['البند', 'القيمة', 'الفرق عن فاتورة النظام'], [
+                ['فاتورة العناية في النظام', money(billTotal), '—'],
+                ['إجمالي القرارات الصادرة', money(totalDecree), dc.length ? diff(totalDecree) : '—'],
+                ['المغطى فعلياً بالقرارات', money(covered), diff(covered)],
+                ['المُفوتر على SMC', money(billedTotal), dc.length ? diff(billedTotal) : '—'],
+            ])}</div>` : ''}`;
+
+        /* ---- app ICU bill ---- */
+        let billHtml;
+        if (billsRaw === null) billHtml = '<div class="text-xs text-red-600">تعذرت قراءة فواتير العناية من النظام.</div>';
+        else if (!lb) billHtml = '<div class="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700">لا توجد فاتورة عناية محفوظة في النظام لهذه الإقامة.</div>';
+        else {
+            const lines = Array.isArray(lb.services) ? lb.services : [];
+            const linesSum = lines.reduce((s, l) => s + (Number(l.value) || 0), 0);
+            const sf = d10(lb.stay_from), st = d10(lb.stay_to);
+            const flag = (a, b) => (a && b && a !== b) ? ` <span class="text-amber-600" title="يختلف عن تاريخ الإقامة المسجل">⚠ فرق ${Math.abs(dayDiff(a, b))} يوم</span>` : '';
+            billHtml = `
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+                    ${fld('رقم الفاتورة', esc(lb.bill_number || ''))}
+                    ${fld('إجمالي الفاتورة', `<b class="text-emerald-700">${money(lb.grand_total)}</b>`)}
+                    ${fld('تاريخ طباعة الفاتورة', fmtDate(lb.bill_date))}
+                    ${fld('الحالة المالية للفاتورة', esc(lb.financial_state || ''))}
+                    ${fld('بداية الإقامة بالفاتورة', fmtDate(sf) + flag(sf, inD))}
+                    ${fld('نهاية الإقامة بالفاتورة', fmtDate(st) + flag(st, outD))}
+                    ${fld('أيام الإقامة بالفاتورة', lb.stay_days != null ? esc(lb.stay_days) + ' يوم' : '—')}
+                    ${fld('أول حفظ', `${fmtDateTime(lb.created_at)}<div class="text-[11px] text-gray-500">${esc(lb.created_by || '')}</div>`)}
+                    ${fld('آخر تعديل', lb.updated_at && lb.updated_at !== lb.created_at ? `${fmtDateTime(lb.updated_at)}<div class="text-[11px] text-gray-500">${esc(lb.updated_by || '')}</div>` : '—')}
+                </div>
+                <div class="mt-3">${miniTable(['#', 'البند', 'القيمة'], lines.map((l, i) => [i + 1, esc(l.name || ''), money(l.value)]))}</div>
+                ${lines.length ? `<div class="flex justify-between text-xs mt-1 px-2"><span class="text-gray-500">مجموع البنود</span><b>${money(linesSum)}</b></div>` : ''}
+                ${lines.length && Math.abs(linesSum - (Number(lb.grand_total) || 0)) > MONEY_EPS ? '<div class="text-xs text-red-600 mt-1">⚠ مجموع البنود لا يساوي إجمالي الفاتورة المحفوظ.</div>' : ''}
+                ${myBills.length > 1 ? `<div class="mt-3 text-xs text-amber-700 font-semibold">يوجد ${myBills.length} فواتير مطابقة لهذه الإقامة؛ المعتمدة في المقارنة هي الأحدث:</div>${miniTable(['رقم الفاتورة', 'الإجمالي', 'تاريخ الحفظ', 'آخر تعديل'], myBills.slice().reverse().map(b => [esc(b.bill_number || ''), money(b.grand_total), fmtDateTime(b.created_at), b.updated_at ? fmtDateTime(b.updated_at) : '—']))}` : ''}`;
+        }
+
+        /* ---- timeline ---- */
+        const ev = [];
+        const addEv = (date, title, sub, tone) => { if (date) ev.push({ date: d10(date), title, sub: sub || '', tone, i: ev.length }); };
+        const dot = { blue: 'bg-blue-500', green: 'bg-emerald-500', red: 'bg-red-500', amber: 'bg-amber-500', gray: 'bg-gray-400' };
+        addEv(inD, 'دخول العناية المركزة', '', 'blue');
+        addEv(outD, 'الخروج من العناية المركزة', esc(r.departure_type || ''), 'blue');
+        const dueFirst = outD ? addWorkDays(outD, BILL_DAYS_AFTER_DISCHARGE) : null;
+        addEv(dueFirst, 'الموعد النهائي لإنشاء الفاتورة وتقديم طلب القرار', 'بعد ' + BILL_DAYS_AFTER_DISCHARGE + ' أيام عمل من الخروج', 'gray');
+        if (r.bill_created_on) { const late = workDaysBetween(dueFirst, d10(r.bill_created_on)); addEv(r.bill_created_on, 'إنشاء فاتورة العناية ' + esc(r.icu_bill_number || ''), late ? 'بتأخير ' + late + ' يوم' : 'في الموعد', late ? 'red' : 'green'); }
+        chain.forEach((q, i) => {
+            const late = i === 0 ? workDaysBetween(dueFirst, d10(q.request_date)) : 0;
+            addEv(q.request_date, (i === 0 ? 'تقديم طلب القرار الأول رقم ' : 'تقديم الطلب رقم ') + esc(q.request_number), late ? 'بتأخير ' + late + ' يوم' : '', late ? 'red' : 'blue');
+            const b = REQ_BUCKET[q.status_bucket] || REQ_BUCKET.pending;
+            if (q.status_bucket !== 'pending' && q.status_seen_on) addEv(q.status_seen_on, 'رد SMC على الطلب ' + esc(q.request_number) + ': ' + b[1], esc(q.status_text || ''), q.status_bucket === 'final' ? 'green' : (q.status_bucket === 'cancelled' ? 'red' : 'amber'));
+            if (q.status_bucket === 'admin_letter') {
+                const ld = d10(q.letter_date || q.status_seen_on || q.request_date), dueL = ld ? addWorkDays(ld, ADMIN_LETTER_DAYS) : null, nx = nextOf[q.request_number];
+                addEv(dueL, 'الموعد النهائي للرد على الخطاب الإداري (الطلب ' + esc(q.request_number) + ')', nx ? 'تم بطلب جديد بتاريخ ' + fmtDate(nx.request_date) : 'لم يُقدَّم طلب جديد', nx && d10(nx.request_date) <= dueL ? 'green' : (nx ? 'red' : (dueL < today ? 'red' : 'amber')));
+            }
+        });
+        dc.forEach(x => {
+            addEv(x.d.decree_date, 'صدور القرار رقم ' + esc(x.d.decree_number), 'قيمة القرار ' + money(x.value), 'green');
+            addEv(x.dueBill, 'الموعد النهائي لفوترة الخدمات تحت القرار ' + esc(x.d.decree_number), x.alloc > MONEY_EPS ? (x.doneOn ? 'اكتملت الفوترة ' + fmtDate(x.doneOn) : 'المخصص ' + money(x.alloc) + ' - المُفوتر ' + money(x.billed)) : 'لا يوجد مبلغ مخصص من الفاتورة لهذا القرار', 'gray');
+            x.list.forEach(c => addEv(c.registered_on, 'تسجيل فاتورة ' + esc(c.receipt_id) + ' على القرار ' + esc(x.d.decree_number), money(c.value) + (c.counted === false ? ' - مرفوضة (غير محتسبة)' : ''), c.counted === false ? 'red' : 'green'));
+            if (x.cont) addEv(x.cont.due, 'الموعد النهائي لطلب الاستكمال بعد القرار ' + esc(x.d.decree_number), 'المطلوب استكماله ' + money(x.cont.needed) + (x.cont.nextReq ? ' - قُدِّم الطلب ' + fmtDate(x.cont.nextReq.request_date) : ' - لم يُقدَّم بعد'), x.cont.nextReq ? (d10(x.cont.nextReq.request_date) <= x.cont.due ? 'green' : 'red') : (x.cont.due < today ? 'red' : 'amber'));
+        });
+        ev.sort((a, b) => a.date.localeCompare(b.date) || a.i - b.i);
+        const timeline = `<div class="border-r-2 border-gray-200 mr-2">${ev.map(e => `
+            <div class="relative pr-5 pb-3">
+                <span class="${dot[e.tone]}" style="position:absolute;right:-7px;top:5px;width:12px;height:12px;border-radius:9999px;border:2px solid #fff"></span>
+                <div class="text-[11px] text-gray-500">${fmtDate(e.date)}</div>
+                <div class="text-sm font-medium text-gray-800">${e.title}</div>
+                ${e.sub ? `<div class="text-xs text-gray-500">${e.sub}</div>` : ''}
+            </div>`).join('')}</div>`;
+
+        /* ---- requests ---- */
+        const reqHtml = chain.length ? chain.map((q, i) => {
+            const b = REQ_BUCKET[q.status_bucket] || REQ_BUCKET.pending;
+            const dec = decByReq[q.request_number] || null;
+            const lateFirst = i === 0 ? workDaysBetween(dueFirst, d10(q.request_date)) : 0;
+            const sFrom = d10(q.smc_stay_from), sTo = d10(q.smc_stay_to);
+            const mism = (a, c) => (a && c && a !== c) ? ` <span class="text-amber-600">⚠ يختلف عن النظام (${fmtDate(c)})</span>` : '';
+            const respDays = (q.status_seen_on && q.request_date) ? dayDiff(d10(q.status_seen_on), d10(q.request_date)) : null;
+            return `
+            <div class="border rounded-xl p-3 mb-3">
+                <div class="flex flex-wrap items-center gap-2 mb-2">
+                    <span class="font-bold text-sm">طلب رقم ${esc(q.request_number)}</span>
+                    ${i === 0 ? pill('bg-slate-200 text-slate-700', 'الطلب الأول') : pill('bg-slate-200 text-slate-700', 'طلب لاحق / استكمال')}
+                    ${pill(b[0], b[1])}
+                    ${q.is_icu === false ? pill('bg-gray-200 text-gray-700', 'ليس عناية مركزة') : ''}
+                    ${lateFirst ? pill('bg-red-100 text-red-700', 'قُدِّم بتأخير ' + lateFirst + ' يوم') : ''}
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+                    ${fld('تاريخ تقديم الطلب', fmtDate(q.request_date))}
+                    ${fld('حالة الطلب على SMC', esc(q.status_text || ''))}
+                    ${fld('أول رصد لهذه الحالة', q.status_seen_on ? fmtDate(q.status_seen_on) + (respDays != null && respDays >= 0 ? `<div class="text-[11px] text-gray-500">بعد ${respDays} يوم من التقديم</div>` : '') : '—')}
+                    ${fld('الجهة المعالجة', esc(q.facility || ''))}
+                    ${fld('دخول العناية على SMC', fmtDate(sFrom) + mism(sFrom, inD))}
+                    ${fld('خروج العناية على SMC', fmtDate(sTo) + mism(sTo, outD))}
+                    ${fld('رقم القرار', q.decree_number ? esc(q.decree_number) : '—')}
+                    ${fld('قيمة القرار', dec && dec.decree_value != null ? `<b class="text-sky-700">${money(dec.decree_value)}</b>${dec.decree_date ? `<div class="text-[11px] text-gray-500">صدر ${fmtDate(dec.decree_date)}</div>` : ''}` : (q.status_bucket === 'final' ? '<span class="text-amber-600">لم تُقرأ بعد</span>' : '—'))}
+                    ${q.status_bucket === 'admin_letter' ? fld('تاريخ الخطاب الإداري', q.letter_date ? fmtDate(q.letter_date) : '<span class="text-amber-600">غير معروف</span>') : ''}
+                    ${fld('آخر قراءة للطلب', q.last_checked_at ? fmtDateTime(q.last_checked_at) : '—')}
+                </div>
+                ${q.letter_text ? `<div class="mt-2 bg-orange-50 border border-orange-200 rounded-lg p-2 text-xs"><div class="font-semibold text-orange-800 mb-1">نص الخطاب الإداري</div><div class="whitespace-pre-line max-h-40 overflow-y-auto">${esc(q.letter_text)}</div></div>` : ''}
+            </div>`;
+        }).join('') : '<div class="text-xs text-gray-400 py-2">لا توجد طلبات قرار مسجلة لهذه الحالة بعد.</div>';
+
+        /* ---- decrees + receipts + continuation ---- */
+        const decHtml = (dc.length || unreadDecs.length) ? dc.map(x => {
+            const d = x.d;
+            const src = reqByNum[d.request_number];
+            const isCont = x.idx > 0;
+            const billSt = x.alloc > MONEY_EPS ? dueBadge(x.dueBill, x.doneOn, today) : pill('bg-gray-200 text-gray-600', 'لا مبلغ مخصص');
+            return `
+            <div class="border rounded-xl p-3 mb-3">
+                <div class="flex flex-wrap items-center gap-2 mb-2">
+                    <span class="font-bold text-sm">قرار رقم ${esc(d.decree_number)}</span>
+                    ${pill(isCont ? 'bg-purple-100 text-purple-700' : 'bg-slate-200 text-slate-700', isCont ? 'قرار استكمال' : 'القرار الأول')}
+                    ${billSt}
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+                    ${fld('تاريخ صدور القرار', fmtDate(d.decree_date))}
+                    ${fld('قيمة القرار', `<b class="text-sky-700">${money(x.value)}</b>`)}
+                    ${fld('صادر عن الطلب', d.request_number ? esc(d.request_number) + (src ? ` <span class="text-[11px] text-gray-500">(${fmtDate(src.request_date)})</span>` : '') : '—')}
+                    ${fld('الإجراء', esc(d.procedure_text || ''))}
+                    ${fld('المخصص من فاتورة العناية', billTotal ? money(x.alloc) : '—')}
+                    ${fld('المُفوتر على SMC', money(x.billed))}
+                    ${fld('الرصيد المتبقي في القرار', `<b class="${x.left > MONEY_EPS ? 'text-purple-700' : 'text-gray-500'}">${money(x.left)}</b>`)}
+                    ${fld('زيادة عن قيمة الفاتورة', x.excess > MONEY_EPS ? `<span class="text-blue-700">${money(x.excess)}</span>` : '0.00')}
+                    ${fld('موعد فوترة الخدمات', fmtDate(x.dueBill))}
+                    ${fld('تاريخ اكتمال الفوترة', x.doneOn ? fmtDate(x.doneOn) : (x.alloc > MONEY_EPS ? '<span class="text-amber-600">لم تكتمل</span>' : '—'))}
+                    ${fld('آخر قراءة للفواتير', d.receipts_checked_at ? fmtDateTime(d.receipts_checked_at) : '—')}
+                </div>
+                ${x.alloc > MONEY_EPS ? `<div class="mt-2"><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>المُفوتر من المخصص</span><span>${money(Math.min(x.billed, x.alloc))} من ${money(x.alloc)}</span></div>${bar(pct(x.billed, x.alloc), 'bg-teal-500')}</div>` : ''}
+                <div class="mt-3">${miniTable(['رقم الفاتورة على SMC', 'تاريخ التسجيل', 'القيمة', 'الحالة', 'محتسبة'],
+                    x.list.map(c => [esc(c.receipt_id), fmtDate(c.registered_on), money(c.value), esc(c.status_text || c.status_code || ''), c.counted === false ? '<span class="text-red-600">لا (مرفوضة)</span>' : 'نعم']))}</div>
+                ${x.cont ? `
+                <div class="mt-3 bg-amber-50 border border-amber-300 rounded-lg p-2 text-xs">
+                    <div class="font-semibold text-amber-800 mb-1">الاستكمال المطلوب بعد هذا القرار</div>
+                    <div>المتبقي من الفاتورة بعد هذا القرار: <b>${money(x.cont.needed)}</b> · الموعد النهائي لطلب الاستكمال: <b>${fmtDate(x.cont.due)}</b>
+                    ${x.cont.nextReq ? `· <span class="text-emerald-700 font-semibold">قُدِّم طلب الاستكمال رقم ${esc(x.cont.nextReq.request_number)} بتاريخ ${fmtDate(x.cont.nextReq.request_date)}</span> ${dueBadge(x.cont.due, d10(x.cont.nextReq.request_date), today)}
+                        ${x.cont.nextDec && x.cont.nextDec.decree_value != null ? `· القرار الصادر عنه رقم ${esc(x.cont.nextDec.decree_number)} بقيمة <b>${money(x.cont.nextDec.decree_value)}</b>` : `· حالته على SMC: ${esc((REQ_BUCKET[x.cont.nextReq.status_bucket] || REQ_BUCKET.pending)[1])}`}`
+                        : `· <span class="text-red-600 font-semibold">لم يُقدَّم طلب الاستكمال بعد</span> ${dueBadge(x.cont.due, null, today)}`}</div>
+                </div>` : ''}
+            </div>`;
+        }).join('') + unreadDecs.map(d => `<div class="border border-amber-300 bg-amber-50 rounded-xl p-3 mb-3 text-xs">القرار رقم <b>${esc(d.decree_number)}</b> - لم تُقرأ تاريخه/قيمته بعد من SMC.</div>`).join('')
+            : '<div class="text-xs text-gray-400 py-2">لا توجد قرارات صادرة لهذه الحالة بعد.</div>';
+
+        /* ---- delay record ---- */
+        const delayHtml = miniTable(['المرحلة', 'المرجع', 'الاستحقاق', 'تاريخ التنفيذ', 'أيام التأخير', 'الحالة', 'التبرير'],
+            bs.map(b => [esc(STAGE_LABELS[b.stage] || b.stage), esc(b.ref || '—'), fmtDate(b.due_date), fmtDate(b.done_on),
+                `<b class="${b.excused ? 'text-gray-400 line-through' : 'text-red-600'}">${b.delay_days}</b>`, b.status === 'open' ? 'قائم' : 'نُفّذ بعد الموعد',
+                b.excused ? esc(b.excuse_reason || 'مبرَّر') : '—']));
+
+        return `
+            ${header}
+            ${notices.length ? `<div class="space-y-2 mt-3">${notices.join('')}</div>` : ''}
+            ${finance}
+            ${secTitle('ri-file-list-3-line', 'فاتورة العناية المركزة في النظام', 'من وحدة فاتورة العناية')}
+            ${billHtml}
+            ${secTitle('ri-route-line', 'المسار الزمني للحالة')}
+            ${timeline}
+            ${secTitle('ri-mail-send-line', 'طلبات القرار على SMC', chain.length + ' طلب')}
+            ${reqHtml}
+            ${secTitle('ri-government-line', 'القرارات الصادرة والفوترة تحتها', dc.length + ' قرار')}
+            ${decHtml}
+            ${secTitle('ri-alarm-warning-line', 'التأخيرات المسجلة', bs.length + ' سجل')}
+            ${delayHtml}
+            <div class="flex justify-end mt-5"><button onclick="ircCloseModal()" class="px-4 py-2 border rounded-lg text-sm hover:bg-gray-50">إغلاق</button></div>`;
+    }
 
     window.ircDetails = async function (admId) {
         const r = _rows.find(x => x.admission_id === admId);
         if (!r) return;
         modal('<div class="text-center text-gray-400 py-10"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>');
         try {
-            const [reqs, decs, recs] = await Promise.all([
+            const nid = digitsOnly(r.patient_nid);
+            const [reqs, decs, recs, bills] = await Promise.all([
                 fetchWhere('icu_stay_requests', `admission_id=eq.${admId}`, 'request_date.asc'),
                 fetchWhere('icu_stay_decrees', `admission_id=eq.${admId}`, 'decree_date.asc'),
                 fetchWhere('icu_stay_receipts', `admission_id=eq.${admId}`, 'registered_on.asc'),
+                nid ? fetchWhere('icu_bills', `patient_nid=eq.${encodeURIComponent(nid)}`, 'created_at.asc').catch(() => null) : Promise.resolve([]),
             ]);
             const bs = _breaches.filter(b => b.admission_id === admId);
-            const th = 'p-2 bg-gray-100 text-xs text-gray-600';
-            const t = (heads, rows) => rows.length
-                ? `<div class="overflow-x-auto"><table class="w-full text-xs text-right"><thead><tr>${heads.map(h => `<th class="${th}">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(c => `<tr class="border-b">${c.map(x => `<td class="p-2">${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
-                : '<div class="text-xs text-gray-400 py-2">لا يوجد</div>';
-            modal(`
-                <div class="flex justify-between items-start mb-4">
-                    <div>
-                        <h3 class="text-lg font-bold">${esc(r.patient_name || '')}</h3>
-                        <div class="text-xs text-gray-500">${esc(r.patient_nid || '')} · دخول ${fmtDate(r.check_in_date)} · خروج ${fmtDate(r.check_out_date)}</div>
-                    </div>
-                    <button onclick="ircCloseModal()" class="text-gray-400 hover:text-gray-700 text-xl"><i class="ri-close-line"></i></button>
-                </div>
-                ${r.last_check_note ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs mb-3">${esc(r.last_check_note)}</div>` : ''}
-                <h4 class="font-bold text-sm mt-3 mb-1">طلبات القرار على SMC</h4>
-                ${t(['رقم الطلب', 'التاريخ', 'الحالة', 'التصنيف', 'رقم القرار', 'تاريخ الخطاب'],
-                    reqs.map(q => [esc(q.request_number), fmtDate(q.request_date), esc(q.status_text || ''),
-                        q.is_icu === false ? 'غير عناية مركزة' : (q.is_icu ? 'عناية مركزة' : '—'),
-                        esc(q.decree_number || '—'), q.letter_date ? fmtDate(q.letter_date) : '—']))}
-                <h4 class="font-bold text-sm mt-4 mb-1">القرارات الصادرة</h4>
-                ${t(['رقم القرار', 'التاريخ', 'القيمة', 'المُفوتر', 'عدد الفواتير'],
-                    decs.map(d => [esc(d.decree_number), fmtDate(d.decree_date), money(d.decree_value), money(d.receipts_total), d.receipts_count || 0]))}
-                <h4 class="font-bold text-sm mt-4 mb-1">الفواتير على SMC (تاريخ التسجيل)</h4>
-                ${t(['القرار', 'تاريخ التسجيل', 'القيمة', 'الحالة', 'محتسبة'],
-                    recs.map(c => [esc(c.decree_number), fmtDate(c.registered_on), money(c.value), esc(c.status_text || c.status_code || ''), c.counted ? 'نعم' : 'لا (مرفوضة)']))}
-                <h4 class="font-bold text-sm mt-4 mb-1">التأخيرات المسجلة</h4>
-                ${t(['المرحلة', 'المرجع', 'الاستحقاق', 'تاريخ التنفيذ', 'أيام التأخير', 'الحالة', 'التبرير'],
-                    bs.map(b => [esc(STAGE_LABELS[b.stage] || b.stage), esc(b.ref || '—'), fmtDate(b.due_date), fmtDate(b.done_on),
-                        `<b class="text-red-600">${b.delay_days}</b>`, b.status === 'open' ? 'قائم' : 'نُفّذ بعد الموعد',
-                        b.excused ? esc(b.excuse_reason || 'مبرَّر') : '—']))}
-                ${r.manual_status ? `<div class="mt-4 text-xs bg-gray-50 border rounded-lg p-2">إجراء يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : ''}
-            `);
+            modal(buildDetailsHTML(r, reqs, decs, recs, bills, bs), true);
         } catch (err) {
             modal(`<div class="text-red-500 text-sm">${esc(err.message)}</div><button onclick="ircCloseModal()" class="mt-3 px-3 py-1 border rounded">إغلاق</button>`);
         }
