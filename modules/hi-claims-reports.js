@@ -45,12 +45,14 @@
         return out;
     }
 
-    // Chunked IN() lookup (long URLs fail past ~2k chars); throws on failure
+    // Chunked IN() lookup (long URLs fail past ~2k chars); throws on failure.
+    // v7: always local — the shared helper turned the uuid "9b8fa9a6-0567-…" into the number 9 (HAR: profiles?id=in.(9) → 400 invalid uuid),
+    // which killed the whole report. Values are only URL-encoded here, never converted.
     async function fetchIn(table, col, ids, select) {
-        if (U && U.fetchIn) return U.fetchIn(table, col, ids, select);
+        const list = [...new Set((ids || []).filter(v => v !== null && v !== undefined && v !== '').map(v => String(v)))];
         const out = [];
-        for (let i = 0; i < ids.length; i += 100) {
-            const part = ids.slice(i, i + 100).map(v => encodeURIComponent(v)).join(',');
+        for (let i = 0; i < list.length; i += 50) {
+            const part = list.slice(i, i + 50).map(v => encodeURIComponent(v)).join(',');
             const r = await axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=${select}&${col}=in.(${part})`, { headers: getHeaders() });
             out.push(...(r.data || []));
         }
@@ -250,11 +252,12 @@
             (caByClaimId[ca.claim_id] = caByClaimId[ca.claim_id] || []).push(ca);
         });
 
-        // legacy rows may hold a non-uuid generated_by (e.g. "9"); profiles.id is uuid, so such values must not reach the IN() filter
-            const isUuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v));
-            const userIds = [...new Set(claims.map(c => c.generated_by).filter(isUuid))];
+        // names of the users who generated the claims — cosmetic: if this lookup fails the claims are still listed
         const userNameMap = {};
-        (await fetchIn('profiles', 'id', userIds, 'id,full_name')).forEach(u => { userNameMap[u.id] = u.full_name; });
+        try {
+            const userIds = [...new Set(claims.map(c => c.generated_by).filter(Boolean))];
+            (await fetchIn('profiles', 'id', userIds, 'id,full_name')).forEach(u => { userNameMap[u.id] = u.full_name; });
+        } catch (e) { console.warn('claims report: user names not loaded', e?.message); }
         if (seq !== _reportSeq) return;
 
         const enriched = claims.map(claim => ({
@@ -285,10 +288,12 @@
         const statusLabel = { claimed: 'قيد الانتظار', closed: 'مغلقة - معتمدة', rejected: 'مرفوضة', modified: 'معدّلة (مرتجع)' };
         const statusColor = { claimed: 'text-amber-700 bg-amber-50', closed: 'text-green-700 bg-green-50', rejected: 'text-red-700 bg-red-50', modified: 'text-orange-700 bg-orange-50' };
         const mayClose = canCloseClaims();
+        const mayVoid = canVoidClaims();
 
         const totalClaimsValue = filtered.reduce((sum, c) => sum + num(c.total_value), 0);
 
         container.innerHTML = `
+            ${mayVoid && filtered.some(c => c.status === 'claimed') ? '<div class="mb-3 p-3 rounded-lg bg-red-50 border border-red-200 text-sm">لإزالة مطالبة تجريبية: اضغط <b>إلغاء المطالبة</b> على صفّها (للمطالبات «قيد الانتظار» فقط) — تعود كل فواتيرها إلى «غير مطالب بها».</div>' : ''}
             <div class="mb-4 p-3 bg-blue-50 rounded-lg">
                 <strong>إجمالي المطالبات:</strong> ${filtered.length} |
                 <strong>القيمة الإجمالية:</strong> ${fmt(totalClaimsValue)} ج.م
@@ -301,6 +306,7 @@
                         <th class="p-3 border text-right">تاريخ الإنشاء</th>
                         <th class="p-3 border text-right">عدد الموافقات</th>
                         <th class="p-3 border text-right">القيمة الإجمالية</th>
+                        <th class="p-3 border text-right">الصافي بعد الخصم</th>
                         <th class="p-3 border text-right">الحالة</th>
                         <th class="p-3 border text-right">تم بواسطة</th>
                         <th class="p-3 border text-right">إجراءات</th>
@@ -313,6 +319,7 @@
                             <td class="p-3">${claim.generated_at ? new Date(claim.generated_at).toLocaleDateString('ar-EG') : '-'}</td>
                             <td class="p-3 text-center">${(claim.claim_approvals || []).length}</td>
                             <td class="p-3 text-center">${fmt(claim.total_value)} ج.م</td>
+                            <td class="p-3 text-center">${claim.net_total != null ? fmt(claim.net_total) + ' ج.م' : '-'}</td>
                             <td class="p-3 text-center">
                                 <span class="px-2 py-0.5 rounded text-xs ${statusColor[claim.status] || ''}">
                                     ${esc(statusLabel[claim.status] || claim.status)}
@@ -323,7 +330,7 @@
                                 ${claim.status === 'claimed' && mayClose
                                     ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-emerald-600 text-white px-2 py-1 rounded text-xs">إغلاق</button>`
                                     : ''}
-                                ${claim.status === 'claimed' && canVoidClaims()
+                                ${claim.status === 'claimed' && mayVoid
                                     ? ` <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="voidClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-red-600 text-white px-2 py-1 rounded text-xs" title="إلغاء المطالبة وإرجاع فواتيرها إلى «غير مطالب بها»">إلغاء المطالبة</button>`
                                     : ''}
                             </td>
@@ -342,7 +349,10 @@
         try {
             if (window.AccessControl && typeof window.AccessControl.isOwner === 'function' && window.AccessControl.isOwner()) return true;
         } catch (_) {}
-        return window.currentUserRole === 'admin' || (window.currentUser && window.currentUser.id === OWNER_USER_ID);
+        const uid = (U && U.userId ? U.userId() : null) || window.currentUser?.user?.id || window.currentUser?.id;
+        if (uid === OWNER_USER_ID) return true;
+        let role = window.currentUserRole; try { role = role || localStorage.getItem('_cachedUserRole'); } catch (_) {}
+        return role === 'admin';
     }
     async function voidClaim(claimId, claimNumber) {
         if (!canVoidClaims()) { window.showToast('إلغاء المطالبة متاح للمالك / المدير فقط', 'error'); return; }
@@ -352,6 +362,19 @@
         const id = encodeURIComponent(claimId);
         const h = { ...getHeaders(), Prefer: 'return=representation' };
         try {
+            // preferred: ONE atomic call (hi_workflow_v6.sql) — everything is undone or nothing is
+            try {
+                const rr = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_void_claim`, { p_claim_id: /^\d+$/.test(String(claimId)) ? Number(claimId) : claimId },
+                    { headers: { ...getHeaders(), 'Content-Type': 'application/json' } });
+                if (rr.data && rr.data.ok) {
+                    window.showToast(`تم إلغاء المطالبة ${claimNumber} — أُعيد ${rr.data.purchases_released ?? ''} صرف إلى «غير مطالب بها»`, 'success');
+                    await generateClaimsReport();
+                    return;
+                }
+            } catch (re) {
+                if (re?.response?.status !== 404) throw re;               // a real refusal (not owner/admin, not 'claimed' …) — show it
+                console.warn('hi_void_claim not installed — using the step-by-step fallback');
+            }
             const cur = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,status&id=eq.${id}`, { headers: getHeaders() });
             if (!cur.data || cur.data[0]?.status !== 'claimed') throw new Error('المطالبة لم تعد في حالة «قيد الانتظار» — لا يمكن إلغاؤها');
             const ca = await axios.get(`${SUPABASE_URL}/rest/v1/claim_approvals?select=approval_id&claim_id=eq.${id}`, { headers: getHeaders() });

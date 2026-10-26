@@ -72,7 +72,8 @@
     const CUSTOM_ID = 'custom';                                   // value of #selectedServiceItemId while a one-off item is being entered
     // the category of a one-off item is ALWAYS one of the real service categories (service_types.id) — it is what the claim groups and counts it under
     function customTypeList() {
-        return Object.keys(_typeNames).map(id => ({ id, name: _typeNames[id], label: catUI(_typeNames[id]).label, order: _typeOrder[id] == null ? 999 : _typeOrder[id] }))
+        const real = Object.keys(_typeNames).filter(id => CATEGORY_UI[_typeNames[id]]);          // v4.6: only the categories the screen knows — legacy price-list names («تحاليل طبية» …) printed as separate tables on the claim
+        return (real.length ? real : Object.keys(_typeNames)).map(id => ({ id, name: _typeNames[id], label: catUI(_typeNames[id]).label, order: _typeOrder[id] == null ? 999 : _typeOrder[id] }))
             .sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label, 'ar'));
     }
     const STAY_TYPE_NAMES = ['رسوم اقامه'];                       // service_types.type_name whose services may carry a from–to period

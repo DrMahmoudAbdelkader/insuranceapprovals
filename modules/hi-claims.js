@@ -23,6 +23,7 @@
     const esc = v => (U ? U.escapeHtml(v) : String(v ?? ''));
     const fmt = v => (U ? U.money(v) : String(v ?? 0));
     let _generating = false;                    // double-click guard
+    let DX_READY = true;                        // approvals.diagnosis exists (hi_workflow_v6.sql)
     
     // Store current claim data
     let currentApprovals = [];
@@ -42,11 +43,42 @@
     // ── one-off «صنف آخر» lines and stay periods (purchases.custom_item_name / custom_type_id / stay_from / stay_to) ──
     // A custom line has no catalogue item: its custom_type_id (a real service_types row) decides the group it is printed and discounted under,
     // exactly like a catalogue item of that type.
-    function purchaseTypeName(p) {
-        if (p.custom_type_id) return p.custom_type?.type_name || 'أخرى';
-        return p.service_items_backup?.service_types?.type_name || 'أخرى';
+    // v7 — ONE canonical category per service. The price list still carries legacy Arabic categories (e.g. «تحاليل طبية» next to «Lab Investigation»):
+    // a one-off item filed under the legacy name used to print as a separate table / separate row of the final invoice.
+    // Every category is mapped to the canonical one the dispensing screen shows, and groups are keyed by that canonical name.
+    const CANON_ORDER = ['Medication', 'Lab Investigation', 'Scan/Radiology', 'Pathology', 'Intervention_Radiology', 'O.R', 'Medical Care & Consultations',
+        'Specialty & Therapy Services', 'رسوم اقامه', 'Consumables', 'Blood Transfusion', 'Other_Services'];
+    const TYPE_ALIAS_RAW = {
+        'تحاليل طبية': 'Lab Investigation', 'تحاليل': 'Lab Investigation', 'تحليل طبية': 'Lab Investigation', 'معمل': 'Lab Investigation',
+        'أشعة عادية': 'Scan/Radiology', 'أشعة مقطعية': 'Scan/Radiology', 'رنين مغناطيسي': 'Scan/Radiology', 'موجات صوتية ودوبلر': 'Scan/Radiology', 'مسح ذري وعلاج إشعاعي': 'Scan/Radiology', 'أشعة': 'Scan/Radiology',
+        'باثولوجي': 'Pathology', 'باثولوجى': 'Pathology',
+        'أشعة تداخلية وقسطرة': 'Intervention_Radiology',
+        'رسم فتح غرفة العمليات': 'O.R', 'أجهزة غرفة العمليات': 'O.R', 'أتعاب الجراحين': 'O.R', 'أتعاب التخدير': 'O.R',
+        'الرعاية الطبية والاستشارات': 'Medical Care & Consultations', 'العيادة الخارجية والكشوفات': 'Medical Care & Consultations',
+        'خدمات الأقسام التخصصية': 'Specialty & Therapy Services', 'العلاج الطبيعي': 'Specialty & Therapy Services', 'الغسيل الكلوي': 'Specialty & Therapy Services', 'طب الأسنان': 'Specialty & Therapy Services',
+        'اقامه': 'رسوم اقامه', 'إقامة داخلية': 'رسوم اقامه', 'رسوم مرافق مريض': 'رسوم اقامه', 'الرعاية المركزة والحضانات': 'رسوم اقامه',
+        'رسوم فتح غرفه القسم الداخلي': 'رسوم اقامه', 'رسوم فتح غرفه قسم البرايفت': 'رسوم اقامه'
+    };
+    let _aliasNorm = null;
+    function canonType(rawName) {
+        const raw = String(rawName || '').replace(/\s+/g, ' ').trim();
+        if (!raw) return 'أخرى';
+        if (CANON_ORDER.includes(raw)) return raw;
+        if (!_aliasNorm) { _aliasNorm = {}; Object.keys(TYPE_ALIAS_RAW).forEach(k => { _aliasNorm[norm(k)] = TYPE_ALIAS_RAW[k]; }); CANON_ORDER.forEach(k => { _aliasNorm[norm(k)] = k; }); }
+        return _aliasNorm[norm(raw)] || raw;
     }
-    function purchaseTypeId(p) { return p.custom_type_id || p.service_items_backup?.type_id || 'unknown'; }
+    function purchaseTypeName(p) {
+        if (p.custom_type_id) return canonType(p.custom_type?.type_name || 'أخرى');
+        return canonType(p.service_items_backup?.service_types?.type_name || 'أخرى');
+    }
+    function purchaseTypeId(p) { return purchaseTypeName(p); }          // group key = canonical category name
+    // print order of the categories inside one bill (fixed, not "whatever was dispensed first")
+    function orderGroups(byType) {
+        const rank = k => { const i = CANON_ORDER.indexOf(k); return i < 0 ? 999 : i; };
+        const out = {};
+        Object.keys(byType).sort((x, y) => rank(x) - rank(y) || String(x).localeCompare(String(y), 'ar')).forEach(k => { out[k] = byType[k]; });
+        return out;
+    }
     function purchaseItemName(p) {
         return p.custom_item_name || p.service_items_backup?.item_name || 'غير معروف';
     }
@@ -257,10 +289,37 @@
         res?.addEventListener('click', ev => {
             const th = ev.target.closest && ev.target.closest('th[data-sort]');
             if (th) { const k = th.dataset.sort; if (V.sort === k) V.dir = V.dir === 'asc' ? 'desc' : 'asc'; else { V.sort = k; V.dir = 'asc'; } renderClaimsView(); return; }
+            const dxb = ev.target.closest && ev.target.closest('[data-hi-edit-dx]');
+            if (dxb) { editDiagnosis(dxb.dataset.hiEditDx); return; }
             const ed = ev.target.closest && ev.target.closest('[data-hi-edit-patient]');
             if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => searchApprovalsForClaim() });
         });
         $('claimHiddenNote')?.addEventListener('click', ev => { if (ev.target.closest('[data-show-active]')) { V.includeActive = true; $('claimIncludeActive').checked = true; renderClaimsView(); } });
+    }
+
+    // v7 — the medical report prints a REAL diagnosis (approvals.diagnosis), never the approval's treatment text.
+    // Typing it once per patient is enough: the same text can be applied to the patient's other approvals that have none.
+    async function editDiagnosis(approvalId) {
+        const a = currentApprovals.find(x => x.id === Number(approvalId)); if (!a) return;
+        const v = prompt(`التشخيص كما سيُطبع في التقرير الطبي — المريض: ${a.patient_name}`, a.diagnosis || '');
+        if (v === null) return;
+        const dx = v.replace(/\s+/g, ' ').trim();
+        const h = { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'return=minimal' };
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?id=eq.${encodeURIComponent(a.id)}`, { diagnosis: dx || null }, { headers: h });
+            a.diagnosis = dx;
+            if (dx && a.patient_id != null) {
+                const others = currentApprovals.filter(x => x.patient_id === a.patient_id && x.id !== a.id && !x.diagnosis);
+                if (others.length && confirm(`تطبيق نفس التشخيص على باقي موافقات هذا المريض التي بلا تشخيص (${others.length} ظاهرة في هذه القائمة)؟`)) {
+                    await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(a.patient_id)}&diagnosis=is.null`, { diagnosis: dx }, { headers: h });
+                    others.forEach(x => { x.diagnosis = dx; });
+                }
+            }
+            renderClaimsView();
+        } catch (e) {
+            console.error('diagnosis save', e);
+            window.showToast(e?.response?.data?.code === '42703' ? 'نفّذ ملف hi_workflow_v6.sql أولاً (عمود التشخيص غير موجود)' : 'تعذر حفظ التشخيص: ' + U.errMsg(e), 'error');
+        }
     }
 
     function pruneSelection() {
@@ -305,7 +364,14 @@
 
             // chunked IN() lookups that THROW on failure (a missing approval would silently produce a wrong total)
             const approvalMap = {};
-            (await U.fetchIn('approvals', 'id', uniqueApprovalIds, 'id,approval_number,issue_date,expiry_date,patient_id,status,description')).forEach(a => { approvalMap[a.id] = a; });
+            let apRows;
+            try { apRows = await U.fetchIn('approvals', 'id', uniqueApprovalIds, 'id,approval_number,issue_date,expiry_date,patient_id,status,description,diagnosis'); DX_READY = true; }
+            catch (e) {
+                if (e?.response?.data?.code === '42703' || /diagnosis/i.test(String(e?.response?.data?.message || e?.message || ''))) {   // column not created yet → old behaviour, reports print a blank diagnosis line
+                    DX_READY = false; apRows = await U.fetchIn('approvals', 'id', uniqueApprovalIds, 'id,approval_number,issue_date,expiry_date,patient_id,status,description');
+                } else throw e;
+            }
+            apRows.forEach(a => { approvalMap[a.id] = a; });
             const patientIds = [...new Set(Object.values(approvalMap).map(a => a.patient_id).filter(Boolean))];
             const patientMap = {};
             (await U.fetchIn('patients', 'id', patientIds, 'id,name,national_id,insurance_number,usufruct_law')).forEach(p => { patientMap[p.id] = p; });
@@ -327,6 +393,7 @@
                     patient_name: patient?.name || 'غير معروف',
                     patient_national_id: patient?.national_id || '-',
                     description: approval?.description || '',
+                    diagnosis: approval?.diagnosis || '',
                     insurance_number: patient?.insurance_number || '',
                     usufruct_law: patient?.usufruct_law || '',
                     total_value: totalValue,
@@ -399,7 +466,7 @@
                 <thead class="bg-gray-100"><tr>
                     <th class="p-3 border w-10"><input type="checkbox" id="selectAllCheckbox" ${selectable.length && selectable.every(a => selectedApprovalIds.has(a.id)) ? 'checked' : ''}></th>
                     ${th('patient_name', 'المريض')}${th('approval_number', 'رقم الموافقة')}${th('issue_date', 'تاريخ الإصدار')}${th('expiry_date', 'تاريخ الانتهاء')}
-                    <th class="p-3 border text-right">الحالة</th>${th('insurance_number', 'الرقم التأميني')}${th('usufruct_law', 'قانون الانتفاع')}${th('purchases_count', 'عدد المشتريات')}${th('total_value', 'الإجمالي')}${th('net_total', 'بعد الخصم')}
+                    <th class="p-3 border text-right">الحالة</th>${th('insurance_number', 'الرقم التأميني')}${th('usufruct_law', 'قانون الانتفاع')}<th class="p-3 border text-right">التشخيص (للتقرير الطبي)</th>${th('purchases_count', 'عدد المشتريات')}${th('total_value', 'الإجمالي')}${th('net_total', 'بعد الخصم')}
                 </tr></thead>
                 <tbody>${rows.length ? rows.map(a => {
                     const bad = incomplete(a);
@@ -412,11 +479,12 @@
                         <td class="p-3 border"><span class="${a.status_class} font-semibold">${esc(a.status)}</span></td>
                         <td class="p-3 border ${a.insurance_number ? '' : 'text-red-600'}">${esc(a.insurance_number || 'ناقص')}</td>
                         <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}${bad && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ إدخال</button>` : ''}</td>
+                        <td class="p-3 border" style="min-width:170px">${a.diagnosis ? `<span class="text-xs" dir="auto">${esc(a.diagnosis)}</span>` : '<span class="text-amber-700 text-xs font-semibold">⚠ غير مُسجَّل</span>'}${DX_READY ? ` <button type="button" data-hi-edit-dx="${a.id}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️</button>` : ''}</td>
                         <td class="p-3 border text-center">${a.purchases_count}</td>
                         <td class="p-3 border text-center">${fmt(a.total_value)}</td>
                         <td class="p-3 border text-center font-semibold">${fmt(a.net_total)}</td>
                     </tr>`;
-                }).join('') : '<tr><td colspan="11" class="p-6 text-center text-gray-400">لا توجد نتائج مطابقة للتصفية</td></tr>'}</tbody>
+                }).join('') : '<tr><td colspan="12" class="p-6 text-center text-gray-400">لا توجد نتائج مطابقة للتصفية</td></tr>'}</tbody>
             </table>`;
         updateSelectedCount();
     }
@@ -438,7 +506,7 @@
     }
 
     // exported at load time so tests / other modules (hi-statistics.js) can use the same rules lazily
-    window.HIClaims = { rules: { DISCOUNT_PERCENT, BRANCH_NAME, COVER_MAX_ROWS, isDiscountedService, applyDiscounts }, sortApprovals, applyAsOf, defaultAsOf, SORTS, _state: V };
+    window.HIClaims = { rules: { DISCOUNT_PERCENT, BRANCH_NAME, COVER_MAX_ROWS, isDiscountedService, applyDiscounts }, groupPurchases, buildClaimHtml, sortApprovals, applyAsOf, defaultAsOf, SORTS, _state: V };
     window.searchApprovalsForClaim = searchApprovalsForClaim;
     window.selectAllApprovals = selectAllApprovals;
     window.deselectAllApprovals = deselectAllApprovals;
@@ -515,7 +583,7 @@
         }
         // «صنف آخر» lines go after the catalogue lines of their category (same bill, same subtotal, same discount)
         Object.values(purchasesByType).forEach(t => { t.items = [...t.items.filter(i => !i.is_custom), ...t.items.filter(i => i.is_custom)]; });
-        return { totalValue, purchasesByType };
+        return { totalValue, purchasesByType: orderGroups(purchasesByType) };
     }
 
     window.previewClaim = () => generateClaim(true);
@@ -569,6 +637,18 @@
             if (incomplete.length) {
                 const names = [...new Set(incomplete.map(a => a.patient_name))].slice(0, 8).join('، ');
                 throw new Error(`بيانات ناقصة (الرقم التأميني / قانون الانتفاع) للمرضى: ${names}${incomplete.length > 8 ? ' ...' : ''} — أكملها أو ألغِ تحديد هذه الموافقات`);
+            }
+            // medical reports: nothing is created until the person has seen what is still wrong (missing diagnosis, bad national id, future dates)
+            if (withReport) {
+                const bad = selectedApprovals.map(a => ({ a, list: reportIssues(a) })).filter(x => x.list.length);
+                if (bad.length) {
+                    const lines = bad.slice(0, 8).map(x => `• ${x.a.patient_name} (${x.a.approval_number}): ${x.list.join(' · ')}`).join('\n');
+                    if (!confirm(`ملاحظات على التقارير الطبية (${bad.length} موافقة):\n${lines}${bad.length > 8 ? '\n…' : ''}\n\nسيُطبع سطر التشخيص فارغًا لمن لا تشخيص له. هل تريد إنشاء المطالبة رغم ذلك؟`)) {
+                        if (printWindow && !printWindow.closed) printWindow.close();
+                        _generating = false;
+                        return;
+                    }
+                }
             }
             // one real claim per month: warn when this month's claim already exists
             const existing = await countMonthClaims(label);
@@ -815,15 +895,28 @@
     ];
     // category (service_types.type_name) → report group; medication is split into chemotherapy / supportive by drug name
     function reportClassify(typeName, itemName) {
-        const t = String(typeName || '').toLowerCase(), n = String(itemName || '');
+        const c = canonType(typeName), n = String(itemName || '');
+        switch (c) {
+            case 'Medication': return REPORT_CHEMO_RE.test(n) ? 'chemo' : 'supportive';
+            case 'Consumables': return 'supplies';
+            case 'Lab Investigation': return 'labs';
+            case 'Blood Transfusion': return 'blood';
+            case 'Intervention_Radiology': case 'O.R': return 'procedures';
+            case 'Pathology': return 'pathology';
+            case 'Scan/Radiology': return 'radiology';
+            case 'Medical Care & Consultations': return 'consult';
+            case 'Specialty & Therapy Services': return 'specialty';
+            case 'رسوم اقامه': return 'accommodation';
+            case 'Other_Services': return 'other';
+        }
+        const t = String(c).toLowerCase();                       // unknown category: best-effort by words
         if (/medicat|دواء|ادوية|أدوية|صيدل/.test(t)) return REPORT_CHEMO_RE.test(n) ? 'chemo' : 'supportive';
         if (/consumable|مستهلك|مستلزم|suppl/.test(t)) return 'supplies';
-        if (/lab|معمل|تحليل/.test(t)) return 'labs';
+        if (/lab|معمل|تحليل|تحاليل/.test(t)) return 'labs';
         if (/blood|دم/.test(t)) return 'blood';
-        if (/interven/.test(t)) return 'procedures';
         if (/patholog|باثولوج|عينات/.test(t)) return 'pathology';
-        if (/scan|radiol|اشعه|أشعة|اشعة/.test(t)) return 'radiology';
-        if (/^o\.?r$|عمليات|جراح/.test(t)) return 'procedures';
+        if (/interven|عمليات|جراح|^o\.?r$/.test(t)) return 'procedures';
+        if (/scan|radiol|اشع|أشع/.test(t)) return 'radiology';
         if (/consult|medical care|استشار|رعاي/.test(t)) return 'consult';
         if (/specialty|therapy|علاج/.test(t)) return 'specialty';
         if (/اقام|إقام|accommod|room/.test(t)) return 'accommodation';
@@ -843,8 +936,30 @@
     }
     const dmy = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
     const cleanName = s => String(s || '').replace(/\s+/g, ' ').trim();
+    // The report is written in English: of a bilingual catalogue name ("CBC — صورة دم كامله", "VALCYTE 450 mg -tab-ROCHE - فالسايت …") keep the Latin part,
+    // and drop pack / manufacturer tails ("-TAB-ROCHE", "-VIAL-HIKMA", "-BOTTLE-OTUSKA EGYPT"). Arabic-only names stay as they are.
+    function reportName(raw) {
+        const s = cleanName(raw);
+        const parts = s.split(/\s+[-—–]\s+/).map(x => x.trim()).filter(Boolean);
+        const lat = parts.filter(x => /[A-Za-z]/.test(x) && !/[\u0600-\u06FF]/.test(x));
+        let out = lat.length ? lat.join(' - ') : s;
+        out = out.replace(/\s*-\s*(TAB|TABS|TABLETS?|CAPS?|CAPSULES?|VIALS?|AMPS?|AMPOULES?|BOTTLE|INJ|INF|INFUS|SYRUP|SUSP|SUPP|CREAM|OINT|GEL|DROPS?|SACHETS?|SPRAY|PEN|PFS|CART)\b[\s\S]*$/i, '');
+        out = out.replace(/[\s\-–—]+$/, '').replace(/^[\s\-–—]+/, '');
+        return out || s;
+    }
+    // what must be right BEFORE a report is printed (shown in red on a preview, asked about before a real claim)
+    function reportIssues(approval) {
+        const out = [];
+        const today = U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
+        const dates = [];
+        for (const t of Object.values(approval.purchases_by_type || {})) for (const it of t.items) if (/^\d{4}-\d{2}-\d{2}/.test(it.service_date || '')) dates.push(it.service_date.slice(0, 10));
+        if (dates.some(d => d > today)) out.push('يوجد تاريخ صرف مستقبلي — راجع البيانات');
+        if (!parseNationalId(approval.patient_national_id).valid) out.push('الرقم القومي غير صالح — تعذر استنتاج السن والنوع');
+        if (!cleanName(approval.diagnosis)) out.push('التشخيص غير مُسجَّل لهذه الموافقة');
+        return out;
+    }
 
-    function buildApprovalReportHtml(approval, logoUrl) {
+    function buildApprovalReportHtml(approval, logoUrl, preview) {
         const enc = new Map();                                // service_date → { group → Set(names), supplies }
         const stays = [];
         const today = U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
@@ -858,7 +973,7 @@
                 const e = enc.get(date);
                 if (g === 'supplies') { e.supplies = true; continue; }
                 if (g === 'accommodation') continue;          // shown as the admission block, not as a drug/service line
-                (e.groups[g] = e.groups[g] || new Set()).add(cleanName(it.item_name));
+                (e.groups[g] = e.groups[g] || new Set()).add(reportName(it.item_name));
             }
         }
         // merge overlapping / touching admission intervals
@@ -872,10 +987,8 @@
         const dates = [...enc.keys()].sort();
         if (!inpatient) dates.reverse();                      // outpatient: newest first · inpatient: oldest first
         const pid = parseNationalId(approval.patient_national_id);
-        const warn = [];
-        if (dates.some(d => d > today)) warn.push('يوجد تاريخ صرف مستقبلي — راجع البيانات');
-        if (!pid.valid) warn.push('الرقم القومي غير صالح — تعذر استنتاج السن والنوع');
-        const diagnosis = cleanName(approval.description) || '—';
+        const warn = preview ? reportIssues(approval) : [];
+        const dx = cleanName(approval.diagnosis);              // a real diagnosis — never the approval's treatment text
         const idRow = (k, v) => `<td class="k">${k}</td><td>${esc(v || '—')}</td>`;
         const list = set => [...set].map(esc).join(', ');
         const encounters = dates.map(d => {
@@ -904,7 +1017,7 @@
                 <table class="mrid"><tr>${idRow('Patient name', approval.patient_name)}${idRow('National ID', approval.patient_national_id)}</tr>
                     <tr>${idRow('Age', pid.ageText)}${idRow('Sex', pid.sex)}</tr>
                     <tr>${idRow('Nationality', 'Egyptian')}${idRow('Approval no.', approval.approval_number)}</tr></table>
-                <div class="ln"><b>Diagnosis:</b> ${esc(diagnosis)}</div>
+                <div class="ln"><b>Diagnosis:</b> ${dx ? esc(dx) : '<span class="dxblank">&nbsp;</span>'}</div>
                 ${admission}
                 <div class="ln hd"><b>Pt came to hospital at:</b></div>
                 ${encounters}
@@ -922,14 +1035,17 @@
         .mr h2 { text-align: center; margin: 6px 0 0; font-size: 18px; letter-spacing: .5px; }
         .mr .sub { text-align: center; color: #444; font-size: 11px; margin-bottom: 8px; }
         .mr table.mrid { margin: 6px 0 10px; page-break-inside: avoid; } .mr table.mrid td { font-size: 11px; padding: 5px 7px; text-align: left; } .mr td.k { background: #eef3f7; font-weight: bold; width: 17%; }
+        .mr .dxblank { display: inline-block; min-width: 320px; border-bottom: 1px solid #000; }
         .mr .ln { margin: 3px 0; line-height: 1.5; } .mr .ln.hd { margin-top: 10px; }
         .mr .enc { break-inside: avoid; page-break-inside: avoid; margin: 7px 0 7px 8px; padding-left: 8px; border-left: 3px solid #2c3e50; }
         .mr .dt { font-weight: bold; color: #2c3e50; } .mr .sum { margin-top: 12px; padding-top: 6px; border-top: 1px dashed #999; }
         .mr .mrsign { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 28px; break-inside: avoid; page-break-inside: avoid; }
         .mr .sg { width: 190px; border-top: 1px solid #000; padding-top: 3px; text-align: center; } .mr .stamp { width: 110px; height: 110px; border: 1px dashed #888; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #aaa; font-size: 9px; }
         .mr .mrwarn { margin-top: 8px; padding: 4px; border: 1px solid #c0392b; color: #c0392b; font-size: 9px; }
-        .pv-mark { position: fixed; top: 40%; left: 0; right: 0; text-align: center; font-size: 80px; font-weight: bold; color: rgba(200,0,0,.12); transform: rotate(-25deg); pointer-events: none; z-index: 9999; }`;
-    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, parseNationalId };
+        .pv-mark { position: fixed; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 9999; }
+        .pv-mark span { font-size: 80px; font-weight: bold; color: rgba(200,0,0,.12); transform: rotate(-25deg); white-space: nowrap; }
+        html, body { height: auto; } body > *:last-child { page-break-after: avoid; break-after: avoid; }`;
+    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, parseNationalId, reportName, reportIssues, canonType };
 
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
         opts = opts || {};
@@ -990,7 +1106,7 @@
                 object-fit: contain;
             }
             ${REPORT_CSS}
-        </style></head><body>${opts.preview ? '<div class="pv-mark">PREVIEW - معاينة</div>' : ''}`;
+        </style></head><body>${opts.preview ? '<div class="pv-mark"><span>PREVIEW - معاينة</span></div>' : ''}`;
         
         // per approval, in the on-screen order: detailed invoice → final invoice → medical report; the covers follow
         const wantDetailed = claimType === 'detailed' || claimType === 'both';
@@ -999,7 +1115,7 @@
         for (const approval of approvals) {
             if (wantDetailed) printContent += generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber);
             if (wantFinal) printContent += generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber);
-            if (wantReport) printContent += buildApprovalReportHtml(approval, logoUrl);
+            if (wantReport) printContent += buildApprovalReportHtml(approval, logoUrl, !!opts.preview);
         }
         
         // Cover letters: one set per usufruct law ("قانون الانتفاع"), max COVER_MAX_ROWS patients per cover
@@ -1025,7 +1141,7 @@
                 <h3 style="font-size: 14px; margin: 6px 0;">غطاء مطالبة مالية - Claim Cover Letter</h3>
                 <div style="font-size: 10px; display: flex; justify-content: space-between; margin: 4px 0;">
                     <span><strong>رقم المطالبة:</strong> ${esc(claimNumber)}</span>
-                    <span><strong>الفترة:</strong> من ${esc(dateFrom)} إلى ${esc(dateTo)}</span>
+                    <span><strong>تاريخ الاحتساب:</strong> ${esc(dmy(V.asOf) || V.asOf)} <small>(الموافقات المنتهية قبل هذا التاريخ)</small></span>
                     <span><strong>قانون الانتفاع:</strong> ${esc(c.law)}</span>
                     <span><strong>الغطاء:</strong> ${c.part} / ${c.parts} (${ci + 1} من ${covers.length})</span>
                 </div>

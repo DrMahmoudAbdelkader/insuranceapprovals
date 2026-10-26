@@ -103,6 +103,9 @@
 
     const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
     const PHARMACY_LABELS = { OUTPATIENT: 'الخارجي', DAYCARE: 'الداي كير', INPATIENT: 'الداخلي' };
+    // Pharmacies the engine compares against revenue. One that has no upload is shown in red, the same way a
+    // missing source is. Remove a key here if that pharmacy is not part of the check.
+    const EXPECTED_PHARMACIES = ['OUTPATIENT', 'DAYCARE', 'INPATIENT'];
 
     // ── State ────────────────────────────────────────────────────────────
     const S = {
@@ -482,22 +485,34 @@
     }
 
     function renderCoverage() {
-        const bySource = { LAB: [], RIS: [], PHARM: [] };
-        S.coverage.forEach(c => { (bySource[c.source] || (bySource[c.source] = [])).push(c); });
-        const cells = Object.keys(bySource).map(src => {
-            const rows = bySource[src];
-            if (!rows.length) return `<div class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"><b>${esc(SOURCE_LABELS[src] || src)}</b><br>لم تُرفع بيانات — لن يُفحص هذا المصدر</div>`;
-            return rows.map(r => {
-                const a = ageDays(r.period_to);
-                const old = a != null && a > STALE_UPLOAD_DAYS;
-                const label = (SOURCE_LABELS[src] || src) + (r.pharmacy ? ` · ${PHARMACY_LABELS[r.pharmacy] || r.pharmacy}` : '');
-                return `<div class="rounded-lg border px-3 py-2 text-xs ${old ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-gray-200 bg-gray-50 text-gray-600'}">
-                    <b>${esc(label)}</b><br>حتى ${esc(String(r.period_to || '—').slice(0, 10))}${a != null ? ` (منذ ${a} يوم)` : ''}
-                    <br><span class="opacity-70">آخر رفع ${esc(fmtDateTime(r.last_upload))}</span>${old ? '<br>⚠ بيانات قديمة: قد تظهر حالات خاطئة' : ''}</div>`;
-            }).join('');
-        }).join('');
+        // One card per source, and per pharmacy for PHARM. v_ingest_coverage may return one row per upload batch,
+        // so rows are merged here (latest period end / latest upload) instead of being shown twice.
+        const merged = new Map();
+        S.coverage.forEach(c => {
+            const k = c.source + '|' + (c.pharmacy || '');
+            const cur = merged.get(k);
+            if (!cur) { merged.set(k, { ...c }); return; }
+            if (String(c.period_to || '') > String(cur.period_to || '')) cur.period_to = c.period_to;
+            if (String(c.last_upload || '') > String(cur.last_upload || '')) cur.last_upload = c.last_upload;
+        });
+        const missing = (label) => `<div class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"><b>${esc(label)}</b><br>لم تُرفع بيانات — لن يُفحص هذا المصدر</div>`;
+        const card = (r, label) => {
+            const a = ageDays(r.period_to), old = a != null && a > STALE_UPLOAD_DAYS;
+            return `<div class="rounded-lg border px-3 py-2 text-xs ${old ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-gray-200 bg-gray-50 text-gray-600'}">
+                <b>${esc(label)}</b><br>حتى ${esc(String(r.period_to || '—').slice(0, 10))}${a != null ? ` (منذ ${a} يوم)` : ''}
+                <br><span class="opacity-70">آخر رفع ${esc(fmtDateTime(r.last_upload))}</span>${old ? '<br>⚠ بيانات قديمة: قد تظهر حالات خاطئة' : ''}</div>`;
+        };
+        const cells = [];
+        ['LAB', 'RIS'].forEach(src => { const r = merged.get(src + '|'); cells.push(r ? card(r, SOURCE_LABELS[src]) : missing(SOURCE_LABELS[src])); });
+        const ph = SOURCE_LABELS.PHARM;
+        EXPECTED_PHARMACIES.forEach(p => { const r = merged.get('PHARM|' + p); cells.push(r ? card(r, `${ph} · ${PHARMACY_LABELS[p]}`) : missing(`${ph} · ${PHARMACY_LABELS[p]}`)); });
+        // anything else the view returns (a pharmacy outside the expected list, a pharmacy-less PHARM row, a new source)
+        merged.forEach((r, k) => {
+            if (['LAB|', 'RIS|'].includes(k) || (r.source === 'PHARM' && EXPECTED_PHARMACIES.includes(r.pharmacy))) return;
+            cells.push(card(r, (SOURCE_LABELS[r.source] || r.source) + (r.pharmacy ? ` · ${PHARMACY_LABELS[r.pharmacy] || r.pharmacy}` : '')));
+        });
         return `<div class="mb-4"><div class="text-xs font-semibold text-gray-500 mb-1.5">تغطية البيانات المرفوعة <span class="font-normal text-gray-400">— الفحص يغطي فقط الفترات المرفوعة</span></div>
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-2">${cells}</div></div>`;
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-2">${cells.join('')}</div></div>`;
     }
 
     function renderKpis() {
