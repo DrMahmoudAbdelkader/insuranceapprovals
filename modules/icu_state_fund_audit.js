@@ -28,12 +28,12 @@
     const STAGE_LABELS = {
         bill_creation:        'إنشاء فاتورة العناية',
         first_request:        'تقديم طلب القرار',
-        awaiting_smc:         'بانتظار رد SMC',
+        awaiting_smc:         'بانتظار رد المجالس الطبية',
         admin_letter:         'خطاب إداري - طلب جديد',
         cancelled_request:    'طلب ملغي - طلب جديد',
         bill_under_decree:    'فوترة الخدمات تحت القرار',
         continuation_request: 'طلب استكمال',
-        data_pending:         'بيانات SMC غير مكتملة',
+        data_pending:         'بيانات المجالس الطبية غير مكتملة',
         closed:               'مغلق',
     };
     const SMC_LABELS = {
@@ -53,6 +53,7 @@
     let _bPage = 1;
     let _tab = 'stays';
     let _loading = false;
+    let _allStays = [], _allBills = [];   // everything discharged from ICU (any category) - used for the coverage check
 
     /* ─── helpers ───────────────────────────────────────────────────────────── */
     function esc(v) {
@@ -141,6 +142,15 @@
 
     /* ─── derived state ─────────────────────────────────────────────────────── */
     // effective: closed | waived | delayed | open
+    // The tracker (and older rows) may still carry stage 'admin_letter' / 'awaiting_smc' for a stay whose
+    // LAST request got an administrative letter: that stay needs a NEW request, so it belongs under
+    // "طلب استكمال", never under "بانتظار رد المجالس الطبية".
+    function normStage(r) {
+        if (r.manual_status || r.status === 'closed') return r.stage;
+        if (r.smc_summary === 'admin_letter' && (r.stage === 'awaiting_smc' || r.stage === 'admin_letter')) return 'continuation_request';
+        return r.stage === 'admin_letter' ? 'continuation_request' : r.stage;
+    }
+    function normDueStage(r) { return r.next_due_stage === 'admin_letter' ? 'continuation_request' : r.next_due_stage; }
     function effective(r, today) {
         if (r.manual_status === 'waived') return 'waived';
         if (r.manual_status === 'closed' || r.status === 'closed') return 'closed';
@@ -263,10 +273,16 @@
                 r.icu_bill_number = latest.bill_number; r.bill_total = total; r.bill_created_on = createdOn;
                 if (r.covered_value != null && total != null) r.remaining_to_cover = Math.max(0, Math.round((total - Number(r.covered_value)) * 100) / 100);
                 if (r.stage === 'bill_creation') {            // the bill now exists: move on to the next obligation
-                    r.stage = Number(r.requests_count) > 0 ? 'awaiting_smc' : 'first_request'; r._live = true;
+                    r.stage = Number(r.requests_count) > 0
+                        ? (r.smc_summary === 'admin_letter' ? 'continuation_request' : (r.smc_summary === 'cancelled' ? 'cancelled_request' : 'awaiting_smc'))
+                        : 'first_request'; r._live = true;
                 }
                 if (r.next_due_stage === 'bill_creation') {
-                    if (Number(r.requests_count) > 0) { r.next_due_stage = null; r.next_due_date = null; }
+                    if (Number(r.requests_count) > 0) {
+                        if (r.smc_summary === 'admin_letter') r.next_due_stage = 'continuation_request';
+                        else if (r.smc_summary === 'cancelled') r.next_due_stage = 'cancelled_request';
+                        else { r.next_due_stage = null; r.next_due_date = null; }
+                    }
                     else r.next_due_stage = 'first_request';  // same deadline (discharge + 4 working days)
                 }
             } else if (r.icu_bill_number && !r.manual_status) {   // the bill was deleted in the app
@@ -341,7 +357,7 @@
                     تدقيق فوترة العناية المركزة (نفقة الدولة)
                 </h2>
                 <p class="text-sm text-gray-500 mt-1">
-                    الفاتورة في النظام ← طلب القرار على SMC ← فوترة الخدمات تحت القرار ← الاستكمال حتى تغطية كامل الفاتورة
+                    الفاتورة في النظام ← طلب القرار على المجالس الطبية ← فوترة الخدمات تحت القرار ← الاستكمال حتى تغطية كامل الفاتورة
                 </p>
                 <p class="text-xs text-gray-500 mt-1" id="ircLastCheck">آخر مراجعة: —</p>
             </div>
@@ -401,6 +417,7 @@
                         <input type="date" id="ircTo" onchange="ircApplyFilters()" class="${inp}">
                     </div>
                 </div>
+                <div id="ircCoverage" class="mb-3"></div>
                 <div id="ircStaysTable"></div>
                 <div id="ircStaysPager" class="flex justify-center items-center gap-3 mt-4 text-sm"></div>
             </div>
@@ -478,6 +495,7 @@
                 fetchIcuStays().then(x => { _liveOk.stays = true; return x; }).catch(e => { _liveOk.stays = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
                 fetchIcuBills().then(x => { _liveOk.bills = true; return x; }).catch(e => { _liveOk.bills = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة فواتير العناية: ' + e.message; return []; }),
             ]);
+            _allStays = _liveOk.stays ? stays : []; _allBills = _liveOk.bills ? bills : [];
             const tracked = new Set(rows.map(r => r.admission_id));
             const liveStays = _liveOk.stays ? stays : [];
             _breaches = applyLiveData(rows, liveStays, bills, breaches);   // tracked rows: refresh bills/dates from the app now
@@ -516,7 +534,7 @@
         const live = _rows.filter(r => r._live).length;
         if (live) html += ` <span class="text-teal-700 font-semibold">- ${live} حالة حُدّثت الآن من بيانات التطبيق (الإدخال / الفواتير) وستُؤكَّد في المراجعة الآلية القادمة</span>`;
         const unchecked = _rows.filter(r => r._unchecked).length;
-        if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول مراجعة على SMC (المعروض مواعيد التطبيق فقط)</span>`;
+        if (unchecked) html += ` <span class="text-blue-700 font-semibold">- ${unchecked} حالة بانتظار أول مراجعة على المجالس الطبية (المعروض مواعيد التطبيق فقط)</span>`;
         if (_stayWarn) html += `<div class="text-xs text-red-600 mt-1">${esc(_stayWarn)}</div>`;
         el.innerHTML = html;
     }
@@ -555,7 +573,7 @@
         _filtered = _rows.filter(r => {
             if (q && !`${r.patient_name || ''} ${r.patient_nid || ''} ${r.icu_bill_number || ''}`.toLowerCase().includes(q)) return false;
             if (st && effective(r, today) !== st) return false;
-            if (sg && r.stage !== sg) return false;
+            if (sg && normStage(r) !== sg) return false;
             if (from && (!r.check_out_date || r.check_out_date < from)) return false;
             if (to && (!r.check_out_date || r.check_out_date > to)) return false;
             return true;
@@ -576,7 +594,34 @@
         return `<span class="px-2 py-0.5 rounded-full text-xs font-semibold ${m[0]}">${m[1]}</span>`;
     }
 
+    // Why is a discharged ICU stay NOT in the table? (the table only holds financial category 4)
+    function renderCoverage() {
+        const host = document.getElementById('ircCoverage');
+        if (!host) return;
+        if (!_allStays.length) { host.innerHTML = ''; return; }
+        const from = document.getElementById('ircFrom')?.value || '', to = document.getElementById('ircTo')?.value || '';
+        const inRange = _allStays.filter(s => (!from || s.check_out_date >= from) && (!to || s.check_out_date <= to));
+        const shown = new Set(_rows.map(r => r.admission_id));
+        const mine = matchBills(_allStays, _allBills);
+        const groups = {};
+        inRange.filter(s => !shown.has(s.admission_id)).forEach(s => {
+            const lb = latestBillOf(mine.get(s.admission_id) || []);
+            const cat = s.financial_category_id != null ? s.financial_category_id : (lb && lb.financial_category_id != null ? Number(lb.financial_category_id) : null);
+            const key = cat == null ? 'الفئة المالية غير محددة (ولا توجد فاتورة عناية تحددها)' : 'فئة مالية أخرى (رقم ' + cat + ')';
+            (groups[key] = groups[key] || []).push(s);
+        });
+        const noNid = inRange.filter(s => !s.patient_nid).length;
+        const excluded = Object.values(groups).reduce((n, g) => n + g.length, 0);
+        host.innerHTML = `<div class="bg-slate-50 border rounded-lg p-3 text-xs text-gray-700">
+            <div>خرج من العناية في هذه الفترة <b>${inRange.length}</b> حالة - المعروض هنا <b>${inRange.length - excluded}</b> (نفقة الدولة فقط، فئة ${FIN_CATEGORY_ID})${excluded ? ` - المستبعد <b>${excluded}</b> لأنها ليست نفقة دولة:` : ''}</div>
+            ${Object.keys(groups).map(k => `<details class="mt-1"><summary class="cursor-pointer">${esc(k)}: <b>${groups[k].length}</b></summary>
+                <div class="pr-4 mt-1 text-gray-600">${groups[k].map(s => `${esc(s.patient_name || '—')} (${fmtDate(s.check_out_date)}${s.patient_nid ? '' : ' - بلا رقم قومي'})`).join(' ، ')}</div></details>`).join('')}
+            ${noNid ? `<div class="mt-1 text-amber-700">⚠ ${noNid} حالة بلا رقم قومي في ملف المريض - لا يمكن متابعتها على المجالس الطبية آلياً.</div>` : ''}
+        </div>`;
+    }
+
     function renderStays() {
+        renderCoverage();
         const today = todayCairo();
         const host = document.getElementById('ircStaysTable');
         if (!host) return;
@@ -595,7 +640,7 @@
             <thead class="bg-gray-100 text-gray-600 text-xs">
                 <tr>
                     <th class="p-2">المريض</th><th class="p-2">الدخول / الخروج</th>
-                    <th class="p-2">فاتورة العناية</th><th class="p-2">SMC</th>
+                    <th class="p-2">فاتورة العناية</th><th class="p-2">المجالس الطبية</th>
                     <th class="p-2">المرحلة</th><th class="p-2">الاستحقاق التالي</th>
                     <th class="p-2">التأخير (أيام)</th>
                     <th class="p-2">قيمة الفاتورة</th><th class="p-2">المغطى بقرارات</th>
@@ -607,7 +652,7 @@
             ${slice.map(r => {
                 const e = effective(r, today);
                 const d = delayOf(r, today);
-                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[r.stage] || r.stage || '—') + (r._unchecked ? ' (بانتظار مراجعة SMC)' : '');
+                const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[normStage(r)] || normStage(r) || '—') + (r._unchecked ? ' (بانتظار مراجعة المجالس الطبية)' : '');
                 const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ مراجعة غير مكتملة</div>` : '';
                 return `
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
@@ -616,7 +661,7 @@
                     <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وستُؤكَّد في المراجعة الآلية القادمة">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
                     <td class="p-2 text-xs">${esc(stageTxt)}${failNote}</td>
-                    <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[r.next_due_stage] || '')}</div>` : '—'}</td>
+                    <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[normDueStage(r)] || '')}</div>` : '—'}</td>
                     <td class="p-2 font-bold ${d ? 'text-red-600' : 'text-gray-400'}">${d || '—'}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.bill_total)}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.covered_value)}</td>
@@ -698,13 +743,13 @@
             if ((m = s.match(/^receipts of decree (\d+) not readable$/))) return `تعذرت قراءة فواتير القرار ${m[1]}`;
             if ((m = s.match(/^details of request (\d+) not readable$/))) return `تعذرت قراءة تفاصيل الطلب ${m[1]}`;
             if ((m = s.match(/^facility of request (\d+) not readable$/))) return `تعذرت قراءة الجهة المعالجة للطلب ${m[1]}`;
-            if (s === 'request list could not be read') return 'تعذرت قراءة قائمة الطلبات من SMC';
+            if (s === 'request list could not be read') return 'تعذرت قراءة قائمة الطلبات من المجالس الطبية';
             if (s === 'decree portal login failed') return 'تعذر الدخول إلى بوابة القرارات';
             if ((m = s.match(/^(\d+) request\(s\) after discharge not read yet/))) return `${m[1]} طلب بعد الخروج لم تُقرأ تفاصيله بعد - البحث عن طلبات العناية غير مكتمل ولن تُعتبر الحالة «بدون طلب» قبل قراءتها`;
             if ((m = s.match(/^decree request (.+) was found carrying admission date (\S+) while the admission module carries (\S+) \((\d+) day\(s\) apart\)$/)))
-                return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} مسجل${m[1].indexOf(',') >= 0 ? 'ة' : ''} على SMC بتاريخ دخول ${fmtDate(m[2])} بينما تاريخ الدخول في النظام ${fmtDate(m[3])} (فرق ${m[4]} يوم)`;
+                return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} مسجل${m[1].indexOf(',') >= 0 ? 'ة' : ''} على المجالس الطبية بتاريخ دخول ${fmtDate(m[2])} بينما تاريخ الدخول في النظام ${fmtDate(m[3])} (فرق ${m[4]} يوم)`;
             if ((m = s.match(/^SMC holds (\d+) different admission dates for ICU requests but the admission module holds only (\d+) period\(s\)$/)))
-                return `يوجد على SMC ${m[1]} تواريخ دخول مختلفة لطلبات العناية بينما النظام يحمل ${m[2]} فترة فقط`;
+                return `يوجد على المجالس الطبية ${m[1]} تواريخ دخول مختلفة لطلبات العناية بينما النظام يحمل ${m[2]} فترة فقط`;
             return s;
         });
     }
@@ -765,12 +810,12 @@
         let verdict, vTone;
         if (!billTotal) { verdict = 'لم تُنشأ فاتورة العناية في النظام بعد (أو قيمتها صفر)، لذلك لا يمكن مقارنة القرارات بقيمة الفاتورة.'; vTone = 'bg-red-50 border-red-300 text-red-800'; }
         else if (!dc.length) { verdict = 'لا يوجد قرار نهائي صادر بعد لهذه الحالة. قيمة الفاتورة كاملة (' + money(billTotal) + ') غير مغطاة بقرار.'; vTone = 'bg-amber-50 border-amber-300 text-amber-800'; }
-        else if (remaining <= MONEY_EPS && unbilledUnder <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، وتمت فوترة كامل المخصص لها على SMC.'; vTone = 'bg-emerald-50 border-emerald-300 text-emerald-800'; }
-        else if (remaining <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، ويتبقى ' + money(unbilledUnder) + ' من المخصص لها لم يُفوتر بعد على SMC.'; vTone = 'bg-blue-50 border-blue-300 text-blue-800'; }
+        else if (remaining <= MONEY_EPS && unbilledUnder <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، وتمت فوترة كامل المخصص لها على المجالس الطبية.'; vTone = 'bg-emerald-50 border-emerald-300 text-emerald-800'; }
+        else if (remaining <= MONEY_EPS) { verdict = 'قيمة الفاتورة مغطاة بالكامل بالقرارات الصادرة، ويتبقى ' + money(unbilledUnder) + ' من المخصص لها لم يُفوتر بعد على المجالس الطبية.'; vTone = 'bg-blue-50 border-blue-300 text-blue-800'; }
         else { verdict = 'القرارات الصادرة تغطي ' + money(covered) + ' فقط من الفاتورة، ويتبقى ' + money(remaining) + ' غير مغطى بقرار — مطلوب طلب استكمال' + (unbilledUnder > MONEY_EPS ? '، كما يتبقى ' + money(unbilledUnder) + ' من المخصص للفوترة تحت القرارات الحالية' : '') + '.'; vTone = 'bg-amber-50 border-amber-300 text-amber-800'; }
 
         /* ---- header ---- */
-        const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[r.stage] || r.stage || '—');
+        const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[normStage(r)] || normStage(r) || '—');
         const header = `
             <div class="flex justify-between items-start mb-3">
                 <div>
@@ -785,7 +830,7 @@
                 ${fld('مدة الإقامة', stayDays != null ? stayDays + ' يوم' : '—')}
                 ${fld('نوع الخروج', esc(r.departure_type || ''))}
                 ${fld('المرحلة الحالية', esc(stageTxt))}
-                ${fld('الاستحقاق التالي', r.next_due_date ? `${fmtDate(r.next_due_date)}${r.next_due_stage ? ' - ' + esc(STAGE_LABELS[r.next_due_stage] || r.next_due_stage) : ''}` : '—')}
+                ${fld('الاستحقاق التالي', r.next_due_date ? `${fmtDate(r.next_due_date)}${normDueStage(r) ? ' - ' + esc(STAGE_LABELS[normDueStage(r)] || normDueStage(r)) : ''}` : '—')}
                 ${fld('أيام التأخير الجارية', delayOf(r, today) ? `<b class="text-red-600">${delayOf(r, today)}</b>` : '0')}
                 ${fld('آخر مراجعة آلية', r.last_checked_at ? `${fmtDateTime(r.last_checked_at)} ${r.last_check_ok === false ? pill('bg-amber-100 text-amber-700', 'غير مكتملة') : ''}` : '—')}
             </div>`;
@@ -793,7 +838,7 @@
         /* ---- notices ---- */
         const notes = translateNote(r.last_check_note);
         const notices = [
-            r._unchecked ? '<div class="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs">هذه الحالة بانتظار أول مراجعة آلية على SMC؛ لذلك لا تتوفر بعد بيانات الطلبات والقرارات، والمعروض هنا بيانات النظام فقط.</div>' : '',
+            r._unchecked ? '<div class="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs">هذه الحالة بانتظار أول مراجعة آلية على المجالس الطبية؛ لذلك لا تتوفر بعد بيانات الطلبات والقرارات، والمعروض هنا بيانات النظام فقط.</div>' : '',
             r._live ? '<div class="bg-teal-50 border border-teal-200 rounded-lg p-2 text-xs">تم تحديث بيانات الإقامة/الفاتورة الآن من النظام بعد آخر مراجعة آلية، وستُؤكَّد في المراجعة الآلية القادمة.</div>' : '',
             notes.length ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs"><div class="font-semibold mb-1">ملاحظات المراجعة الآلية</div><ul class="list-disc pr-5 space-y-0.5">${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>` : '',
             r.manual_status ? `<div class="bg-gray-50 border rounded-lg p-2 text-xs">إجراء يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : '',
@@ -807,20 +852,20 @@
                 ${statCard('قيمة فاتورة العناية (بالنظام)', billTotal ? money(billTotal) : '—', lb ? 'فاتورة ' + esc(lb.bill_number || '') : 'لا توجد فاتورة', 'bg-indigo-50 border-indigo-200 text-indigo-800')}
                 ${statCard('إجمالي قيم القرارات الصادرة', dc.length ? money(totalDecree) : '—', dc.length + ' قرار', 'bg-sky-50 border-sky-200 text-sky-800')}
                 ${statCard('المغطى بالقرارات من الفاتورة', billTotal ? money(covered) : '—', billTotal ? pct(covered, billTotal).toFixed(0) + '% من الفاتورة' : '', 'bg-emerald-50 border-emerald-200 text-emerald-800')}
-                ${statCard('المُفوتر على SMC تحت القرارات', dc.length ? money(billedTotal) : '—', dc.length ? sum(dc, x => x.list.filter(c => c.counted !== false).length) + ' فاتورة محتسبة' : '', 'bg-teal-50 border-teal-200 text-teal-800')}
+                ${statCard('المُفوتر على المجالس الطبية تحت القرارات', dc.length ? money(billedTotal) : '—', dc.length ? sum(dc, x => x.list.filter(c => c.counted !== false).length) + ' فاتورة محتسبة' : '', 'bg-teal-50 border-teal-200 text-teal-800')}
                 ${statCard('رصيد القرارات المتبقي (لم يُفوتر)', dc.length ? money(unusedBalance) : '—', excessTotal > MONEY_EPS ? 'منه ' + money(excessTotal) + ' زيادة عن قيمة الفاتورة' : '', 'bg-purple-50 border-purple-200 text-purple-800')}
                 ${statCard('المتبقي للتغطية (استكمال)', remaining == null ? '—' : money(remaining), remaining > MONEY_EPS ? 'يلزم طلب استكمال' : (remaining === 0 ? 'لا يلزم استكمال' : ''), remaining > MONEY_EPS ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700')}
             </div>
             <div class="grid md:grid-cols-2 gap-4 mt-3">
                 <div><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>نسبة تغطية الفاتورة بالقرارات</span><span>${billTotal ? pct(covered, billTotal).toFixed(0) : 0}%</span></div>${bar(pct(covered, billTotal), 'bg-emerald-500')}</div>
-                <div><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>نسبة الفوترة على SMC من قيمة الفاتورة</span><span>${billTotal ? pct(billedTotal, billTotal).toFixed(0) : 0}%</span></div>${bar(pct(billedTotal, billTotal), 'bg-teal-500')}</div>
+                <div><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>نسبة الفوترة على المجالس الطبية من قيمة الفاتورة</span><span>${billTotal ? pct(billedTotal, billTotal).toFixed(0) : 0}%</span></div>${bar(pct(billedTotal, billTotal), 'bg-teal-500')}</div>
             </div>
             <div class="border rounded-xl p-3 mt-3 text-sm font-medium ${vTone}">${verdict}</div>
             ${billTotal ? `<div class="mt-3">${miniTable(['البند', 'القيمة', 'الفرق عن فاتورة النظام'], [
                 ['فاتورة العناية في النظام', money(billTotal), '—'],
                 ['إجمالي القرارات الصادرة', money(totalDecree), dc.length ? diff(totalDecree) : '—'],
                 ['المغطى فعلياً بالقرارات', money(covered), diff(covered)],
-                ['المُفوتر على SMC', money(billedTotal), dc.length ? diff(billedTotal) : '—'],
+                ['المُفوتر على المجالس الطبية', money(billedTotal), dc.length ? diff(billedTotal) : '—'],
             ])}</div>` : ''}`;
 
         /* ---- app ICU bill ---- */
@@ -863,7 +908,7 @@
             const late = i === 0 ? workDaysBetween(dueFirst, d10(q.request_date)) : 0;
             addEv(q.request_date, (i === 0 ? 'تقديم طلب القرار الأول رقم ' : 'تقديم الطلب رقم ') + esc(q.request_number), late ? 'بتأخير ' + late + ' يوم' : '', late ? 'red' : 'blue');
             const b = REQ_BUCKET[q.status_bucket] || REQ_BUCKET.pending;
-            if (q.status_bucket !== 'pending' && q.status_seen_on) addEv(q.status_seen_on, 'رد SMC على الطلب ' + esc(q.request_number) + ': ' + b[1], esc(q.status_text || ''), q.status_bucket === 'final' ? 'green' : (q.status_bucket === 'cancelled' ? 'red' : 'amber'));
+            if (q.status_bucket !== 'pending' && q.status_seen_on) addEv(q.status_seen_on, 'رد المجالس الطبية على الطلب ' + esc(q.request_number) + ': ' + b[1], esc(q.status_text || ''), q.status_bucket === 'final' ? 'green' : (q.status_bucket === 'cancelled' ? 'red' : 'amber'));
             if (q.status_bucket === 'admin_letter') {
                 const ld = d10(q.letter_date || q.status_seen_on || q.request_date), dueL = ld ? addWorkDays(ld, ADMIN_LETTER_DAYS) : null, nx = nextOf[q.request_number];
                 addEv(dueL, 'الموعد النهائي للرد على الخطاب الإداري (الطلب ' + esc(q.request_number) + ')', nx ? 'تم بطلب جديد بتاريخ ' + fmtDate(nx.request_date) : 'لم يُقدَّم طلب جديد', nx && d10(nx.request_date) <= dueL ? 'green' : (nx ? 'red' : (dueL < today ? 'red' : 'amber')));
@@ -903,11 +948,11 @@
                 </div>
                 <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
                     ${fld('تاريخ تقديم الطلب', fmtDate(q.request_date))}
-                    ${fld('حالة الطلب على SMC', esc(q.status_text || ''))}
+                    ${fld('حالة الطلب على المجالس الطبية', esc(q.status_text || ''))}
                     ${fld('أول رصد لهذه الحالة', q.status_seen_on ? fmtDate(q.status_seen_on) + (respDays != null && respDays >= 0 ? `<div class="text-[11px] text-gray-500">بعد ${respDays} يوم من التقديم</div>` : '') : '—')}
                     ${fld('الجهة المعالجة', esc(q.facility || ''))}
-                    ${fld('دخول العناية على SMC', fmtDate(sFrom) + mism(sFrom, inD))}
-                    ${fld('خروج العناية على SMC', fmtDate(sTo) + mism(sTo, outD))}
+                    ${fld('دخول العناية على المجالس الطبية', fmtDate(sFrom) + mism(sFrom, inD))}
+                    ${fld('خروج العناية على المجالس الطبية', fmtDate(sTo) + mism(sTo, outD))}
                     ${fld('رقم القرار', q.decree_number ? esc(q.decree_number) : '—')}
                     ${fld('قيمة القرار', dec && dec.decree_value != null ? `<b class="text-sky-700">${money(dec.decree_value)}</b>${dec.decree_date ? `<div class="text-[11px] text-gray-500">صدر ${fmtDate(dec.decree_date)}</div>` : ''}` : (q.status_bucket === 'final' ? '<span class="text-amber-600">لم تُقرأ بعد</span>' : '—'))}
                     ${q.status_bucket === 'admin_letter' ? fld('تاريخ الخطاب الإداري', q.letter_date ? fmtDate(q.letter_date) : '<span class="text-amber-600">غير معروف</span>') : ''}
@@ -936,7 +981,7 @@
                     ${fld('صادر عن الطلب', d.request_number ? esc(d.request_number) + (src ? ` <span class="text-[11px] text-gray-500">(${fmtDate(src.request_date)})</span>` : '') : '—')}
                     ${fld('الإجراء', esc(d.procedure_text || ''))}
                     ${fld('المخصص من فاتورة العناية', billTotal ? money(x.alloc) : '—')}
-                    ${fld('المُفوتر على SMC', money(x.billed))}
+                    ${fld('المُفوتر على المجالس الطبية', money(x.billed))}
                     ${fld('الرصيد المتبقي في القرار', `<b class="${x.left > MONEY_EPS ? 'text-purple-700' : 'text-gray-500'}">${money(x.left)}</b>`)}
                     ${fld('زيادة عن قيمة الفاتورة', x.excess > MONEY_EPS ? `<span class="text-blue-700">${money(x.excess)}</span>` : '0.00')}
                     ${fld('موعد فوترة الخدمات', fmtDate(x.dueBill))}
@@ -944,18 +989,18 @@
                     ${fld('آخر قراءة للفواتير', d.receipts_checked_at ? fmtDateTime(d.receipts_checked_at) : '—')}
                 </div>
                 ${x.alloc > MONEY_EPS ? `<div class="mt-2"><div class="flex justify-between text-[11px] text-gray-600 mb-1"><span>المُفوتر من المخصص</span><span>${money(Math.min(x.billed, x.alloc))} من ${money(x.alloc)}</span></div>${bar(pct(x.billed, x.alloc), 'bg-teal-500')}</div>` : ''}
-                <div class="mt-3">${miniTable(['رقم الفاتورة على SMC', 'تاريخ التسجيل', 'القيمة', 'الحالة', 'محتسبة'],
+                <div class="mt-3">${miniTable(['رقم الفاتورة على المجالس الطبية', 'تاريخ التسجيل', 'القيمة', 'الحالة', 'محتسبة'],
                     x.list.map(c => [esc(c.receipt_id), fmtDate(c.registered_on), money(c.value), esc(c.status_text || c.status_code || ''), c.counted === false ? '<span class="text-red-600">لا (مرفوضة)</span>' : 'نعم']))}</div>
                 ${x.cont ? `
                 <div class="mt-3 bg-amber-50 border border-amber-300 rounded-lg p-2 text-xs">
                     <div class="font-semibold text-amber-800 mb-1">الاستكمال المطلوب بعد هذا القرار</div>
                     <div>المتبقي من الفاتورة بعد هذا القرار: <b>${money(x.cont.needed)}</b> · الموعد النهائي لطلب الاستكمال: <b>${fmtDate(x.cont.due)}</b>
                     ${x.cont.nextReq ? `· <span class="text-emerald-700 font-semibold">قُدِّم طلب الاستكمال رقم ${esc(x.cont.nextReq.request_number)} بتاريخ ${fmtDate(x.cont.nextReq.request_date)}</span> ${dueBadge(x.cont.due, d10(x.cont.nextReq.request_date), today)}
-                        ${x.cont.nextDec && x.cont.nextDec.decree_value != null ? `· القرار الصادر عنه رقم ${esc(x.cont.nextDec.decree_number)} بقيمة <b>${money(x.cont.nextDec.decree_value)}</b>` : `· حالته على SMC: ${esc((REQ_BUCKET[x.cont.nextReq.status_bucket] || REQ_BUCKET.pending)[1])}`}`
+                        ${x.cont.nextDec && x.cont.nextDec.decree_value != null ? `· القرار الصادر عنه رقم ${esc(x.cont.nextDec.decree_number)} بقيمة <b>${money(x.cont.nextDec.decree_value)}</b>` : `· حالته على المجالس الطبية: ${esc((REQ_BUCKET[x.cont.nextReq.status_bucket] || REQ_BUCKET.pending)[1])}`}`
                         : `· <span class="text-red-600 font-semibold">لم يُقدَّم طلب الاستكمال بعد</span> ${dueBadge(x.cont.due, null, today)}`}</div>
                 </div>` : ''}
             </div>`;
-        }).join('') + unreadDecs.map(d => `<div class="border border-amber-300 bg-amber-50 rounded-xl p-3 mb-3 text-xs">القرار رقم <b>${esc(d.decree_number)}</b> - لم تُقرأ تاريخه/قيمته بعد من SMC.</div>`).join('')
+        }).join('') + unreadDecs.map(d => `<div class="border border-amber-300 bg-amber-50 rounded-xl p-3 mb-3 text-xs">القرار رقم <b>${esc(d.decree_number)}</b> - لم تُقرأ تاريخه/قيمته بعد من المجالس الطبية.</div>`).join('')
             : '<div class="text-xs text-gray-400 py-2">لا توجد قرارات صادرة لهذه الحالة بعد.</div>';
 
         /* ---- delay record ---- */
@@ -972,7 +1017,7 @@
             ${billHtml}
             ${secTitle('ri-route-line', 'المسار الزمني للحالة')}
             ${timeline}
-            ${secTitle('ri-mail-send-line', 'طلبات القرار على SMC', chain.length + ' طلب')}
+            ${secTitle('ri-mail-send-line', 'طلبات القرار على المجالس الطبية', chain.length + ' طلب')}
             ${reqHtml}
             ${secTitle('ri-government-line', 'القرارات الصادرة والفوترة تحتها', dc.length + ' قرار')}
             ${decHtml}
@@ -1195,13 +1240,13 @@
                         'المريض': r.patient_name || '', 'الرقم القومي': r.patient_nid || '',
                         'تاريخ الدخول': fmtDate(r.check_in_date), 'تاريخ الخروج': fmtDate(r.check_out_date),
                         'رقم الفاتورة': r.icu_bill_number || '', 'تاريخ الفاتورة': fmtDate(r.bill_created_on),
-                        'حالة SMC': SMC_LABELS[r.smc_summary] || '', 'عدد الطلبات': r.requests_count || 0,
-                        'المرحلة': r.manual_status ? 'إجراء يدوي' : (STAGE_LABELS[r.stage] || r.stage || ''),
-                        'الاستحقاق التالي': fmtDate(r.next_due_date), 'نوع الاستحقاق': STAGE_LABELS[r.next_due_stage] || '',
+                        'حالة المجالس الطبية': SMC_LABELS[r.smc_summary] || '', 'عدد الطلبات': r.requests_count || 0,
+                        'المرحلة': r.manual_status ? 'إجراء يدوي' : (STAGE_LABELS[normStage(r)] || normStage(r) || ''),
+                        'الاستحقاق التالي': fmtDate(r.next_due_date), 'نوع الاستحقاق': STAGE_LABELS[normDueStage(r)] || '',
                         'أيام التأخير': delayOf(r, today),
                         'قيمة الفاتورة': r.bill_total == null ? '' : Number(r.bill_total),
                         'المغطى بقرارات': r.covered_value == null ? '' : Number(r.covered_value),
-                        'المُفوتر على SMC': r.billed_value == null ? '' : Number(r.billed_value),
+                        'المُفوتر على المجالس الطبية': r.billed_value == null ? '' : Number(r.billed_value),
                         'المتبقي للتغطية': r.remaining_to_cover == null ? '' : Number(r.remaining_to_cover),
                         'الحالة': { delayed: 'متأخر', open: 'مفتوح', closed: 'مغلق', waived: 'متابعة موقوفة' }[e],
                         'سبب الإجراء اليدوي': r.manual_reason || '', 'آخر مراجعة': fmtDateTime(r.last_checked_at),
