@@ -1024,6 +1024,21 @@ html, body { overflow: hidden !important; height: 100% !important; }
             console.warn('Module prescribingPptxExport failed');
         }
 
+        // Health-insurance (hi-*) shared layer. These three MUST exist before any hi-* module runs, and in this order, so they are loaded
+        // one after another here and NOT inside the parallel `mods` batch below:
+        //   hi-ui.js              – the shared look (hiu-* classes) + the shared rules (today(), isExpired(), NOT_REFUNDED, DD/MM/YYYY dates)
+        //   hi-diagnosis-data.js  – the diagnosis map (known patients, keyword rules, priors) generated from the clinic's own data
+        //   hi-diagnosis.js       – suggestion + confirmation dialog used by hi-dispensing / hi-claims / hi-approvals-entry (needs hi-ui.js and the data)
+        // ?v= makes browsers fetch the new files instead of an old cached copy; bump it when these files change.
+        for (const [n, f] of [
+            ['hiUi',            'modules/hi-ui.js?v=20261027'],
+            ['hiDiagnosisData', 'modules/hi-diagnosis-data.js?v=20261027'],
+            ['hiDiagnosis',     'modules/hi-diagnosis.js?v=20261027'],
+        ]) {
+            try { await loadScript(f, n); }
+            catch (_) { console.warn(`Module ${n} failed — hi-* screens fall back to their built-in styling / skip the diagnosis check`); }
+        }
+
         const mods = [
             ['admissions',            'modules/admissions.js'],
             ['economyAdmissions',    'modules/economy-admissions.js'],

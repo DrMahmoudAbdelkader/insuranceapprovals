@@ -23,6 +23,8 @@
     const esc = v => (U ? U.escapeHtml(v) : String(v ?? ''));
     const fmt = v => (U ? U.money(v) : String(v ?? 0));
     let _generating = false;                    // double-click guard
+    // approval-letter wording that older data left in the diagnosis column is NOT a diagnosis → treated as «not recorded» (hi-diagnosis.js cleanDx)
+    const dxOf = v => { const s = String(v || '').trim(); return (s && window.HIDiagnosis) ? window.HIDiagnosis.cleanDx(s) : s; };
     let DX_READY = true;                        // approvals.diagnosis exists (hi_workflow_v6.sql)
     
     // Store current claim data
@@ -301,19 +303,33 @@
     // Typing it once per patient is enough: the same text can be applied to the patient's other approvals that have none.
     async function editDiagnosis(approvalId) {
         const a = currentApprovals.find(x => x.id === Number(approvalId)); if (!a) return;
+        const HD = window.HIDiagnosis;
+        let dx;
+        if (HD) {
+            // v8: the shared dialog — suggestion from the diagnosis map + a dropdown of the clinic's diagnoses (or free text)
+            const siblingTexts = currentApprovals.filter(x => x.patient_id === a.patient_id).map(x => x.description).filter(Boolean);
+            const sug = HD.suggest(siblingTexts.length ? siblingTexts : [a.description], a.patient_national_id, a.usufruct_law);
+            const known = HD.knownFor(a.patient_national_id);
+            dx = await HD.pick({ title: 'تشخيص المريض (يُطبع في التقرير الطبي)', patientName: a.patient_name, nationalId: a.patient_national_id, approvalNumber: a.approval_number,
+                                 sug: known ? { label: known, p: 1, tier: 'high', prec: 1, alts: [] } : sug, current: a.diagnosis || '', evidence: siblingTexts });
+            if (dx === null) return;
+            if (!(await HD.save(a.patient_id, dx, a.id))) return;          // this approval + every other approval of the patient that has none
+            a.diagnosis = dx;
+            currentApprovals.forEach(x => { if (x.patient_id === a.patient_id && !x.diagnosis) x.diagnosis = dx; });
+            renderClaimsView();
+            return;
+        }
+        // fallback when hi-diagnosis.js is not loaded: the old prompt
         const v = prompt(`التشخيص كما سيُطبع في التقرير الطبي — المريض: ${a.patient_name}`, a.diagnosis || '');
         if (v === null) return;
-        const dx = v.replace(/\s+/g, ' ').trim();
+        dx = v.replace(/\s+/g, ' ').trim();
         const h = { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'return=minimal' };
         try {
             await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?id=eq.${encodeURIComponent(a.id)}`, { diagnosis: dx || null }, { headers: h });
             a.diagnosis = dx;
             if (dx && a.patient_id != null) {
-                const others = currentApprovals.filter(x => x.patient_id === a.patient_id && x.id !== a.id && !x.diagnosis);
-                if (others.length && confirm(`تطبيق نفس التشخيص على باقي موافقات هذا المريض التي بلا تشخيص (${others.length} ظاهرة في هذه القائمة)؟`)) {
-                    await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(a.patient_id)}&diagnosis=is.null`, { diagnosis: dx }, { headers: h });
-                    others.forEach(x => { x.diagnosis = dx; });
-                }
+                await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(a.patient_id)}&diagnosis=is.null`, { diagnosis: dx }, { headers: h });
+                currentApprovals.forEach(x => { if (x.patient_id === a.patient_id && !x.diagnosis) x.diagnosis = dx; });
             }
             renderClaimsView();
         } catch (e) {
@@ -350,7 +366,7 @@
                 // every unclaimed purchase of an approval that is expired at the as-of date is taken, whenever it was dispensed
                 (V.includeActive ? `&approvals.issue_date=lte.${encodeURIComponent(dateTo)}` : `&approvals.expiry_date=lt.${encodeURIComponent(V.asOf)}`) +
                 (dateFrom ? `&approvals.expiry_date=gte.${encodeURIComponent(dateFrom)}` : '') +
-                `&is_refunded=neq.true&claim_id=is.null&order=approval_id.asc,id.asc`,
+                `&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`,
                 headers
             );
             if (allPurchases.length === 0) {
@@ -393,7 +409,7 @@
                     patient_name: patient?.name || 'غير معروف',
                     patient_national_id: patient?.national_id || '-',
                     description: approval?.description || '',
-                    diagnosis: approval?.diagnosis || '',
+                    diagnosis: dxOf(approval?.diagnosis),
                     insurance_number: patient?.insurance_number || '',
                     usufruct_law: patient?.usufruct_law || '',
                     total_value: totalValue,

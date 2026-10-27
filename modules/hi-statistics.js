@@ -180,7 +180,7 @@
             getAll(`${SUPABASE_URL}/rest/v1/purchases?select=${PSEL}&service_date=gte.${enc(from)}&service_date=lte.${enc(to)}&order=id.asc`),
             getAll(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,patient_id&issue_date=lte.${enc(to)}&expiry_date=gte.${enc(from)}&order=id.asc`),
             getAll(`${SUPABASE_URL}/rest/v1/financial_claims?select=*&generated_at=gte.${enc(from)}&generated_at=lt.${enc(addDays(to, 1))}&order=generated_at.desc,id.desc`),
-            getAll(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),service_items_backup(item_name,type_id,service_types(type_name))&claim_id=is.null&is_refunded=neq.true&order=id.asc`),
+            getAll(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),service_items_backup(item_name,type_id,service_types(type_name))&claim_id=is.null&is_refunded=not.is.true&order=id.asc`),
             countOf(`status=eq.active&expiry_date=gte.${today}`).catch(() => null),
             countOf(`status=eq.active&expiry_date=gte.${today}&expiry_date=lte.${addDays(today, 30)}`).catch(() => null),
             countOf(`or=(status.eq.expired,expiry_date.lt.${today})`).catch(() => null),

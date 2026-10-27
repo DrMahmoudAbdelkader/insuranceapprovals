@@ -132,7 +132,21 @@
         dupThreshold: 0.85,
         dismissQ: '',
         charts: [],
+        sub: 'disc',          // inside a department: 'disc' | 'matched' | 'unmatched'
+        side: 'data',         // inside 'unmatched': 'data' (uploaded, no revenue) | 'rev' (revenue, no uploaded data)
+        matched: {},          // check_code -> { rows, loading, err }
     };
+    // A finding of these kinds is an entry that has NO counterpart on the other side.
+    const DATA_ONLY_KINDS = new Set(['missing', 'unresolved_patient']);      // uploaded department data, no revenue entry
+    const REV_ONLY_KINDS = new Set(['revenue_without_service']);            // revenue entry, no uploaded department data
+    const subActive = () => !!S.f.check && S.f.check !== 'ORD';
+    const effSub = () => S.sub === 'unmatched' ? S.side : S.sub;
+    function inSub(f, sub) {
+        if (!subActive()) return true;
+        if (sub === 'data') return DATA_ONLY_KINDS.has(f.kind);
+        if (sub === 'rev') return REV_ONLY_KINDS.has(f.kind);
+        return !DATA_ONLY_KINDS.has(f.kind) && !REV_ONLY_KINDS.has(f.kind);   // 'disc'
+    }
 
     // ── Small helpers ────────────────────────────────────────────────────
     const $ = (id) => document.getElementById(id);
@@ -238,9 +252,10 @@
         return k;
     }
 
-    function filtered() {
-        const F = S.f, q = normAr(F.q), minGap = num(F.minGap);
+    function filtered(subOverride) {
+        const F = S.f, q = normAr(F.q), minGap = num(F.minGap), sub = subOverride || effSub();
         let rows = S.findings.filter(f => {
+            if (!inSub(f, sub)) return false;
             if (F.status && f.status !== F.status) return false;
             if (F.severity && (f.severity || 'hard') !== F.severity) return false;
             if (F.check && f.check_code !== F.check) return false;
@@ -287,7 +302,9 @@
 
     async function refresh() {
         S.loading = true; render();
+        S.matched = {};
         try { await loadAll(); } finally { S.loading = false; render(); }
+        if (subActive() && S.sub === 'matched') loadMatched(S.f.check);
     }
 
     async function loadEvidence(id) {
@@ -614,7 +631,64 @@
             ${open ? `<tr class="bg-gray-50"><td></td><td colspan="10" class="px-3 pb-3" id="lkEv_${f.id}"><span class="text-xs text-gray-400"><i class="ri-loader-4-line animate-spin"></i> تحميل التفاصيل…</span></td></tr>` : ''}`;
     }
 
+    // ── Matched entries (service data that found its revenue entry with the right value) ──
+    // Read from the view v_leakage_matched (one row per matched pair). Needed columns:
+    //   check_code, event_date, patient_id, patient_name, national_id, summary, expected_egp, recorded_egp, dept_name
+    async function loadMatched(check) {
+        const m = S.matched[check] || (S.matched[check] = { rows: null, loading: false, err: '' });
+        if (m.loading || m.rows) return;
+        m.loading = true; render();
+        try { m.rows = await pagedGet(`v_leakage_matched?select=*&check_code=eq.${encodeURIComponent(check)}&order=event_date.desc`); }
+        catch (e) { m.err = errMsg(e); m.rows = null; m.failed = true; }
+        m.loading = false; render();
+    }
+    function matchedRows() {
+        const m = S.matched[S.f.check]; if (!m || !m.rows) return [];
+        const q = normAr(S.f.q);
+        return m.rows.filter(r => inRange(r) && (!q || normAr(`${r.patient_name || ''} ${r.national_id || ''} ${r.summary || ''} ${r.dept_name || ''}`).includes(q)));
+    }
+    function renderSubBar() {
+        if (!subActive()) return '';
+        const c = S.f.check, m = S.matched[c];
+        const nDisc = filtered('disc').length, nData = filtered('data').length, nRev = filtered('rev').length;
+        const nMatched = m && m.rows ? matchedRows().length : null;
+        const tab = (id, label, n, cls) => `<button onclick="window._lk.sub('${id}')" class="px-3 py-2 text-sm rounded-t-lg border border-b-0 ${S.sub === id ? 'bg-white font-semibold text-gray-900 ' + cls : 'bg-gray-50 text-gray-500 border-transparent hover:text-gray-700'}">${label} <span class="text-xs ${S.sub === id ? '' : 'text-gray-400'}">(${n == null ? '…' : n.toLocaleString('en-US')})</span></button>`;
+        const total = nMatched == null ? null : nMatched + nDisc + nData + nRev;
+        const strip = total ? `<div class="text-[11px] text-gray-500 mb-2">نسبة المطابقة في ${esc(CHECKS[c].ar)}: <b class="text-gray-800">${Math.round(nMatched * 1000 / total) / 10}%</b> من ${total.toLocaleString('en-US')} سجل (مطابق ${nMatched.toLocaleString('en-US')} · فروقات ${nDisc.toLocaleString('en-US')} · بيانات بلا إيراد ${nData.toLocaleString('en-US')} · إيراد بلا بيانات ${nRev.toLocaleString('en-US')})</div>` : '';
+        const side = S.sub === 'unmatched' ? `<div class="flex gap-2 mb-3 text-sm">
+            <button onclick="window._lk.side('data')" class="px-3 py-1.5 rounded-lg border ${S.side === 'data' ? 'bg-gray-800 text-white border-gray-800' : 'border-gray-200 text-gray-600'}">بيانات مرفوعة بلا إيراد (${nData.toLocaleString('en-US')})</button>
+            <button onclick="window._lk.side('rev')" class="px-3 py-1.5 rounded-lg border ${S.side === 'rev' ? 'bg-gray-800 text-white border-gray-800' : 'border-gray-200 text-gray-600'}">إيراد بلا بيانات مرفوعة (${nRev.toLocaleString('en-US')})</button></div>` : '';
+        return `${strip}<div class="flex gap-1 border-b border-gray-200 mb-3">
+            ${tab('disc', 'الفروقات', nDisc, 'border-red-200')}${tab('matched', 'المطابَق', nMatched, 'border-emerald-200')}${tab('unmatched', 'غير مطابَق', nData + nRev, 'border-amber-200')}</div>${side}`;
+    }
+    function renderMatched() {
+        const c = S.f.check, m = S.matched[c];
+        if (!m || m.loading || (!m.rows && !m.failed)) return '<div class="text-center py-12 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>';
+        if (m.failed) return `<div class="p-4 rounded-lg bg-amber-50 border border-amber-100 text-sm text-amber-800">قائمة المطابَق تحتاج عرضًا في قاعدة البيانات اسمه <b dir="ltr">v_leakage_matched</b> (الأعمدة: check_code, event_date, patient_id, patient_name, national_id, summary, expected_egp, recorded_egp, dept_name) ولم يتم إنشاؤه بعد.<div class="text-xs mt-1 text-amber-700" dir="ltr">${esc(m.err)}</div></div>`;
+        const rows = matchedRows(), total = rows.length, pages = Math.max(1, Math.ceil(total / S.pageSize));
+        if (S.page > pages) S.page = pages;
+        const slice = rows.slice((S.page - 1) * S.pageSize, S.page * S.pageSize);
+        const sumExp = rows.reduce((a, r) => a + (num(r.expected_egp) || 0), 0), sumRec = rows.reduce((a, r) => a + (num(r.recorded_egp) || 0), 0);
+        return `<div class="flex flex-wrap items-end gap-2 mb-3 text-sm">
+            <input id="lkQ" value="${esc(S.f.q)}" placeholder="بحث: اسم / رقم قومي / ملخص" class="border border-gray-200 rounded-lg px-2 py-1.5 w-52" oninput="window._lk.filterText(this.value)">
+            <label class="text-xs text-gray-500">من <input type="date" value="${esc(S.f.from)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('from',this.value)"></label>
+            <label class="text-xs text-gray-500">إلى <input type="date" value="${esc(S.f.to)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('to',this.value)"></label>
+            <button onclick="window._lk.exportMatched()" class="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 hover:bg-emerald-50 text-xs"><i class="ri-file-excel-2-line"></i> تصدير المطابَق</button>
+            <select class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.pageSize(this.value)">${PAGE_SIZES.map(n => `<option ${n === S.pageSize ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+            <div class="text-xs text-gray-500 mb-2">${total.toLocaleString('en-US')} سجل مطابَق · المتوقع ${egp(sumExp)} / المسجَّل ${egp(sumRec)} ج.م</div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+                <th class="px-2 py-2 text-right">التاريخ</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">الملخص</th><th class="px-2 py-2 text-right">المتوقع</th><th class="px-2 py-2 text-right">المسجَّل</th></tr></thead>
+            <tbody>${slice.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-2 whitespace-nowrap text-gray-600">${esc(String(r.event_date || '').slice(0, 10))}</td>
+                <td class="px-2 py-2"><div class="font-medium text-gray-800">${esc(r.patient_name || '—')}</div><div class="text-[11px] text-gray-400 font-mono">${esc(r.national_id || '')}</div></td>
+                <td class="px-2 py-2 text-xs text-gray-600 max-w-[320px]">${esc(r.summary || '')}</td>
+                <td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.expected_egp))}</td><td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.recorded_egp))}</td></tr>`).join('') || '<tr><td colspan="5" class="text-center text-gray-400 py-10">لا توجد سجلات مطابَقة بهذه الفلاتر</td></tr>'}</tbody></table></div>
+            ${pages > 1 ? `<div class="flex items-center justify-between mt-3 text-xs text-gray-500"><div>صفحة ${S.page} من ${pages}</div>
+                <div class="flex gap-1"><button ${S.page <= 1 ? 'disabled' : ''} onclick="window._lk.goPage(${S.page - 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">السابق</button>
+                <button ${S.page >= pages ? 'disabled' : ''} onclick="window._lk.goPage(${S.page + 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">التالي</button></div></div>` : ''}`;
+    }
+
     function renderList() {
+        if (subActive() && S.sub === 'matched') return renderSubBar() + renderMatched();
         const rows = filtered(), total = rows.length;
         const pages = Math.max(1, Math.ceil(total / S.pageSize));
         if (S.page > pages) S.page = pages;
@@ -622,7 +696,7 @@
         const sumGap = rows.reduce((a, f) => a + (gapOf(f) || 0), 0);
         const pageIds = slice.filter(f => f.status === 'open').map(f => f.id);
         const allSel = pageIds.length && pageIds.every(id => S.selected.has(id));
-        return `${renderFilters()}
+        return `${renderSubBar()}${renderFilters()}
             <div class="flex items-center justify-between flex-wrap gap-2 mb-2 text-xs text-gray-500">
                 <div>${total.toLocaleString('en-US')} نتيجة · مجموع المبلغ في العرض <b class="text-gray-700">${egp(sumGap)} ج.م</b></div>
                 <div class="flex items-center gap-2">
@@ -863,10 +937,17 @@
         tab: (t) => { S.tab = t; render(); },
         reload: () => refresh(),
         run: () => runNow(),
-        setF: (k, v) => { S.f[k] = v; S.page = 1; render(); },
-        resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' }; S.page = 1; render(); },
+        setF: (k, v) => { S.f[k] = v; S.page = 1; if (k === 'check') { S.sub = 'disc'; S.side = 'data'; } render(); if (k === 'check' && subActive()) loadMatched(S.f.check); },
+        resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' }; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); },
         filterText: (v) => { S.f.q = v; S.page = 1; clearTimeout(_qTimer); _qTimer = setTimeout(render, 250); },
-        pickCheck: (c) => { S.tab = 'list'; S.f.check = S.f.check === c ? '' : c; S.f.status = 'open'; S.f.severity = c === 'ORD' ? 'soft' : 'hard'; S.page = 1; render(); },
+        pickCheck: (c) => { S.tab = 'list'; S.f.check = S.f.check === c ? '' : c; S.f.status = 'open'; S.f.severity = c === 'ORD' ? 'soft' : 'hard'; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); if (subActive()) loadMatched(S.f.check); },
+        sub: (t) => { S.sub = t; S.page = 1; render(); if (t === 'matched' && subActive()) loadMatched(S.f.check); },
+        side: (x) => { S.side = x; S.page = 1; render(); },
+        exportMatched: () => {
+            if (typeof XLSX === 'undefined') return;
+            const data = matchedRows().map(r => ({ Check: r.check_code, Department: r.dept_name || '', 'Event date': r.event_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '', Summary: r.summary || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '' }));
+            const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Matched'); XLSX.writeFile(wb, `leakage_matched_${S.f.check}_${todayStr()}.xlsx`);
+        },
         sort: (k) => { S.sort = { key: k, dir: S.sort.key === k && S.sort.dir === 'desc' ? 'asc' : 'desc' }; render(); },
         goPage: (p) => { S.page = p; render(); },
         pageSize: (n) => { S.pageSize = Number(n); S.page = 1; render(); },

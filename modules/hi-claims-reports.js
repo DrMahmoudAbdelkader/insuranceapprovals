@@ -73,42 +73,30 @@
         const reportsSection = document.createElement('div');
         reportsSection.id = 'claimsreportsSection';
         reportsSection.className = 'section hidden';
+        if (window.HIUI) window.HIUI.ensureStyles();
+        reportsSection.dir = 'rtl';
         reportsSection.innerHTML = `
-            <div class="bg-white rounded-xl shadow p-6">
-                <h2 class="text-2xl font-bold mb-6">تقارير المطالبات المالية</h2>
-
-                <div class="grid md:grid-cols-5 gap-4 mb-6">
-                    <div>
-                        <label class="block text-sm font-medium mb-2">من تاريخ</label>
-                        <input type="date" id="reportClaimDateFrom" class="w-full p-2 border rounded">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">إلى تاريخ</label>
-                        <input type="date" id="reportClaimDateTo" class="w-full p-2 border rounded">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">حالة المطالبة</label>
-                        <select id="reportClaimStatus" class="w-full p-2 border rounded">
+            <div class="hiu-page">
+              <div class="hiu-card">
+                <div class="hiu-head"><div><div class="hiu-title">تقارير المطالبات المالية</div>
+                  <div class="hiu-sub">المطالبات الشهرية وحالتها، والصرف الذي ما زال بانتظار المطالبة</div></div></div>
+                <div class="hiu-toolbar">
+                    <div class="hiu-field"><label class="hiu-lbl">من تاريخ</label><input type="date" id="reportClaimDateFrom" class="hiu-in"></div>
+                    <div class="hiu-field"><label class="hiu-lbl">إلى تاريخ</label><input type="date" id="reportClaimDateTo" class="hiu-in"></div>
+                    <div class="hiu-field"><label class="hiu-lbl">حالة المطالبة</label>
+                        <select id="reportClaimStatus" class="hiu-in">
                             <option value="all">الجميع</option>
-                            <option value="not_claimed">غير مطالب بها</option>
+                            <option value="not_claimed">غير مطالب بها (بانتظار المطالبة)</option>
                             <option value="claimed">مطالب بها - قيد الانتظار</option>
                             <option value="closed">مغلقة - معتمدة</option>
                             <option value="modified">معدّلة (مرتجع)</option>
                             <option value="rejected">مرفوضة</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">المريض</label>
-                        <input type="text" id="reportClaimPatient" placeholder="اسم المريض" class="w-full p-2 border rounded">
-                    </div>
-                    <div class="flex items-end">
-                        <button onclick="generateClaimsReport()" class="bg-indigo-600 text-white px-4 py-2 rounded w-full">إنشاء التقرير</button>
-                    </div>
+                        </select></div>
+                    <div class="hiu-field"><label class="hiu-lbl">المريض</label><input type="text" id="reportClaimPatient" placeholder="اسم المريض" class="hiu-in"></div>
+                    <button onclick="generateClaimsReport()" class="hiu-btn hiu-btn-primary">إنشاء التقرير</button>
                 </div>
-
-                <div id="claimsReportResults" class="overflow-x-auto">
-                    <div class="text-center text-gray-400 py-8">اختر الفترة لعرض التقرير</div>
-                </div>
+              </div>
+              <div id="claimsReportResults"><div class="hiu-empty">اختر الفترة لعرض التقرير</div></div>
             </div>
         `;
 
@@ -131,7 +119,7 @@
             return;
         }
 
-        container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري تحميل البيانات...</p></div>';
+        container.innerHTML = '<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">جاري تحميل البيانات...</div></div></div>';
 
         try {
             if (status === 'not_claimed') {
@@ -142,7 +130,7 @@
         } catch(e) {
             if (seq !== _reportSeq) return;
             console.error('Report error:', e);
-            container.innerHTML = '<div class="text-center text-red-500 py-10">حدث خطأ في تحميل البيانات</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty bad">حدث خطأ في تحميل البيانات</div></div>';
             window.showToast('خطأ في إنشاء التقرير: ' + esc(errMsg(e)), 'error');
         }
     }
@@ -152,10 +140,10 @@
     async function _reportNotClaimed(dateFrom, dateTo, patientNameFilter, container, seq) {
         let url = `${SUPABASE_URL}/rest/v1/purchases` +
             `?select=id,quantity,unit_price,service_date,approval_id,` +
-            `approvals!inner(approval_number,issue_date,expiry_date,patient_id),` +
+            `approvals!inner(approval_number,issue_date,expiry_date,status,patient_id),` +
             `custom_item_name,custom_type_id,stay_from,stay_to,` +
             `service_items_backup(item_name)` +
-            `&claim_id=is.null&is_refunded=neq.true` +
+            `&claim_id=is.null&is_refunded=not.is.true` +
             `&order=service_date.desc,id.desc`;
         if (dateFrom) url += `&service_date=gte.${encodeURIComponent(dateFrom)}`;
         if (dateTo)   url += `&service_date=lte.${encodeURIComponent(dateTo)}`;
@@ -164,7 +152,7 @@
         if (seq !== _reportSeq) return;
 
         if (purchases.length === 0) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty">لا توجد بيانات</div></div>';
             return;
         }
 
@@ -185,47 +173,44 @@
 
     function displayNotClaimedReport(purchases, container) {
         if (!purchases.length) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty">لا توجد بيانات</div></div>';
             return;
         }
-
-        const totalValue = purchases.reduce((sum, p) => sum + num(p.quantity) * num(p.unit_price), 0);
+        const val = p => num(p.quantity) * num(p.unit_price);
+        const today = localISO(new Date());
+        // the SAME rule the claims screen uses: only purchases of approvals that have already expired go into the next monthly claim
+        const due = p => (window.HIUI ? window.HIUI.isExpired(p.approvals, today) : (p.approvals?.expiry_date && p.approvals.expiry_date < today));
+        const dueRows = purchases.filter(due), waitRows = purchases.filter(p => !due(p));
+        const sum = rows => rows.reduce((t, p) => t + val(p), 0);
+        const kpi = (l, v, s) => `<div class="hiu-kpi"><div class="l">${esc(l)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`;
 
         container.innerHTML = `
-            <div class="mb-4 p-3 bg-blue-50 rounded-lg">
-                <strong>إجمالي المشتريات غير المطالب بها:</strong> ${purchases.length} عملية |
-                <strong>القيمة الإجمالية:</strong> ${fmt(totalValue)} ج.م
+            <div class="hiu-kpis">
+                ${kpi('كل الصرف غير المطالب به', fmt(sum(purchases)) + ' ج.م', purchases.length + ' عملية')}
+                ${kpi('داخل مطالبة الشهر القادم', fmt(sum(dueRows)) + ' ج.م', dueRows.length + ' عملية — موافقاتها منتهية')}
+                ${kpi('مؤجّل للشهور التالية', fmt(sum(waitRows)) + ' ج.م', waitRows.length + ' عملية — موافقاتها سارية')}
             </div>
-            <div class="overflow-x-auto">
-            <table class="w-full text-sm border">
-                <thead class="bg-gray-100">
-                    <tr>
-                        <th class="p-3 border text-right">المريض</th>
-                        <th class="p-3 border text-right">الرقم القومي</th>
-                        <th class="p-3 border text-right">رقم الموافقة</th>
-                        <th class="p-3 border text-right">الصنف</th>
-                        <th class="p-3 border text-right">الكمية</th>
-                        <th class="p-3 border text-right">سعر الوحدة</th>
-                        <th class="p-3 border text-right">الإجمالي</th>
-                        <th class="p-3 border text-right">تاريخ الخدمة</th>
-                    </tr>
-                </thead>
+            <div class="hiu-card" style="padding:0"><div class="hiu-twrap" style="border:0">
+            <table class="hiu-table">
+                <thead><tr>
+                    <th>المريض</th><th>الرقم القومي</th><th>رقم الموافقة</th><th>حالة الموافقة</th><th>الصنف</th>
+                    <th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>تاريخ الخدمة</th>
+                </tr></thead>
                 <tbody>
                     ${purchases.map(p => `
-                        <tr class="border-b">
-                            <td class="p-3">${esc(p.patient?.name || 'غير معروف')}</td>
-                            <td class="p-3 font-mono">${esc(p.patient?.national_id || '-')}</td>
-                            <td class="p-3 font-mono">${esc(p.approvals?.approval_number || '-')}</td>
-                            <td class="p-3">${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}${p.custom_item_name ? ' <span class="text-xs text-amber-700">(صنف آخر)</span>' : ''}${p.stay_from && p.stay_to ? `<div class="text-xs text-green-700">فترة الإقامة: ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</td>
-                            <td class="p-3 text-center">${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</td>
-                            <td class="p-3 text-center">${fmt(p.unit_price)}${p.stay_from ? ' / يوم' : ''}</td>
-                            <td class="p-3 text-center">${fmt(num(p.quantity) * num(p.unit_price))} ج.م</td>
-                            <td class="p-3">${esc(p.service_date || '-')}</td>
-                        </tr>
-                    `).join('')}
+                        <tr>
+                            <td>${esc(p.patient?.name || 'غير معروف')}</td>
+                            <td class="hiu-num">${esc(p.patient?.national_id || '-')}</td>
+                            <td class="hiu-num">${esc(p.approvals?.approval_number || '-')}</td>
+                            <td>${due(p) ? '<span class="hiu-badge bad">منتهية — تُطالَب</span>' : '<span class="hiu-badge ok">سارية — مؤجلة</span>'}</td>
+                            <td>${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}${p.custom_item_name ? ' <span class="hiu-badge warn">صنف آخر</span>' : ''}${p.stay_from && p.stay_to ? ` <span class="hiu-sub">(${esc(p.stay_from)} ← ${esc(p.stay_to)})</span>` : ''}</td>
+                            <td class="hiu-num">${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</td>
+                            <td class="hiu-num">${fmt(p.unit_price)}${p.stay_from ? ' / يوم' : ''}</td>
+                            <td class="hiu-num">${fmt(val(p))} ج.م</td>
+                            <td class="hiu-num">${esc(window.HIUI ? window.HIUI.fmtDate(p.service_date) : (p.service_date || '-'))}</td>
+                        </tr>`).join('')}
                 </tbody>
-            </table>
-            </div>
+            </table></div></div>
         `;
     }
 
@@ -241,7 +226,7 @@
         if (seq !== _reportSeq) return;
 
         if (claims.length === 0) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty">لا توجد بيانات</div></div>';
             return;
         }
 
@@ -281,64 +266,54 @@
         }
 
         if (!filtered.length) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty">لا توجد بيانات</div></div>';
             return;
         }
 
         const statusLabel = { claimed: 'قيد الانتظار', closed: 'مغلقة - معتمدة', rejected: 'مرفوضة', modified: 'معدّلة (مرتجع)' };
-        const statusColor = { claimed: 'text-amber-700 bg-amber-50', closed: 'text-green-700 bg-green-50', rejected: 'text-red-700 bg-red-50', modified: 'text-orange-700 bg-orange-50' };
+        const statusTone = { claimed: 'warn', closed: 'ok', rejected: 'bad', modified: 'info' };
         const mayClose = canCloseClaims();
         const mayVoid = canVoidClaims();
+        const fd = d => (window.HIUI && d ? window.HIUI.fmtDate(String(d).slice(0, 10)) : (d ? new Date(d).toLocaleDateString('en-GB') : '-'));   // DD/MM/YYYY, same as the printed claim
 
         const totalClaimsValue = filtered.reduce((sum, c) => sum + num(c.total_value), 0);
+        const totalNet = filtered.reduce((sum, c) => sum + num(c.net_total != null ? c.net_total : c.total_value), 0);
 
         container.innerHTML = `
-            ${mayVoid && filtered.some(c => c.status === 'claimed') ? '<div class="mb-3 p-3 rounded-lg bg-red-50 border border-red-200 text-sm">لإزالة مطالبة تجريبية: اضغط <b>إلغاء المطالبة</b> على صفّها (للمطالبات «قيد الانتظار» فقط) — تعود كل فواتيرها إلى «غير مطالب بها».</div>' : ''}
-            <div class="mb-4 p-3 bg-blue-50 rounded-lg">
-                <strong>إجمالي المطالبات:</strong> ${filtered.length} |
-                <strong>القيمة الإجمالية:</strong> ${fmt(totalClaimsValue)} ج.م
+            ${mayVoid && filtered.some(c => c.status === 'claimed') ? '<div class="hiu-notice warn">لإزالة مطالبة تجريبية: اضغط <b>إلغاء المطالبة</b> على صفّها (للمطالبات «قيد الانتظار» فقط) — تعود كل فواتيرها إلى «غير مطالب بها».</div>' : ''}
+            <div class="hiu-kpis">
+                <div class="hiu-kpi"><div class="l">عدد المطالبات</div><div class="v">${filtered.length}</div></div>
+                <div class="hiu-kpi"><div class="l">القيمة الإجمالية</div><div class="v">${fmt(totalClaimsValue)} ج.م</div></div>
+                <div class="hiu-kpi"><div class="l">الصافي بعد الخصم</div><div class="v">${fmt(totalNet)} ج.م</div></div>
             </div>
-            <div class="overflow-x-auto">
-            <table class="w-full text-sm border">
-                <thead class="bg-gray-100">
-                    <tr>
-                        <th class="p-3 border text-right">رقم المطالبة</th>
-                        <th class="p-3 border text-right">تاريخ الإنشاء</th>
-                        <th class="p-3 border text-right">عدد الموافقات</th>
-                        <th class="p-3 border text-right">القيمة الإجمالية</th>
-                        <th class="p-3 border text-right">الصافي بعد الخصم</th>
-                        <th class="p-3 border text-right">الحالة</th>
-                        <th class="p-3 border text-right">تم بواسطة</th>
-                        <th class="p-3 border text-right">إجراءات</th>
-                    </tr>
-                </thead>
+            <div class="hiu-card" style="padding:0"><div class="hiu-twrap" style="border:0">
+            <table class="hiu-table">
+                <thead><tr>
+                    <th>رقم المطالبة</th><th>تاريخ الإنشاء</th><th>عدد الموافقات</th><th>القيمة الإجمالية</th>
+                    <th>الصافي بعد الخصم</th><th>الحالة</th><th>تم بواسطة</th><th>إجراءات</th>
+                </tr></thead>
                 <tbody>
                     ${filtered.map(claim => `
-                        <tr class="border-b">
-                            <td class="p-3 font-mono">${esc(claim.claim_number || claim.id)}</td>
-                            <td class="p-3">${claim.generated_at ? new Date(claim.generated_at).toLocaleDateString('ar-EG') : '-'}</td>
-                            <td class="p-3 text-center">${(claim.claim_approvals || []).length}</td>
-                            <td class="p-3 text-center">${fmt(claim.total_value)} ج.م</td>
-                            <td class="p-3 text-center">${claim.net_total != null ? fmt(claim.net_total) + ' ج.م' : '-'}</td>
-                            <td class="p-3 text-center">
-                                <span class="px-2 py-0.5 rounded text-xs ${statusColor[claim.status] || ''}">
-                                    ${esc(statusLabel[claim.status] || claim.status)}
-                                </span>
-                            </td>
-                            <td class="p-3">${esc(claim.generated_by_name)}</td>
-                            <td class="p-3">
+                        <tr>
+                            <td class="hiu-num"><b>${esc(claim.claim_number || claim.id)}</b></td>
+                            <td class="hiu-num">${esc(fd(claim.generated_at))}</td>
+                            <td class="hiu-num">${(claim.claim_approvals || []).length}</td>
+                            <td class="hiu-num">${fmt(claim.total_value)} ج.م</td>
+                            <td class="hiu-num">${claim.net_total != null ? fmt(claim.net_total) + ' ج.م' : '-'}</td>
+                            <td><span class="hiu-badge ${statusTone[claim.status] || 'mute'}">${esc(statusLabel[claim.status] || claim.status)}</span></td>
+                            <td>${esc(claim.generated_by_name)}</td>
+                            <td style="white-space:nowrap">
                                 ${claim.status === 'claimed' && mayClose
-                                    ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-emerald-600 text-white px-2 py-1 rounded text-xs">إغلاق</button>`
+                                    ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-ok hiu-btn-sm">إغلاق</button>`
                                     : ''}
                                 ${claim.status === 'claimed' && mayVoid
-                                    ? ` <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="voidClaim(this.dataset.claimId, this.dataset.claimNumber)" class="bg-red-600 text-white px-2 py-1 rounded text-xs" title="إلغاء المطالبة وإرجاع فواتيرها إلى «غير مطالب بها»">إلغاء المطالبة</button>`
+                                    ? ` <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="voidClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-danger hiu-btn-sm" title="إلغاء المطالبة وإرجاع فواتيرها إلى «غير مطالب بها»">إلغاء المطالبة</button>`
                                     : ''}
                             </td>
                         </tr>
                     `).join('')}
                 </tbody>
-            </table>
-            </div>
+            </table></div></div>
         `;
     }
 

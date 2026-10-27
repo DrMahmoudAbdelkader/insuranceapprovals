@@ -495,13 +495,15 @@
         const now = new Date();
         const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+        if (window.HIUI) window.HIUI.ensureStyles();
+        section.dir = 'rtl';
         section.innerHTML = `
-        <div class="bg-white rounded-xl shadow p-6" style="max-width:1100px;margin:0 auto;">
-            <h2 style="font-size:16px;font-weight:700;color:#1e293b;margin-bottom:4px;">تدقيق HIS الشهري</h2>
-            <p style="font-size:12px;color:#64748b;margin-bottom:16px;">
+        <div class="hiu-page hiu-card">
+            <div class="hiu-head"><div><div class="hiu-title">تدقيق HIS الشهري</div>
+            <div class="hiu-sub">
                 يعيد سحب وصفات HIS ويكشف الأكواد غير المربوطة ومعاملات تحويل الوحدات المشكوك فيها — إما تلقائياً لشهر كامل،
                 أو لقائمة أكواد MR محددة ترفعها أنت.
-            </p>
+            </div></div></div>
 
             <div style="display:flex;gap:16px;margin-bottom:14px;flex-wrap:wrap;">
                 <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
@@ -517,9 +519,9 @@
             <div id="hisAuditMonthMode" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
                 <div>
                     <label style="display:block;font-size:11px;color:#64748b;margin-bottom:4px;">الشهر</label>
-                    <input id="hisAuditMonth" type="month" value="${defaultMonth}" style="border:1px solid #e5e7eb;border-radius:8px;padding:7px 10px;font-size:13px;">
+                    <input id="hisAuditMonth" type="month" value="${defaultMonth}" class="hiu-in" style="width:auto">
                 </div>
-                <button id="hisAuditRunBtn" style="background:#4f46e5;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;">
+                <button id="hisAuditRunBtn" class="hiu-btn hiu-btn-primary">
                     تشغيل التدقيق
                 </button>
             </div>
@@ -532,7 +534,7 @@
                         </label>
                         <input id="hisAuditMrFile" type="file" accept=".xlsx,.xls" style="font-size:12px;">
                     </div>
-                    <button id="hisAuditManualRunBtn" style="background:#4f46e5;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;">
+                    <button id="hisAuditManualRunBtn" class="hiu-btn hiu-btn-primary">
                         استخراج وتشغيل التدقيق
                     </button>
                 </div>

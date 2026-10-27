@@ -490,16 +490,26 @@
             if (!(await HI.ensureForPatient(pid))) { err('لم يتم حفظ الموافقة: بيانات التأمين الإلزامية لم تُستكمل'); return; }
 
             const status = expiry < localISO() ? 'expired' : 'active';
-            await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, {
+            const created = await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, {
                 patient_id: parseInt(pid, 10), approval_number: v.value, issue_date: issue, expiry_date: expiry,
                 description: desc || null, status, created_by: userId()
-            }, { headers: hdrs() });
+            }, { headers: { ...hdrs(), Prefer: 'return=representation' } });
+            let newApprovalId = Array.isArray(created.data) ? created.data[0]?.id : created.data?.id;
+            if (newApprovalId == null) {          // representation not returned → look the new approval up
+                try { const q = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id&patient_id=eq.${parseInt(pid, 10)}&approval_number=eq.${encodeURIComponent(v.value)}&order=id.desc&limit=1`, { headers: hdrs() }); newApprovalId = q.data?.[0]?.id; } catch (_) { /* best effort */ }
+            }
 
+            if (window.HIDiagnosis) { try { await window.HIDiagnosis.inheritForPatient(pid, M.patient?.national_id); } catch (_) { /* best effort */ } }   // v8: the new approval gets the patient's known diagnosis
             D.invalidate();                                              // the new approval changes the usage counts
             closeModal();
             if (typeof window.loadDashboard === 'function') { try { await window.loadDashboard(); } catch (_) {} }
             await loadApprovals();
             toast('تمت الإضافة', 'success');
+            // v10: the patient's FIRST action in this workflow is the moment to settle the diagnosis: silent when it is known / decided by the clinic rules,
+            // otherwise the «please confirm the diagnosis» dialog — answered once, then stored for the patient and never asked again
+            if (window.HIDiagnosis && newApprovalId != null) {
+                try { const dx = await window.HIDiagnosis.ensureForApproval(newApprovalId); if (dx && dx.status === 'confirmed') await loadApprovals(); } catch (_) { /* never blocks saving */ }
+            }
         } catch (e) { err('خطأ في الإضافة: ' + errMsg(e)); }
         finally { M.saving = false; if ($('hiaSave')) $('hiaSave').disabled = false; }
     }

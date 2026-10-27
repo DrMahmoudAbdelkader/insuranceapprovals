@@ -313,6 +313,7 @@
     let _source = 'LAB', _pharmacy = null, _pharmacyPicked = false, _fileName = '', _title = '', _parsed = null, _summary = null;
     let _check = null, _chkTok = 0;     // result of the "already in the database?" check for the file in the preview
     let _unlinked = null, _batches = null, _cats = null, _priceMsg = null;
+    let _missing = null, _missLoading = false, _missLimit = 100, _missFilter = { type: 'ALL', q: '', only: 'incomplete' }, _prices = null;
 
     // ── IO ──────────────────────────────────────────────────────────────────
     function readWorkbook(file) {
@@ -602,25 +603,117 @@
         _busy = false; render();
     };
 
+    // ── Import of the patient-id mapping workbook ───────────────────────────
+    // One sheet per source (RIS, G-LAB, B-Connect); the patients-table id sits in the LAST column of each sheet.
+    // Each pair (code, patient id) is linked through the existing ext_link_code_by_nid RPC using that patient's
+    // own national ID, so the same rules/uniqueness checks as a manual link apply.
+    const MAP_SRC = (n) => { const k = String(n || '').toUpperCase().replace(/[^A-Z]/g, ''); return k === 'GLAB' ? 'GLAB' : k === 'RIS' ? 'RIS' : (k === 'BCONNECT' || k === 'BCONN') ? 'BCONNECT' : null; };
+    let _mapReport = null;
+    window._ingMapFile = async function (file) {
+        if (!file) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can link codes.' }; return render(); }
+        _busy = true; _msg = null; _mapReport = null; render();
+        try {
+            const wb = await readWorkbook(file);
+            const links = []; const seen = new Set(); let noId = 0, badSheet = [];
+            for (const sn of wb.SheetNames) {
+                const src = MAP_SRC(sn); if (!src) { badSheet.push(sn); continue; }
+                const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' });
+                if (rows.length < 2) continue;
+                const head = rows[0].map(h => clean(h).toLowerCase());
+                const codeCol = Math.max(head.indexOf('code'), 0) || 1;
+                const idCol = rows[0].length - 1;
+                for (const r of rows.slice(1)) {
+                    const code = clean(r[codeCol]); const pid = toNum(r[idCol]);
+                    if (!code) continue;
+                    if (pid == null || pid <= 0) { noId++; continue; }
+                    const k = src + '|' + code; if (seen.has(k)) continue; seen.add(k);
+                    links.push({ source: src, code, patient_id: Math.round(pid), name: clean(r[2]) });
+                }
+            }
+            const ids = [...new Set(links.map(l => l.patient_id))];
+            const nidById = new Map();
+            for (let i = 0; i < ids.length; i += 200) {
+                const part = ids.slice(i, i + 200);
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,national_id&id=in.(${part.join(',')})`, { headers: headers() });
+                (r.data || []).forEach(x => nidById.set(x.id, x.national_id));
+            }
+            const rep = { ok: 0, rows: 0, noPatient: [], noNid: [], failed: [], noId, badSheet };
+            const todo = links.filter(l => {
+                if (!nidById.has(l.patient_id)) { rep.noPatient.push(l); return false; }
+                if (!nidById.get(l.patient_id)) { rep.noNid.push(l); return false; }
+                return true;
+            });
+            for (let i = 0; i < todo.length; i += 8) {
+                await Promise.all(todo.slice(i, i + 8).map(async (l) => {
+                    try {
+                        const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_link_code_by_nid`,
+                            { p_source: l.source, p_code: l.code, p_national_id: String(nidById.get(l.patient_id)) }, { headers: headers({ 'Content-Type': 'application/json' }) });
+                        rep.ok++; rep.rows += Number(r.data && r.data.rows_linked) || 0;
+                        if (r.data && r.data.patient_id && Number(r.data.patient_id) !== l.patient_id) l.warn = `linked to patient #${r.data.patient_id} instead of #${l.patient_id} (duplicate national ID)`;
+                        if (l.warn) rep.failed.push(l);
+                    } catch (e) { const d = e.response && e.response.data; l.err = (d && d.message) || e.message; rep.failed.push(l); }
+                }));
+            }
+            _mapReport = rep;
+            _msg = { type: rep.failed.length || rep.noPatient.length || rep.noNid.length ? 'warn' : 'ok',
+                text: `Mapping file: ${fmt(rep.ok)} of ${fmt(links.length)} codes linked (${fmt(rep.rows)} data rows). Problems: ${fmt(rep.failed.length)} failed/redirected, ${fmt(rep.noPatient.length)} patient ids not found, ${fmt(rep.noNid.length)} patients without a national ID, ${fmt(noId)} rows with no id.` + (badSheet.length ? ` Sheets ignored: ${badSheet.join(', ')}.` : '') };
+            await loadUnlinked();
+        } catch (e) { _msg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; }
+        _busy = false; render();
+    };
+    window._ingMapReport = function () {
+        if (!_mapReport) return;
+        const out = [];
+        _mapReport.failed.forEach(l => out.push({ Problem: l.err || l.warn, System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
+        _mapReport.noPatient.forEach(l => out.push({ Problem: 'patient id not in patients table', System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
+        _mapReport.noNid.forEach(l => out.push({ Problem: 'patient has no national ID, link by hand', System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), 'Problems');
+        XLSX.writeFile(wb, 'mapping_problems.xlsx');
+    };
+
     // ── Price lists ─────────────────────────────────────────────────────────
     async function loadCats() {
         if (_cats) return;
         const r = await axios.get(`${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=id.asc`, { headers: headers() });
         _cats = r.data || [];
     }
+    // The four categories that carry their own price. Every other financial category (all the contracts)
+    // is priced exactly like Economy, so saving an Economy price also fills them (only where they have no price yet).
+    const HIO_ID = 1, ECO_ID = 2, SF_ID = 4, UHIA_ID = 6;
+    const CORE_CATS = [
+        { id: HIO_ID,  label: 'Health insurance', hint: '2017 price list' },
+        { id: SF_ID,   label: 'State fund',       hint: '' },
+        { id: UHIA_ID, label: 'UHIA',             hint: '' },
+        { id: ECO_ID,  label: 'Economy',          hint: 'also fills all contracts' },
+    ];
+    const SERVICE_TYPE_LABEL = { LAB: 'Lab', PA: 'Pathology', SCAN: 'Scan', IR: 'Interventional radiology', MED: 'Medication' };
+    // Sheet name in a price workbook -> service type. IR and MED services never arrive through an upload,
+    // so importing their sheet creates them in the catalog first.
+    const PRICE_SHEETS = { lab: 'LAB', pathology: 'PA', scan: 'SCAN', 'intervention radiology': 'IR', 'intervention_radiology': 'IR', ir: 'IR', medication: 'MED', medications: 'MED' };
+    const CREATE_FROM_SHEET = new Set(['IR', 'MED']);
+    // The nine services the admissions module offers under Interventional Radiology.
+    const IR_SERVICES = ['Pleural / peritoneal tap - بزل سائل (جنب / بطن)', 'Spinal injection - حقن بالعمود الفقري', 'Portcath insertion - تركيب بورت كاث',
+        'Pigtail catheter - تركيب قسطرة بيج تيل', 'Nephrostomy - فغر الكلية (نفروستومي)', 'Biopsy - أخذ عينة موجهة',
+        'Mahurkar catheter - تركيب قسطرة ماهوكار', 'Portcath removal - رفع بورت كاث', 'Clip insertion - تركيب كليب'];
+    const thisYearStart = () => new Date().getFullYear() + '-01-01';
+    const CAT_FIELDS = 'service_catalog?select=id,service_type,service_name&active=eq.true&service_type=in.(LAB,PA,SCAN,IR,MED)&order=service_type.asc,service_name.asc,id.asc';
+
     async function downloadPriceTemplate() {
         await loadCats();
         const [cat, pr] = await Promise.all([
-            axios.get(`${SUPABASE_URL}/rest/v1/service_catalog?select=id,service_type,service_name&active=eq.true&order=service_type.asc,service_name.asc&limit=5000`, { headers: headers() }),
-            axios.get(`${SUPABASE_URL}/rest/v1/service_prices?select=catalog_id,financial_category_id,price,effective_from&order=effective_from.desc&limit=50000`, { headers: headers() }),
+            fetchAll(CAT_FIELDS),
+            fetchAll(`service_prices?select=catalog_id,financial_category_id,price,effective_from&order=effective_from.desc,id.desc`),
         ]);
         const latest = new Map();
-        (pr.data || []).forEach(p => { const k = p.catalog_id + '|' + p.financial_category_id; if (!latest.has(k)) latest.set(k, p.price); });
+        pr.forEach(p => { const k = p.catalog_id + '|' + p.financial_category_id; if (!latest.has(k)) latest.set(k, p.price); });
         const wb = XLSX.utils.book_new();
-        const sheets = { LAB: 'Lab', PA: 'Pathology', SCAN: 'Scan' };
+        const sheets = { LAB: 'Lab', PA: 'Pathology', SCAN: 'Scan', IR: 'Intervention Radiology', MED: 'Medication' };
         Object.keys(sheets).forEach(t => {
+            const items = cat.filter(c => c.service_type === t);
+            if (t === 'MED' && !items.length) return;
             const aoa = [['Service name', ..._cats.map(c => c.category_name)]];
-            (cat.data || []).filter(c => c.service_type === t).forEach(c => aoa.push([c.service_name, ..._cats.map(k => latest.get(c.id + '|' + k.id) ?? '')]));
+            items.forEach(c => aoa.push([c.service_name, ..._cats.map(k => latest.get(c.id + '|' + k.id) ?? '')]));
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), sheets[t]);
         });
         XLSX.writeFile(wb, 'price_list_template.xlsx');
@@ -631,13 +724,24 @@
         try {
             await loadCats();
             const wb = await readWorkbook(file);
-            const sheetType = { lab: 'LAB', pathology: 'PA', scan: 'SCAN' };
             const catByName = new Map(_cats.map(c => [clean(c.category_name).toLowerCase(), c.id]));
-            const cat = await axios.get(`${SUPABASE_URL}/rest/v1/service_catalog?select=id,service_type,service_name&limit=5000`, { headers: headers() });
-            const idByKey = new Map((cat.data || []).map(c => [c.service_type + '|' + clean(c.service_name), c.id]));
+            // 1. create the services of the IR / Medication sheets that are not in the catalog yet
+            const toCreate = [];
+            for (const sn of wb.SheetNames) {
+                const type = PRICE_SHEETS[sn.trim().toLowerCase()];
+                if (!type || !CREATE_FROM_SHEET.has(type)) continue;
+                XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' }).slice(1).forEach(r => { const n = clean(r[0]); if (n) toCreate.push({ service_type: type, service_name: n }); });
+            }
+            if (toCreate.length) {
+                try { await upsert('service_catalog', 'service_type,service_name', uniqueBy(toCreate, r => r.service_type + '|' + r.service_name), true); }
+                catch (e) { throw new Error('Could not add Intervention Radiology / Medication services to the catalog (' + ((e.response && e.response.data && e.response.data.message) || e.message) + '). The service_catalog.service_type column may only allow LAB, PA and SCAN: widen that check first.'); }
+            }
+            const cat = await fetchAll(`service_catalog?select=id,service_type,service_name&order=id.asc`);
+            const idByKey = new Map(cat.map(c => [c.service_type + '|' + clean(c.service_name), c.id]));
+            const existing = new Set((await fetchAll(`service_prices?select=catalog_id,financial_category_id&effective_from=eq.${thisYearStart()}`)).map(p => p.catalog_id + '|' + p.financial_category_id));
             const out = []; const unknownHdr = new Set(); let unknownSvc = 0, blank = 0;
             for (const sn of wb.SheetNames) {
-                const type = sheetType[sn.trim().toLowerCase()]; if (!type) continue;
+                const type = PRICE_SHEETS[sn.trim().toLowerCase()]; if (!type) continue;
                 const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' });
                 const head = rows[0] || [];
                 for (const r of rows.slice(1)) {
@@ -649,16 +753,116 @@
                         if (!catId) { unknownHdr.add(clean(head[c])); continue; }
                         const p = toNum(r[c]); if (p == null || r[c] === '') { blank++; continue; }
                         if (p < 0) continue;
-                        out.push({ catalog_id: cid, financial_category_id: catId, price: p, effective_from: new Date().getFullYear() + '-01-01' });
+                        out.push({ catalog_id: cid, financial_category_id: catId, price: p, effective_from: thisYearStart() });
                     }
                 }
             }
             if (out.length) await upsert('service_prices', 'catalog_id,financial_category_id,effective_from', out);
-            _priceMsg = { type: out.length ? 'ok' : 'error', text: `${fmt(out.length)} prices saved (effective 1 Jan of this year; change effective_from in the table for mid-year changes). ` +
-                `${fmt(blank)} blank cells skipped. ` + (unknownHdr.size ? `Columns not matching any financial category: ${[...unknownHdr].join(', ')}. ` : '') +
+            _missing = null; _prices = null;
+            _priceMsg = { type: out.length ? 'ok' : 'error', text: `${fmt(out.length)} prices saved (effective ${thisYearStart()}; change effective_from in the table for mid-year changes). ` +
+                `${fmt(blank)} blank cells skipped. ` + (toCreate.length ? `${fmt(uniqueBy(toCreate, r => r.service_type + '|' + r.service_name).length)} IR/medication services ensured in the catalog. ` : '') +
+                (unknownHdr.size ? `Columns not matching any financial category: ${[...unknownHdr].join(', ')}. ` : '') +
                 (unknownSvc ? `${unknownSvc} service names not in the catalog were ignored.` : '') };
         } catch (e) { _priceMsg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; }
         _busy = false; render();
+        if (_tab === 'prices' && !_missing) loadMissing();
+    }
+
+    // ── Services that still need a price (type the price in, it is saved where the leakage monitor reads it) ──
+    async function loadMissing() {
+        if (_missLoading) return; _missLoading = true; _missing = null; render();
+        try {
+            await loadCats();
+            const [cat, pr] = await Promise.all([
+                fetchAll(CAT_FIELDS),
+                fetchAll(`service_prices?select=catalog_id,financial_category_id,price,effective_from&order=effective_from.desc,id.desc`),
+            ]);
+            _prices = new Map();
+            pr.forEach(p => { const k = p.catalog_id + '|' + p.financial_category_id; if (!_prices.has(k)) _prices.set(k, p.price); });
+            _missing = cat;
+        } catch (e) { _priceMsg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; _missing = []; }
+        _missLoading = false; render();
+    }
+    const missingCats = (c) => CORE_CATS.filter(k => !(_prices.get(c.id + '|' + k.id) > 0)).map(k => k.id);
+    function missingList() {
+        const q = clean(_missFilter.q).toLowerCase();
+        return (_missing || []).filter(c => (_missFilter.type === 'ALL' || c.service_type === _missFilter.type) &&
+            (!q || c.service_name.toLowerCase().includes(q)) &&
+            (_missFilter.only === 'all' || missingCats(c).length));
+    }
+    window._ingMissFilter = (k, v) => { _missFilter[k] = v; _missLimit = 100; render(); };
+    window._ingMissMore = () => { _missLimit += 200; render(); };
+    window._ingMissReload = () => { _missing = null; loadMissing(); };
+    window._ingAddIr = async function () {
+        if (!canWrite()) return;
+        _busy = true; _priceMsg = null; render();
+        try {
+            await upsert('service_catalog', 'service_type,service_name', IR_SERVICES.map(n => ({ service_type: 'IR', service_name: n })), true);
+            _priceMsg = { type: 'ok', text: 'Interventional radiology services are in the catalog. Type their prices in the list below.' };
+            _missing = null; await loadMissing();
+        } catch (e) { _priceMsg = { type: 'error', text: 'Could not add IR services: ' + ((e.response && e.response.data && e.response.data.message) || e.message) + ' (service_catalog.service_type may need to allow IR and MED).' }; }
+        _busy = false; render();
+    };
+    async function savePriceRows(catalogIds) {
+        if (!canWrite()) { _priceMsg = { type: 'error', text: 'Only admin, manager or owner can save prices.' }; return render(); }
+        const eff = thisYearStart(), out = [], others = _cats.filter(c => ![HIO_ID, SF_ID, UHIA_ID, ECO_ID].includes(c.id));
+        for (const cid of catalogIds) {
+            let ecoNew = null;
+            for (const k of CORE_CATS) {
+                const el = document.getElementById(`ingP_${cid}_${k.id}`); if (!el || el.value === '') continue;
+                const v = toNum(el.value); if (v == null || v < 0) continue;
+                const old = _prices.get(cid + '|' + k.id);
+                if (old != null && Number(old) === v) continue;
+                out.push({ catalog_id: cid, financial_category_id: k.id, price: v, effective_from: eff });
+                if (k.id === ECO_ID) ecoNew = v;
+            }
+            // every contract category follows Economy, but never overwrites a price it already has
+            if (ecoNew != null) others.forEach(c => { if (_prices.get(cid + '|' + c.id) == null) out.push({ catalog_id: cid, financial_category_id: c.id, price: ecoNew, effective_from: eff }); });
+        }
+        if (!out.length) { _priceMsg = { type: 'warn', text: 'Nothing new to save.' }; return render(); }
+        _busy = true; _priceMsg = null; render();
+        try {
+            await upsert('service_prices', 'catalog_id,financial_category_id,effective_from', out);
+            out.forEach(r => _prices.set(r.catalog_id + '|' + r.financial_category_id, r.price));
+            _priceMsg = { type: 'ok', text: `${fmt(out.length)} prices saved.` };
+        } catch (e) { _priceMsg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; }
+        _busy = false; render();
+    }
+    window._ingSavePrice = (cid) => savePriceRows([cid]);
+    window._ingSaveShown = () => savePriceRows(missingList().slice(0, _missLimit).map(c => c.id));
+    window._ingMissExport = function () {
+        const list = missingList();
+        const aoa = [['Type', 'Service name', 'Missing', ...CORE_CATS.map(k => k.label)]];
+        list.forEach(c => aoa.push([SERVICE_TYPE_LABEL[c.service_type] || c.service_type, c.service_name,
+            missingCats(c).map(id => CORE_CATS.find(k => k.id === id).label).join(', '), ...CORE_CATS.map(k => _prices.get(c.id + '|' + k.id) ?? '')]));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Needs price');
+        XLSX.writeFile(wb, 'services_needing_price.xlsx');
+    };
+    function missingView() {
+        if (_missLoading || !_missing) return `<div class="text-sm text-gray-500 mt-5">Loading services…</div>`;
+        const all = _missing, list = missingList(), shown = list.slice(0, _missLimit);
+        const incomplete = all.filter(c => missingCats(c).length);
+        const typeOpt = (v, l) => `<option value="${v}" ${_missFilter.type === v ? 'selected' : ''}>${l}</option>`;
+        const by = {}; incomplete.forEach(c => { by[c.service_type] = (by[c.service_type] || 0) + 1; });
+        const counts = Object.keys(by).map(t => `${SERVICE_TYPE_LABEL[t] || t}: <b>${fmt(by[t])}</b>`).join(' · ');
+        const inp = (c, k) => { const cur = _prices.get(c.id + '|' + k.id); const miss = !(cur > 0);
+            return `<input id="ingP_${c.id}_${k.id}" type="number" step="0.01" min="0" value="${cur != null ? esc(cur) : ''}" placeholder="${miss ? 'missing' : ''}" class="border rounded px-2 py-1 text-xs w-24 text-right ${miss ? 'bg-amber-50 border-amber-300' : ''}" ${canWrite() ? '' : 'disabled'}>`; };
+        return `<div class="mt-6 border-t pt-4">
+            <div class="font-semibold">Services that still need a price</div>
+            <div class="text-xs text-gray-600 mt-1">${incomplete.length ? `${fmt(incomplete.length)} services miss at least one of the four prices. ${counts}` : '<span class="text-emerald-700">Every service in the catalog has all four prices.</span>'}
+            Contract categories take the Economy price automatically when you save Economy. Leakage findings for these services stay "no price on file" until a price is saved.</div>
+            <div class="flex gap-2 items-center flex-wrap mt-3">
+                <select class="border rounded px-2 py-1.5 text-sm" onchange="_ingMissFilter('type', this.value)">${typeOpt('ALL', 'All types')}${Object.keys(SERVICE_TYPE_LABEL).map(t => typeOpt(t, SERVICE_TYPE_LABEL[t])).join('')}</select>
+                <select class="border rounded px-2 py-1.5 text-sm" onchange="_ingMissFilter('only', this.value)"><option value="incomplete" ${_missFilter.only === 'incomplete' ? 'selected' : ''}>Only incomplete</option><option value="all" ${_missFilter.only === 'all' ? 'selected' : ''}>All services</option></select>
+                <input class="border rounded px-2 py-1.5 text-sm w-56" placeholder="Search service name" value="${esc(_missFilter.q)}" onchange="_ingMissFilter('q', this.value)">
+                <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingMissExport()">Download list</button>
+                <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingMissReload()">Reload</button>
+                <button class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-sm disabled:opacity-50" onclick="_ingSaveShown()" ${_busy || !canWrite() ? 'disabled' : ''}>Save all typed prices on this page</button>
+            </div>
+            <div class="overflow-x-auto mt-3"><table class="w-full text-sm"><thead class="text-xs text-gray-500 text-left"><tr><th class="px-2 py-1">Service</th>${CORE_CATS.map(k => `<th class="px-2 py-1 text-right">${k.label}${k.hint ? `<div class="font-normal text-gray-400">${k.hint}</div>` : ''}</th>`).join('')}<th></th></tr></thead><tbody>
+            ${shown.map(c => `<tr class="border-t"><td class="px-2 py-1.5">${esc(c.service_name)}<div class="text-xs text-gray-400">${esc(SERVICE_TYPE_LABEL[c.service_type] || c.service_type)}</div></td>${CORE_CATS.map(k => `<td class="px-2 py-1.5 text-right">${inp(c, k)}</td>`).join('')}<td class="px-2 py-1.5"><button class="px-2 py-1 rounded bg-emerald-600 text-white text-xs" onclick="_ingSavePrice(${c.id})" ${_busy || !canWrite() ? 'disabled' : ''}>Save</button></td></tr>`).join('') || '<tr><td class="px-2 py-3 text-gray-500" colspan="6">Nothing to show.</td></tr>'}
+            </tbody></table></div>
+            ${list.length > shown.length ? `<button class="mt-3 px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingMissMore()">Show more (${fmt(list.length - shown.length)} left)</button>` : ''}</div>`;
     }
     window._ingPriceTemplate = () => downloadPriceTemplate().catch(e => { _priceMsg = { type: 'error', text: e.message }; render(); });
     window._ingPriceFile = (f) => importPrices(f);
@@ -669,6 +873,7 @@
         try {
             if (t === 'unlinked' && !_unlinked) await loadUnlinked();
             if (t === 'history' && !_batches) await loadBatches();
+            if (t === 'prices' && !_missing) loadMissing();
         } catch (e) { _msg = { type: 'error', text: e.message }; }
         render();
     };
@@ -772,6 +977,9 @@
             <div class="flex gap-2 items-center"><select class="border rounded px-2 py-1.5 text-sm" onchange="_ingRevFilter(this.value)">${opt('ALL', 'All reasons')}${Object.keys(REASONS).map(k => opt(k, REASONS[k][0])).join('')}</select>
             <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRevExport()">Download Excel</button>
             <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRelink()" ${_busy || !canWrite() ? 'disabled' : ''}>Re-link all</button></div></div>
+            <div class="flex gap-3 items-center flex-wrap mb-4 text-sm bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2"><span class="text-gray-700">Upload the mapping workbook (patient id in the last column of each sheet):</span>
+            <input type="file" accept=".xlsx" onchange="_ingMapFile(this.files[0]); this.value=''" ${_busy || !canWrite() ? 'disabled' : ''}>
+            ${_mapReport && (_mapReport.failed.length + _mapReport.noPatient.length + _mapReport.noNid.length) ? '<button class="px-3 py-1.5 rounded-lg bg-gray-100 text-xs" onclick="_ingMapReport()">Download problems</button>' : ''}</div>
             ${block('BCONNECT')}${block('GLAB')}${block('RIS')}</div>`;
     }
 
@@ -785,11 +993,13 @@
     function pricesView() {
         return `<div class="bg-white rounded-xl shadow p-5">
             ${banner(_priceMsg)}
-            <p class="text-sm text-gray-600">Every lab test, pathology test and scan service that appears in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category, and upload it back. Columns are matched by the exact category name in your financial categories table.</p>
+            <p class="text-sm text-gray-600">Every lab test, pathology test and scan service that appears in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category, and upload it back. Columns are matched by the exact category name in your financial categories table. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services in the catalog when uploaded.</p>
             <div class="mt-3 flex gap-3 items-center flex-wrap">
                 <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingPriceTemplate()">Download price sheet</button>
                 <input type="file" accept=".xlsx" class="text-sm" onchange="_ingPriceFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}>
-            </div></div>`;
+                <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingAddIr()" ${_busy || !canWrite() ? 'disabled' : ''}>Add the 9 interventional radiology services</button>
+            </div>
+            ${missingView()}</div>`;
     }
 
     function render() {

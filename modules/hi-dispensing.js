@@ -1552,6 +1552,12 @@
             if (btn) { btn.disabled = false; btn.classList.remove('opacity-50'); btn.innerHTML = btnHtml; }
         }
 
+        // v8: the dispensing is saved — now make sure the patient's diagnosis is known (silent when it already is; otherwise a
+        // «please confirm» dialog with the suggested diagnosis + a dropdown). Never blocks and never fails the save.
+        if (saved && window.HIDiagnosis) {
+            try { await window.HIDiagnosis.ensureForApproval(approvalId); } catch (e) { console.warn('diagnosis check skipped:', e); }
+        }
+
         // dashboard refresh is best-effort and must never look like a save failure
         if (saved && typeof window.loadDashboard === 'function') {
             try { await window.loadDashboard(); } catch (e) { console.warn('dashboard refresh failed (data was saved):', e); }

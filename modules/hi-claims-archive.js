@@ -39,8 +39,8 @@
         const [y, m, d] = iso.split('-').map(Number);
         return localISO(new Date(y, m - 1, d + 1));
     }
-    const dShort = v => (v ? new Date(v).toLocaleDateString('ar-EG') : '-');
-    const dLong  = v => (v ? new Date(v).toLocaleString('ar-EG') : '-');
+    const dShort = v => (v ? (window.HIUI ? window.HIUI.fmtDate(String(v).slice(0, 10)) : new Date(v).toLocaleDateString('en-GB')) : '-');   // DD/MM/YYYY like every other screen and the printed claim
+    const dLong  = v => { if (!v) return '-'; const d = new Date(v); return dShort(v) + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 
     async function getAll(url) {
         if (typeof window.fetchAllPages === 'function') return window.fetchAllPages(url, getHeaders());
@@ -75,40 +75,25 @@
         const archiveSection = document.createElement('div');
         archiveSection.id = 'archiveClaimsSection';
         archiveSection.className = 'section hidden';
+        if (window.HIUI) window.HIUI.ensureStyles();
+        archiveSection.dir = 'rtl';
         archiveSection.innerHTML = `
-            <div class="bg-white rounded-xl shadow p-6">
-                <h2 class="text-2xl font-bold mb-6">📦 أرشيف المطالبات المغلقة - Closed Claims Archive</h2>
-
-                <div class="grid md:grid-cols-4 gap-4 mb-6">
-                    <div>
-                        <label class="block text-sm font-medium mb-2">من تاريخ (تاريخ الإغلاق)</label>
-                        <input type="date" id="archiveClaimDateFrom" class="w-full p-2 border rounded">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">إلى تاريخ</label>
-                        <input type="date" id="archiveClaimDateTo" class="w-full p-2 border rounded">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium mb-2">رقم المطالبة</label>
-                        <input type="text" id="archiveClaimNumber" placeholder="رقم المطالبة" class="w-full p-2 border rounded">
-                    </div>
-                    <div class="flex items-end">
-                        <button onclick="loadArchiveClaims()" class="bg-indigo-600 text-white px-4 py-2 rounded w-full">🔍 بحث</button>
-                    </div>
+            <div class="hiu-page">
+              <div class="hiu-card">
+                <div class="hiu-head"><div><div class="hiu-title">📦 أرشيف المطالبات المغلقة</div>
+                  <div class="hiu-sub">المطالبات التي أُغلقت واعتُمدت — Closed Claims Archive</div></div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button onclick="exportArchiveClaimsToExcel()" class="hiu-btn hiu-btn-ok">📊 تصدير Excel</button>
+                    <button onclick="printArchiveClaims()" class="hiu-btn hiu-btn-ghost">🖨️ طباعة</button>
+                  </div></div>
+                <div class="hiu-toolbar">
+                    <div class="hiu-field"><label class="hiu-lbl">من تاريخ (تاريخ الإغلاق)</label><input type="date" id="archiveClaimDateFrom" class="hiu-in"></div>
+                    <div class="hiu-field"><label class="hiu-lbl">إلى تاريخ</label><input type="date" id="archiveClaimDateTo" class="hiu-in"></div>
+                    <div class="hiu-field"><label class="hiu-lbl">رقم المطالبة</label><input type="text" id="archiveClaimNumber" placeholder="مثال: NOV-2026" class="hiu-in"></div>
+                    <button onclick="loadArchiveClaims()" class="hiu-btn hiu-btn-primary">🔍 بحث</button>
                 </div>
-
-                <div class="mb-4 flex gap-3">
-                    <button onclick="exportArchiveClaimsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded text-sm">
-                        📊 تصدير Excel
-                    </button>
-                    <button onclick="printArchiveClaims()" class="bg-gray-600 text-white px-4 py-2 rounded text-sm">
-                        🖨️ طباعة
-                    </button>
-                </div>
-
-                <div id="archiveClaimsResults" class="overflow-x-auto max-h-[500px] overflow-y-auto">
-                    <div class="text-center text-gray-400 py-8">اختر الفترة لعرض الأرشيف</div>
-                </div>
+              </div>
+              <div id="archiveClaimsResults"><div class="hiu-empty">اختر الفترة لعرض الأرشيف</div></div>
             </div>
         `;
 
@@ -120,7 +105,7 @@
     async function loadArchiveClaims() {
         const container = document.getElementById('archiveClaimsResults');
         if (!canView()) {
-            container.innerHTML = '<div class="text-center text-amber-600 py-8">غير مصرح لك بعرض الأرشيف</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty warn">غير مصرح لك بعرض الأرشيف</div></div>';
             return;
         }
 
@@ -134,7 +119,7 @@
         }
 
         const seq = ++_seq;
-        container.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري التحميل...</p></div>';
+        container.innerHTML = '<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">جاري التحميل...</div></div></div>';
 
         try {
             let query = `${SUPABASE_URL}/rest/v1/financial_claims?select=*&status=eq.closed&order=closed_at.desc,id.desc`;
@@ -174,7 +159,7 @@
             if (seq !== _seq) return;
             console.error('Error loading archive:', e);
             currentArchiveData = [];
-            container.innerHTML = '<div class="text-center text-red-500 py-8">حدث خطأ في تحميل الأرشيف</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty bad">حدث خطأ في تحميل الأرشيف</div></div>';
             toast('خطأ في تحميل الأرشيف: ' + esc(errMsg(e)), 'error');
         }
     }
@@ -183,54 +168,40 @@
         const container = document.getElementById('archiveClaimsResults');
 
         if (data.length === 0) {
-            container.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد مطالبات مغلقة في هذه الفترة</div>';
+            container.innerHTML = '<div class="hiu-card"><div class="hiu-empty">لا توجد مطالبات مغلقة في هذه الفترة</div></div>';
             return;
         }
 
         const totalValue = data.reduce((sum, c) => sum + num(c.total_value), 0);
 
         container.innerHTML = `
-            <div class="mb-4 p-3 bg-blue-50 rounded-lg">
-                <strong>📊 إجمالي المطالبات المغلقة:</strong> ${data.length} |
-                <strong>💰 إجمالي القيمة:</strong> ${fmt(totalValue)} ج.م
+            <div class="hiu-kpis">
+                <div class="hiu-kpi"><div class="l">المطالبات المغلقة</div><div class="v">${data.length}</div></div>
+                <div class="hiu-kpi"><div class="l">إجمالي القيمة</div><div class="v">${fmt(totalValue)} ج.م</div></div>
             </div>
-            <div class="overflow-x-auto">
-                <table class="w-full text-sm border">
-                    <thead class="bg-gray-100 sticky top-0">
-                        <tr>
-                            <th class="p-2 border">رقم المطالبة</th>
-                            <th class="p-2 border">الفترة</th>
-                            <th class="p-2 border">عدد الموافقات</th>
-                            <th class="p-2 border">القيمة الإجمالية</th>
-                            <th class="p-2 border">تاريخ الإنشاء</th>
-                            <th class="p-2 border">تاريخ الإغلاق</th>
-                            <th class="p-2 border">تم بواسطة</th>
-                            <th class="p-2 border">تفاصيل</th>
-                        </tr>
-                    </thead>
+            <div class="hiu-card" style="padding:0"><div class="hiu-twrap" style="border:0">
+                <table class="hiu-table">
+                    <thead><tr>
+                        <th>رقم المطالبة</th><th>الفترة</th><th>عدد الموافقات</th><th>القيمة الإجمالية</th>
+                        <th>تاريخ الإنشاء</th><th>تاريخ الإغلاق</th><th>تم بواسطة</th><th>تفاصيل</th>
+                    </tr></thead>
                     <tbody>
                         ${data.map((claim, i) => `
-                            <tr class="border-b">
-                                <td class="p-2 border font-mono">${esc(claim.claim_number)}</td>
-                                <td class="p-2 border">${esc(claim.date_from)} → ${esc(claim.date_to)}</td>
-                                <td class="p-2 border">${esc(claim.total_approvals || 0)}</td>
-                                <td class="p-2 border">${fmt(claim.total_value)} ج.م</td>
-                                <td class="p-2 border">${dShort(claim.generated_at)}</td>
-                                <td class="p-2 border">${dShort(claim.closed_at)}</td>
-                                <td class="p-2 border">${esc(claim.generated_by_name || '-')}</td>
-                                <td class="p-2 border">
-                                    <button onclick="showClaimDetails(${i})" class="text-indigo-600 hover:text-indigo-800">
-                                        📋 تفاصيل
-                                    </button>
-                                </td>
+                            <tr>
+                                <td class="hiu-num"><b>${esc(claim.claim_number)}</b></td>
+                                <td class="hiu-num">${esc(dShort(claim.date_from))} → ${esc(dShort(claim.date_to))}</td>
+                                <td class="hiu-num">${esc(claim.total_approvals || 0)}</td>
+                                <td class="hiu-num">${fmt(claim.total_value)} ج.م</td>
+                                <td class="hiu-num">${dShort(claim.generated_at)}</td>
+                                <td class="hiu-num">${dShort(claim.closed_at)}</td>
+                                <td>${esc(claim.generated_by_name || '-')}</td>
+                                <td><button onclick="showClaimDetails(${i})" class="hiu-btn hiu-btn-ghost hiu-btn-sm">📋 تفاصيل</button></td>
                             </tr>
                         `).join('')}
                     </tbody>
-                    <tfoot class="bg-gray-100 font-bold">
-                        <tr><td colspan="3" class="p-2 border text-left">الإجمالي</td><td class="p-2 border">${fmt(totalValue)} ج.م</td><td colspan="4" class="p-2 border"></td></tr>
-                    </tfoot>
+                    <tfoot><tr><td colspan="3">الإجمالي</td><td class="hiu-num">${fmt(totalValue)} ج.م</td><td colspan="4"></td></tr></tfoot>
                 </table>
-            </div>
+            </div></div>
         `;
     }
 
@@ -245,30 +216,26 @@
 
         const rows = (claim.claim_approvals || []).map(ca => `
             <tr>
-                <td class="p-2">${esc(ca.approvals?.approval_number || '-')}</td>
-                <td class="p-2">${esc(ca.approvals?.patients?.name || '-')}</td>
-                <td class="p-2">${fmt(ca.total_value)} ج.م</td>
+                <td class="hiu-num">${esc(ca.approvals?.approval_number || '-')}</td>
+                <td>${esc(ca.approvals?.patients?.name || '-')}</td>
+                <td class="hiu-num">${fmt(ca.total_value)} ج.م</td>
             </tr>`).join('');
 
         modalContent.innerHTML = `
-            <div class="space-y-3">
-                <div class="grid grid-cols-2 gap-3">
-                    <div><strong>🔢 رقم المطالبة:</strong> ${esc(claim.claim_number)}</div>
-                    <div><strong>📅 تاريخ الإنشاء:</strong> ${dLong(claim.generated_at)}</div>
-                    <div><strong>📅 تاريخ الإغلاق:</strong> ${dLong(claim.closed_at)}</div>
-                    <div><strong>👤 تم بواسطة:</strong> ${esc(claim.generated_by_name || '-')}</div>
-                    <div><strong>📅 الفترة:</strong> ${esc(claim.date_from)} إلى ${esc(claim.date_to)}</div>
-                    <div><strong>✅ الحالة:</strong> <span class="status-open">مغلقة - معتمدة</span></div>
+            <div class="hiu-page" style="display:grid;gap:12px">
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;font-size:13px">
+                    <div><b>🔢 رقم المطالبة:</b> ${esc(claim.claim_number)}</div>
+                    <div><b>📅 تاريخ الإنشاء:</b> ${dLong(claim.generated_at)}</div>
+                    <div><b>📅 تاريخ الإغلاق:</b> ${dLong(claim.closed_at)}</div>
+                    <div><b>👤 تم بواسطة:</b> ${esc(claim.generated_by_name || '-')}</div>
+                    <div><b>📅 الفترة:</b> ${esc(dShort(claim.date_from))} إلى ${esc(dShort(claim.date_to))}</div>
+                    <div><b>الحالة:</b> <span class="hiu-badge ok">مغلقة - معتمدة</span></div>
                 </div>
-                <div><strong>📋 الموافقات المشمولة:</strong></div>
-                <div class="overflow-x-auto">
-                    <table class="w-full text-sm border">
-                        <thead class="bg-gray-100">
-                            <tr><th class="p-2">رقم الموافقة</th><th class="p-2">المريض</th><th class="p-2">القيمة</th></tr>
-                        </thead>
-                        <tbody>
-                            ${rows || '<tr><td colspan="3" class="p-2 text-center">لا توجد بيانات</td></tr>'}
-                        </tbody>
+                <div class="hiu-h" style="margin:0">📋 الموافقات المشمولة</div>
+                <div class="hiu-twrap" style="max-height:50vh">
+                    <table class="hiu-table">
+                        <thead><tr><th>رقم الموافقة</th><th>المريض</th><th>القيمة</th></tr></thead>
+                        <tbody>${rows || '<tr><td colspan="3" style="text-align:center">لا توجد بيانات</td></tr>'}</tbody>
                     </table>
                 </div>
             </div>
@@ -327,11 +294,13 @@
                 th, td { border: 1px solid #ddd; padding: 8px; text-align: right; }
                 th { background-color: #f2f2f2; }
                 button { display: none; }
+                .hiu-kpis { display: flex; gap: 12px; margin: 12px 0; } .hiu-kpi { border: 1px solid #ddd; padding: 8px 12px; } .hiu-kpi .l { font-size: 12px; color: #555; } .hiu-kpi .v { font-weight: 700; }
+                .hiu-twrap { overflow: visible; max-height: none; }
             </style>
             </head>
             <body>
             <h2>📦 أرشيف المطالبات المغلقة</h2>
-            <p>📅 تاريخ التقرير: ${new Date().toLocaleDateString('ar-EG')}</p>
+            <p>📅 تاريخ التقرير: ${dShort(window.HIUI ? window.HIUI.today() : new Date().toISOString())}</p>
             ${content}
             </body>
             </html>`;

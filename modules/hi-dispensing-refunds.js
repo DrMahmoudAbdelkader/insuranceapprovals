@@ -179,8 +179,8 @@
         try {
             let q = `${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,quantity,unit_price,custom_item_name,stay_from,stay_to,claim_id,is_refunded,refund_id,` +
                 `approvals!inner(id,approval_number,patient_id,patients!inner(id,name,national_id)),service_items_backup(item_name)&order=service_date.desc,id.desc&limit=${MAX_ROWS}`;
-            if (mode === 'open') q += '&is_refunded=neq.true&claim_id=is.null';
-            else if (mode === 'claimed') q += '&is_refunded=neq.true&claim_id=not.is.null';
+            if (mode === 'open') q += '&is_refunded=not.is.true&claim_id=is.null';
+            else if (mode === 'claimed') q += '&is_refunded=not.is.true&claim_id=not.is.null';
             else q += '&is_refunded=eq.true';
             if (patientId) q += `&approvals.patient_id=eq.${encodeURIComponent(patientId)}`;
             else if (text.length >= 3) { const v = filterValue(text); if (v) q += `&approvals.patients.name=ilike.*${v}*`; }
