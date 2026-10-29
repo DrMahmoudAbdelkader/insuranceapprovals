@@ -1,6 +1,11 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.7 — (1) BUNDLES: the saved bundles (hi_bundles + hi_bundle_items, built in «تكوين الحِزم») appear as one-click buttons above the service search.
+ *            One click copies ALL the bundle's items into the cart with the bundle quantities and the CURRENT catalogue price; a warning banner asks the user to
+ *            review quantities/prices (every line stays editable), delete the lines he does not want in this bill, or add other items the normal way. Nothing is saved until «حفظ».
+ *        (2) DISPENSING DATE IS NEVER AUTO-FILLED: the field only holds the YEAR («2026-»); the user types month + day (or picks from the 📅 calendar).
+ *            Saving is refused until a real, complete date is entered.
  * v4.5 — history shows each bill as one line with TWO actions: «📋 صرف جديد من هذا الصرف» (copies its items into the cart, saved as a NEW bill, original untouched — the default way to resubmit)
  *        and «✏️ تعديل هذا الصرف نفسه» (in-place edit, v4.4 below).
  * v4.4 — «✏️ استدعاء وتعديل»: recall a past dispensing (one date of the chosen approval) from the history panel, remove / add / change lines, save right away
@@ -114,6 +119,11 @@
     let _custom = false;                                          // true while «صنف آخر» is the selected entry
 
     let _submitting = false;
+    let _bundles = null;        // v4.7: active bundles [{id,name,note,items:[{service_item_id,quantity}]}] — null until loaded
+    let _bundleErr = false;     // bundles could not be read (table missing / no permission) → the box stays hidden
+    let _bundleBusy = false;
+    let _bundleNames = [];      // bundles added to the CURRENT cart
+    let _bundleAck = true;      // false while a bundle was added and the user has not confirmed he reviewed quantities/prices
     let _copyFrom = null;       // v4.5: {date} while the cart holds a COPY of a past bill that will be saved as a NEW bill (the original is never touched)
     let _edit = null;           // v4.4: {approvalId, date, rows:{id→original row}} while a past dispensing is recalled for editing; null = normal new dispensing
     let _histGroups = [];       // previous dispensings (bills) of the history panel currently shown — source for «استدعاء»
@@ -185,8 +195,86 @@
     }
     const approvalIsExpired = (a, today) => !!a && (a.status !== 'active' || (a.expiry_date && a.expiry_date < today));
 
+    // ══ v4.7 · DISPENSING DATE: never defaulted to today — only the year is pre-filled, the user completes month + day ══
+    function isRealISO(v) {
+        if (!ISO_RE.test(v || '')) return false;
+        const [y, m, d] = v.split('-').map(Number);
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+    }
+    const yearPrefix = () => String(new Date().getFullYear()) + '-';
+    function markDate() {
+        const inp = $('purchaseDate'); if (!inp) return;
+        const ok = isRealISO(inp.value);
+        inp.classList.toggle('pe-date-ok', ok);
+        inp.classList.toggle('pe-date-bad', !ok);
+    }
+    function resetDispenseDate() {
+        const inp = $('purchaseDate'); if (!inp) return;
+        inp.value = yearPrefix();
+        markDate();
+    }
+    // «2026-» → the user types 1 0 2 8 → «2026-10-28». First digit of the month > 1 (or of the day > 3) is zero-padded automatically.
+    function maskDate(raw, deleting) {
+        raw = String(raw || '');
+        const dmy = raw.match(/^\s*(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})\s*$/);            // pasted «28/10/2026» → ISO
+        if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+        const sepEnd = /[-\/.\s]$/.test(raw);
+        const digits = raw.replace(/\D/g, '');
+        const Y = digits.slice(0, 4);
+        const r = digits.slice(4).split('');
+        let M = '', D = '';
+        if (r.length) {
+            if (+r[0] > 1) M = '0' + r.shift();
+            else if (r[0] === '1' && r[1] !== undefined && +r[1] > 2) { M = '01'; r.shift(); }
+            else M = r.splice(0, 2).join('');
+        }
+        if (M.length === 2 && r.length) { if (+r[0] > 3) D = '0' + r.shift(); else D = r.splice(0, 2).join(''); }
+        if (sepEnd && !D && M.length === 1) M = '0' + M;
+        if (sepEnd && D.length === 1) D = '0' + D;
+        let out = Y;
+        if (M) out += '-' + M;
+        if (D) out += '-' + D;
+        if (!deleting && sepEnd && Y.length === 4 && D.length !== 2 && (M.length === 0 || M.length === 2)) out += '-';
+        return out;
+    }
+    function mountDateField() {
+        const inp = $('purchaseDate'); if (!inp || inp.dataset.hiDate) return;
+        inp.dataset.hiDate = '1';
+        const keep = isRealISO(inp.value) ? inp.value : '';
+        try { inp.type = 'text'; } catch (_) { /* very old browser: stays a date input */ }
+        inp.removeAttribute('min'); inp.removeAttribute('max');
+        inp.setAttribute('inputmode', 'numeric'); inp.setAttribute('maxlength', '10'); inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('placeholder', yearPrefix() + 'MM-DD'); inp.dir = 'ltr'; inp.style.textAlign = 'left';
+        // wrapper: [text field][📅] + hidden native calendar + reminder line
+        const wrap = document.createElement('div'); wrap.id = 'hiDateWrap'; wrap.style.cssText = 'display:flex;gap:6px;align-items:stretch;position:relative';
+        inp.parentNode.insertBefore(wrap, inp); wrap.appendChild(inp);
+        inp.style.flex = '1 1 auto'; inp.style.minWidth = '0';
+        const cal = document.createElement('button'); cal.type = 'button'; cal.id = 'hiDateCal'; cal.title = 'اختيار التاريخ من التقويم'; cal.textContent = '📅';
+        const pk = document.createElement('input'); pk.type = 'date'; pk.id = 'hiDatePicker'; pk.tabIndex = -1; pk.setAttribute('aria-hidden', 'true');
+        pk.style.cssText = 'position:absolute;opacity:0;pointer-events:none;width:1px;height:1px;left:0;bottom:0;padding:0;border:0';
+        wrap.appendChild(cal); wrap.appendChild(pk);
+        const hint = document.createElement('div'); hint.id = 'hiDateHint'; hint.dir = 'rtl';
+        hint.innerHTML = '⚠ تاريخ الصرف <b>لا يُملأ تلقائياً</b> — اكتب الشهر واليوم أو اختر من 📅. لن يُحفظ الصرف قبل إدخال التاريخ الصحيح.';
+        wrap.parentNode.insertBefore(hint, wrap.nextSibling);
+        inp.value = keep || yearPrefix(); markDate();
+        cal.addEventListener('click', () => {
+            pk.value = isRealISO(inp.value) ? inp.value : '';
+            try { if (pk.showPicker) pk.showPicker(); else { pk.focus(); pk.click(); } } catch (_) { pk.focus(); pk.click(); }
+        });
+        pk.addEventListener('change', () => { if (pk.value) { inp.value = pk.value; markDate(); updateReady(); } });
+        inp.addEventListener('input', ev => {
+            const del = !!(ev.inputType && ev.inputType.indexOf('delete') === 0);
+            const v = maskDate(inp.value, del);
+            if (v !== inp.value) inp.value = v;
+            markDate();
+        });
+        inp.addEventListener('blur', () => { if (!/\d{4}/.test(inp.value)) inp.value = yearPrefix(); markDate(); });
+    }
+
     function relabelDispenseDate() {
         const inp = $('purchaseDate'); if (!inp) return;
+        mountDateField();
         let lb = document.querySelector('label[for="purchaseDate"]');
         if (!lb && inp.parentNode) lb = inp.parentNode.querySelector('label');
         if (lb && !lb.dataset.hiRelabeled) {
@@ -373,7 +461,7 @@
         } else {
             _edit = null;
             _copyFrom = { date: date || '' };
-            if ($('purchaseDate')) $('purchaseDate').value = '';          // the new bill needs its own dispensing date — chosen on purpose, not inherited
+            resetDispenseDate();                                           // the new bill needs its own dispensing date — chosen on purpose, not inherited
         }
         editBanner();
         renderCartTable();
@@ -449,7 +537,7 @@
         }
         U.toast('تم حفظ التعديل على الصرف السابق', 'success');
         _edit = null; editBanner(); window.cartItems = []; _lastVariant = ''; renderCartTable();
-        if ($('purchaseDate')) $('purchaseDate').value = '';
+        resetDispenseDate();
         updateReady();
         const btn = document.querySelector('[data-act="togglehist"]');       // refresh the open history panel
         if (btn && $('hiHistPanel')) { $('hiHistPanel').innerHTML = ''; await toggleHistory(btn); }
@@ -613,6 +701,27 @@
         #hiReady .pe-rd{border-radius:999px;padding:3px 11px;font-weight:700;background:#f1f5f9;color:#64748b}
         #hiReady .pe-rd.ok{background:#d1fae5;color:#065f46}
         #hiReady .pe-rd.no{background:#fef3c7;color:#92400e}
+
+        /* v4.7 dispensing date */
+        #purchaseForm #purchaseDate.pe-date-bad{border-color:#f59e0b;background:#fffbeb}
+        #purchaseForm #purchaseDate.pe-date-ok{border-color:#10b981;background:#f0fdf4}
+        #hiDateCal{flex:0 0 auto;border:1.5px solid #c7d2fe;background:#eef2ff;border-radius:12px;padding:0 14px;cursor:pointer;font-size:19px;line-height:1}
+        #hiDateCal:hover{background:#e0e7ff}
+        #hiDateHint{margin-top:5px;font-size:11.5px;line-height:1.7;color:#92400e}
+        /* v4.7 bundles */
+        #hiBundleBox:not(:empty){margin:2px 0 12px}
+        .pe-bd{border:1px solid #99f6e4;background:linear-gradient(180deg,#f0fdfa,#f8fffe);border-radius:14px;padding:10px 14px}
+        .pe-bd-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:#475569}
+        .pe-bd-top b{font-size:13px;color:#0f766e}
+        .pe-bd-top button{margin-inline-start:auto;border:0;background:#fff;border-radius:8px;padding:2px 10px;font-weight:700;color:#475569;cursor:pointer}
+        .pe-bd-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;max-height:150px;overflow:auto}
+        .pe-bd-btn{display:inline-flex;align-items:center;gap:8px;border:1.5px solid #5eead4;background:#fff;color:#0f766e;border-radius:11px;padding:7px 12px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
+        .pe-bd-btn:hover{background:#ccfbf1}.pe-bd-btn:disabled{opacity:.5;cursor:wait}
+        .pe-bd-btn small{font-weight:700;color:#64748b;font-size:11px}
+        #hiBundleWarn{margin:10px 0;padding:12px 14px;border:2px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:12px;font-size:13px;font-weight:700;line-height:1.9}
+        #hiBundleWarn button{display:block;margin-top:8px;border:0;background:#059669;color:#fff;border-radius:9px;padding:6px 16px;font-weight:800;cursor:pointer}
+        #cartItemsBody .pe-ln-bd{display:inline-block;font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:#ccfbf1;color:#0f766e;margin-inline-start:6px}
+        #cartItemsBody .pe-ln-np{display:inline-block;font-size:10.5px;font-weight:800;padding:1px 8px;border-radius:999px;background:#fee2e2;color:#b91c1c;margin-inline-start:6px}
         `;
         document.head.appendChild(st);
     }
@@ -881,7 +990,8 @@
         _lastVariant = ''; _ddView = null;
         resetHistory('');
         renderCartTable();
-        if ($('purchaseDate') && !$('purchaseDate').value) $('purchaseDate').value = U.localISODate();   // convenience: default to today
+        mountDateField(); resetDispenseDate();                      // v4.7: NO default of today — only the year is filled, the user must complete the date on purpose
+        loadBundles().then(renderBundleBox).catch(() => {});        // v4.7: one-click bundles
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
 
         // insurance number + usufruct law of this patient (health-insurance patients only) with a deliberate edit button
@@ -1456,7 +1566,7 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap, 'اختيار الموافقة') + pill(/^\d{4}-\d{2}-\d{2}$/.test(dt || ''), 'تاريخ الصرف الفعلي') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+            pill(!!ap, 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
     }
 
     function renderCartTable() {
@@ -1465,6 +1575,8 @@
         if (!tbody) return;
         const items = cart();
         const sum = cartSummary();
+        if (!items.some(i => i._bundle)) { _bundleNames = []; _bundleAck = true; }     // no bundle line left in the cart → nothing to confirm
+        renderBundleWarning();
         if (!items.length) {
             tbody.innerHTML = '<tr><td colspan="5" class="p-3 text-center text-gray-400">' + (_edit ? '🗑 كل بنود هذا الصرف محذوفة — اضغط حفظ لتأكيد الحذف، أو أضف بنودًا، أو «إلغاء التعديل»' : '🛒 السلة فارغة — اختر نوع الخدمة ثم ابحث عنها وأضفها') + '</td></tr>';
             $('cartTotal').innerText = '0.00';
@@ -1477,7 +1589,7 @@
             total += item.total; qty += item.quantity;
             const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
             return `<tr class="border-b pe-line">
-                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
+                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${item._bundle ? `<span class="pe-ln-bd">🧩 ${U.escapeHtml(item._bundle)}</span>` : ''}${!(U.num(item.unit_price) > 0) ? '<span class="pe-ln-np">⚠ بدون سعر — أدخله</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
                     ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
@@ -1511,6 +1623,105 @@
         renderCartTable();
     }
 
+    // ══ v4.7 · BUNDLES — one click puts every item of a saved bundle into the cart; nothing is saved until «حفظ» ══
+    // Tables: hi_bundles (id,name,note,is_active,sort_order) · hi_bundle_items (bundle_id,service_item_id,quantity,sort_order) — written by «تكوين الحِزم من فاتورة».
+    // Price of every line = the CURRENT catalogue price (same rule as a manually added item); quantity = the bundle quantity. All of it stays editable in the cart.
+    async function loadBundles(force) {
+        if (_bundles && !force) return _bundles;
+        const H = { headers: window.getHeaders() };
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/hi_bundles?select=id,name,note,sort_order&is_active=eq.true&order=sort_order.asc,id.asc&limit=1000`, H);
+            const bs = r.data || [];
+            const items = [];
+            for (let i = 0; i < bs.length; i += 100) {
+                const ids = bs.slice(i, i + 100).map(b => U.intId(b.id)).filter(x => x !== null);
+                if (!ids.length) continue;
+                const ri = await axios.get(`${SUPABASE_URL}/rest/v1/hi_bundle_items?select=bundle_id,service_item_id,quantity,sort_order&bundle_id=in.(${ids.join(',')})&order=sort_order.asc&limit=1000`, H);
+                items.push(...(ri.data || []));
+            }
+            const by = {}; items.forEach(it => { (by[String(it.bundle_id)] = by[String(it.bundle_id)] || []).push(it); });
+            _bundles = bs.map(b => ({ id: b.id, name: clean(b.name), note: b.note || '', items: by[String(b.id)] || [] })).filter(b => b.items.length);
+            _bundleErr = false;
+        } catch (e) { console.warn('bundles: could not be loaded', e); _bundles = []; _bundleErr = true; }
+        return _bundles;
+    }
+
+    function bundleBox() {
+        let box = $('hiBundleBox');
+        if (box && box.isConnected) return box;
+        const ref = $('hiTypeBar') || $('hiSearchWrap') || $('serviceItemSearchInput');
+        if (!ref || !ref.parentNode) return null;
+        box = document.createElement('div'); box.id = 'hiBundleBox'; box.dir = 'rtl';
+        ref.parentNode.insertBefore(box, ref);
+        return box;
+    }
+    function renderBundleBox() {
+        const box = bundleBox(); if (!box) return;
+        const list = _bundles || [];
+        if (!list.length) { box.innerHTML = ''; return; }
+        const e = U.escapeHtml;
+        box.innerHTML = `<div class="pe-bd">
+            <div class="pe-bd-top"><b>🧩 الحِزم الجاهزة</b><span>اضغط على حزمة لإضافة كل أصنافها للسلة دفعة واحدة — ثم راجع الكميات والأسعار قبل الحفظ</span>
+                <button type="button" data-act="reloadbundles" title="تحديث قائمة الحِزم">↻ تحديث</button></div>
+            <div class="pe-bd-list">${list.map(b => `<button type="button" class="pe-bd-btn" data-act="addbundle" data-bid="${e(b.id)}" title="${e(b.note || b.name)}">➕ ${e(b.name)} <small>${b.items.length} صنف</small></button>`).join('')}</div>
+        </div>`;
+    }
+
+    async function addBundleToCart(bid) {
+        if (_bundleBusy) return;
+        const b = (_bundles || []).find(x => String(x.id) === String(bid)); if (!b) return;
+        if (_bundleNames.includes(b.name) && !confirm(`الحزمة «${b.name}» أُضيفت من قبل في هذه الفاتورة. إضافتها مرة أخرى ستزيد الكميات. هل تريد المتابعة؟`)) return;
+        _bundleBusy = true;
+        document.querySelectorAll('.pe-bd-btn').forEach(x => { x.disabled = true; });
+        try {
+            await ensureCatalog();
+            const catById = {}; (window.allServiceItemsForSearch || []).forEach(i => { catById[String(i.id)] = i; });
+            const items = cart();
+            let added = 0; const missing = [], noPrice = [];
+            b.items.forEach(bi => {
+                const cat = catById[String(bi.service_item_id)];
+                const qty = U.num(bi.quantity);
+                if (!cat) { missing.push('#' + bi.service_item_id); return; }
+                if (!(qty > 0)) return;
+                const price = U.round2(cat._price > 0 ? cat._price : 0);
+                if (!(price > 0)) noPrice.push(clean(cat.item_name));
+                const same = items.find(i => i.service_item_id === cat.id && !i.stay_from && U.round2(i.unit_price) === price);
+                if (same) { same.quantity += qty; same.total = U.round2(same.quantity * same.unit_price); if (!same._bundle) same._bundle = b.name; }
+                else items.push({
+                    service_item_id: cat.id, item_name: clean(cat.item_name), quantity: qty, unit_price: price, total: U.round2(qty * price),
+                    list_price: cat._price > 0 ? cat._price : null, type_name: cat._type ? catUI(cat._type).label : '',
+                    custom_item_name: null, custom_type_id: null, stay_from: null, stay_to: null, _bundle: b.name
+                });
+                added++;
+            });
+            if (!added) { U.toast('تعذر إضافة الحزمة: أصنافها غير موجودة في قائمة الخدمات الحالية', 'error'); return; }
+            if (!_bundleNames.includes(b.name)) _bundleNames.push(b.name);
+            _bundleAck = false;
+            renderCartTable();
+            let msg = `تمت إضافة الحزمة «${b.name}» (${added} صنف) — راجع الكميات والأسعار قبل الحفظ`;
+            if (missing.length) msg += ` · تعذر إضافة ${missing.length} صنف غير موجود في القائمة`;
+            if (noPrice.length) msg += ` · ${noPrice.length} صنف بدون سعر: أدخل السعر`;
+            U.toast(msg, missing.length || noPrice.length ? 'warning' : 'success');
+            const w = $('hiBundleWarn'); if (w && w.scrollIntoView) w.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch (e) { console.error('add bundle error', e); U.toast('تعذر إضافة الحزمة: ' + U.errMsg(e), 'error'); }
+        finally { _bundleBusy = false; document.querySelectorAll('.pe-bd-btn').forEach(x => { x.disabled = false; }); }
+    }
+
+    // persistent warning above the cart while a bundle was added and not yet confirmed
+    function renderBundleWarning() {
+        let el = $('hiBundleWarn');
+        if (!_bundleNames.length || _bundleAck) { if (el) el.remove(); return; }
+        if (!el) {
+            const body = $('cartItemsBody'); const table = body && body.closest('table'); if (!table) return;
+            el = document.createElement('div'); el.id = 'hiBundleWarn'; el.dir = 'rtl';
+            table.parentNode.insertBefore(el, table);
+        }
+        const names = _bundleNames.map(n => '«' + U.escapeHtml(n) + '»').join(' · ');
+        el.innerHTML = `⚠ تنبيه — تمت إضافة الحزمة ${names} إلى السلة بنقرة واحدة.<br>
+            تأكد من <u>الكميات</u> و<u>الأسعار</u> وعدّلها عند الحاجة قبل الحفظ. يمكنك <u>حذف</u> أي بند لا تريد حفظه في هذه الفاتورة (🗑)، ويمكنك أيضاً <u>إضافة أصناف أخرى</u> بشكل عادي من البحث أعلاه — كل ما في السلة يُحفظ في هذه الفاتورة فقط.
+            <button type="button" data-act="ackbundle">✓ راجعت الكميات والأسعار</button>`;
+    }
+
     // ── Submit ───────────────────────────────────────────────────────────────
     async function submitMultiPurchase() {
         if (_submitting) return;
@@ -1519,10 +1730,19 @@
         const items       = cart();
 
         if (approvalId === null)        { U.toast('اختر الموافقة', 'error'); return; }
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) { U.toast('أدخل تاريخ الصرف الفعلي', 'error'); return; }
+        if (!isRealISO(serviceDate)) {                      // v4.7: incomplete («2026-») or impossible date → nothing is saved
+            markDate();
+            U.toast('لم يتم حفظ الصرف: أدخل تاريخ الصرف الفعلي كاملاً (الشهر واليوم) أو اختره من التقويم 📅 — لا يُسجَّل الصرف بتاريخ اليوم تلقائياً', 'error');
+            const di = $('purchaseDate'); if (di) { di.focus(); if (di.scrollIntoView) di.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+            return;
+        }
         if (!items.length && !_edit)    { U.toast('أضف أصنافاً', 'error'); return; }
         if (_edit && _edit.approvalId !== approvalId) { U.toast('الموافقة المختارة تغيّرت — ألغِ التعديل وأعد الاستدعاء', 'error'); return; }
         if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
+        if (Math.abs(Number(serviceDate.slice(0, 4)) - new Date().getFullYear()) > 1 && !confirm(`⚠ سنة تاريخ الصرف (${serviceDate.slice(0, 4)}) تختلف عن السنة الحالية. هل التاريخ ${serviceDate} صحيح؟`)) return;
+        const noPrice = items.filter(i => i._pid == null && !(U.num(i.unit_price) > 0));
+        if (noPrice.length) { U.toast(`بند بدون سعر: «${noPrice[0].item_name}» — أدخل السعر أو احذف البند قبل الحفظ`, 'error'); return; }
+        if (!_bundleAck && items.some(i => i._bundle) && !confirm('⚠ أضفت حزمة ولم تضغط «راجعت الكميات والأسعار».\nهل راجعت كل البنود (الكميات والأسعار) وحذفت ما لا تريد حفظه، وتريد الحفظ الآن؟')) return;
         const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
         if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
 
@@ -1591,7 +1811,7 @@
             renderCartTable();
             $('purchaseForm').classList.add('hidden');
             $('purchasePatientSearch').value = '';
-            $('purchaseDate').value = '';
+            resetDispenseDate();
             $('purchaseApproval').innerHTML = '<option value="">اختر الموافقة</option>';
             if ($('approvalDescription')) $('approvalDescription').innerText = '';
             resetHistory('');
@@ -1648,6 +1868,9 @@
                 if (a === 'recall')    { ev.stopPropagation(); recallPurchases(parseInt(act.dataset.gi, 10), act.dataset.mode); return; }
                 if (a === 'togglebill') { const bill = act.closest('.pe-bill'), body = $('hiBill' + act.dataset.gi); if (bill && body) { const open = body.style.display === 'none'; body.style.display = open ? 'block' : 'none'; bill.classList.toggle('open', open); } return; }
                 if (a === 'canceledit') { exitEdit(true); return; }
+                if (a === 'addbundle')     { addBundleToCart(act.dataset.bid); return; }
+                if (a === 'reloadbundles') { loadBundles(true).then(renderBundleBox); return; }
+                if (a === 'ackbundle')     { _bundleAck = true; renderBundleWarning(); U.toast('تم تأكيد مراجعة الكميات والأسعار', 'success'); return; }
                 if (a === 'hideguide') { storageSet('hiGuideHidden', '1'); renderTypeBar(); return; }
                 if (a === 'showguide') { storageSet('hiGuideHidden', '0'); renderTypeBar(); return; }
                 if (a === 'del')   { removeCartItem(idx); return; }
@@ -1747,5 +1970,5 @@
     unlockPrice();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.4 — recall & edit past dispensing, v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.7 — one-click bundles + mandatory dispensing date, v4.4 — recall & edit past dispensing, v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();

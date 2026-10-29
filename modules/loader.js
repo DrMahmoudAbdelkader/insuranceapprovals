@@ -36,7 +36,7 @@
     /* ─── Loaded-module registry ────────────────────────────────────────────── */
     const loadedModules = {
         enhancedMonitor: false, dashboard: false, monitor: false, reports: false,
-        purchasesEnhanced: false, financialClaims: false, refunds: false, submittedBills: false,
+        purchasesEnhanced: false, financialClaims: false, refunds: false, submittedBills: false, hiBundleBuilder: false,
         claimsReports: false, revenue: false, revenueStats: false,
         archiveDecrees: false, archiveClaims: false, permissions: false,
         userManagement: false, passwordChange: false, physicianPrescription: false, prescriptionImport: false,
@@ -399,6 +399,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'purchases',        title: 'صرف جديد',                         icon: 'ri-shopping-cart-line',       allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'enhancedmonitor',  title: 'متابعة القرارات المغلقة',         icon: 'ri-eye-line',                 allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'submittedbills',   title: 'سجل الفواتير المُسجَّلة',          icon: 'ri-list-check-2',            allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        // Bundle builder: grant-only (allowedRoles empty → fails closed). Tick it per user in إدارة المستخدمين.
+        { id: 'hibundles',        title: 'تكوين الحِزم من فاتورة',            icon: 'ri-stack-line',               allowedRoles: [] },
         { id: 'refunds',          title: 'مرتجع صرف',                        icon: 'ri-refund-line',              allowedRoles: ['admin','manager','staff','user','rcm_authorizer'] },
         { id: 'claims',           title: 'المطالبات المالية',                icon: 'ri-file-copy-line',           allowedRoles: ['admin','manager'] },
         { id: 'claimsreports',    title: 'تقارير المطالبات',                 icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager'] },
@@ -506,7 +508,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'claims_group',
             label: 'التأمين الصحي',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','submittedbills','refunds','claims','claimsreports'],
+            ids: ['approvals','purchases','submittedbills','hibundles','refunds','claims','claimsreports'],
         },
         {
             id: 'revenue_group',
@@ -577,6 +579,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             treasurypayslips: 'treasuryPayslipsSection',
             claimsreports:    'claimsreportsSection',
             submittedbills:   'submittedBillsSection',
+            hibundles:        'hiBundleBuilderSection',
             rcmauthorization: 'rcmAuthSection',
             patientbilling:   'patientBillingSection',
             icubill:          'icuBillSection',
@@ -721,6 +724,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'approvals'         && window.loadApprovals)  window.loadApprovals();
         if (id === 'histats'           && window.loadHiStats)    window.loadHiStats();
         if (id === 'submittedbills'    && window.loadSubmittedBills) window.loadSubmittedBills();
+        if (id === 'hibundles'         && window.loadHiBundleBuilder) window.loadHiBundleBuilder();
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
@@ -1055,6 +1059,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['financialClaims',       'modules/hi-claims.js'],
             ['refunds',               'modules/hi-dispensing-refunds.js'],
             ['submittedBills',        'modules/hi-submitted-bills.js?v=20261028'],
+            ['hiBundleBuilder',       'modules/hi-bundle-builder.js'],
             ['claimsReports',         'modules/hi-claims-reports.js'],
             ['hiStatistics',          'modules/hi-statistics.js'],
             ['revenue',               'modules/revenue.js'],
@@ -1142,6 +1147,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.financialClaimsReady)       ensureSection('claimsSection',            'المطالبات المالية');
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
             if (window.submittedBillsReady)        ensureSection('submittedBillsSection',    'سجل الفواتير المُسجَّلة');
+            if (window.hiBundleBuilderReady)       ensureSection('hiBundleBuilderSection',   'تكوين الحِزم');
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');
             if (window.hiStatisticsReady)          ensureSection('histatsSection',           'إحصائيات التأمين الصحي');
             if (window.revenueModuleReady)         ensureSection('revenueSection',           'الإيرادات اليومية');
