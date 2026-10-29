@@ -19,7 +19,7 @@ const PptxExport = require('./pptx-export.js');
 const DEPTS = [
     { id: 1, name_ar: 'داي كير' },
     { id: 2, name_ar: 'Satellite Daycare' },
-    { id: 3, name_ar: 'الجراحة' },
+    { id: 3, name_ar: 'الجراحات' },
     { id: 4, name_ar: 'الأشعة' },
     { id: 5, name_ar: 'الأشعه التداخليه' },
     { id: 6, name_ar: 'المعمل' },
@@ -68,8 +68,35 @@ function totals(deptList) {
     };
 }
 
-const mA = { deptList: deptListA, ...totals(deptListA) };
-const mB = { deptList: deptListB, ...totals(deptListB) };
+// Fakes the extra fields dashboard.js's computeMetricsFull() now provides:
+//  · deptList[x].endo   — Surgery: endoscopy value + patients
+//  · econSvcList        — Economy per-service-type totals + the department each was added to
+//  · outliers / ex      — single entries > 500,000 (July only here), and the SAME metrics with them removed.
+//    One outlier is Economy-attributed to ICU, so ICU changes in `ex` although it has no direct outlier.
+function withExtras(m, tag) {
+    const A = tag === 'A';
+    m.deptList.find(d => d.id === 3).endo = { value: Math.round(m.deptList.find(d => d.id === 3).revenue * 0.22), patients: 14 + (A ? 3 : 0) };
+    m.econSvcList = [
+        { service: 'دواء',     value: 820000 * (A ? 1.1 : 1), depts: [{ id: 6, name: 'المعمل', value: 1 }, { id: 2, name: 'Satellite Daycare', value: 1 }] },
+        { service: 'تحليل دم', value: 410000 * (A ? 0.9 : 1), depts: [{ id: 6, name: 'المعمل', value: 1 }] },
+        { service: 'إقامة',    value: 300000, depts: [{ id: 9, name: 'الاقتصادي', value: 1 }] },
+        { service: 'رعايه',    value: A ? 760000 : 0, depts: [{ id: 8, name: 'العناية المركزة', value: 1 }] },
+    ];
+    if (A) {
+        m.outliers = { count: 2, value: 1300000, byDept: [
+            { id: 9, name: 'الاقتصادي', count: 1, value: 700000, months: { '2026-07': { count: 1, value: 700000 } } },
+            { id: 3, name: 'الجراحات', count: 1, value: 600000, months: { '2026-07': { count: 1, value: 600000 } } } ] };
+        const ex = JSON.parse(JSON.stringify(m)); delete ex.outliers; delete ex.ex;
+        ex.deptList.find(d => d.id === 9).revenue -= 700000;
+        ex.deptList.find(d => d.id === 8).revenue -= 700000;   // Economy 'رعايه' outlier attributed to ICU
+        ex.deptList.find(d => d.id === 3).revenue -= 600000;
+        ex.econSvcList.find(x => x.service === 'رعايه').value -= 700000;
+        ex.totalRevenue -= 1300000; m.ex = ex;
+    } else { m.outliers = { count: 0, value: 0, byDept: [] }; m.ex = null; }
+    return m;
+}
+const mA = withExtras({ deptList: deptListA, ...totals(deptListA) }, 'A');
+const mB = withExtras({ deptList: deptListB, ...totals(deptListB) }, 'B');
 
 const wdA = window.DeptNormalization.computeWorkingDays('__default__', fromA, toA);
 const wdB = window.DeptNormalization.computeWorkingDays('__default__', fromB, toB);

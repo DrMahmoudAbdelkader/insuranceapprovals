@@ -22,6 +22,39 @@
     const toast = (m, t) => { if (window.showToast) window.showToast(m, t || 'info'); };
     const $ = id => document.getElementById(id);
 
+    // ── Audit helpers (shared by the three hi-* modules — whichever loads first defines them) ──
+    //  cairoTime(v): any timestamp → «YYYY-MM-DD HH:mm» in Cairo local time (Africa/Cairo handles the summer-time switch by itself).
+    //                A value with no UTC offset («2026-10-28 11:05:00») is treated as UTC, which is how the database stores it.
+    //  userNames(ids): auth uid → display name (profiles table), cached; unknown ids fall back to «مستخدم xxxxxxxx».
+    const AUD = window.hiAudit || (window.hiAudit = (function () {
+        const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+        function cairoTime(v) {
+            if (!v) return '—';
+            let s = String(v).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;                                              // a plain date has no time to convert
+            if (/^\d{4}-\d{2}-\d{2}[T ]\d/.test(s) && !/(Z|[+-]\d{2}(:?\d{2})?)$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+            const d = new Date(s); if (isNaN(d.getTime())) return String(v);
+            const p = {}; fmt.formatToParts(d).forEach(x => { p[x.type] = x.value; });
+            return `${p.year}-${p.month}-${p.day} ${p.hour === '24' ? '00' : p.hour}:${p.minute}`;
+        }
+        const cache = {};
+        async function userNames(ids) {
+            const want = [...new Set((ids || []).filter(Boolean).map(String))];
+            const miss = want.filter(i => !(i in cache));
+            for (let i = 0; i < miss.length; i += 100) {
+                const part = miss.slice(i, i + 100);
+                try {
+                    const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=in.(${part.map(encodeURIComponent).join(',')})&limit=1000`, { headers: window.getHeaders ? window.getHeaders() : {} });
+                    (r.data || []).forEach(u => { cache[String(u.id)] = ['full_name', 'username', 'email'].map(c => u[c]).find(Boolean) || ''; });
+                    part.forEach(id => { if (!(id in cache)) cache[id] = ''; });
+                } catch (e) { console.warn('audit: user names lookup failed', e); }
+            }
+            const out = {}; want.forEach(id => { out[id] = cache[id] || ('مستخدم ' + id.slice(0, 8)); });
+            return out;
+        }
+        return { cairoTime, userNames };
+    })());
+
     const MAX_ROWS = 500;
     const REASONS = [
         ['wrong_entry', 'إدخال خاطئ (كمية/سعر/صنف)'], ['accidental_submit', 'تم الإدخال عن طريق الخطأ'], ['duplicate', 'إدخال مكرر'],
@@ -31,6 +64,7 @@
     let mode = 'open';                       // open | claimed | refunded
     let rows = [];                           // purchases currently on screen
     let claimNo = {};                        // claim id → claim number
+    let refundInfo = {};                     // refund id → { by, at } (who refunded it and when — Cairo time shown)
     let current = null;                      // purchase being refunded
     let patientId = null, patientLabel = '';
     let pSeq = 0, sSeq = 0, busy = false, debounce = null;
@@ -198,6 +232,8 @@
                 } catch (_) { /* claim numbers are decoration only */ }
             }
             if (seq !== sSeq) return;
+            await loadRefundInfo(rows);
+            if (seq !== sSeq) return;
             render();
         } catch (e) {
             if (seq !== sSeq) return;
@@ -205,6 +241,24 @@
             box.innerHTML = `<div class="rf-empty" style="color:#dc2626">${esc(errMsg(e) || 'خطأ في البحث')}</div>`;
         }
     }
+
+    // who refunded each purchase and when — best effort (purchase_refunds.refunded_by comes from hi_audit_trail.sql; without it only the time is shown)
+    async function loadRefundInfo(list) {
+        refundInfo = {};
+        const ids = [...new Set(list.map(p => p.refund_id).filter(Boolean))];
+        if (!ids.length) return;
+        const inList = ids.map(encodeURIComponent).join(',');
+        let data = null;
+        try { data = (await axios.get(`${SUPABASE_URL}/rest/v1/purchase_refunds?select=id,refunded_by,refunded_at&id=in.(${inList})`, { headers: hdr() })).data; }
+        catch (e) {
+            if (e?.response?.status !== 400) { console.warn('refund info skipped', e); return; }
+            try { data = (await axios.get(`${SUPABASE_URL}/rest/v1/purchase_refunds?select=id,refunded_at&id=in.(${inList})`, { headers: hdr() })).data; }
+            catch (e2) { console.warn('refund info skipped', e2); return; }
+        }
+        const names = await AUD.userNames((data || []).map(x => x.refunded_by));
+        (data || []).forEach(x => { refundInfo[x.id] = { by: x.refunded_by ? names[String(x.refunded_by)] : null, at: x.refunded_at }; });
+    }
+    const whoWhen = (by, at) => `${by ? '👤 ' + esc(by) + ' · ' : ''}${esc(AUD.cairoTime(at))}`;
 
     function render() {
         const box = $('refundResults');
@@ -228,6 +282,8 @@
         if (mode === 'open') act = can ? `<button type="button" class="rf-do" data-rf="open" data-i="${i}">ارتجاع</button>` : '<span class="rf-lock">لا صلاحية</span>';
         else if (mode === 'claimed') act = `<span class="rf-lock">🔒 ${esc(claimNo[p.claim_id] || 'مطالبة #' + p.claim_id)}</span>`;
         else act = '<span class="rf-lock">مُرتجع</span>';
+        const ri = p.refund_id != null ? refundInfo[p.refund_id] : null;
+        if (ri) act += `<div style="font-size:11px;color:#9f1239;margin-top:4px;white-space:nowrap">↩ ${whoWhen(ri.by, ri.at)}</div>`;
         return `<div class="rf-row"><div class="rf-it">${esc(name)}${p.custom_item_name ? '<span class="rf-tag">صنف آخر</span>' : ''}${p.stay_from ? `<div style="font-size:11px;color:#64748b;font-weight:400">🛏️ ${esc(p.stay_from)} ← ${esc(p.stay_to)}</div>` : ''}</div>
             <div>${esc(p.quantity)}${p.stay_from ? ' يوم' : ''}</div><div>${fmt(p.unit_price)}</div><div><b>${fmt(total)}</b></div><div>${esc(p.service_date || '-')}</div><div>${act}</div></div>`;
     }
@@ -287,14 +343,18 @@
     async function loadRecent() {
         const box = $('rfRecent'); if (!box) return;
         try {
-            const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchase_refunds?select=id,refund_reason,refunded_quantity,original_quantity,refunded_total,original_total,refunded_at,purchases(service_date,custom_item_name,service_items_backup(item_name),approvals(approval_number,patients(name)))&order=refunded_at.desc&limit=8`, { headers: hdr() });
+            const recentSel = by => `${SUPABASE_URL}/rest/v1/purchase_refunds?select=id,refund_reason,refunded_quantity,original_quantity,refunded_total,original_total,refunded_at${by ? ',refunded_by' : ''},purchases(service_date,custom_item_name,service_items_backup(item_name),approvals(approval_number,patients(name)))&order=refunded_at.desc&limit=8`;
+            let r;
+            try { r = await axios.get(recentSel(true), { headers: hdr() }); }
+            catch (e) { if (e?.response?.status !== 400) throw e; r = await axios.get(recentSel(false), { headers: hdr() }); }      // refunded_by not migrated yet
             const list = r.data || []; if (!list.length) { box.style.display = 'none'; return; }
+            const names = await AUD.userNames(list.map(x => x.refunded_by));
             const lbl = Object.fromEntries(REASONS);
             box.style.display = '';
-            box.innerHTML = `<details><summary>آخر المرتجعات (${list.length})</summary><table><thead><tr><th>المريض</th><th>الصنف</th><th>الكمية</th><th>القيمة</th><th>السبب</th><th>التاريخ</th></tr></thead><tbody>${list.map(x => {
+            box.innerHTML = `<details><summary>آخر المرتجعات (${list.length})</summary><table><thead><tr><th>المريض</th><th>الصنف</th><th>الكمية</th><th>القيمة</th><th>السبب</th><th>بواسطة</th><th>التاريخ والوقت (القاهرة)</th></tr></thead><tbody>${list.map(x => {
                 const p = x.purchases || {};
                 return `<tr><td>${esc(p.approvals?.patients?.name || '-')}</td><td>${esc(p.custom_item_name || p.service_items_backup?.item_name || '-')}</td>
-                <td>${esc(x.refunded_quantity ?? x.original_quantity)}</td><td>${fmt(x.refunded_total ?? x.original_total)}</td><td>${esc(lbl[x.refund_reason] || x.refund_reason)}</td><td>${esc((x.refunded_at || '').slice(0, 10))}</td></tr>`; }).join('')}</tbody></table></details>`;
+                <td>${esc(x.refunded_quantity ?? x.original_quantity)}</td><td>${fmt(x.refunded_total ?? x.original_total)}</td><td>${esc(lbl[x.refund_reason] || x.refund_reason)}</td><td>${esc(x.refunded_by ? names[String(x.refunded_by)] : '—')}</td><td dir="ltr" style="white-space:nowrap">${esc(AUD.cairoTime(x.refunded_at))}</td></tr>`; }).join('')}</tbody></table></details>`;
         } catch (_) { box.style.display = 'none'; }
     }
 

@@ -107,7 +107,7 @@
     const SERVICE_TYPE_DEPTS = [
         'العناية المركزة', 'الرعاية المركزة', 'زرع النخاع', 'العمليات',
         'الطوارئ', 'الاقتصادي',
-        'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
+        'الجراحات', 'الجراحة', 'الأطفال', 'قسم الداخلي أورام', 'العيادات الخارجية',
     ];
     const MED_SERVICE_TYPE  = 'دواء';
     const PHARMACY_KEYWORDS = ['صيدلية الخارجي', 'صيدلية الداخلي', 'داي كير', 'Satellite Daycare'];
@@ -175,6 +175,50 @@
             .replace(/^[\u0022\u0027\u201C\u201D\s]+|[\u0022\u0027\u201C\u201D\s]+$/g, '')
             .trim();
         return CAT_ALIASES[raw] || raw;
+    }
+
+
+    // ── Satellite Daycare / Surgery-kind / Outlier rules (kept identical to dashboard.js) ──
+    // Satellite Daycare entries are all saved against ONE placeholder patient, so a
+    // "unique patient" count would always be 1. For that department every ENTRY counts
+    // as one patient; every other department still counts unique patient ids.
+    const SATELLITE_DEPT_NAME = 'Satellite Daycare';
+    const SURGERY_DEPT_KEYS   = ['الجراحات', 'الجراحه', 'الجراحة'];
+    const BMT_DEPT_KEYS       = ['زرع النخاع', 'زراعة النخاع', 'زراعة نخاع'];
+    const OUTLIER_THRESHOLD   = 500000;   // single entry strictly above this = outlier (BMT excluded)
+    let _statsHasSurgeryKind  = true;
+    function isSatelliteRow(r) { return mainName(r).includes(SATELLITE_DEPT_NAME); }
+    function isSurgeryRow(r)   { return SURGERY_DEPT_KEYS.some(k => mainName(r).includes(k)); }
+    function isBmtRow(r)       { return BMT_DEPT_KEYS.some(k => mainName(r).includes(k)); }
+    function isOutlierRow(r)   { return isDirect(r) && !isBmtRow(r) && (r.total_value || 0) > OUTLIER_THRESHOLD; }
+    function countPatients(rows) {
+        const ids = new Set();
+        let satelliteEntries = 0;
+        rows.forEach(r => {
+            if (isSatelliteRow(r)) { if (isDirect(r)) satelliteEntries++; }
+            else ids.add(r.patient_id);
+        });
+        return ids.size + satelliteEntries;
+    }
+    function buildSurgeryKindStats(data) {
+        const rows = data.filter(r => isDirect(r) && isSurgeryRow(r));
+        const total = rows.reduce((s, r) => s + (r.total_value || 0), 0);
+        const endo  = rows.filter(r => r.surgery_service_kind === 'endoscopy');
+        const endoValue = endo.reduce((s, r) => s + (r.total_value || 0), 0);
+        return { total, endoValue, endoPatients: countPatients(endo),
+                 untagged: rows.filter(r => !r.surgery_service_kind).length, rows: rows.length };
+    }
+    function buildOutlierStats(data) {
+        const out = data.filter(isOutlierRow);
+        const byDept = {};
+        out.forEach(r => {
+            const d = mainName(r);
+            if (!byDept[d]) byDept[d] = { count: 0, value: 0 };
+            byDept[d].count++; byDept[d].value += (r.total_value || 0);
+        });
+        const value = out.reduce((s, r) => s + (r.total_value || 0), 0);
+        const totalDirect = data.filter(isDirect).reduce((s, r) => s + (r.total_value || 0), 0);
+        return { rows: out, byDept, count: out.length, value, totalDirect, totalExcl: totalDirect - value };
     }
 
     // Mirrors dashboard.js's economyContribByDept: for every direct economy-dept
@@ -432,7 +476,7 @@
 
         try {
             let query = `${SUPABASE_URL}/rest/v1/revenue_entries`
-                      + `?select=department_id,sub_department_id,economy_actual_department_id,patient_id,revenue_date,total_value,decree_number,notes,service_type,patients(name,national_id),financial_categories(category_name)`
+                      + `?select=department_id,sub_department_id,economy_actual_department_id,patient_id,revenue_date,total_value,decree_number,notes,service_type,contractor_name${_statsHasSurgeryKind ? ',surgery_service_kind' : ''},patients(name,national_id),financial_categories(category_name)`
                       + `&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}`
                       + `&order=revenue_date.asc`;
             if (!viewAll) query += `&created_by=eq.${userId}`;
@@ -444,7 +488,16 @@
                 query += `&or=(department_id.in.(${allowedDepts.join(',')}),sub_department_id.in.(${allowedDepts.join(',')}))`;
             }
 
-            let data = await fetchAllPages(query, headers);
+            let data;
+            try {
+                data = await fetchAllPages(query, headers);
+            } catch (qe) {
+                // surgery_service_kind column not migrated yet → retry without it
+                if (_statsHasSurgeryKind && qe && qe.response && qe.response.status === 400) {
+                    _statsHasSurgeryKind = false;
+                    data = await fetchAllPages(query.replace(',surgery_service_kind', ''), headers);
+                } else throw qe;
+            }
 
             data = data.map(r => ({
                 ...r,
@@ -466,7 +519,7 @@
             const totalRevenue = directRows.reduce((s, r) => s + r.total_value, 0);
             const totalAll     = data.reduce((s, r) => s + r.total_value, 0);
             const totalCross   = crossRows.reduce((s, r) => s + r.total_value, 0);
-            const nPatients    = new Set(data.map(r => r.patient_id)).size;
+            const nPatients    = countPatients(data);
             const nDays        = new Set(data.map(r => r.revenue_date)).size;
 
             document.getElementById('statsSummaryCards').innerHTML = `
@@ -493,6 +546,8 @@
 
             let html = '';
             html += generateMasterPivotTable(data, startDate, endDate);
+            html += generateSurgeryKindSection(data);
+            html += generateOutlierSection(data);
             html += generateCrossFlowMatrix(data, startDate, endDate);
             html += generateFinancialBreakdown(data, startDate, endDate);
             html += generateServiceTypeSection(data, startDate, endDate);
@@ -597,6 +652,42 @@
                         صافي الإيراد الحقيقي للمنشأة يبقى العمود الأزرق "الإيرادات المحصلة مباشرة" فقط (نفس رقم لوحة المعلومات تمامًا).
                     </p>
                 </div>
+            </div>`;
+    }
+
+
+    function generateSurgeryKindSection(data) {
+        const k = buildSurgeryKindStats(data);
+        if (!k.rows) return '';
+        const pct = k.total > 0 ? ((k.endoValue / k.total) * 100).toFixed(1) : '0.0';
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-violet-50 border-b">
+                    <h3 class="text-lg font-bold text-gray-800">🔬 قسم الجراحات — جراحه / مناظير</h3>
+                </div>
+                <div class="p-4 text-sm text-gray-700">
+                    إجمالي قسم الجراحات: <strong>${k.total.toLocaleString()}</strong> ج.م —
+                    منها <strong class="text-violet-700">${k.endoValue.toLocaleString()}</strong> ج.م (${pct}%) من خدمات المناظير
+                    لعدد <strong>${k.endoPatients}</strong> مريض.
+                    ${k.untagged ? `<div class="text-xs text-amber-600 mt-1">⚠️ ${k.untagged} قيد بدون تصنيف (مسجل قبل إضافة الحقل) — يُحتسب ضمن «جراحه».</div>` : ''}
+                </div>
+            </div>`;
+    }
+
+    function generateOutlierSection(data) {
+        const o = buildOutlierStats(data);
+        if (!o.count) return '';
+        const lines = Object.keys(o.byDept).sort().map(d =>
+            `<tr><td class="p-2 border">${d}</td><td class="p-2 border text-left">${o.byDept[d].count}</td><td class="p-2 border text-left">${o.byDept[d].value.toLocaleString()}</td></tr>`).join('');
+        return `
+            <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
+                <div class="p-4 bg-red-50 border-b">
+                    <h3 class="text-lg font-bold text-gray-800">⚠️ قيود استثنائية (أكبر من ${OUTLIER_THRESHOLD.toLocaleString()} ج.م للقيد الواحد — عدا زرع النخاع)</h3>
+                    <p class="text-sm text-gray-600 mt-1">${o.count} قيد بإجمالي ${o.value.toLocaleString()} ج.م — صافي الإيراد بعد استبعادها: <strong>${o.totalExcl.toLocaleString()}</strong> ج.م (من ${o.totalDirect.toLocaleString()}). للعرض فقط، الأرقام أعلاه لم تتغير.</p>
+                </div>
+                <div class="overflow-x-auto p-4"><table class="w-full text-sm border-collapse">
+                    <thead><tr class="bg-gray-100"><th class="p-2 border text-right">القسم</th><th class="p-2 border text-right">عدد القيود</th><th class="p-2 border text-right">القيمة (ج.م)</th></tr></thead>
+                    <tbody>${lines}</tbody></table></div>
             </div>`;
     }
 
@@ -1665,7 +1756,7 @@
     //  SHEET 7 — TRANSACTION DETAIL  (Arabic data preserved as-is)
     // ════════════════════════════════════════════════════════════════════════
     function buildTransactionDetailSheet(data, period) {
-        const NC = 12;
+        const NC = 13;
         const rows = [], merges = [];
 
         merges.push(mrg(0, 0, 0, NC - 1));
@@ -1690,6 +1781,7 @@
             xc('Record Type',        hSt('4A148C', 9)),
             xc('Financial Category', hSt('4A148C', 9)),  // Arabic value kept below
             xc('Service Type',       hSt('4A148C', 9)),  // Arabic value kept below (8 depts only)
+            xc('Surgery / Endoscopy', hSt('4A148C', 9)),
             xc('Amount (EGP)',       hSt('4A148C', 9)),
             xc('Notes',              hSt('4A148C', 9)),
         ]);
@@ -1720,12 +1812,13 @@
                 xc(typeLabel, { font:{ name:'Arial', sz:8, bold:true, color:{ rgb: typeFg } }, fill: mkFill(bg), alignment:{ horizontal:'center', vertical:'center' }, border: mkBorder() }),
                 xc(catName(r),                            bSt(bg, 'right')),             // Arabic category kept
                 xc(svcType(r)                    || '—', Object.assign({}, bSt(bg, 'right'), svcType(r) === MED_SERVICE_TYPE ? { font:{ name:'Arial', sz:9, bold:true, color:{ rgb:'1B3A6B' } } } : {})), // Arabic service type kept
+                xc(r.surgery_service_kind === 'endoscopy' ? 'Endoscopy (مناظير)' : (r.surgery_service_kind === 'surgery' ? 'Surgery (جراحه)' : '—'), bSt(bg, 'center')),
                 xc(r.total_value || 0,                    Object.assign({}, bSt(bg, 'right', true), { z:'#,##0.00' })),
                 xc(r.notes                      || '—', bSt(bg, 'right')),
             ]);
         });
 
-        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 24, 22, 18, 16, 14, 22], merges);
+        return mkSheet(rows, [13, 14, 24, 16, 22, 22, 24, 22, 18, 16, 18, 14, 22], merges);
     }
 
     // ════════════════════════════════════════════════════════════════════════

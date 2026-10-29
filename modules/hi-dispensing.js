@@ -47,6 +47,39 @@
     const MAX_DROPDOWN = 60;
     const PAGE = 1000;          // the API never returns more than this per request
 
+    // ── Audit helpers (shared by the three hi-* modules — whichever loads first defines them) ──
+    //  cairoTime(v): any timestamp → «YYYY-MM-DD HH:mm» in Cairo local time (Africa/Cairo handles the summer-time switch by itself).
+    //                A value with no UTC offset («2026-10-28 11:05:00») is treated as UTC, which is how the database stores it.
+    //  userNames(ids): auth uid → display name (profiles table), cached; unknown ids fall back to «مستخدم xxxxxxxx».
+    const AUD = window.hiAudit || (window.hiAudit = (function () {
+        const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+        function cairoTime(v) {
+            if (!v) return '—';
+            let s = String(v).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;                                              // a plain date has no time to convert
+            if (/^\d{4}-\d{2}-\d{2}[T ]\d/.test(s) && !/(Z|[+-]\d{2}(:?\d{2})?)$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+            const d = new Date(s); if (isNaN(d.getTime())) return String(v);
+            const p = {}; fmt.formatToParts(d).forEach(x => { p[x.type] = x.value; });
+            return `${p.year}-${p.month}-${p.day} ${p.hour === '24' ? '00' : p.hour}:${p.minute}`;
+        }
+        const cache = {};
+        async function userNames(ids) {
+            const want = [...new Set((ids || []).filter(Boolean).map(String))];
+            const miss = want.filter(i => !(i in cache));
+            for (let i = 0; i < miss.length; i += 100) {
+                const part = miss.slice(i, i + 100);
+                try {
+                    const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=in.(${part.map(encodeURIComponent).join(',')})&limit=1000`, { headers: window.getHeaders ? window.getHeaders() : {} });
+                    (r.data || []).forEach(u => { cache[String(u.id)] = ['full_name', 'username', 'email'].map(c => u[c]).find(Boolean) || ''; });
+                    part.forEach(id => { if (!(id in cache)) cache[id] = ''; });
+                } catch (e) { console.warn('audit: user names lookup failed', e); }
+            }
+            const out = {}; want.forEach(id => { out[id] = cache[id] || ('مستخدم ' + id.slice(0, 8)); });
+            return out;
+        }
+        return { cairoTime, userNames };
+    })());
+
     // 'hi'     → proposed price = hi_price (fallback public_price when hi_price is empty)  ← health-insurance workflow
     // 'public' → proposed price = public_price (v3 behaviour)
     const PRICE_MODE = 'hi';
@@ -163,13 +196,23 @@
     }
 
     let _histSeq = 0;
+    // audit columns (last_edited_by / last_edited_at, see hi_audit_trail.sql) are optional on the read side: if the migration has not been run
+    // the select answers 400 and we fall back to the next, narrower column list. _histTryIdx remembers which one works.
+    let _histTryIdx = 0;
+    const _histHasAudit = () => _histTryIdx === 0 || _histTryIdx === 2;
     async function fetchPurchaseHistory(approvalId) {
         const H = { headers: window.getHeaders() };
         const hq = cols => `${SUPABASE_URL}/rest/v1/purchases?select=${cols}` +
             `&approval_id=eq.${U.intId(approvalId)}&order=service_date.desc,id.desc&limit=1000`;
-        let rows;
-        try { rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at,custom_item_name,custom_type_id,stay_from,stay_to'), H)).data || []; }
-        catch (e) { if (e?.response?.status !== 400) throw e; rows = (await axios.get(hq('id,service_item_id,quantity,unit_price,service_date,created_by,created_at'), H)).data || []; }   // columns not migrated yet
+        const BASE = 'id,service_item_id,quantity,unit_price,service_date,created_by,created_at';
+        const EXT = ',custom_item_name,custom_type_id,stay_from,stay_to', AUDC = ',last_edited_by,last_edited_at';
+        const tries = [BASE + EXT + AUDC, BASE + EXT, BASE + AUDC, BASE];            // widest first; columns not migrated yet → next one
+        let rows = null, lastErr = null;
+        for (let i = _histTryIdx; i < tries.length; i++) {
+            try { rows = (await axios.get(hq(tries[i]), H)).data || []; _histTryIdx = i; lastErr = null; break; }
+            catch (e) { if (e?.response?.status !== 400) throw e; lastErr = e; }
+        }
+        if (!rows) throw lastErr;
         if (!rows.length) return [];
 
         // item names: from the loaded catalogue first, the rest from the DB
@@ -182,15 +225,8 @@
                 (r.data || []).forEach(i => { names[i.id] = clean(i.item_name); });
             } catch (e) { console.warn('history: item names lookup failed', e); }
         }
-        // submitting users (best effort — falls back to a short uid)
-        const users = {};
-        const uids = [...new Set(rows.map(r => r.created_by).filter(Boolean))];
-        if (uids.length && USER_TABLE) {
-            try {
-                const r = await axios.get(`${SUPABASE_URL}/rest/v1/${USER_TABLE}?select=*&id=in.(${uids.join(',')})&limit=1000`, H);
-                (r.data || []).forEach(u => { users[u.id] = USER_NAME_COLS.map(c => u[c]).find(Boolean) || ''; });
-            } catch (e) { console.warn('history: user names lookup failed', e); }
-        }
+        // creators + last editors (best effort — falls back to a short uid)
+        const users = await AUD.userNames(rows.flatMap(r => [r.created_by, r.last_edited_by]));
         return rows.map(r => ({
             item: (r.custom_item_name ? clean(r.custom_item_name) + ' (صنف آخر' + (_typeNames[String(r.custom_type_id)] ? ' · ' + catUI(_typeNames[String(r.custom_type_id)]).label : '') + ')'
                    : (names[r.service_item_id] || ('#' + r.service_item_id))) +
@@ -199,7 +235,8 @@
             id: r.id, service_item_id: r.service_item_id, custom_item_name: r.custom_item_name || null, custom_type_id: r.custom_type_id || null,
             stay_from: r.stay_from || null, stay_to: r.stay_to || null, name: r.custom_item_name ? clean(r.custom_item_name) : (names[r.service_item_id] || ('#' + r.service_item_id)),
             at: r.created_at,
-            by: r.created_by ? (users[r.created_by] || ('مستخدم ' + String(r.created_by).slice(0, 8))) : '—'
+            by: r.created_by ? users[String(r.created_by)] : '—', byId: r.created_by || null,
+            editedAt: r.last_edited_at || null, editedBy: r.last_edited_by ? users[String(r.last_edited_by)] : null
         }));
     }
 
@@ -242,6 +279,14 @@
         const gmap = {};
         rows.forEach(r => { const k = (r.date || '') + '|' + (r.at || ''); (gmap[k] = gmap[k] || { date: r.date || '', at: r.at || '', by: r.by, rows: [] }).rows.push(r); });
         _histGroups = Object.values(gmap).sort((x, y) => (y.date.localeCompare(x.date)) || (y.at.localeCompare(x.at)));
+        // The bill's CREATOR is the user of its OLDEST line (lines added later by an edit have higher ids and carry the editor's id),
+        // so editing a bill can never turn the editor into its creator. The LAST EDIT is the newest edit stamp among the lines left.
+        _histGroups.forEach(g => {
+            const first = g.rows.reduce((a, r) => (a == null || U.num(r.id) < U.num(a.id)) ? r : a, null);
+            if (first) { g.by = first.by; g.byId = first.byId; }
+            const ed = g.rows.filter(r => r.editedAt).sort((a, b) => String(b.editedAt).localeCompare(String(a.editedAt)))[0];
+            g.edit = ed ? { by: ed.editedBy, at: ed.editedAt } : null;
+        });
         const detail = g => `<table>
               <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
               <tbody>${g.rows.map(r => `<tr><td>${e(r.item)}</td><td class="c"><b>${e(r.qty)}</b></td><td class="c">${e(U.money(U.num(r.price), 2))}</td><td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td></tr>`).join('')}</tbody></table>`;
@@ -253,7 +298,8 @@
                 <b>${e(g.date || 'بدون تاريخ')}</b>
                 <span>${g.rows.length} بند</span>
                 <span>${e(U.money(gt, 2))} ج.م</span>
-                <span class="m">${e(g.by)} · ${e(g.at ? String(g.at).replace('T', ' ').slice(0, 16) : '—')}</span>
+                <span class="m">👤 أنشأه: <b>${e(g.by)}</b> · ${e(AUD.cairoTime(g.at))}</span>
+                ${g.edit ? `<span class="m pe-edited">✏️ آخر تعديل: <b>${e(g.edit.by)}</b> · ${e(AUD.cairoTime(g.edit.at))}</span>` : ''}
                 <button type="button" class="pe-recall pe-recall-new" data-act="recall" data-mode="copy" data-gi="${gi}">📋 صرف جديد من هذا الصرف</button>
                 <button type="button" class="pe-recall" data-act="recall" data-mode="edit" data-gi="${gi}">✏️ تعديل هذا الصرف نفسه</button>
               </div>
@@ -361,6 +407,9 @@
         if (!items.length && !confirm('⚠ ستُحذف كل بنود هذا الصرف نهائيًا. هل أنت متأكد؟')) return false;
 
         const uid = window.currentUser?.user?.id || null;
+        // who made this edit and when (the database trigger re-stamps both from the real login + server clock; this keeps it working without the trigger)
+        const hasAudit = _histHasAudit();
+        const stamp = hasAudit ? { last_edited_by: uid, last_edited_at: new Date().toISOString() } : {};
         const done = [];
         try {
             if (fresh.length) {
@@ -368,6 +417,7 @@
                 const rows = fresh.map(item => {
                     const row = { approval_id: approvalId, service_item_id: item.service_item_id || null, quantity: item.quantity, unit_price: item.unit_price, service_date: serviceDate, created_by: uid };
                     if (_edit.at) row.created_at = _edit.at;          // keep the added lines inside the SAME bill in the history
+                    Object.assign(row, stamp);                        // …but record that they were added by this edit
                     if (needsExt) { row.custom_item_name = item.custom_item_name || null; row.custom_type_id = item.custom_type_id || null; row.stay_from = item.stay_from || null; row.stay_to = item.stay_to || null; }
                     return row;
                 });
@@ -375,7 +425,7 @@
                 done.push('الإضافة');
             }
             for (const pt of patches) {
-                const r = await axios.patch(`${base}?id=eq.${U.intId(pt.id)}`, pt.body, { headers: { ...H, Prefer: 'return=representation' } });
+                const r = await axios.patch(`${base}?id=eq.${U.intId(pt.id)}`, { ...pt.body, ...stamp }, { headers: { ...H, Prefer: 'return=representation' } });
                 if (!r.data || !r.data.length) throw new Error('لم يُسمح بتعديل السطر #' + pt.id + ' (صلاحيات)');
             }
             if (patches.length) done.push('التعديل');
@@ -383,6 +433,12 @@
                 const r = await axios.delete(`${base}?id=in.(${delIds.map(U.intId).join(',')})`, { headers: { ...H, Prefer: 'return=representation' } });
                 if (!r.data || r.data.length !== delIds.length) throw new Error(`تم حذف ${(r.data || []).length} من ${delIds.length} فقط (صلاحيات)`);
                 done.push('الحذف');
+                // lines were removed: stamp the lines that stay (the ones already patched/added above carry the stamp) so the bill shows this edit
+                const untouched = [...kept].filter(id => !patches.some(pt => pt.id === id));
+                if (hasAudit && untouched.length) {
+                    try { await axios.patch(`${base}?id=in.(${untouched.map(U.intId).join(',')})`, stamp, { headers: { ...H, Prefer: 'return=minimal' } }); }
+                    catch (e) { console.warn('edit stamp skipped (the edit itself was saved):', e); }
+                }
             }
         } catch (e) {
             console.error('Edit-save error:', e);
@@ -531,6 +587,7 @@
         .pe-bill-head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:9px 14px;cursor:pointer;font-size:13px;background:#fff}
         .pe-bill-head:hover{background:#f8fafc}
         .pe-bill-head .m{color:#64748b;font-size:12px}
+        .pe-bill-head .pe-edited{color:#b45309}
         .pe-bill-head .pe-recall:first-of-type{margin-inline-start:auto}
         .pe-bill-arrow{display:inline-block;transition:transform .12s;color:#64748b}
         .pe-bill.open .pe-bill-arrow{transform:rotate(-90deg)}

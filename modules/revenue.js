@@ -22,16 +22,35 @@ const REV_COLS_BASE = 'id,revenue_date,decree_number,department_id,sub_departmen
     + 'patient_id,total_value,service_type,service_type_other,contractor_name,created_by,'
     + 'needs_decree_renewal,decree_renewal_name,decree_tumor_type,notes';
 let _revHasTumorCustom = true;
+// surgery_service_kind ('surgery' | 'endoscopy') is the NEW column added for the
+// الجراحات department's جراحه / مناظير choice. Like decree_tumor_type_custom it is
+// optional on the read side: if the migration has not been run yet the server answers
+// 400 and the list/report simply retry without it (see _revSelectRetry) instead of
+// breaking the whole screen.
+let _revHasSurgeryKind = true;
 function revEntryCols() {
     return REV_COLS_BASE + (_revHasTumorCustom ? ',decree_tumor_type_custom' : '')
+        + (_revHasSurgeryKind ? ',surgery_service_kind' : '')
         + ',patients(name,national_id),financial_categories(category_name)';
 }
 async function _revSelectRetry(query, run) {
     try { return await run(query); }
     catch (e) {
-        if (_revHasTumorCustom && e && e.response && e.response.status === 400) {
-            _revHasTumorCustom = false;
-            return await run(query.replace(',decree_tumor_type_custom', ''));
+        if (e && e.response && e.response.status === 400 && (_revHasTumorCustom || _revHasSurgeryKind)) {
+            // Step 1: assume only the NEW column is missing (keeps tumor-custom working).
+            if (_revHasSurgeryKind) {
+                _revHasSurgeryKind = false;
+                try { return await run(query.replace(',surgery_service_kind', '')); }
+                catch (e2) {
+                    if (!(_revHasTumorCustom && e2 && e2.response && e2.response.status === 400)) throw e2;
+                    e = e2;
+                }
+            }
+            // Step 2: the tumor-custom column is missing too.
+            if (_revHasTumorCustom) {
+                _revHasTumorCustom = false;
+                return await run(query.replace(',surgery_service_kind', '').replace(',decree_tumor_type_custom', ''));
+            }
         }
         throw e;
     }
@@ -178,8 +197,40 @@ async function _revSelectRetry(query, run) {
     // the department id is only known once it's created in the DB.
     const SATELLITE_DAYCARE_DEPT_NAME = 'Satellite Daycare';
     const CONTRACTOR_OPTIONS = ['Avicenna', 'Sphinex', 'New Giza Hospital'];
+    // "Other" lets staff record a center that is not in the list above: picking it
+    // opens a small dialog where the center's name is typed/pasted. The name that
+    // is typed is what gets stored in contractor_name (so reports show the real
+    // center name, not the word "Other").
+    const CONTRACTOR_OTHER_VALUE = 'Other';
     function isSatelliteDaycareDept(dept) {
         return !!dept && dept.name_ar === SATELLITE_DAYCARE_DEPT_NAME;
+    }
+
+    // Satellite Daycare patients are NOT hospital patients — they only come to
+    // collect a medication from the satellite pharmacy, so there is no real patient
+    // file to attach the revenue to. Every Satellite Daycare submission is therefore
+    // saved against ONE fixed placeholder row in the patients table (looked up by
+    // name; see ensureSatellitePatient). Because all of those entries share one
+    // patient_id, the dashboard / revenue-stats / PowerPoint count each Satellite
+    // Daycare ENTRY as one patient for that department instead of counting unique
+    // patient ids (which would always be 1).
+    const SATELLITE_PATIENT_NAME = 'Satellite Daycare Patient';
+    const SATELLITE_PATIENT_NATIONAL_ID = 'SATELLITE-DAYCARE';
+    let _satellitePatient = null; // { id, name, national_id } once resolved
+
+    // ── Surgery department: surgery vs. endoscopy ────────────────────────────
+    // The الجراحات department takes one extra mandatory choice per entry —
+    // surgery (جراحه) or endoscopy (مناظير). Stored in revenue_entries.surgery_service_kind
+    // as 'surgery' / 'endoscopy'. NOTE: this is NOT the same field as service_type
+    // (دواء / تحليل دم / ...), which surgery entries still carry independently.
+    // Matched by name; deliberately does NOT match 'العمليات' (the OR / providing dept).
+    const SURGERY_DEPT_KEYWORDS = ['الجراحات', 'الجراحه', 'الجراحة'];
+    const SURGERY_KINDS = { surgery: 'جراحه', endoscopy: 'مناظير' };
+    function isSurgeryDept(dept) {
+        return !!dept && !!dept.name_ar && SURGERY_DEPT_KEYWORDS.some(kw => dept.name_ar.includes(kw));
+    }
+    function surgeryKindLabel(r) {
+        return (r && r.surgery_service_kind && SURGERY_KINDS[r.surgery_service_kind]) || '';
     }
 
     // ── Treasury Pay-In Slip config (ايصال توريد نقديه بالخزينه) ──────────────
@@ -750,6 +801,9 @@ async function _revSelectRetry(query, run) {
                         <input type="text" id="revenuePatientSearch" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف" 
                                class="w-full p-2 border rounded-lg" autocomplete="off">
                         <input type="hidden" id="revenuePatientId">
+                        <p id="revenueSatellitePatientNote" class="hidden text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2 mt-2">
+                            قسم Satellite Daycare: يتم ربط كل إيراد تلقائياً بالمريض الثابت «${SATELLITE_PATIENT_NAME}» — لا حاجة لاختيار مريض.
+                        </p>
                         <div id="revenuePatientDropdown" class="absolute z-50 w-full bg-white border rounded-lg shadow-lg max-h-60 overflow-y-auto hidden" style="top: 100%; left: 0; right: 0;"></div>
                     </div>
 
@@ -834,6 +888,22 @@ async function _revSelectRetry(query, run) {
                         <p id="providingDeptHint" class="text-xs text-orange-600 mt-1">
                             يتم تحديد القسم المقدِّم للخدمة تلقائياً حسب نوع الخدمة المختارة أعلاه.
                         </p>
+                    </div>
+
+                    <!-- ══════════════════════════════════════════════════════════
+                         SURGERY / ENDOSCOPY — appears only when main dept = الجراحات.
+                         Mandatory. Stored in surgery_service_kind and used by the
+                         dashboard + PowerPoint to show how much of the surgery
+                         department's total came from endoscopy services.
+                    ═══════════════════════════════════════════════════════════ -->
+                    <div id="surgeryKindSection" class="hidden mb-4 p-3 bg-violet-50 border border-violet-300 rounded-xl">
+                        <label class="block text-sm font-bold mb-2 text-violet-700">تصنيف الخدمة بقسم الجراحات *</label>
+                        <select id="revenueSurgeryKind" class="w-full p-2 border rounded-lg">
+                            <option value="">اختر: جراحه / مناظير</option>
+                            <option value="surgery">جراحه</option>
+                            <option value="endoscopy">مناظير</option>
+                        </select>
+                        <p class="text-xs text-violet-600 mt-1">اختر «مناظير» إذا كانت الخدمة منظاراً، وإلا اختر «جراحه».</p>
                     </div>
 
                     <!-- ══════════════════════════════════════════════════════════
@@ -939,10 +1009,16 @@ async function _revSelectRetry(query, run) {
                     ═══════════════════════════════════════════════════════════ -->
                     <div id="revenueContractorSection" class="hidden mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl">
                         <label class="block text-sm font-bold mb-2 text-amber-700">اسم المتعاقد *</label>
-                        <select id="revenueContractorName" class="w-full p-2 border rounded-lg">
+                        <select id="revenueContractorName" class="w-full p-2 border rounded-lg" onchange="onContractorChange()">
                             <option value="">اختر المتعاقد</option>
                             ${CONTRACTOR_OPTIONS.map(c => `<option value="${c}">${c}</option>`).join('')}
+                            <option value="${CONTRACTOR_OTHER_VALUE}">Other</option>
                         </select>
+                        <input type="hidden" id="revenueContractorOtherName">
+                        <div id="revenueContractorOtherChip" class="hidden mt-2 flex items-center justify-between gap-2 p-2 bg-white border border-amber-300 rounded-lg text-sm">
+                            <span>المركز: <strong id="revenueContractorOtherText"></strong></span>
+                            <button type="button" onclick="openOtherCenterDialog()" class="text-blue-600 text-xs underline">تعديل</button>
+                        </div>
                     </div>
 
                     <div class="mb-4">
@@ -950,6 +1026,9 @@ async function _revSelectRetry(query, run) {
                         <select id="revenueFinancialCategory" class="w-full p-2 border rounded-lg">
                             <option value="">اختر الفئة المالية</option>
                         </select>
+                        <p id="revenueSatelliteCategoryNote" class="hidden text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2 mt-2">
+                            قسم Satellite Daycare: الفئة المالية ثابتة دائماً (اقتصادي) — لا يمكن تغييرها.
+                        </p>
                     </div>
 
                     <div class="mb-4" id="revenueValueContainer">
@@ -1436,7 +1515,8 @@ async function _revSelectRetry(query, run) {
             const isCross   = r.department_id !== r.sub_department_id;
             const rowBg     = r.total_value === 0 ? 'bg-purple-50' : isCross ? 'bg-orange-50' : '';
             const searchKey = [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar].filter(Boolean).join(' ').toLowerCase();
-            const svcType   = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
+            let svcType   = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
+            if (surgeryKindLabel(r)) svcType += `<div class="mt-0.5 text-violet-700 bg-violet-50 border border-violet-200 rounded px-1 inline-block">🔬 ${surgeryKindLabel(r)}</div>`;
             const tumorType = tumorTypeLabelForRow(r);
             return `
             <tr class="border-b hover:bg-gray-50 ${rowBg}" data-search="${searchKey.replace(/"/g,'&quot;')}" data-revenue="${r.total_value || 0}">
@@ -1578,6 +1658,8 @@ async function _revSelectRetry(query, run) {
                 document.getElementById('revenueDepartment').value = entry.department_id;
                 onMainDeptChange(); // shows/hides providing-dept & service-type sections for this dept
                 document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
+                // Satellite Daycare keeps its frozen category even when an older entry is opened for edit.
+                if (isSatelliteDaycareDept(departments.find(d => d.id === parseInt(entry.department_id)))) applySatelliteCategoryMode(true);
                 document.getElementById('revenueValue').value = entry.total_value;
                 document.getElementById('revenueNotes').value = entry.notes || '';
 
@@ -1622,10 +1704,16 @@ async function _revSelectRetry(query, run) {
                     }
                 }
 
-                // Restore contractor selection for Satellite Daycare entries
+                // Restore contractor selection for Satellite Daycare entries.
+                // A stored name that is not one of the fixed centers was entered via "Other".
                 if (!document.getElementById('revenueContractorSection').classList.contains('hidden') && entry.contractor_name) {
-                    const contractorSel = document.getElementById('revenueContractorName');
-                    if (contractorSel) contractorSel.value = entry.contractor_name;
+                    setContractorFromValue(entry.contractor_name);
+                }
+
+                // Restore surgery / endoscopy choice (الجراحات only).
+                if (!document.getElementById('surgeryKindSection').classList.contains('hidden')) {
+                    const kindSel = document.getElementById('revenueSurgeryKind');
+                    if (kindSel) kindSel.value = entry.surgery_service_kind || '';
                 }
 
                 document.getElementById('editModeIndicator').classList.remove('hidden');
@@ -1905,11 +1993,182 @@ async function _revSelectRetry(query, run) {
             }
         }
 
+        // ── Surgery / endoscopy choice: only for الجراحات. ───────────────────
+        const surgerySection = document.getElementById('surgeryKindSection');
+        if (surgerySection) {
+            if (isSurgeryDept(dept)) {
+                surgerySection.classList.remove('hidden');
+            } else {
+                surgerySection.classList.add('hidden');
+                const kSel = document.getElementById('revenueSurgeryKind');
+                if (kSel) kSel.value = '';
+            }
+        }
+
+        // ── Satellite Daycare: patient is auto-assigned (fixed placeholder). ──
+        applySatellitePatientMode(needsContractor);
+        applySatelliteCategoryMode(needsContractor);
+
         updatePatientCrossBalance();
 
         // Re-evaluate the providing department for whatever service type is
         // (still) selected now that the main department may have changed.
         onServiceTypeChange();
+    }
+
+    // ── Satellite Daycare patient auto-assignment ────────────────────────────
+    // Finds (or, if the table allows it, creates) the single placeholder patient
+    // that every Satellite Daycare entry is saved against. Throws an Error with an
+    // Arabic message when it cannot be resolved, so the caller can toast it.
+    async function ensureSatellitePatient() {
+        if (_satellitePatient && _satellitePatient.id) return _satellitePatient;
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const found = await axios.get(
+            `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id&name=eq.${encodeURIComponent(SATELLITE_PATIENT_NAME)}&order=id.asc&limit=1`,
+            { headers }
+        );
+        if (found.data && found.data[0]) { _satellitePatient = found.data[0]; return _satellitePatient; }
+        try {
+            const created = await axios.post(
+                `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id`,
+                { name: SATELLITE_PATIENT_NAME, national_id: SATELLITE_PATIENT_NATIONAL_ID },
+                { headers: { ...headers, Prefer: 'return=representation' } }
+            );
+            if (created.data && created.data[0]) { _satellitePatient = created.data[0]; return _satellitePatient; }
+        } catch (e) {
+            console.error('Could not auto-create the Satellite Daycare patient:', e);
+        }
+        throw new Error(`لم يتم العثور على المريض الثابت «${SATELLITE_PATIENT_NAME}» في جدول المرضى — يرجى إضافته مرة واحدة (راجع ملف SQL المرفق).`);
+    }
+
+    // true  → lock the patient field to the placeholder patient and hide the search.
+    // false → give the field back (and clear it if it still holds the placeholder).
+    function applySatellitePatientMode(on) {
+        const searchEl = document.getElementById('revenuePatientSearch');
+        const idEl     = document.getElementById('revenuePatientId');
+        const noteEl   = document.getElementById('revenueSatellitePatientNote');
+        if (!searchEl || !idEl) return;
+        if (on) {
+            searchEl.readOnly = true;
+            searchEl.classList.add('bg-gray-100', 'text-gray-500');
+            noteEl?.classList.remove('hidden');
+            document.getElementById('revenuePatientDropdown')?.classList.add('hidden');
+            // Show the label immediately; the id is filled in as soon as it resolves
+            // (and is re-checked again at save time, so a slow lookup can never lose it).
+            searchEl.value = SATELLITE_PATIENT_NAME;
+            ensureSatellitePatient().then(p => {
+                // Still on Satellite Daycare? (user may have switched department meanwhile)
+                if (searchEl.readOnly) {
+                    idEl.value = p.id;
+                    searchEl.value = `${p.name} (${p.national_id || ''})`;
+                }
+            }).catch(err => {
+                console.error(err);
+                window.showToast(err.message, 'error');
+            });
+        } else {
+            const wasSatellite = searchEl.readOnly;
+            searchEl.readOnly = false;
+            searchEl.classList.remove('bg-gray-100', 'text-gray-500');
+            noteEl?.classList.add('hidden');
+            if (wasSatellite) { searchEl.value = ''; idEl.value = ''; }
+        }
+    }
+
+    // ── Satellite Daycare: financial category is frozen to 2 (اقتصادي) ────────
+    // Every Satellite Daycare submission is the same fixed financial category, so the
+    // dropdown is locked to it (and re-forced at save time, see _doSaveRevenueEntry).
+    const SATELLITE_FIXED_CATEGORY_ID = 2;
+    function applySatelliteCategoryMode(on) {
+        const sel    = document.getElementById('revenueFinancialCategory');
+        const noteEl = document.getElementById('revenueSatelliteCategoryNote');
+        if (!sel) return;
+        if (on) {
+            sel.value = String(SATELLITE_FIXED_CATEGORY_ID);
+            sel.disabled = true;
+            sel.dataset.satLocked = '1';
+            sel.classList.add('bg-gray-100', 'text-gray-500');
+            noteEl?.classList.remove('hidden');
+        } else {
+            const wasLocked = sel.dataset.satLocked === '1';
+            sel.disabled = false;
+            delete sel.dataset.satLocked;
+            sel.classList.remove('bg-gray-100', 'text-gray-500');
+            noteEl?.classList.add('hidden');
+            if (wasLocked) sel.value = '';
+        }
+    }
+
+    // ── "Other" center dialog (Satellite Daycare contractor field) ───────────
+    function onContractorChange() {
+        const sel = document.getElementById('revenueContractorName');
+        if (!sel) return;
+        if (sel.value === CONTRACTOR_OTHER_VALUE) {
+            openOtherCenterDialog();
+        } else {
+            document.getElementById('revenueContractorOtherName').value = '';
+            document.getElementById('revenueContractorOtherChip')?.classList.add('hidden');
+        }
+    }
+
+    function _showOtherCenterChip(name) {
+        const chip = document.getElementById('revenueContractorOtherChip');
+        const txt  = document.getElementById('revenueContractorOtherText');
+        if (txt) txt.textContent = name || '';
+        if (chip) chip.classList.toggle('hidden', !name);
+    }
+
+    function setContractorFromValue(value) {
+        const sel = document.getElementById('revenueContractorName');
+        const hid = document.getElementById('revenueContractorOtherName');
+        if (!sel || !hid) return;
+        if (CONTRACTOR_OPTIONS.includes(value)) {
+            sel.value = value; hid.value = ''; _showOtherCenterChip('');
+        } else {
+            sel.value = CONTRACTOR_OTHER_VALUE; hid.value = value || ''; _showOtherCenterChip(value || '');
+        }
+    }
+
+    function openOtherCenterDialog() {
+        document.getElementById('otherCenterDialogOverlay')?.remove();
+        const current = document.getElementById('revenueContractorOtherName')?.value || '';
+        const overlay = document.createElement('div');
+        overlay.id = 'otherCenterDialogOverlay';
+        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+        overlay.innerHTML = `
+            <div dir="rtl" style="background:#fff;border-radius:12px;max-width:420px;width:100%;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,.25);">
+                <h3 style="font-weight:700;font-size:16px;margin-bottom:6px;">اسم المركز المحوِّل</h3>
+                <p style="font-size:12px;color:#6b7280;margin-bottom:10px;">الصق أو اكتب اسم المركز الذي تم تحويل المريض منه.</p>
+                <input type="text" id="otherCenterNameInput" autocomplete="off"
+                       style="width:100%;padding:8px;border:1px solid #d1d5db;border-radius:8px;" placeholder="اسم المركز">
+                <div style="display:flex;gap:8px;margin-top:14px;">
+                    <button type="button" id="otherCenterOkBtn" style="flex:1;background:#059669;color:#fff;padding:8px;border-radius:8px;">تأكيد</button>
+                    <button type="button" id="otherCenterCancelBtn" style="flex:1;background:#d1d5db;color:#374151;padding:8px;border-radius:8px;">إلغاء</button>
+                </div>
+            </div>`;
+        document.body.appendChild(overlay);
+        const input = document.getElementById('otherCenterNameInput');
+        input.value = current;
+        input.focus();
+        const close = () => overlay.remove();
+        const confirmName = () => {
+            const name = input.value.trim();
+            if (!name) { input.style.borderColor = '#dc2626'; return; }
+            document.getElementById('revenueContractorOtherName').value = name;
+            _showOtherCenterChip(name);
+            close();
+        };
+        document.getElementById('otherCenterOkBtn').onclick = confirmName;
+        document.getElementById('otherCenterCancelBtn').onclick = () => {
+            // Cancelled with no name ever given → drop the "Other" selection again.
+            if (!document.getElementById('revenueContractorOtherName').value) {
+                document.getElementById('revenueContractorName').value = '';
+                _showOtherCenterChip('');
+            }
+            close();
+        };
+        input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); confirmName(); } });
     }
 
     // ── Called when the "needs decree renewal?" dropdown changes ──────────────
@@ -2516,6 +2775,64 @@ async function _revSelectRetry(query, run) {
         }
     }
 
+    // ── Large-value confirmation (tafqeet) ───────────────────────────────────
+    // Any revenue entry above this amount makes the user confirm the value, written
+    // out in Arabic words, before it is saved. Guards against an extra zero typed by mistake.
+    const LARGE_REVENUE_CONFIRM_THRESHOLD = 100000;
+
+    function arabicNumberToWords(n) {
+        n = Math.floor(Number(n));
+        if (!isFinite(n) || n <= 0) return 'صفر';
+        const ones = ['', 'واحد', 'اثنان', 'ثلاثة', 'أربعة', 'خمسة', 'ستة', 'سبعة', 'ثمانية', 'تسعة',
+            'عشرة', 'أحد عشر', 'اثنا عشر', 'ثلاثة عشر', 'أربعة عشر', 'خمسة عشر', 'ستة عشر',
+            'سبعة عشر', 'ثمانية عشر', 'تسعة عشر'];
+        const tens = ['', '', 'عشرون', 'ثلاثون', 'أربعون', 'خمسون', 'ستون', 'سبعون', 'ثمانون', 'تسعون'];
+        const hundreds = ['', 'مائة', 'مائتان', 'ثلاثمائة', 'أربعمائة', 'خمسمائة', 'ستمائة', 'سبعمائة', 'ثمانمائة', 'تسعمائة'];
+        // [singular, dual, plural]
+        const scales = [null, ['ألف', 'ألفان', 'آلاف'], ['مليون', 'مليونان', 'ملايين'], ['مليار', 'ملياران', 'مليارات']];
+
+        function below1000(x) {
+            const parts = [];
+            const h = Math.floor(x / 100), r = x % 100;
+            if (h) parts.push(hundreds[h]);
+            if (r) {
+                if (r < 20) parts.push(ones[r]);
+                else {
+                    const u = r % 10, t = Math.floor(r / 10);
+                    parts.push(u ? ones[u] + ' و' + tens[t] : tens[t]);
+                }
+            }
+            return parts.join(' و');
+        }
+
+        const groups = [];
+        let rest = n, i = 0;
+        while (rest > 0 && i < scales.length) {
+            const g = i === scales.length - 1 ? rest : rest % 1000; // anything above billions stays in the top group
+            rest = i === scales.length - 1 ? 0 : Math.floor(rest / 1000);
+            if (g) {
+                let txt;
+                if (i === 0) txt = below1000(g);
+                else if (g === 1) txt = scales[i][0];
+                else if (g === 2) txt = scales[i][1];
+                else if (g <= 10) txt = below1000(g) + ' ' + scales[i][2];
+                else txt = below1000(g) + ' ' + scales[i][0];
+                groups.unshift(txt);
+            }
+            i++;
+        }
+        return groups.join(' و');
+    }
+
+    function revenueAmountInArabicWords(value) {
+        const [intStr, decStr] = Number(value).toFixed(2).split('.');
+        const pounds = parseInt(intStr, 10);
+        const piasters = parseInt(decStr, 10);
+        let txt = arabicNumberToWords(pounds) + ' جنيه';
+        if (piasters > 0) txt += ' و' + arabicNumberToWords(piasters) + ' قرش';
+        return txt;
+    }
+
     // Save or update revenue entry
     async function saveRevenueEntry() {
         // ── Double-submit guard ────────────────────────────────────────────────
@@ -2549,11 +2866,11 @@ async function _revSelectRetry(query, run) {
 
     // Actual save logic — unchanged business logic, just wrapped by the guard above.
     async function _doSaveRevenueEntry() {
-        const patientId         = document.getElementById('revenuePatientId').value;
+        let patientId           = document.getElementById('revenuePatientId').value;
         const decreeNumber      = document.getElementById('revenueDecreeNumber').value.trim();
         const revenueDate       = document.getElementById('revenueDate').value;
         const departmentId      = document.getElementById('revenueDepartment').value;
-        const financialCategoryId = document.getElementById('revenueFinancialCategory').value;
+        let financialCategoryId = document.getElementById('revenueFinancialCategory').value;
         const totalValue        = document.getElementById('revenueValue').value;
         const notes             = document.getElementById('revenueNotes').value;
         const serviceTypeVisible = !document.getElementById('serviceTypeSection').classList.contains('hidden');
@@ -2568,7 +2885,27 @@ async function _revSelectRetry(query, run) {
         const needsDecreeRenewal   = document.getElementById('revenueNeedsDecreeRenewal')?.value || '';
         const decreeRenewalName    = document.getElementById('revenueDecreeRenewalName')?.value.trim() || '';
         const contractorSectionVisible = !document.getElementById('revenueContractorSection').classList.contains('hidden');
-        const contractorName       = document.getElementById('revenueContractorName')?.value || '';
+        const contractorSelValue   = document.getElementById('revenueContractorName')?.value || '';
+        const contractorOtherName  = document.getElementById('revenueContractorOtherName')?.value.trim() || '';
+        // "Other" → the typed center name is what gets stored/reported.
+        const contractorName       = contractorSelValue === CONTRACTOR_OTHER_VALUE ? contractorOtherName : contractorSelValue;
+        const surgeryKindVisible   = !document.getElementById('surgeryKindSection').classList.contains('hidden');
+        const surgeryKind          = document.getElementById('revenueSurgeryKind')?.value || '';
+
+        // Satellite Daycare: patient is the fixed placeholder, resolved here (not only on
+        // dept-change) so a slow lookup or a stale form can never save the wrong patient.
+        const isSatelliteSelected  = isSatelliteDaycareDept(departments.find(d => d.id === parseInt(departmentId)));
+        if (isSatelliteSelected) {
+            financialCategoryId = String(SATELLITE_FIXED_CATEGORY_ID);   // frozen category
+            try {
+                const sp = await ensureSatellitePatient();
+                patientId = String(sp.id);
+                document.getElementById('revenuePatientId').value = sp.id;
+            } catch (spErr) {
+                window.showToast(spErr.message, 'error');
+                return;
+            }
+        }
 
         // Sub department is always locked to main department — no manual
         // cross-dept selection anywhere in the system anymore.
@@ -2620,8 +2957,17 @@ async function _revSelectRetry(query, run) {
                 }
             }
         }
-        if (contractorSectionVisible && !contractorName) {
+        if (contractorSectionVisible && !contractorSelValue) {
             window.showToast('الرجاء اختيار اسم المتعاقد', 'error');
+            return;
+        }
+        if (contractorSectionVisible && contractorSelValue === CONTRACTOR_OTHER_VALUE && !contractorOtherName) {
+            window.showToast('الرجاء كتابة اسم المركز المحوِّل (Other)', 'error');
+            openOtherCenterDialog();
+            return;
+        }
+        if (surgeryKindVisible && !surgeryKind) {
+            window.showToast('الرجاء اختيار تصنيف الخدمة: جراحه أو مناظير', 'error');
             return;
         }
 
@@ -2629,6 +2975,26 @@ async function _revSelectRetry(query, run) {
         if (!totalValue || numericValue <= 0) {
             window.showToast('الرجاء إدخال قيمة صحيحة للإيراد', 'error');
             return;
+        }
+
+        // ── Large-value confirmation ─────────────────────────────────────────
+        // Above the threshold, show the amount written in words so the user can
+        // catch a typo (e.g. an extra zero). OK = continue saving, Cancel = go
+        // back to the form to fix the number (nothing is saved or cleared).
+        if (numericValue > LARGE_REVENUE_CONFIRM_THRESHOLD) {
+            const confirmLarge = confirm(
+                '⚠️ تنبيه: قيمة الإيراد كبيرة\n\n' +
+                'أنت على وشك تسجيل إيراد بقيمة:\n' +
+                numericValue.toLocaleString('en-US') + ' ج.م\n' +
+                '(' + revenueAmountInArabicWords(numericValue) + ' فقط لا غير)\n\n' +
+                'هل أنت متأكد من صحة هذا المبلغ؟\n' +
+                'اضغط "OK" للتأكيد وتسجيل الإيراد، أو "Cancel" للرجوع وتعديل الرقم.'
+            );
+            if (!confirmLarge) {
+                const valEl = document.getElementById('revenueValue');
+                if (valEl) { valEl.focus(); valEl.select && valEl.select(); }
+                return;
+            }
         }
 
         const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
@@ -2706,7 +3072,7 @@ async function _revSelectRetry(query, run) {
         // entry's department (and service type + providing department, when
         // that prior entry carried one) and chooses OK to continue or Cancel
         // to stop and re-check before creating a possible duplicate.
-        if (!editingRevenueId) {
+        if (!editingRevenueId && !isSatelliteSelected) {
             try {
                 const dupCheckRes = await axios.get(
                     `${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,service_type,service_type_other,providing_department_id` +
@@ -2783,6 +3149,10 @@ async function _revSelectRetry(query, run) {
                     economy_actual_department_id: null,
                     providing_department_id:  providingDeptIdInt,
                 };
+                // Surgery / endoscopy tag lives on the DIRECT row only (the cross row is a
+                // tracking mirror and is never counted as the department's own revenue).
+                if (surgeryKindVisible) directEntry.surgery_service_kind = surgeryKind;
+                else if (editingRevenueId && _revHasSurgeryKind) directEntry.surgery_service_kind = null;
                 const crossEntry = { ...baseData, ...NO_DECREE_FIELDS,
                     department_id:            providingDeptIdInt,
                     sub_department_id:        mainDeptId,
@@ -2884,6 +3254,8 @@ async function _revSelectRetry(query, run) {
                     total_value:       numericValue,
                     providing_department_id: null,
                 };
+                if (surgeryKindVisible) revenueData.surgery_service_kind = surgeryKind;
+                else if (editingRevenueId && _revHasSurgeryKind) revenueData.surgery_service_kind = null;
 
                 if (serviceTypeVisible) {
                     revenueData.service_type       = serviceType;
@@ -2976,7 +3348,12 @@ async function _revSelectRetry(query, run) {
 
         } catch(e) {
             console.error('Save error:', e);
-            window.showToast('خطأ في التسجيل: ' + (e.response?.data?.message || e.message), 'error');
+            const errMsg = e.response?.data?.message || e.message || '';
+            if (/surgery_service_kind/.test(errMsg)) {
+                window.showToast('عمود surgery_service_kind غير موجود في جدول revenue_entries — شغّل ملف الـ SQL المرفق مرة واحدة ثم أعد المحاولة', 'error');
+            } else {
+                window.showToast('خطأ في التسجيل: ' + errMsg, 'error');
+            }
         }
     }
 
@@ -3206,7 +3583,7 @@ async function _revSelectRetry(query, run) {
             if (_payslipSelectedAdvance) row.related_payin_number = _payslipSelectedAdvance.number;
             printTreasuryPayslip(row);
             clearPayslipForm();
-            loadTreasuryPayslips();
+            loadTreasuryPayslips(1);
         } catch (e) {
             console.error('Error creating treasury pay-in slip:', e);
             window.showToast('⚠️ تعذر إنشاء إيصال التوريد بالخزينة: ' + (e.response?.data?.message || e.message), 'error');
@@ -3513,7 +3890,13 @@ async function _revSelectRetry(query, run) {
                            class="flex-1 min-w-[200px] p-2 border rounded-lg text-sm" oninput="filterTreasuryPayslips()">
                     <input type="date" id="payslipFilterStart" class="p-2 border rounded-lg text-sm">
                     <input type="date" id="payslipFilterEnd" class="p-2 border rounded-lg text-sm">
-                    <button onclick="loadTreasuryPayslips()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm">تصفية</button>
+                    <button onclick="loadTreasuryPayslips(1)" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm">تصفية</button>
+                    <select id="payslipPageSize" class="p-2 border rounded-lg text-sm" onchange="changePayslipPageSize()" title="عدد الصفوف في الصفحة">
+                        <option value="25">25 / صفحة</option>
+                        <option value="50" selected>50 / صفحة</option>
+                        <option value="100">100 / صفحة</option>
+                        <option value="200">200 / صفحة</option>
+                    </select>
                     <div id="payslipsSummary" class="text-sm bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2"></div>
                 </div>
 
@@ -3539,6 +3922,7 @@ async function _revSelectRetry(query, run) {
                         </tbody>
                     </table>
                 </div>
+                <div id="payslipsPager" class="flex flex-wrap items-center justify-between gap-2 mt-3 text-sm"></div>
             </div>
         `;
         mainContainer.appendChild(section);
@@ -3568,31 +3952,129 @@ async function _revSelectRetry(query, run) {
             document.querySelectorAll('.sidebar-btn').forEach(btn => btn.classList.remove('bg-gray-100'));
             button.classList.add('bg-gray-100');
             cancelEditTreasuryPayslip();
-            loadTreasuryPayslips();
+            loadTreasuryPayslips(1);
         };
         sidebar.appendChild(button);
         return true;
     }
 
-    let _treasuryPayslipsData = [];
+    let _treasuryPayslipsData = [];      // rows of the CURRENT PAGE only
+    let _payslipPage = 1;
+    let _payslipPageSize = 50;
+    let _payslipTotalCount = 0;
+    let _payslipSearchTimer = null;
+    let _payslipLoadSeq = 0;             // ignore stale responses when user clicks quickly
 
-    async function loadTreasuryPayslips() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
-        const headers = window.getHeaders ? window.getHeaders() : {};
+    // Shared filter (dates + search) -> PostgREST query-string fragment.
+    // Used by the paged list, the totals summary AND the full Excel export so
+    // all three always describe exactly the same set of rows.
+    function buildPayslipFilterQS() {
         const start = document.getElementById('payslipFilterStart')?.value || '';
         const end   = document.getElementById('payslipFilterEnd')?.value || '';
+        let qs = '';
+        if (start) qs += `&revenue_date=gte.${start}`;
+        if (end)   qs += `&revenue_date=lte.${end}`;
+        // strip characters that have meaning inside a PostgREST or=() filter
+        const term = (document.getElementById('payslipSearch')?.value || '').trim().replace(/[,()*%\\]/g, ' ').trim();
+        if (term) {
+            const enc = encodeURIComponent(term);
+            const conds = [`patient_name.ilike.*${enc}*`, `patient_national_id.ilike.*${enc}*`];
+            if (/^\d+$/.test(term)) conds.push(`payin_number.eq.${term}`);
+            qs += `&or=(${conds.join(',')})`;
+        }
+        return qs;
+    }
+
+    // Search box: now runs on the server (across ALL pages), debounced.
+    function filterTreasuryPayslips() {
+        clearTimeout(_payslipSearchTimer);
+        _payslipSearchTimer = setTimeout(() => loadTreasuryPayslips(1), 400);
+    }
+
+    function changePayslipPageSize() {
+        _payslipPageSize = parseInt(document.getElementById('payslipPageSize')?.value, 10) || 50;
+        loadTreasuryPayslips(1);
+    }
+
+    function gotoPayslipPage(p) { loadTreasuryPayslips(p); }
+
+    // page === undefined -> stay on the current page (used after edit/close/delete)
+    async function loadTreasuryPayslips(page) {
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        if (typeof page === 'number') _payslipPage = Math.max(1, page);
+        const seq = ++_payslipLoadSeq;
+        const filterQS = buildPayslipFilterQS();
+        const base = `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}`;
 
         try {
-            let query = `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=*&order=payin_number.desc&limit=300`;
-            if (start) query += `&revenue_date=gte.${start}`;
-            if (end)   query += `&revenue_date=lte.${end}`;
-            const res = await axios.get(query, { headers });
+            const offset = (_payslipPage - 1) * _payslipPageSize;
+            const pageUrl = `${base}?select=*&order=payin_number.desc&limit=${_payslipPageSize}&offset=${offset}${filterQS}`;
+            const res = await axios.get(pageUrl, { headers: { ...headers, Prefer: 'count=exact' } });
+            if (seq !== _payslipLoadSeq) return;
+
+            const range = res.headers && (res.headers['content-range'] || res.headers['Content-Range']);
+            let total = range && range.includes('/') ? parseInt(range.split('/')[1], 10) : NaN;
+            if (Number.isNaN(total)) total = offset + (res.data || []).length;
+            _payslipTotalCount = total;
+
+            // Page fell off the end (e.g. last row of last page deleted) -> go back
+            const lastPage = Math.max(1, Math.ceil(total / _payslipPageSize));
+            if (_payslipPage > lastPage) { _payslipPage = lastPage; return loadTreasuryPayslips(lastPage); }
+
             _treasuryPayslipsData = res.data || [];
             renderTreasuryPayslipRows(_treasuryPayslipsData);
+            renderPayslipPager();
+            loadPayslipTotals(filterQS, seq);   // fire-and-forget, light query
         } catch (e) {
             console.error('Error loading treasury payslips:', e);
             window.showToast('خطأ في تحميل إيصالات التوريد بالخزينة', 'error');
         }
+    }
+
+    // Totals over ALL filtered rows (not just the visible page). Only pulls
+    // two tiny columns, so it stays cheap even with thousands of rows.
+    async function loadPayslipTotals(filterQS, seq) {
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const summaryEl = document.getElementById('payslipsSummary');
+        if (!summaryEl) return;
+        try {
+            const rows = await fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=amount,status&order=id.asc${filterQS}`, headers);
+            if (seq !== _payslipLoadSeq) return;
+            if (!rows.length) { summaryEl.innerHTML = ''; return; }
+            // Closed slips never went to Treasury — excluded from the total on
+            // purpose, shown separately for transparency.
+            const active = rows.filter(r => r.status !== 'closed');
+            const closed = rows.filter(r => r.status === 'closed');
+            const total = active.reduce((a, r) => a + (r.amount || 0), 0);
+            const closedTotal = closed.reduce((a, r) => a + (r.amount || 0), 0);
+            summaryEl.innerHTML =
+                `<strong>عدد الإيصالات:</strong> ${active.length} &nbsp;|&nbsp; <strong>الإجمالي:</strong> ${total.toLocaleString()} ج.م` +
+                (closed.length ? ` &nbsp;|&nbsp; <span class="text-red-600">مغلقة: ${closed.length} (${closedTotal.toLocaleString()} ج.م غير محتسبة)</span>` : '');
+        } catch (e) {
+            console.error('Error loading payslip totals:', e);
+        }
+    }
+
+    function renderPayslipPager() {
+        const el = document.getElementById('payslipsPager');
+        if (!el) return;
+        const total = _payslipTotalCount;
+        if (!total) { el.innerHTML = ''; return; }
+        const lastPage = Math.max(1, Math.ceil(total / _payslipPageSize));
+        const from = (_payslipPage - 1) * _payslipPageSize + 1;
+        const to = Math.min(total, _payslipPage * _payslipPageSize);
+        const btn = (label, p, disabled) =>
+            `<button ${disabled ? 'disabled' : `onclick="gotoPayslipPage(${p})"`} class="px-3 py-1 border rounded-lg ${disabled ? 'text-gray-300 cursor-not-allowed' : 'hover:bg-gray-100'}">${label}</button>`;
+        el.innerHTML =
+            `<div class="text-gray-600">عرض ${from}–${to} من ${total.toLocaleString()} إيصال</div>` +
+            `<div class="flex items-center gap-1">` +
+                btn('«', 1, _payslipPage <= 1) + btn('‹ السابق', _payslipPage - 1, _payslipPage <= 1) +
+                `<span class="px-2">صفحة ${_payslipPage} / ${lastPage}</span>` +
+                btn('التالي ›', _payslipPage + 1, _payslipPage >= lastPage) + btn('»', lastPage, _payslipPage >= lastPage) +
+            `</div>`;
     }
 
     function renderTreasuryPayslipRows(data) {
@@ -3603,18 +4085,6 @@ async function _revSelectRetry(query, run) {
             const summaryEl = document.getElementById('payslipsSummary');
             if (summaryEl) summaryEl.innerHTML = '';
             return;
-        }
-        // Closed slips never went to Treasury — excluded from the total on
-        // purpose, shown separately for transparency.
-        const activeRows = data.filter(r => r.status !== 'closed');
-        const closedRows = data.filter(r => r.status === 'closed');
-        const total = activeRows.reduce((s, r) => s + (r.amount || 0), 0);
-        const closedTotal = closedRows.reduce((s, r) => s + (r.amount || 0), 0);
-        const summaryEl = document.getElementById('payslipsSummary');
-        if (summaryEl) {
-            summaryEl.innerHTML =
-                `<strong>عدد الإيصالات:</strong> ${activeRows.length} &nbsp;|&nbsp; <strong>الإجمالي:</strong> ${total.toLocaleString()} ج.م` +
-                (closedRows.length ? ` &nbsp;|&nbsp; <span class="text-red-600">مغلقة: ${closedRows.length} (${closedTotal.toLocaleString()} ج.م غير محتسبة)</span>` : '');
         }
 
         tbody.innerHTML = data.map(r => {
@@ -3650,20 +4120,20 @@ async function _revSelectRetry(query, run) {
         }).join('');
     }
 
-    function filterTreasuryPayslips() {
-        const term = (document.getElementById('payslipSearch')?.value || '').trim().toLowerCase();
-        const rows = document.querySelectorAll('#payslipsTbody tr[data-search]');
-        rows.forEach(row => {
-            const match = !term || (row.getAttribute('data-search') || '').includes(term);
-            row.style.display = match ? '' : 'none';
-        });
-    }
-
-    function reprintTreasuryPayslip(id) {
+    async function reprintTreasuryPayslip(id) {
         const row = _treasuryPayslipsData.find(r => r.id === id);
         if (!row) { window.showToast('تعذر العثور على الإيصال', 'error'); return; }
         if (row.related_payin_id && !row.related_payin_number) {
-            const advance = _treasuryPayslipsData.find(r => r.id === row.related_payin_id);
+            let advance = _treasuryPayslipsData.find(r => r.id === row.related_payin_id);
+            if (!advance) {
+                // linked advance slip may sit on another page — fetch just its number
+                try {
+                    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+                    const headers = window.getHeaders ? window.getHeaders() : {};
+                    const r = await axios.get(`${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=payin_number&id=eq.${row.related_payin_id}`, { headers });
+                    advance = (r.data || [])[0];
+                } catch (e) { console.error('advance lookup failed', e); }
+            }
             if (advance) row.related_payin_number = advance.payin_number;
         }
         printTreasuryPayslip(row);
@@ -3856,9 +4326,23 @@ async function _revSelectRetry(query, run) {
         }
     }
 
-    function exportTreasuryPayslipsToExcel() {
-        if (!_treasuryPayslipsData.length) { window.showToast('لا توجد بيانات للتصدير — حدد فترة زمنية وحمّل السجل أولاً', 'error'); return; }
-        const rows = _treasuryPayslipsData.map(r => ({
+    async function exportTreasuryPayslipsToExcel() {
+        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        let allRows;
+        try {
+            window.showToast('جاري تجهيز كل الإيصالات للتصدير...', 'info');
+            // Exports EVERYTHING matching the current filters (dates + search),
+            // independent of which page is on screen.
+            allRows = await fetchAllPages(
+                `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=*&order=payin_number.desc${buildPayslipFilterQS()}`, headers);
+        } catch (e) {
+            console.error('Export fetch failed:', e);
+            window.showToast('فشل تحميل البيانات للتصدير', 'error');
+            return;
+        }
+        if (!allRows.length) { window.showToast('لا توجد بيانات للتصدير', 'error'); return; }
+        const rows = allRows.map(r => ({
             'رقم الإيصال': r.payin_number,
             'التاريخ': r.revenue_date,
             'المريض': r.patient_name,
@@ -3878,7 +4362,7 @@ async function _revSelectRetry(query, run) {
         const start = document.getElementById('payslipFilterStart')?.value || 'الكل';
         const end   = document.getElementById('payslipFilterEnd')?.value || 'الكل';
         XLSX.writeFile(wb, `treasury_payins_${start}_to_${end}.xlsx`);
-        window.showToast('تم التصدير بنجاح', 'success');
+        window.showToast(`تم تصدير ${rows.length} إيصال بنجاح`, 'success');
     }
 
     // ── Revenue Receipt Printer ───────────────────────────────────────────────
@@ -4243,10 +4727,22 @@ async function _revSelectRetry(query, run) {
         // Task 3: reset structured decree request state.
         _clearDecreeStructuredState();
 
-        // Reset contractor section
+        // Reset contractor section (incl. the "Other" center name)
         document.getElementById('revenueContractorSection')?.classList.add('hidden');
         const contractorSel = document.getElementById('revenueContractorName');
         if (contractorSel) contractorSel.value = '';
+        const contractorOther = document.getElementById('revenueContractorOtherName');
+        if (contractorOther) contractorOther.value = '';
+        _showOtherCenterChip('');
+
+        // Reset surgery / endoscopy choice
+        document.getElementById('surgeryKindSection')?.classList.add('hidden');
+        const surgeryKindSel = document.getElementById('revenueSurgeryKind');
+        if (surgeryKindSel) surgeryKindSel.value = '';
+
+        // Give the patient field back (Satellite Daycare locks it)
+        applySatellitePatientMode(false);
+        applySatelliteCategoryMode(false);
 
         // Re-enable save button
         const saveBtn = document.getElementById('saveRevenueBtn');
@@ -4392,7 +4888,8 @@ async function _revSelectRetry(query, run) {
             <tbody>
                 ${rows.map(r => {
                     const searchKey = [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar].filter(Boolean).join(' ').toLowerCase().replace(/"/g, '&quot;');
-                    const svcType = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
+                    let svcType = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
+                    if (surgeryKindLabel(r)) svcType += `<div class="mt-0.5 text-violet-700 bg-violet-50 border border-violet-200 rounded px-1 inline-block text-xs">🔬 ${surgeryKindLabel(r)}<\/div>`;
                     return `
                     <tr class="border-b hover:bg-gray-50" data-search="${searchKey}" data-revenue="${r.total_value || 0}">
                         <td class="p-2 border">${r.revenue_date}<\/td>
@@ -4509,7 +5006,13 @@ async function _revSelectRetry(query, run) {
             window._revenueReportViewAll  = viewAll;
 
             const totalRevenue = currentRevenueData.reduce((sum, r) => sum + r.total_value, 0);
-            const totalPatients = new Set(currentRevenueData.map(r => r.patient_id)).size;
+            // Satellite Daycare entries all share ONE placeholder patient id, so unique ids
+            // would always give 1 for them: every Satellite Daycare ENTRY counts as a patient,
+            // every other department still counts unique patient ids.
+            const _isSatRow = r => (r.main_department?.name_ar === SATELLITE_DAYCARE_DEPT_NAME)
+                || (r.patients?.national_id === SATELLITE_PATIENT_NATIONAL_ID);
+            const totalPatients = new Set(currentRevenueData.filter(r => !_isSatRow(r)).map(r => r.patient_id)).size
+                + currentRevenueData.filter(r => _isSatRow(r) && r.department_id === r.sub_department_id).length;
 
             const deptSummary = {};
             currentRevenueData.forEach(r => {
@@ -4604,6 +5107,7 @@ async function _revSelectRetry(query, run) {
             'القسم المحصل للإيراد': r.sub_department?.name_ar || '-',
             'الفئة المالية': r.financial_categories?.category_name || '-',
             'نوع الخدمة': r.service_type ? (r.service_type === 'أخرى' ? `أخرى - ${r.service_type_other || ''}` : r.service_type) : '-',
+            'تصنيف الخدمة (جراحه/مناظير)': surgeryKindLabel(r) || '-',
             'القسم الفعلي (اقتصادي)': r.economy_actual_department_name || '-',
             'اسم المتعاقد': r.contractor_name || '-',
             'يحتاج تجديد قرار': r.needs_decree_renewal === true ? 'نعم' : (r.needs_decree_renewal === false ? 'لا' : '-'),
@@ -4750,6 +5254,8 @@ async function _revSelectRetry(query, run) {
             window.printRevenueReport = printRevenueReport;
             window.onMainDeptChange = onMainDeptChange;
             window.onServiceTypeChange = onServiceTypeChange;
+            window.onContractorChange = onContractorChange;
+            window.openOtherCenterDialog = openOtherCenterDialog;
             window.onNeedsDecreeRenewalChange = onNeedsDecreeRenewalChange;
             window.filterDecreeRenewalNames = filterDecreeRenewalNames;
             window.selectDecreeRenewalName = selectDecreeRenewalName;
@@ -4772,6 +5278,8 @@ async function _revSelectRetry(query, run) {
             window.clearPayslipForm = clearPayslipForm;
             window.loadTreasuryPayslips = loadTreasuryPayslips;
             window.filterTreasuryPayslips = filterTreasuryPayslips;
+            window.changePayslipPageSize = changePayslipPageSize;
+            window.gotoPayslipPage = gotoPayslipPage;
             window.reprintTreasuryPayslip = reprintTreasuryPayslip;
             window.editTreasuryPayslip = editTreasuryPayslip;
             window.cancelEditTreasuryPayslip = cancelEditTreasuryPayslip;

@@ -41,6 +41,39 @@
     const hdrs = () => (window.getHeaders ? window.getHeaders() : {});
     const errMsg = e => (U && U.errMsg ? U.errMsg(e) : (e?.response?.data?.message || e?.message || ''));
     const userId = () => (U && U.userId && U.userId()) || window.currentUser?.user?.id || null;
+
+    // ── Audit helpers (shared by the three hi-* modules — whichever loads first defines them) ──
+    //  cairoTime(v): any timestamp → «YYYY-MM-DD HH:mm» in Cairo local time (Africa/Cairo handles the summer-time switch by itself).
+    //                A value with no UTC offset («2026-10-28 11:05:00») is treated as UTC, which is how the database stores it.
+    //  userNames(ids): auth uid → display name (profiles table), cached; unknown ids fall back to «مستخدم xxxxxxxx».
+    const AUD = window.hiAudit || (window.hiAudit = (function () {
+        const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+        function cairoTime(v) {
+            if (!v) return '—';
+            let s = String(v).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;                                              // a plain date has no time to convert
+            if (/^\d{4}-\d{2}-\d{2}[T ]\d/.test(s) && !/(Z|[+-]\d{2}(:?\d{2})?)$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+            const d = new Date(s); if (isNaN(d.getTime())) return String(v);
+            const p = {}; fmt.formatToParts(d).forEach(x => { p[x.type] = x.value; });
+            return `${p.year}-${p.month}-${p.day} ${p.hour === '24' ? '00' : p.hour}:${p.minute}`;
+        }
+        const cache = {};
+        async function userNames(ids) {
+            const want = [...new Set((ids || []).filter(Boolean).map(String))];
+            const miss = want.filter(i => !(i in cache));
+            for (let i = 0; i < miss.length; i += 100) {
+                const part = miss.slice(i, i + 100);
+                try {
+                    const r = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=*&id=in.(${part.map(encodeURIComponent).join(',')})&limit=1000`, { headers: window.getHeaders ? window.getHeaders() : {} });
+                    (r.data || []).forEach(u => { cache[String(u.id)] = ['full_name', 'username', 'email'].map(c => u[c]).find(Boolean) || ''; });
+                    part.forEach(id => { if (!(id in cache)) cache[id] = ''; });
+                } catch (e) { console.warn('audit: user names lookup failed', e); }
+            }
+            const out = {}; want.forEach(id => { out[id] = cache[id] || ('مستخدم ' + id.slice(0, 8)); });
+            return out;
+        }
+        return { cairoTime, userNames };
+    })());
     const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
     const localISO = (d = new Date()) => { const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
     const addDays = (iso, n) => { const [y, m, d] = iso.split('-').map(Number); return localISO(new Date(y, m - 1, d + n)); };
@@ -516,8 +549,12 @@
 
     /* ══════════════════ APPROVALS LIST ══════════════════ */
     const STATUS_AR = { active: 'سارية', expired: 'منتهية', sent_to_insurance: 'أُرسلت للتأمين' };
-    const SEL = 'id,approval_number,issue_date,expiry_date,status,description,patient_id,patients(id,name,national_id,financial_state,insurance_number,usufruct_law)';
-    const SEL_INNER = SEL.replace('patients(', 'patients!inner(');
+    const SEL_BASE = 'id,approval_number,issue_date,expiry_date,status,description,patient_id,patients(id,name,national_id,financial_state,insurance_number,usufruct_law)';
+    // who registered / last edited each approval (hi_audit_trail.sql). Optional on the read side: a missing column answers 400 and fetchRows steps down one level.
+    const AUDIT_LEVELS = [',created_by,created_at,last_edited_by,last_edited_at', ',created_by,created_at', ''];
+    let auditLevel = 0, SEL = '', SEL_INNER = '';
+    function setSel() { SEL = SEL_BASE + AUDIT_LEVELS[auditLevel]; SEL_INNER = SEL.replace('patients(', 'patients!inner('); }
+    setSel();
     const SORTS = {
         id: { label: 'ترتيب الإدخال', get: a => a.id, num: true },
         patient_id: { label: 'رقم المريض (ID)', get: a => Number(a.patient_id) || 0, num: true },
@@ -530,7 +567,7 @@
         status: { label: 'الحالة', get: a => effStatus(a) },
     };
     const MODES = { all: 'الكل', name: 'اسم المريض', national_id: 'الرقم القومي', approval_number: 'رقم الموافقة', insurance_number: 'الرقم التأميني', law: 'قانون الانتفاع', description: 'الوصف', patient_id: 'رقم المريض (ID)' };
-    const L = { q: '', mode: 'all', status: 'all', ins: 'all', law: '', dateField: 'issue_date', from: '', to: '', sort: 'id', dir: 'desc', page: 1, size: 25, rows: [], truncated: false, names: null, seq: 0, mounted: false };
+    const L = { q: '', mode: 'all', status: 'all', ins: 'all', law: '', dateField: 'issue_date', from: '', to: '', sort: 'id', dir: 'desc', page: 1, size: 25, rows: [], truncated: false, names: null, users: {}, seq: 0, mounted: false };
 
     function effStatus(a) {
         if (a.status === 'sent_to_insurance') return 'sent_to_insurance';
@@ -571,6 +608,15 @@
     }
 
     async function fetchRows() {
+        for (;;) {
+            try { return await fetchRowsOnce(); }
+            catch (e) {
+                if (e?.response?.status === 400 && auditLevel < AUDIT_LEVELS.length - 1 && /created_|last_edited|column|schema/i.test(String(errMsg(e)))) { auditLevel++; setSel(); continue; }
+                throw e;
+            }
+        }
+    }
+    async function fetchRowsOnce() {
         const q = L.q.trim();
         const run = async (qstr, cap) => {
             try { return await getCapped(`${SUPABASE_URL}/rest/v1/approvals?${qstr}${serverOrder()}`, cap); }
@@ -677,6 +723,14 @@
             + (L.truncated ? '<span class="hia-chip" style="background:#fff7ed;color:#c2410c;cursor:default">تم عرض أول مجموعة فقط — ضيّق البحث أو الفلاتر</span>' : '');
     }
 
+    // «سُجّلت بواسطة» cell: the creator + Cairo time, and (only if the approval was edited later) the last editor + Cairo time on a second line
+    function auditCell(a) {
+        const nm = id => id ? esc((L.users && L.users[String(id)]) || ('مستخدم ' + String(id).slice(0, 8))) : '—';
+        let h = `<div style="font-weight:600">${nm(a.created_by)}</div><div style="font-size:11px;color:#64748b" dir="ltr">${esc(a.created_at ? AUD.cairoTime(a.created_at) : '—')}</div>`;
+        if (a.last_edited_by || a.last_edited_at) h += `<div style="margin-top:5px;font-size:11px;color:#b45309">✏️ آخر تعديل: <b>${nm(a.last_edited_by)}</b><div dir="ltr">${esc(AUD.cairoTime(a.last_edited_at))}</div></div>`;
+        return h;
+    }
+
     function render() {
         const box = $('approvalsList'); if (!box) return;
         const rows = clientView();
@@ -699,6 +753,7 @@
               <td style="white-space:nowrap"><div>${esc(a.issue_date || '')}</div><div style="color:#64748b">${esc(a.expiry_date || '')}</div></td>
               <td>${ins ? (p.insurance_number ? `<b dir="ltr">${esc(p.insurance_number)}</b>` : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
               <td>${ins ? (p.usufruct_law ? esc(p.usufruct_law) : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
+              <td style="white-space:nowrap;font-size:12px">${auditCell(a)}</td>
               <td style="max-width:260px;font-size:12px;color:#475569" title="${esc(a.description || '')}">${esc((a.description || '').length > 90 ? a.description.slice(0, 90) + '…' : (a.description || ''))}</td>
               <td>${ins ? `<button type="button" data-hi-edit-patient="${esc(p.id)}" class="hia-chip" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️ ${(p.insurance_number && p.usufruct_law) ? 'تعديل' : 'إدخال'} بيانات التأمين</button>` : ''}</td>
             </tr>`;
@@ -708,8 +763,8 @@
             <span style="font-size:12px;color:#475569">صفحة ${L.page} من ${pages} — ${rows.length.toLocaleString()} سجل</span>
             <button type="button" class="hia-chip" data-page="${Math.min(pages, L.page + 1)}" style="background:#f1f5f9">التالي</button></div>` : `<div style="text-align:center;font-size:12px;color:#64748b;margin-top:10px">${rows.length.toLocaleString()} سجل</div>`;
         box.innerHTML = `<div class="hia-card" dir="rtl" style="overflow:hidden"><div style="overflow:auto;max-height:70vh"><table class="hia-table"><thead><tr>
-            ${th('name', 'المريض')}${th('approval_number', 'رقم الموافقة')}${th('status', 'الحالة')}${th('issue_date', 'الإصدار / الانتهاء')}${th('insurance_number', 'الرقم التأميني')}${th('law', 'قانون الانتفاع')}<th class="nosort">الوصف</th><th class="nosort"></th></tr></thead>
-            <tbody>${body || '<tr><td colspan="8" style="text-align:center;color:#94a3b8;padding:30px">لا توجد نتائج</td></tr>'}</tbody></table></div></div>${pager}`;
+            ${th('name', 'المريض')}${th('approval_number', 'رقم الموافقة')}${th('status', 'الحالة')}${th('issue_date', 'الإصدار / الانتهاء')}${th('insurance_number', 'الرقم التأميني')}${th('law', 'قانون الانتفاع')}<th class="nosort">سُجّلت بواسطة</th><th class="nosort">الوصف</th><th class="nosort"></th></tr></thead>
+            <tbody>${body || '<tr><td colspan="9" style="text-align:center;color:#94a3b8;padding:30px">لا توجد نتائج</td></tr>'}</tbody></table></div></div>${pager}`;
     }
 
     async function loadApprovals() {
@@ -721,6 +776,8 @@
             const [res, names] = await Promise.all([fetchRows(), window.HIPatientInsurance ? window.HIPatientInsurance.getInsuranceStateNames().catch(() => null) : null]);
             if (seq !== L.seq) return;                                          // a newer request owns the screen
             L.names = names; L.rows = res.rows; L.truncated = res.truncated;
+            try { L.users = await AUD.userNames(res.rows.flatMap(r => [r.created_by, r.last_edited_by])); } catch (_) { L.users = {}; }
+            if (seq !== L.seq) return;
             $('hiaDir').textContent = L.dir === 'asc' ? '↑' : '↓';
             render();
         } catch (e) {
@@ -737,7 +794,9 @@
         const data = rows.map(a => ({
             'المريض': safe(a.patients?.name || ''), 'رقم المريض': a.patient_id, 'الرقم القومي': safe(a.patients?.national_id || ''), 'رقم الموافقة': safe(a.approval_number),
             'الحالة': STATUS_AR[effStatus(a)], 'تاريخ الإصدار': a.issue_date, 'تاريخ الانتهاء': a.expiry_date,
-            'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? (a.patients?.usufruct_law || '') : ''), 'الوصف': safe(a.description || '')
+            'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? (a.patients?.usufruct_law || '') : ''), 'الوصف': safe(a.description || ''),
+            'سُجّلت بواسطة': safe((a.created_by && L.users[String(a.created_by)]) || ''), 'وقت التسجيل (القاهرة)': a.created_at ? AUD.cairoTime(a.created_at) : '',
+            'آخر تعديل بواسطة': safe((a.last_edited_by && L.users[String(a.last_edited_by)]) || ''), 'وقت آخر تعديل (القاهرة)': a.last_edited_at ? AUD.cairoTime(a.last_edited_at) : ''
         }));
         const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Approvals');
         XLSX.writeFile(wb, `approvals_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.xlsx`);

@@ -350,6 +350,85 @@
     let lastWorkingDays = 0;
     let lastCompare     = null;   // { mA, mB, daysA, daysB, labelA, labelB }
 
+    /* ══ 2026-10 UPDATE: Satellite Daycare / Surgery-vs-Endoscopy / Outliers ═════════
+     * (kept identical to revenue-stats.js so both modules always show the same numbers)
+     *
+     *  1) SATELLITE DAYCARE — every entry is saved against ONE placeholder patient, so
+     *     counting unique patient ids would always give 1. computeMetrics() swaps that
+     *     patient id for a synthetic per-ENTRY id ('SAT-<entry id>'), so every Set-based
+     *     patient / visit count downstream (cards, categories, compare, PPTX) treats each
+     *     Satellite Daycare entry as one patient — with no other code having to know.
+     *  2) SURGERY / ENDOSCOPY — revenue_entries.surgery_service_kind ('surgery' |
+     *     'endoscopy') on الجراحات entries; deptList[x].endo = {value, patients}.
+     *  3) OUTLIERS — a single DIRECT, non-refunded entry above OUTLIER_THRESHOLD in any
+     *     department EXCEPT bone-marrow transplant. computeMetricsFull() returns the normal
+     *     metrics (m) plus m.outliers (what they are) and m.ex (the SAME computeMetrics run
+     *     on the data with those entries — and their linked cross-tracking rows — removed),
+     *     so every dependent number (Economy attribution, categories, medication, patients,
+     *     visits, normalization) is recomputed by the one real code path, never patched.
+     * ═══════════════════════════════════════════════════════════════════════════════ */
+    const SATELLITE_DEPT_NAME = 'Satellite Daycare';
+    const SURGERY_DEPT_KEYS   = ['الجراحات', 'الجراحه', 'الجراحة'];
+    const BMT_DEPT_KEYS       = ['زرع النخاع', 'زراعة النخاع', 'زراعة نخاع'];
+    const OUTLIER_THRESHOLD   = 500000;
+    let hasSurgeryKind        = true;     // false once the SQL migration is found missing (400)
+    let cmpExcludeOutliers    = false;    // compare panel: show stats excluding outliers
+    function isSatelliteDeptName(n) { return (n || '').includes(SATELLITE_DEPT_NAME); }
+    function isSurgeryDeptName(n)   { return SURGERY_DEPT_KEYS.some(k => (n || '').includes(k)); }
+    function isBmtDeptName(n)       { return BMT_DEPT_KEYS.some(k => (n || '').includes(k)); }
+    function entryCols() {
+        return 'id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type,economy_actual_department_id,linked_entry_id'
+            + (hasSurgeryKind ? ',surgery_service_kind' : '');
+    }
+    function isOutlierEntry(e) {
+        if (e.is_refunded === true) return false;
+        const deptId = e.sub_department_id || e.department_id;
+        const direct = !e.sub_department_id || (e.department_id === e.sub_department_id);
+        if (!direct) return false;
+        if (isBmtDeptName(deptName(deptId))) return false;
+        return (e.total_value || 0) > OUTLIER_THRESHOLD;
+    }
+    function splitOutliers(entries) {
+        const outliers = entries.filter(isOutlierEntry);
+        if (!outliers.length) return { kept: entries, outliers };
+        const drop = new Set();
+        outliers.forEach(o => { drop.add(o.id); if (o.linked_entry_id) drop.add(o.linked_entry_id); });
+        return { kept: entries.filter(e => !drop.has(e.id)), outliers };
+    }
+    function computeMetricsFull(entries) {
+        const { kept, outliers } = splitOutliers(entries);
+        const m = computeMetrics(entries);
+        const byDept = {};
+        outliers.forEach(e => {
+            const id = e.sub_department_id || e.department_id;
+            if (!byDept[id]) byDept[id] = { id, name: deptName(id), count: 0, value: 0, months: {}, entries: [] };
+            const b = byDept[id], mo = String(e.revenue_date || '').slice(0, 7), v = e.total_value || 0;   // 'YYYY-MM' (monthOf() returns an object, not a key)
+            b.count++; b.value += v;
+            if (!b.months[mo]) b.months[mo] = { count: 0, value: 0 };
+            b.months[mo].count++; b.months[mo].value += v;
+            b.entries.push({ id: e.id, date: e.revenue_date, value: v });
+        });
+        const list = Object.values(byDept).sort((a, b) => b.value - a.value);
+        m.outliers = {
+            count: outliers.length,
+            value: outliers.reduce((s, e) => s + (e.total_value || 0), 0),
+            byDept: list,
+            byDeptId: byDept,
+        };
+        m.ex = outliers.length ? computeMetrics(kept) : null;
+        return m;
+    }
+    /* Fetch with a one-time fallback when the surgery_service_kind column isn't migrated yet. */
+    async function fetchEntriesRetry(buildUrl, headers) {
+        try { return await fetchAllPages(buildUrl(entryCols()), headers); }
+        catch (e) {
+            if (!hasSurgeryKind) throw e;
+            console.warn('surgery_service_kind column missing — run migration_revenue_updates.sql. Retrying without it.', e);
+            hasSurgeryKind = false;
+            return await fetchAllPages(buildUrl(entryCols()), headers);
+        }
+    }
+
     /* ── Utilities ── */
     function isMedDept(name) { return MED_KEYWORDS.some(k => (name || '').includes(k)); }
     function isEconomyDept(name) { return (name || '').includes('الاقتصادي'); }
@@ -537,12 +616,17 @@
         // two new per-working-day comparison tables in the Period Comparison panel.
         const deptCatSplit = {}; // deptId -> { state:{revenue,patients:Set,dayPats}, other:{revenue,patients:Set,dayPats} }
 
-        rawEntries.forEach(e => {
+        const surgeryEndoByDept = {};   // deptId -> { value, patients:Set } (endoscopy-tagged direct rows)
+        const econSvc = {};             // service_type -> { value, byDept:{realDeptId:value} } (direct Economy rows)
+        rawEntries.forEach((e, entryIdx) => {
             const deptId   = e.sub_department_id || e.department_id;
             const isDirect = !e.sub_department_id || (e.department_id === e.sub_department_id);
             const date     = e.revenue_date;
             const val      = e.total_value || 0;
-            const pid      = e.patient_id;
+            // Satellite Daycare: one placeholder patient for ALL entries -> count each ENTRY as a patient.
+            const pid      = isSatelliteDeptName(deptName(deptId))
+                ? ('SAT-' + (e.id != null ? e.id : 'i' + entryIdx))
+                : e.patient_id;
             const catId    = e.financial_category_id;
             const refunded = e.is_refunded === true;
 
@@ -566,6 +650,13 @@
                 deptMap[deptId].revenue += val;
                 deptMap[deptId].dailyRev[date] = (deptMap[deptId].dailyRev[date] || 0) + val;
                 totalRevenue += val;
+
+                // Surgery department: how much of it is endoscopy (مناظير) and for how many patients.
+                if (isSurgeryDeptName(deptName(deptId)) && e.surgery_service_kind === 'endoscopy') {
+                    if (!surgeryEndoByDept[deptId]) surgeryEndoByDept[deptId] = { value: 0, patients: new Set() };
+                    surgeryEndoByDept[deptId].value += val;
+                    if (pid) surgeryEndoByDept[deptId].patients.add(pid);
+                }
 
                 // Medication spend = pharmacy departments (whole bill) PLUS any
                 // entry from the 8 mixed-service departments explicitly tagged
@@ -666,6 +757,13 @@
                 //     actually tagged.
                 if (isEconomyDept(deptName(deptId))) {
                     const realId = e.economy_actual_department_id || PRE_MIGRATION_ECONOMY_DEPT_ID;
+                    // Economy: per SERVICE TYPE totals (+ which department each service type was added to).
+                    {
+                        const svcKey = e.service_type || 'Untagged';
+                        if (!econSvc[svcKey]) econSvc[svcKey] = { value: 0, byDept: {} };
+                        econSvc[svcKey].value += val;
+                        econSvc[svcKey].byDept[realId] = (econSvc[svcKey].byDept[realId] || 0) + val;
+                    }
                     economyContribByDept[realId] = (economyContribByDept[realId] || 0) + val;
                     if (pid) {
                         if (!economyContribPatsByDept[realId]) economyContribPatsByDept[realId] = new Set();
@@ -815,6 +913,8 @@
                     economyBreakdown: isEcon ? economyBreakdown : null,
                     economyBreakdownTotal: isEcon ? economyBreakdownTotal : null,
                     catBreakdown: buildCatBreakdown(nid, isEcon),
+                    isSatellite: isSatelliteDeptName(deptName(nid)),
+                    endo: surgeryEndoByDept[nid] ? { value: surgeryEndoByDept[nid].value, patients: surgeryEndoByDept[nid].patients.size } : null,
                 };
             });
 
@@ -970,6 +1070,11 @@
             todayRevenue: todayRev, todayPatients: todayPats, revPerPat,
             medByDept, medByDeptTotal,
             deptCatSplitList,
+            // Economy per-service-type comparison source (value + the department(s) it was added to).
+            econSvcList: Object.entries(econSvc).map(([service, o]) => {
+                const depts = Object.entries(o.byDept).sort((a, b) => b[1] - a[1]).map(([id, v]) => ({ id: +id, name: deptName(+id), value: v }));
+                return { service, value: o.value, depts };
+            }).sort((a, b) => b.value - a.value),
         };
     }
 
@@ -1612,6 +1717,61 @@ ${state.compareMode ? `
     }
 
     /* ── Department cards ── */
+    /* Per-department outlier note + "show excluding outliers" button (cards & deep dive). */
+    function outlierMonthsText(o) {
+        return Object.keys(o.months).sort().map(mo => `${mo}${o.months[mo].count > 1 ? ' ×' + o.months[mo].count : ''}`).join(', ');
+    }
+    function deptOutlierHtml(m, dept) {
+        const o = m.outliers && m.outliers.byDeptId[dept.id];
+        if (!o || !m.ex) return '';
+        const exD = m.ex.deptList.find(d => d.id === dept.id);
+        const exRev  = exD ? (dept.isEconomy ? exD.economyBreakdownTotal : exD.revenue) : 0;
+        const baseRev = dept.isEconomy ? (dept.economyBreakdownTotal || 0) : dept.revenue;
+        const exPats = exD ? exD.patients : 0;
+        const uid = 'ol-' + dept.id;
+        return `
+        <div class="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-1.5 py-1 mb-2" onclick="event.stopPropagation()">
+            ⚠ ${o.count} outlier${o.count > 1 ? 's' : ''} in ${outlierMonthsText(o)} worth ${fmt(o.value)} EGP
+            <button onclick="event.stopPropagation(); window._db.toggleEl('${uid}')"
+                    class="ml-1 underline text-red-600 hover:text-red-800">excl. outliers</button>
+            <div id="${uid}" class="hidden mt-1 text-gray-700">
+                Excluding them: <strong>${fmt(exRev)}</strong> EGP (was ${fmt(baseRev)}) · ${exPats.toLocaleString('en-US')} patients (was ${dept.patients.toLocaleString('en-US')})
+            </div>
+        </div>`;
+    }
+    function renderOutlierBanner(m) {
+        let el = document.getElementById('dbOutlierBanner');
+        const cards = document.getElementById('dbDeptCards');
+        if (!el && cards) {
+            el = document.createElement('div');
+            el.id = 'dbOutlierBanner';
+            cards.insertAdjacentElement('beforebegin', el);
+        }
+        if (!el) return;
+        if (!m.outliers || !m.outliers.count || !m.ex) { el.innerHTML = ''; return; }
+        const exPats = m.ex.totalPatients;
+        el.innerHTML = `
+        <div class="mb-3 p-3 rounded-xl border border-red-200 bg-red-50 text-sm text-red-800">
+            <div class="font-semibold">⚠ ${m.outliers.count} outlier entr${m.outliers.count > 1 ? 'ies' : 'y'} (single entry &gt; ${fmt(OUTLIER_THRESHOLD)} EGP, bone-marrow excluded) worth ${fmt(m.outliers.value)} EGP
+                in ${m.outliers.byDept.length} department${m.outliers.byDept.length > 1 ? 's' : ''}:
+                ${m.outliers.byDept.map(o => `${o.name} (${o.count} · ${fmt(o.value)})`).join(' — ')}
+                <button onclick="window._db.toggleEl('dbOutlierExcl')" class="ml-2 px-2 py-0.5 rounded bg-red-600 text-white text-xs hover:bg-red-700">Show totals excluding outliers</button>
+            </div>
+            <div id="dbOutlierExcl" class="hidden mt-2 text-gray-800">
+                Excluding outliers: total revenue <strong>${fmt(m.ex.totalRevenue)}</strong> EGP (was ${fmt(m.totalRevenue)}) ·
+                patients <strong>${exPats.toLocaleString('en-US')}</strong> (was ${m.totalPatients.toLocaleString('en-US')}) ·
+                visits <strong>${m.ex.totalVisits.toLocaleString('en-US')}</strong> (was ${m.totalVisits.toLocaleString('en-US')})
+            </div>
+        </div>`;
+    }
+    function deptEndoHtml(dept) {
+        if (!dept.endo || !(dept.endo.value > 0)) return '';
+        return `<div class="text-xs text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5 mb-2 inline-block">
+            🔬 of this total, ${fmt(dept.endo.value)} EGP is from endoscopy (مناظير) services for ${dept.endo.patients.toLocaleString('en-US')} patient${dept.endo.patients === 1 ? '' : 's'}
+        </div>`;
+    }
+    function patientsLabel(dept) { return dept.isSatellite ? 'patients (1 per entry)' : 'unique patients'; }
+
     function renderDeptCards(m, wd) {
         const el = document.getElementById('dbDeptCards');
         if (!el) return;
@@ -1655,6 +1815,7 @@ ${state.compareMode ? `
                         </div>`).join('')}
                         ${more > 0 ? `<div class="text-xs text-gray-400">+ ${more} more — see full breakdown below</div>` : ''}
                     </div>
+                    ${deptOutlierHtml(m, dept)}
                     <div class="text-xs text-indigo-400 mt-2">click for full breakdown by department &amp; category ↓</div>
                 </div>`;
             }
@@ -1670,7 +1831,9 @@ ${state.compareMode ? `
                     <div class="text-lg font-bold text-gray-900">${fmt(dept.revenue)} ${wdTag(dept.revenue, wd)}</div>
                     <span class="${tCls} font-bold text-sm">${tIcon}${chg !== null ? Math.abs(chg).toFixed(0) + '%' : ''}</span>
                 </div>
-                <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} unique patients ${wdTag(dept.patients, wd)}</div>
+                <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} ${patientsLabel(dept)} ${wdTag(dept.patients, wd)}</div>
+                ${deptEndoHtml(dept)}
+                ${deptOutlierHtml(m, dept)}
                 ${dept.economyContribution > 0 ? `
                 <div class="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded px-1.5 py-0.5 mb-2 inline-block">
                     📍 includes ${fmt(dept.economyContribution)} EGP via Economy (${dept.economyContribPatients} patients)
@@ -1690,6 +1853,18 @@ ${state.compareMode ? `
 
     /* ── Deep dive (expanded dept panel) ── */
     function renderDeepDive(deptId, m, wd) {
+        _renderDeepDiveCore(deptId, m, wd);
+        const body = document.getElementById('dbDeepBody');
+        const dept = m.deptList.find(d => d.id === deptId);
+        if (!body || !dept || document.getElementById('dbDeep')?.classList.contains('hidden')) return;
+        const o = m.outliers && m.outliers.byDeptId[deptId];
+        const extra = deptEndoHtml(dept) + (o ? `
+            <div class="mb-3">${deptOutlierHtml(m, dept)}
+                <div class="text-xs text-gray-500">${o.entries.map(x => `${fmtDate(x.date)}: ${fmt(x.value)} EGP`).join(' · ')}</div>
+            </div>` : '');
+        if (extra.trim()) body.insertAdjacentHTML('afterbegin', `<div class="mb-3">${extra}</div>`);
+    }
+    function _renderDeepDiveCore(deptId, m, wd) {
         const panel = document.getElementById('dbDeep');
         const title = document.getElementById('dbDeepTitle');
         const body  = document.getElementById('dbDeepBody');
@@ -2028,7 +2203,47 @@ ${state.compareMode ? `
     }
 
     /* ── Period comparison panel renderer ── */
+    function outlierCompareBanner(oA, oB, labelA, labelB, exOn, mAfull, mBfull) {
+        const ids = new Set([...(oA ? oA.byDept : []), ...(oB ? oB.byDept : [])].map(o => o.id));
+        if (!ids.size) return '';
+        const cell = (o, lbl) => o
+            ? `${o.count} outlier${o.count > 1 ? 's' : ''} in ${outlierMonthsText(o)} worth <strong>${fmt(o.value)}</strong> EGP`
+            : '<span class="text-gray-400">none</span>';
+        const rows = [...ids].map(id => {
+            const a = oA && oA.byDeptId[id], b = oB && oB.byDeptId[id];
+            return `<tr class="border-t border-red-100"><td class="py-1 px-2 font-medium">${(a || b).name}</td><td class="py-1 px-2">${cell(a)}</td><td class="py-1 px-2">${cell(b)}</td></tr>`;
+        }).join('');
+        const totA = mAfull.totalRevenue, totB = mBfull.totalRevenue;
+        const exA = (mAfull.ex || mAfull).totalRevenue, exB = (mBfull.ex || mBfull).totalRevenue;
+        const pct = (a, b) => b > 0 ? (((a - b) / b) * 100).toFixed(1) + '%' : '—';
+        return `
+        <div class="mb-3 p-4 rounded-xl border border-red-200 bg-red-50 text-sm text-red-900">
+            <div class="font-semibold mb-1">⚠ Outliers detected (single entry &gt; ${fmt(OUTLIER_THRESHOLD)} EGP, bone-marrow excluded)</div>
+            <div class="overflow-x-auto"><table class="w-full text-xs">
+                <thead><tr class="text-left text-red-700"><th class="px-2">Department</th><th class="px-2">Period A (${labelA})</th><th class="px-2">Period B (${labelB})</th></tr></thead>
+                <tbody>${rows}</tbody></table></div>
+            <div class="mt-2 text-xs">
+                Total revenue — with outliers: A ${fmt(totA)} vs B ${fmt(totB)} (${pct(totA, totB)}) ·
+                excluding outliers: A ${fmt(exA)} vs B ${fmt(exB)} (${pct(exA, exB)})
+            </div>
+            <button onclick="window._db.toggleCompareOutliers()" class="mt-2 px-3 py-1 rounded-lg text-xs text-white ${exOn ? 'bg-gray-600 hover:bg-gray-700' : 'bg-red-600 hover:bg-red-700'}">
+                ${exOn ? '↩ Back to the full comparison (with outliers)' : 'Compare excluding outliers'}
+            </button>
+            ${exOn ? '<div class="mt-1 text-xs font-semibold">Showing the comparison EXCLUDING these outliers from both periods — every figure below is recomputed.</div>' : ''}
+        </div>`;
+    }
     function renderComparePanel(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB, toA, toB) {
+        const full = !!(lastCompare && mA === lastCompare.mA && mB === lastCompare.mB);
+        const hasOut = full && ((mA.outliers && mA.outliers.count) || (mB.outliers && mB.outliers.count));
+        const mAfull = mA, mBfull = mB;
+        if (full && cmpExcludeOutliers && hasOut) { mA = mAfull.ex || mAfull; mB = mBfull.ex || mBfull; }
+        _renderComparePanelCore(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB, toA, toB);
+        if (hasOut) {
+            const panel = document.getElementById('dbCompare');
+            panel?.insertAdjacentHTML('afterbegin', outlierCompareBanner(mAfull.outliers, mBfull.outliers, labelA, labelB, cmpExcludeOutliers, mAfull, mBfull));
+        }
+    }
+    function _renderComparePanelCore(mA, mB, daysA, daysB, labelA, labelB, wdA, wdB, fromA, fromB, toA, toB) {
         const panel = document.getElementById('dbCompare');
         if (!panel) return;
 
@@ -3395,6 +3610,14 @@ ${state.compareMode ? `
     }
 
     window._db = {
+        toggleEl(id) { document.getElementById(id)?.classList.toggle('hidden'); },
+        toggleCompareOutliers() {
+            if (!lastCompare) return;
+            cmpExcludeOutliers = !cmpExcludeOutliers;
+            const { fromA, toA, fromB, toB } = lastCompare;
+            renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
+                lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
+        },
         setPeriod(p) {
             state.period = p;
             document.getElementById('dbCustomRange')?.classList.toggle('hidden', p !== 'custom');
@@ -3414,7 +3637,7 @@ ${state.compareMode ? `
                 b.classList.toggle('t-active', b.getAttribute('onclick').includes("'" + metric + "'"));
             });
             if (charts.trend && entries.length) {
-                const m = computeMetrics(entries);
+                const m = computeMetricsFull(entries);
                 const isRev = metric === 'revenue';
                 charts.trend.data.datasets[0].label = isRev ? 'Revenue (EGP)' : 'Patient Count';
                 charts.trend.data.datasets[0].data  = m.dayList.map(d => isRev ? d.revenue : d.patients);
@@ -3427,7 +3650,7 @@ ${state.compareMode ? `
                 const oc = c.getAttribute('onclick') || '';
                 c.classList.toggle('dd-active', oc.includes('(' + deptId + ')'));
             });
-            if (entries.length) renderDeepDive(deptId, computeMetrics(entries), lastWorkingDays);
+            if (entries.length) renderDeepDive(deptId, computeMetricsFull(entries), lastWorkingDays);
         },
         closeDeep() {
             state.deepDeptId = null;
@@ -3676,13 +3899,21 @@ ${state.compareMode ? `
 
             try {
                 const headers = window.getHeaders ? window.getHeaders() : {};
-                const base    = `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                    `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type,economy_actual_department_id`;
-
-                const [entA, entB] = await Promise.all([
-                    fetchAllPages(`${base}&revenue_date=gte.${fromA}&revenue_date=lte.${toA}&order=revenue_date.asc`, headers),
-                    fetchAllPages(`${base}&revenue_date=gte.${fromB}&revenue_date=lte.${toB}&order=revenue_date.asc`, headers),
-                ]);
+                const fetchBoth = () => {
+                    const base = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${entryCols()}`;
+                    return Promise.all([
+                        fetchAllPages(`${base}&revenue_date=gte.${fromA}&revenue_date=lte.${toA}&order=revenue_date.asc`, headers),
+                        fetchAllPages(`${base}&revenue_date=gte.${fromB}&revenue_date=lte.${toB}&order=revenue_date.asc`, headers),
+                    ]);
+                };
+                let entA, entB;
+                try { [entA, entB] = await fetchBoth(); }
+                catch (fe) {
+                    if (!hasSurgeryKind) throw fe;
+                    console.warn('surgery_service_kind column missing — run migration_revenue_updates.sql', fe);
+                    hasSurgeryKind = false;
+                    [entA, entB] = await fetchBoth();
+                }
 
                 if (!entA.length && !entB.length) {
                     if (panel) panel.innerHTML = `
@@ -3701,8 +3932,8 @@ ${state.compareMode ? `
                 // still include everything, including Friday/holiday activity.
                 const wdA = computeWorkingDays(fromA, toA);
                 const wdB = computeWorkingDays(fromB, toB);
-                const mA = computeMetrics(entA);
-                const mB = computeMetrics(entB);
+                const mA = computeMetricsFull(entA);
+                const mB = computeMetricsFull(entB);
                 lastCompare = {
                     mA, mB, daysA, daysB, wdA, wdB, fromA, fromB, toA, toB,
                     labelA: `${fromA} → ${toA}`, labelB: `${fromB} → ${toB}`,
@@ -3846,15 +4077,13 @@ ${state.compareMode ? `
 
             /* Load revenue entries — apply dept restriction for supervisor/viewer roles */
             const allowedDepts = window.currentUserAllowedDeptIds || [];
-            let entryUrl =
-                `${SUPABASE_URL}/rest/v1/revenue_entries` +
-                `?select=id,department_id,sub_department_id,total_value,patient_id,revenue_date,is_refunded,financial_category_id,service_type,economy_actual_department_id` +
-                `&revenue_date=gte.${from}&revenue_date=lte.${to}&order=revenue_date.asc`;
-            if (allowedDepts.length > 0) {
-                // Filter: entry must belong to one of the allowed depts (either direct dept or sub-dept)
-                entryUrl += `&or=(department_id.in.(${allowedDepts.join(',')}),sub_department_id.in.(${allowedDepts.join(',')}))`;
-            }
-            entries = await fetchAllPages(entryUrl, headers);
+            const entryTail =
+                `&revenue_date=gte.${from}&revenue_date=lte.${to}&order=revenue_date.asc` +
+                (allowedDepts.length > 0
+                    // Filter: entry must belong to one of the allowed depts (either direct dept or sub-dept)
+                    ? `&or=(department_id.in.(${allowedDepts.join(',')}),sub_department_id.in.(${allowedDepts.join(',')}))`
+                    : '');
+            entries = await fetchEntriesRetry(cols => `${SUPABASE_URL}/rest/v1/revenue_entries?select=${cols}${entryTail}`, headers);
 
             if (!entries.length) {
                 document.getElementById('dbKPIs').innerHTML = `
@@ -3866,7 +4095,7 @@ ${state.compareMode ? `
                 return;
             }
 
-            const m = computeMetrics(entries);
+            const m = computeMetricsFull(entries);
             lastMetrics     = m;
             lastPeriodLabel = `${from} → ${to}`;
             renderKPIs(m, wd);
@@ -3875,6 +4104,7 @@ ${state.compareMode ? `
             renderCatSection(m, wd);
             renderMedByDeptTable(m, wd);
             renderDeptCards(m, wd);
+            renderOutlierBanner(m);
             renderDayTable(m);
 
             if (state.deepDeptId) renderDeepDive(state.deepDeptId, m, wd);

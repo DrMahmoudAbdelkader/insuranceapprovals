@@ -60,6 +60,9 @@
         unresolved_patient:  { ar: 'مريض غير مطابق لملف',      cls: 'bg-pink-50 text-pink-700 border-pink-200' },
         order_not_performed: { ar: 'طلب لم يُنفَّذ',           cls: 'bg-gray-100 text-gray-600 border-gray-200' },
         revenue_without_service: { ar: 'إيراد بلا خدمة مقابلة', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+        bill_missing:        { ar: 'لا توجد فاتورة رعاية',    cls: 'bg-orange-50 text-orange-700 border-orange-200' },
+        over:                { ar: 'إيراد أعلى من الفاتورة',   cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+        meds_mismatch:       { ar: 'أدوية لا تطابق الفاتورة',  cls: 'bg-teal-50 text-teal-700 border-teal-200' },
         count_mismatch:      { ar: 'اختلاف في العدد',           cls: 'bg-amber-50 text-amber-700 border-amber-200' },
     };
 
@@ -99,6 +102,16 @@
         bmt_price_health_ins: 'سعر باقة زرع النخاع — التأمين الصحي (فئة 1)',
         bmt_price_uhia: 'سعر باقة زرع النخاع — التأمين الشامل (فئة 6)',
         bmt_price_other: 'سعر باقة زرع النخاع — باقي الفئات',
+        icu_bill_grace_days: 'الرعاية: مهلة إصدار الفاتورة بعد الخروج (أيام) — قبلها يُعامل كمقيم',
+        icu_missing_grace_days: 'الرعاية: مهلة تسجيل أول إيراد بعد الدخول (أيام)',
+        icu_bill_categories: 'الرعاية: الفئات المالية التي لها فاتورة (مثال 1,4,6)',
+        icu_revenue_after_days: 'الرعاية: أيام إضافية بعد الخروج يُقبل فيها الإيراد',
+        icu_match_days_before: 'الرعاية: أيام قبل الدخول يُقبل فيها الإيراد',
+        icu_tolerance_abs: 'الرعاية: سماح الفرق بين الفاتورة والإيراد (ج.م)',
+        icu_tolerance_pct: 'الرعاية: سماح الفرق كنسبة (%)',
+        lab_strict_direct: 'المعمل: true = زيارات الأقسام المحددة في lab_direct_visit_depts تُطابَق فقط مع إيراد أدخله المعمل/الباثولوجي مباشرة',
+        lab_direct_visit_depts: 'المعمل: أسماء أقسام الزيارة التي تُعتبر تحصيلًا مباشرًا من المعمل (قائمة JSON)',
+        pharm_exclude_dept_ids: 'الصيدلية: أرقام أقسام تُستبعد من إيراد الدواء (مفصولة بفاصلة)',
     };
 
     const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
@@ -117,7 +130,8 @@
         coverage: [],
         settings: [],
         cats: new Map(),
-        f: { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' },
+        f: { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '', catMode: 'include', cats: [], revDept: '' },
+        catOpen: false,
         sort: { key: 'gap', dir: 'desc' },
         page: 1,
         pageSize: 50,
@@ -135,6 +149,7 @@
         sub: 'disc',          // inside a department: 'disc' | 'matched' | 'unmatched'
         side: 'data',         // inside 'unmatched': 'data' (uploaded, no revenue) | 'rev' (revenue, no uploaded data)
         matched: {},          // check_code -> { rows, loading, err }
+        audit: { summary: null, rows: null, loading: false, err: '', src: '', side: 'service', verdict: '', proof: {}, open: new Set() },
     };
     // A finding of these kinds is an entry that has NO counterpart on the other side.
     const DATA_ONLY_KINDS = new Set(['missing', 'unresolved_patient']);      // uploaded department data, no revenue entry
@@ -165,7 +180,31 @@
         const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
         return m ? Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000) : null;
     }
-    const inRange = (f) => { const d = String(f.event_date || '').slice(0, 10); return !(S.f.from && d < S.f.from) && !(S.f.to && d > S.f.to); };
+    // Financial category helpers. A row's category comes from its matched revenue entry, else from the patient's
+    // registered category (decided in SQL: v_leakage_cat / v_leakage_matched_cat / v_leakage_audit_cat, file 05).
+    const catName = (id) => id == null ? '—' : (S.cats.get(Number(id)) || String(id));
+    function catOk(x) {
+        const L = S.f.cats; if (!L || !L.length) return true;
+        const id = x.fin_cat_id == null ? 'none' : String(x.fin_cat_id), has = L.includes(id);
+        return S.f.catMode === 'exclude' ? !has : has;
+    }
+    function catCell(x) {
+        if (x.fin_cat_id == null) return '<span class="text-gray-300">—</span>';
+        const fromPatient = x.fin_cat_src === 'patient';
+        return `<span class="text-xs ${fromPatient ? 'text-gray-500' : 'text-gray-800'}" title="${fromPatient ? 'من ملف المريض (لا يوجد إيراد مطابق)' : 'من قيد الإيراد المطابق'}">${esc(catName(x.fin_cat_id))}${fromPatient ? ' <span class="text-[10px] text-gray-400">(ملف)</span>' : ''}</span>`;
+    }
+    // Department that SUBMITTED the revenue: for revenue-only findings the entry itself, otherwise the first matched entry.
+    const revDeptOf = (f) => f.rdn || f.rd0 || '';
+    const deptOptions = () => [...new Set(S.findings.map(revDeptOf).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
+    // Revenue with no uploaded service: was it recorded under the service's own department, or another one?
+    function revDeptCell(f) {
+        if (!REV_ONLY_KINDS.has(f.kind)) return '';
+        const own = f.ownd === 'true', dn = (CHECKS[f.check_code] || {}).ar || f.check_code;
+        if (own) return badge(`داخل قسم ${dn} نفسه`, 'bg-emerald-50 text-emerald-700 border-emerald-200');
+        const via = f.adn && f.adn !== f.rdn ? ` ← ${f.adn}` : '';
+        return badge(`قسم آخر: ${f.rdn || '—'}${via}`, 'bg-amber-50 text-amber-800 border-amber-200');
+    }
+    const inRange = (f) => { const d = String(f.event_date || '').slice(0, 10); return !(S.f.from && d < S.f.from) && !(S.f.to && d > S.f.to) && catOk(f); };
     function ageDays(s) { const a = dayNum(s), b = dayNum(todayStr()); return a == null ? null : b - a; }
     function fmtDateTime(ts) {
         if (!ts) return '—';
@@ -234,6 +273,7 @@
         for (const f of S.findings) {
             if (f.status === 'open') {
                 if (!inRange(f)) continue;
+                if (REV_ONLY_KINDS.has(f.kind)) continue;     // revenue without a service: listed in its tab, not counted as lost money
                 if (f.severity === 'soft') { k.softOpen++; (k.byCheck[f.check_code] || (k.byCheck[f.check_code] = { n: 0, gap: 0, unknown: 0 })).n++; continue; }
                 k.open++;
                 const g = gapOf(f);
@@ -260,6 +300,7 @@
             if (F.severity && (f.severity || 'hard') !== F.severity) return false;
             if (F.check && f.check_code !== F.check) return false;
             if (F.kind && f.kind !== F.kind) return false;
+            if (F.revDept) { const d = revDeptOf(f); if (F.revDept === '__none' ? d : d !== F.revDept) return false; }
             if (!inRange(f)) return false;
             if (minGap != null) { const g = gapOf(f); if (g == null || g < minGap) return false; }
             if (q) {
@@ -275,6 +316,7 @@
             age:   (f) => -(dayNum(f.event_date) ?? 0),
             patient: (f) => normAr(f.patient_name),
             check: (f) => CHECK_ORDER.indexOf(f.check_code),
+            cat:   (f) => normAr(catName(f.fin_cat_id)),
         }[key] || (() => 0);
         rows.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * m || (a.id - b.id); });
         return rows;
@@ -284,16 +326,21 @@
     async function loadAll() {
         S.loadErrors = [];
         const guard = (label, p) => p.catch(e => { S.loadErrors.push(`${label}: ${errMsg(e)}`); return null; });
-        const [findings, runs, cov, settings, cats] = await Promise.all([
-            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id&order=event_date.desc,id.desc')),
+        const [findings, runs, cov, settings, cats, catRows] = await Promise.all([
+            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id,ownd:evidence->>in_own_dept,rdn:evidence->>rev_dept_name,adn:evidence->>actual_dept_name,rd0:evidence->recorded_rows->0->>dept_name&order=event_date.desc,id.desc')),
             guard('سجل التشغيل', apiGet('leakage_runs?select=id,trigger,started_at,finished_at,status,counts,error&order=id.desc&limit=30')),
             guard('تغطية الرفع', apiGet('v_ingest_coverage?select=*')),
             guard('الإعدادات', apiGet('leakage_settings?select=key,value,updated_at&order=key.asc')),
             guard('الفئات المالية', (window.getCachedReferenceData
                 ? window.getCachedReferenceData('financial_categories_lk', () => apiGet('financial_categories?select=id,category_name'), 30 * 60 * 1000)
                 : apiGet('financial_categories?select=id,category_name'))),
+            guard('الفئة المالية للحالات (شغّل ملف 05)', pagedGet('v_leakage_cat?select=finding_id,fin_cat_id,fin_cat_src')),
         ]);
-        if (findings) { S.findings = findings; S.selected.clear(); S.evCache.clear(); }
+        if (findings) {
+            const cm = new Map((catRows || []).map(c => [c.finding_id, c]));
+            findings.forEach(f => { const c = cm.get(f.id); f.fin_cat_id = c ? c.fin_cat_id : null; f.fin_cat_src = c ? c.fin_cat_src : null; });
+            S.findings = findings; S.selected.clear(); S.evCache.clear();
+        }
         if (runs) S.runs = runs;
         if (cov) S.coverage = cov;
         if (settings) S.settings = settings;
@@ -472,6 +519,7 @@
             'Department': f.dept_name || '', 'Event date': f.event_date, 'Age (days)': ageDays(f.event_date) ?? '',
             'Expected EGP': f.expected_egp ?? '', 'Recorded EGP': f.recorded_egp ?? '', 'Gap EGP': gapOf(f) ?? '',
             'Price complete': f.pc === 'false' ? 'no' : (f.pc === 'true' ? 'yes' : ''),
+            'Financial category': catName(f.fin_cat_id), 'Revenue dept (revenue-only)': REV_ONLY_KINDS.has(f.kind) ? (f.ownd === 'true' ? 'own department' : `other: ${f.rdn || ''}`) : '',
             'Summary': f.summary || '', 'Resolution': f.resolution || '', 'First seen': f.first_seen, 'Last seen': f.last_seen,
         }));
         const ws = XLSX.utils.json_to_sheet(data), wb = XLSX.utils.book_new();
@@ -573,10 +621,35 @@
         <div class="grid grid-cols-2 md:grid-cols-5 lg:grid-cols-10 gap-2 mb-4">${checkCards}</div>`;
     }
 
+    // Financial-category filter, applied to every table, the KPI cards, the stats tab and the exports.
+    function catControl() {
+        const sel = S.f.cats, inc = S.f.catMode !== 'exclude';
+        const opts = [...S.cats.entries()].sort((a, b) => Number(a[0]) - Number(b[0])).concat([['none', 'غير معروفة (بلا فئة)']]);
+        const label = sel.length ? `${inc ? 'فقط' : 'ما عدا'}: ${sel.map(id => id === 'none' ? 'غير معروفة' : catName(id)).join('، ')}` : 'كل الفئات';
+        return `<span class="inline-flex items-center gap-2">
+            <details class="relative" ${S.catOpen ? 'open' : ''} ontoggle="window._lk.catOpen(this.open)">
+                <summary class="cursor-pointer border ${sel.length ? 'border-gray-800 bg-gray-50' : 'border-gray-200 bg-white'} rounded-lg px-3 py-1.5 select-none"><i class="ri-price-tag-3-line"></i> الفئة المالية: <b>${esc(label)}</b></summary>
+                <div class="absolute z-20 mt-1 bg-white border border-gray-200 rounded-lg shadow-lg p-3 w-72 max-h-80 overflow-auto">
+                    <div class="flex gap-4 text-xs mb-2 pb-2 border-b border-gray-100">
+                        <label class="flex items-center gap-1"><input type="radio" name="lkCatMode" ${inc ? 'checked' : ''} onchange="window._lk.catMode('include')"> إظهار المحدد فقط</label>
+                        <label class="flex items-center gap-1"><input type="radio" name="lkCatMode" ${inc ? '' : 'checked'} onchange="window._lk.catMode('exclude')"> إخفاء المحدد</label>
+                    </div>
+                    ${opts.map(([id, name]) => `<label class="flex items-center gap-2 text-xs py-0.5 cursor-pointer"><input type="checkbox" ${sel.includes(String(id)) ? 'checked' : ''} onchange="window._lk.catToggle('${esc(String(id))}', this.checked)"> ${esc(name)}</label>`).join('')}
+                </div>
+            </details>
+            ${sel.length ? '<button onclick="window._lk.catClear()" class="text-xs text-gray-500 hover:text-gray-800">إلغاء فلتر الفئة</button>' : ''}
+        </span>`;
+    }
+    // standalone bar, used only on tabs that have no filter row of their own (stats / audit / dismissed ...)
+    function renderCatBar() {
+        return `<div class="mb-3 flex items-center gap-2 flex-wrap text-sm">${catControl()}
+            <span class="text-[11px] text-gray-400">الفئة تُؤخذ من قيد الإيراد المطابق، وإن لم يوجد فمن ملف المريض (علامة "(ملف)")</span></div>`;
+    }
+
     function renderTabs() {
         const k = S.findings.filter(f => f.status === 'dismissed').length;
         const tabs = [['list', 'قائمة الإجراءات', 'ri-list-check-2'], ['stats', 'إحصائيات الأقسام', 'ri-bar-chart-grouped-line'], ['trends', 'الاتجاهات', 'ri-line-chart-line'], ['dismissed', `المستبعَد (${k})`, 'ri-eye-off-line'],
-                      ['dups', 'ملفات مكررة', 'ri-user-search-line'], ['settings', 'الإعدادات', 'ri-settings-3-line']];
+                      ['audit', 'التدقيق والإثبات', 'ri-shield-check-line'], ['dups', 'ملفات مكررة', 'ri-user-search-line'], ['settings', 'الإعدادات', 'ri-settings-3-line']];
         return `<div class="flex gap-1 border-b border-gray-200 mb-4 overflow-x-auto">${tabs.map(([id, t, ic]) => `
             <button onclick="window._lk.tab('${id}')" class="px-3 py-2 text-sm whitespace-nowrap border-b-2 -mb-px ${S.tab === id ? 'border-gray-800 text-gray-900 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-700'}"><i class="${ic}"></i> ${t}</button>`).join('')}</div>`;
     }
@@ -598,6 +671,9 @@
                 ${opt('', 'كل الفحوص', F.check)}${CHECK_ORDER.map(c => opt(c, CHECKS[c].ar, F.check)).join('')}</select>
             <select class="border border-gray-200 rounded-lg px-2 py-1.5" onchange="window._lk.setF('kind',this.value)">
                 ${opt('', 'كل الأنواع', F.kind)}${Object.keys(KINDS).map(k => opt(k, KINDS[k].ar, F.kind)).join('')}</select>
+            ${catControl()}
+            <select class="border border-gray-200 rounded-lg px-2 py-1.5" title="القسم الذي سُجِّل فيه الإيراد" onchange="window._lk.setF('revDept',this.value)">
+                ${opt('', 'كل أقسام قيد الإيراد', F.revDept)}${opt('__none', 'بلا قيد إيراد', F.revDept)}${deptOptions().map(n => opt(n, 'قسم القيد: ' + n, F.revDept)).join('')}</select>
             <label class="text-xs text-gray-500">من <input type="date" value="${esc(F.from)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('from',this.value)"></label>
             <label class="text-xs text-gray-500">إلى <input type="date" value="${esc(F.to)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('to',this.value)"></label>
             <input type="number" min="0" value="${esc(F.minGap)}" placeholder="أقل مبلغ" class="border border-gray-200 rounded-lg px-2 py-1.5 w-24" onchange="window._lk.setF('minGap',this.value)">
@@ -609,7 +685,8 @@
         const g = gapOf(f), age = ageDays(f.event_date), open = S.expanded.has(f.id);
         const nid = f.national_id || f.nid_ev || '';
         const who = f.patient_name ? esc(f.patient_name) : `<span class="text-pink-600">${nid ? 'غير مطابق' : '—'}</span>`;
-        const amount = f.severity === 'soft' ? '<span class="text-gray-400">—</span>'
+        const amount = REV_ONLY_KINDS.has(f.kind) ? `<b class="text-sky-700" title="قيمة الإيراد الذي لا توجد خدمة مقابلة له">${egp(f.recorded_egp)}</b>`
+            : f.severity === 'soft' ? '<span class="text-gray-400">—</span>'
             : g == null ? '<span class="text-amber-600 text-xs">بلا سعر</span>'
             : `<b class="text-red-700">${egp(g)}</b>${isPartial(f) ? ' <span title="تسعير جزئي — المبلغ حدٌّ أدنى" class="text-amber-500">*</span>' : ''}`;
         const ageCls = age != null && age > 14 ? 'text-red-600 font-semibold' : 'text-gray-500';
@@ -617,9 +694,11 @@
             <td class="px-2 py-2">${f.status === 'open' ? `<input type="checkbox" ${S.selected.has(f.id) ? 'checked' : ''} onchange="window._lk.toggleSel(${f.id},this.checked)">` : ''}</td>
             <td class="px-2 py-2">${checkBadge(f.check_code)}</td>
             <td class="px-2 py-2"><div class="font-medium text-gray-800">${who}</div><div class="text-[11px] text-gray-400 font-mono">${esc(nid)}</div></td>
+            <td class="px-2 py-2 whitespace-nowrap">${catCell(f)}</td>
             <td class="px-2 py-2 whitespace-nowrap text-gray-600">${esc(String(f.event_date || '').slice(0, 10))}</td>
             <td class="px-2 py-2 whitespace-nowrap ${ageCls}">${age == null ? '—' : age + ' يوم'}</td>
             <td class="px-2 py-2">${kindBadge(f.kind)}${f.status !== 'open' ? ' ' + badge(STATUS_AR[f.status] || f.status, 'bg-gray-100 text-gray-500 border-gray-200') : ''}</td>
+            <td class="px-2 py-2">${revDeptCell(f)}</td>
             <td class="px-2 py-2 text-xs text-gray-600 max-w-[220px]">${esc(f.summary)}</td>
             <td class="px-2 py-2 whitespace-nowrap text-gray-500">${f.severity === 'soft' ? '—' : egp(f.expected_egp)}</td>
             <td class="px-2 py-2 whitespace-nowrap text-gray-500">${f.severity === 'soft' ? '—' : egp(f.recorded_egp)}</td>
@@ -628,7 +707,7 @@
                 <button onclick="window._lk.toggleRow(${f.id})" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-white">${open ? 'إخفاء' : 'تفاصيل'}</button>
                 ${f.status === 'open' ? `<button onclick="window._lk.dismiss([${f.id}])" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-white" title="تمت المراجعة — ليست تسرّبًا">استبعاد</button>` : ''}
             </td></tr>
-            ${open ? `<tr class="bg-gray-50"><td></td><td colspan="10" class="px-3 pb-3" id="lkEv_${f.id}"><span class="text-xs text-gray-400"><i class="ri-loader-4-line animate-spin"></i> تحميل التفاصيل…</span></td></tr>` : ''}`;
+            ${open ? `<tr class="bg-gray-50"><td></td><td colspan="12" class="px-3 pb-3" id="lkEv_${f.id}"><span class="text-xs text-gray-400"><i class="ri-loader-4-line animate-spin"></i> تحميل التفاصيل…</span></td></tr>` : ''}`;
     }
 
     // ── Matched entries (service data that found its revenue entry with the right value) ──
@@ -638,7 +717,7 @@
         const m = S.matched[check] || (S.matched[check] = { rows: null, loading: false, err: '' });
         if (m.loading || m.rows) return;
         m.loading = true; render();
-        try { m.rows = await pagedGet(`v_leakage_matched?select=*&check_code=eq.${encodeURIComponent(check)}&order=event_date.desc`); }
+        try { m.rows = await pagedGet(`v_leakage_matched_cat?select=*&check_code=eq.${encodeURIComponent(check)}&order=event_date.desc`); }
         catch (e) { m.err = errMsg(e); m.rows = null; m.failed = true; }
         m.loading = false; render();
     }
@@ -664,24 +743,25 @@
     function renderMatched() {
         const c = S.f.check, m = S.matched[c];
         if (!m || m.loading || (!m.rows && !m.failed)) return '<div class="text-center py-12 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>';
-        if (m.failed) return `<div class="p-4 rounded-lg bg-amber-50 border border-amber-100 text-sm text-amber-800">قائمة المطابَق تحتاج عرضًا في قاعدة البيانات اسمه <b dir="ltr">v_leakage_matched</b> (الأعمدة: check_code, event_date, patient_id, patient_name, national_id, summary, expected_egp, recorded_egp, dept_name) ولم يتم إنشاؤه بعد.<div class="text-xs mt-1 text-amber-700" dir="ltr">${esc(m.err)}</div></div>`;
+        if (m.failed) return `<div class="p-4 rounded-lg bg-amber-50 border border-amber-100 text-sm text-amber-800">قائمة المطابَق تحتاج عرضًا في قاعدة البيانات اسمه <b dir="ltr">v_leakage_matched_cat</b> (ملف 05) (الأعمدة: check_code, event_date, patient_id, patient_name, national_id, summary, expected_egp, recorded_egp, dept_name) ولم يتم إنشاؤه بعد.<div class="text-xs mt-1 text-amber-700" dir="ltr">${esc(m.err)}</div></div>`;
         const rows = matchedRows(), total = rows.length, pages = Math.max(1, Math.ceil(total / S.pageSize));
         if (S.page > pages) S.page = pages;
         const slice = rows.slice((S.page - 1) * S.pageSize, S.page * S.pageSize);
         const sumExp = rows.reduce((a, r) => a + (num(r.expected_egp) || 0), 0), sumRec = rows.reduce((a, r) => a + (num(r.recorded_egp) || 0), 0);
         return `<div class="flex flex-wrap items-end gap-2 mb-3 text-sm">
-            <input id="lkQ" value="${esc(S.f.q)}" placeholder="بحث: اسم / رقم قومي / ملخص" class="border border-gray-200 rounded-lg px-2 py-1.5 w-52" oninput="window._lk.filterText(this.value)">
+            <input id="lkQ" value="${esc(S.f.q)}" placeholder="بحث: اسم / رقم قومي / ملخص" class="border border-gray-200 rounded-lg px-2 py-1.5 w-52" oninput="window._lk.filterText(this.value)">${catControl()}
             <label class="text-xs text-gray-500">من <input type="date" value="${esc(S.f.from)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('from',this.value)"></label>
             <label class="text-xs text-gray-500">إلى <input type="date" value="${esc(S.f.to)}" class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.setF('to',this.value)"></label>
             <button onclick="window._lk.exportMatched()" class="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 hover:bg-emerald-50 text-xs"><i class="ri-file-excel-2-line"></i> تصدير المطابَق</button>
             <select class="border border-gray-200 rounded-lg px-1.5 py-1" onchange="window._lk.pageSize(this.value)">${PAGE_SIZES.map(n => `<option ${n === S.pageSize ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
             <div class="text-xs text-gray-500 mb-2">${total.toLocaleString('en-US')} سجل مطابَق · المتوقع ${egp(sumExp)} / المسجَّل ${egp(sumRec)} ج.م</div>
             <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
-                <th class="px-2 py-2 text-right">التاريخ</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">الملخص</th><th class="px-2 py-2 text-right">المتوقع</th><th class="px-2 py-2 text-right">المسجَّل</th></tr></thead>
+                <th class="px-2 py-2 text-right">التاريخ</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">الفئة المالية</th><th class="px-2 py-2 text-right">الملخص</th><th class="px-2 py-2 text-right">المتوقع</th><th class="px-2 py-2 text-right">المسجَّل</th></tr></thead>
             <tbody>${slice.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-2 whitespace-nowrap text-gray-600">${esc(String(r.event_date || '').slice(0, 10))}</td>
                 <td class="px-2 py-2"><div class="font-medium text-gray-800">${esc(r.patient_name || '—')}</div><div class="text-[11px] text-gray-400 font-mono">${esc(r.national_id || '')}</div></td>
+                <td class="px-2 py-2 whitespace-nowrap">${catCell(r)}</td>
                 <td class="px-2 py-2 text-xs text-gray-600 max-w-[320px]">${esc(r.summary || '')}</td>
-                <td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.expected_egp))}</td><td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.recorded_egp))}</td></tr>`).join('') || '<tr><td colspan="5" class="text-center text-gray-400 py-10">لا توجد سجلات مطابَقة بهذه الفلاتر</td></tr>'}</tbody></table></div>
+                <td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.expected_egp))}</td><td class="px-2 py-2 whitespace-nowrap text-gray-500">${egp(num(r.recorded_egp))}</td></tr>`).join('') || '<tr><td colspan="6" class="text-center text-gray-400 py-10">لا توجد سجلات مطابَقة بهذه الفلاتر</td></tr>'}</tbody></table></div>
             ${pages > 1 ? `<div class="flex items-center justify-between mt-3 text-xs text-gray-500"><div>صفحة ${S.page} من ${pages}</div>
                 <div class="flex gap-1"><button ${S.page <= 1 ? 'disabled' : ''} onclick="window._lk.goPage(${S.page - 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">السابق</button>
                 <button ${S.page >= pages ? 'disabled' : ''} onclick="window._lk.goPage(${S.page + 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">التالي</button></div></div>` : ''}`;
@@ -708,16 +788,36 @@
             <div class="overflow-x-auto border border-gray-100 rounded-xl">
             <table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
                 <th class="px-2 py-2 w-8"><input type="checkbox" ${allSel ? 'checked' : ''} onchange="window._lk.selPage(this.checked)"></th>
-                ${sortHead('check', 'الفحص')}${sortHead('patient', 'المريض')}${sortHead('date', 'تاريخ الحدث')}${sortHead('age', 'العمر')}
-                <th class="px-2 py-2 text-right font-semibold">النوع</th><th class="px-2 py-2 text-right font-semibold">الملخص</th>
+                ${sortHead('check', 'الفحص')}${sortHead('patient', 'المريض')}${sortHead('cat', 'الفئة المالية')}${sortHead('date', 'تاريخ الحدث')}${sortHead('age', 'العمر')}
+                <th class="px-2 py-2 text-right font-semibold">النوع</th><th class="px-2 py-2 text-right font-semibold">قسم قيد الإيراد</th><th class="px-2 py-2 text-right font-semibold">الملخص</th>
                 <th class="px-2 py-2 text-right font-semibold">المتوقع</th><th class="px-2 py-2 text-right font-semibold">المسجَّل</th>
                 ${sortHead('gap', 'الفجوة (ج.م)')}<th class="px-2 py-2"></th></tr></thead>
-            <tbody>${slice.map(renderRow).join('') || '<tr><td colspan="11" class="text-center text-gray-400 py-10">لا توجد نتائج بهذه الفلاتر</td></tr>'}</tbody></table></div>
+            <tbody>${slice.map(renderRow).join('') || '<tr><td colspan="13" class="text-center text-gray-400 py-10">لا توجد نتائج بهذه الفلاتر</td></tr>'}</tbody></table></div>
             ${pages > 1 ? `<div class="flex items-center justify-between mt-3 text-xs text-gray-500">
                 <div>صفحة ${S.page} من ${pages}</div>
                 <div class="flex gap-1"><button ${S.page <= 1 ? 'disabled' : ''} onclick="window._lk.goPage(${S.page - 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">السابق</button>
                 <button ${S.page >= pages ? 'disabled' : ''} onclick="window._lk.goPage(${S.page + 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">التالي</button></div></div>` : ''}
             <div class="mt-2 text-[11px] text-gray-400">* مبلغ مسعّر جزئيًا (بعض البنود بلا سعر) فالفجوة الحقيقية أكبر. "بلا سعر": الخدمة غير موجودة في قائمة الأسعار.</div>`;
+    }
+
+    // ICU: bill vs revenue comparison by bucket + revenue by service type
+    function renderIcuEvidence(ev) {
+        if (!ev || ev.source !== 'icu') return '';
+        const n = (v) => v == null ? null : Number(v);
+        const hasBill = ev.bill_total != null;
+        const rows = [['الأدوية', ev.bill_meds, ev.rev_meds], ['المعمل والتحاليل', ev.bill_lab, ev.rev_lab], ['الأشعة', ev.bill_scan, ev.rev_scan],
+                      ['بنك الدم', ev.bill_blood, ev.rev_blood], ['المستلزمات', ev.bill_cons, ev.rev_cons],
+                      ['باقي البنود (إقامة / إشراف / تمريض / مونيتور / أكسجين / تنفس / C.V.P / غسيل)', ev.bill_other, ev.rev_other]];
+        const diffCls = (d) => Math.abs(d) < 1 ? 'text-gray-400' : (d < 0 ? 'text-red-600' : 'text-sky-600');
+        const cmp = hasBill ? `<table class="text-[11px] border border-gray-200 rounded bg-white mt-1"><thead class="text-gray-400"><tr>
+            <th class="px-2 py-0.5 text-right">البند</th><th class="px-2 py-0.5 text-right">الفاتورة</th><th class="px-2 py-0.5 text-right">الإيراد</th><th class="px-2 py-0.5 text-right">الفرق</th></tr></thead><tbody>
+            ${rows.map(r => { const d = n(r[2]) - n(r[1]); return `<tr><td class="px-2 py-0.5">${r[0]}</td><td class="px-2 py-0.5">${egp(r[1])}</td><td class="px-2 py-0.5">${egp(r[2])}</td><td class="px-2 py-0.5 ${diffCls(d)}" dir="ltr">${egp(d)}</td></tr>`; }).join('')}
+            <tr class="border-t font-semibold"><td class="px-2 py-0.5">الإجمالي</td><td class="px-2 py-0.5">${egp(ev.bill_total)}</td><td class="px-2 py-0.5">${egp(ev.recorded)}</td><td class="px-2 py-0.5 ${diffCls(n(ev.diff))}" dir="ltr">${egp(ev.diff)}</td></tr></tbody></table>` : '';
+        const bs = ev.by_service && typeof ev.by_service === 'object' ? Object.entries(ev.by_service) : [];
+        const bySvc = bs.length ? `<div class="mt-2"><div class="text-gray-500 mb-1">الإيراد حسب نوع الخدمة:</div>
+            <div class="flex flex-wrap gap-1">${bs.map(([k, v]) => `<span class="px-2 py-0.5 rounded bg-gray-100 text-gray-700">${esc(k)}: <b>${egp(v)}</b></span>`).join('')}</div></div>` : '';
+        const bills = Array.isArray(ev.bills) && ev.bills.length ? `<div class="mt-2 text-gray-500">الفاتورة: ${ev.bills.map(b => `${esc(b.bill_number)} (${egp(b.total)} ج.م · ${esc(String(b.stay_from).slice(0, 10))} ← ${esc(String(b.stay_to).slice(0, 10))})`).join('، ')}</div>` : '';
+        return `<div class="mt-2 p-2 rounded-lg bg-orange-50 border border-orange-100"><div class="font-semibold text-orange-700">${esc(ev.state_ar || '')}${ev.bill_category ? '' : ' · فئة بلا فاتورة (وجود الإيراد فقط)'}</div>${bills}${cmp}${bySvc}</div>`;
     }
 
     // Evidence panel: turns the engine's JSON into readable facts
@@ -733,28 +833,45 @@
         part.push(kv('قاعدة الباقة', ev.rule ? esc(ev.rule) : ''));
         part.push(kv('القيم المقبولة', ev.allowed ? ev.allowed.map(egp).join(' / ') : ''));
         part.push(kv('الصيدلية', ev.pharmacy ? esc(PHARMACY_LABELS[ev.pharmacy] || ev.pharmacy) : ''));
+        if (ev.by_pharmacy && typeof ev.by_pharmacy === 'object') part.push(kv('المنصرف حسب الصيدلية', Object.entries(ev.by_pharmacy).map(([k, v]) => `${esc(PHARMACY_LABELS[k] || k)}: <b>${egp(v)}</b>`).join(' · ')));
+        if (Array.isArray(ev.bill_list) && ev.bill_list.length) part.push(kv('فواتير الصرف', ev.bill_list.map(b => `${esc(String(b.bill || '').replace('PH:', ''))} (${esc(PHARMACY_LABELS[b.pharmacy] || b.pharmacy || '')} · ${egp(b.value)})`).join('، ')));
+        if (ev.visit_depts) part.push(kv('قسم الزيارة (Department VisitDoctor)', list(ev.visit_depts) + (ev.direct_visit ? ' — من الأقسام التي يُطابَق إيرادها مع المعمل' : '')));
+        if (ev.strict_direct) part.push(kv('وضع المطابقة', 'صارم: يُقبل فقط إيراد أدخله المعمل مباشرة'));
         part.push(kv('الشهر', ev.month ? esc(String(ev.month).slice(0, 7)) : ''));
-        part.push(kv('عدد الفواتير', ev.bills));
+        part.push(kv('عدد الفواتير', Array.isArray(ev.bills) ? '' : ev.bills));
         part.push(kv('إجمالي المنصرف', ev.dispensed != null ? egp(ev.dispensed) + ' ج.م' : ''));
         part.push(kv('بيانات الرفع حتى', ev.covered_until ? esc(String(ev.covered_until).slice(0, 10)) : ''));
         part.push(kv('دخول', ev.check_in ? esc(String(ev.check_in).slice(0, 10)) : ''));
         part.push(kv('خروج', ev.check_out ? esc(String(ev.check_out).slice(0, 10)) : (ev.check_in ? 'لم يخرج بعد' : '')));
         part.push(kv('رسوم الكشف', ev.consultation_fees != null ? egp(ev.consultation_fees) + ' ج.م' : ''));
         part.push(kv('الرقم القومي', ev.national_id ? `<span class="font-mono">${esc(ev.national_id)}</span>` : ''));
-        part.push(kv('نافذة البحث عن الإيراد', ev.window_from ? `${esc(String(ev.window_from).slice(0, 10))} ← ${esc(String(ev.window_to).slice(0, 10))}` : ''));
+        { const wf = ev.window_from ? String(ev.window_from).slice(0, 10) : '', wt = ev.window_to ? String(ev.window_to).slice(0, 10) : '';
+          part.push(kv('مطابقة الإيراد', wf && wf === wt ? `بنفس تاريخ الخدمة فقط (${esc(wf)}) — بلا نافذة بحث` : (wf ? `نافذة: ${esc(wf)} ← ${esc(wt)}` : ''))); }
         part.push(kv('الطلب', ev.order_type ? esc(ev.order_type) : ''));
         if (f.kind === 'order_not_performed') part.push(`<div class="text-gray-500">لا يوجد تنفيذ مطابق للطلب منذ أكثر من ${esc(ev.stale_days)} يومًا. قد يكون متروكًا أو أُجري في مكان آخر. غير محسوب مالياً.</div>`);
         const rr = Array.isArray(ev.recorded_rows) ? ev.recorded_rows : [];
-        const recorded = rr.length ? `<div class="mt-2"><div class="text-gray-500 mb-1">الإيرادات المطابَقة (${rr.length}):</div>
-            <table class="text-[11px] border border-gray-200 rounded bg-white"><thead class="text-gray-400"><tr><th class="px-2 py-0.5 text-right">رقم القيد</th><th class="px-2 py-0.5 text-right">التاريخ</th><th class="px-2 py-0.5 text-right">القيمة</th></tr></thead>
-            <tbody>${rr.map(r => `<tr><td class="px-2 py-0.5">${esc(r.id)}</td><td class="px-2 py-0.5">${esc(String(r.date).slice(0, 10))}</td><td class="px-2 py-0.5">${egp(r.value)}</td></tr>`).join('')}</tbody></table></div>`
+        const isRevOnly = ev.source === 'revenue_only';
+        const th = (t) => `<th class="px-2 py-0.5 text-right">${t}</th>`;
+        const recorded = rr.length ? `<div class="mt-2"><div class="text-gray-500 mb-1">${isRevOnly ? 'قيد الإيراد (لا توجد خدمة مقابلة له):' : `الإيرادات المطابَقة (${rr.length}):`}</div>
+            <table class="text-[11px] border border-gray-200 rounded bg-white"><thead class="text-gray-400"><tr>${th('رقم القيد')}${th('التاريخ')}${th('القيمة')}${th('القسم المسجِّل')}${th('نوع الخدمة')}${th('الصيدلية المسجَّلة')}</tr></thead>
+            <tbody>${rr.map(r => `<tr><td class="px-2 py-0.5">${esc(r.id)}</td><td class="px-2 py-0.5">${esc(String(r.date).slice(0, 10))}</td><td class="px-2 py-0.5">${egp(r.value)}</td><td class="px-2 py-0.5">${esc(r.dept_name || r.dept || '')}</td><td class="px-2 py-0.5">${esc(r.service_type || '')}</td><td class="px-2 py-0.5">${esc(r.pharmacy_tag_name || '')}</td></tr>`).join('')}</tbody></table></div>`
             : (f.severity === 'soft' ? '' : '<div class="mt-2 text-red-600">لا يوجد أي إيراد مطابق داخل النافذة.</div>');
+        const who = (c) => `${esc(c.patient || '—')} <span class="font-mono text-gray-500">${esc(c.national_id || '')}</span> · ${esc(String(c.date || '').slice(0, 10))} · ${egp(c.expected ?? c.value)} ج.م`;
+        const nb = Array.isArray(ev.nearby_services) ? ev.nearby_services : [];
+        const REASON_AR = { visit_dept_not_direct: 'الزيارة تتبع قسمًا آخر غير الأقسام المباشرة للمعمل', status_not_done: 'الخدمة لم تُنفَّذ بعد (حالتها غير منتهية)', cancelled: 'الفحص ملغي', no_test_lines: 'بلا بنود', judged_and_already_covered: 'لها إيراد آخر مطابق', too_recent: 'حديثة', no_patient_link: 'بلا ملف مريض', zero_value: 'قيمة صفر', before_go_live: 'قبل تاريخ التشغيل' };
+        const nearby = isRevOnly ? (nb.length ? `<div class="mt-2 p-2 rounded-lg bg-gray-50 border border-gray-200"><div class="text-gray-600 font-semibold mb-1">خدمات لنفس المريض قرب هذا التاريخ ولم تُطابَق مع هذا الإيراد:</div>${nb.map(x => `<div>${esc(String(x.date).slice(0, 10))} — ${esc(String(x.key).replace(/^(LAB|PH):/, ''))} — ${esc(REASON_AR[x.reason] || x.reason)}</div>`).join('')}</div>`
+            : '<div class="mt-2 text-gray-500">لا توجد أي خدمة مرفوعة لهذا المريض قرب هذا التاريخ.</div>') : '';
+        const cs = Array.isArray(ev.candidate_services) ? ev.candidate_services : [];
+        const candS = cs.length ? `<div class="mt-2 p-2 rounded-lg bg-amber-50 border border-amber-100"><div class="text-amber-800 font-semibold mb-1">محتمل أن الإيراد سُجِّل على مريض خاطئ — خدمات بلا إيراد بنفس القيمة تقريبًا لمرضى آخرين:</div>${cs.map(c => `<div>${who(c)}</div>`).join('')}</div>` : '';
+        const cr = Array.isArray(ev.candidate_revenue) ? ev.candidate_revenue : [];
+        const candR = cr.length ? `<div class="mt-2 p-2 rounded-lg bg-amber-50 border border-amber-100"><div class="text-amber-800 font-semibold mb-1">إيرادات بلا خدمة بنفس القيمة تقريبًا على مرضى آخرين (قد تكون هذه الخدمة):</div>${cr.map(c => `<div>${who(c)} · قيد ${esc(c.revenue_id)}</div>`).join('')}</div>` : '';
+        const wrongPatient = nearby + candS + candR;
         const al = Array.isArray(ev.alias) ? ev.alias : [];
         const alias = al.length ? `<div class="mt-2 p-2 rounded-lg bg-violet-50 border border-violet-100">
             <div class="text-violet-700 font-semibold mb-1">وُجد إيراد لنفس الشخص تحت ملف آخر:</div>
             ${al.map(a => `<div>ملف رقم ${esc(a.patient_id)} — ${esc(a.name)} <span class="font-mono text-gray-500">${esc(a.national_id || '')}</span> · ${esc(a.entries)} قيد · ${egp(a.total)} ج.م</div>`).join('')}
             <div class="text-violet-600 mt-1">الحل: ادمج الملفين أو صحّح ملف الإيراد، وسيُغلق هذا البند تلقائيًا في الفحص القادم.</div></div>` : '';
-        return `<div class="text-xs text-gray-700 space-y-0.5 py-2">${part.join('')}${recorded}${alias}
+        return `<div class="text-xs text-gray-700 space-y-0.5 py-2">${part.join('')}${renderIcuEvidence(ev)}${recorded}${alias}${wrongPatient}
             ${f.resolution ? `<div class="mt-2 text-gray-500">سبب الإغلاق: ${esc(f.resolution)}</div>` : ''}
             <div class="mt-2 text-[11px] text-gray-400">أول ظهور ${esc(fmtDateTime(f.first_seen))} · آخر ظهور ${esc(fmtDateTime(f.last_seen))}</div></div>`;
     }
@@ -776,6 +893,7 @@
         CHECK_ORDER.forEach(c => { rows[c] = { check: c, open: 0, soft: 0, byKind: {}, expected: 0, recorded: 0, gap: 0, unknown: 0, resolved: 0, dismissed: 0 }; });
         for (const f of S.findings) {
             if (!inRange(f)) continue;
+            if (REV_ONLY_KINDS.has(f.kind)) continue;
             const r = rows[f.check_code] || (rows[f.check_code] = { check: f.check_code, open: 0, soft: 0, byKind: {}, expected: 0, recorded: 0, gap: 0, unknown: 0, resolved: 0, dismissed: 0 });
             if (f.status === 'resolved') { r.resolved++; continue; }
             if (f.status === 'dismissed') { r.dismissed++; continue; }
@@ -815,7 +933,7 @@
             <td class="px-2 py-1.5">${r.trigger === 'cron' ? 'ليلي' : 'يدوي'}</td>
             <td class="px-2 py-1.5">${r.status === 'ok' ? '<span class="text-emerald-600">ناجح</span>' : r.status === 'failed' ? `<span class="text-red-600" title="${esc(r.error || '')}">فشل</span>` : esc(r.status)}</td>
             <td class="px-2 py-1.5 text-[11px] text-gray-500">${r.counts && r.counts.open ? Object.entries(r.counts.open).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ') : ''}</td></tr>`).join('');
-        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard');
+        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard' && !REV_ONLY_KINDS.has(f.kind));
         const done = hard.filter(f => f.status !== 'open').length;
         const rate = hard.length ? Math.round(done / hard.length * 100) : 0;
         return `<div class="grid md:grid-cols-2 gap-4 mb-4">
@@ -831,7 +949,7 @@
     function drawCharts() {
         S.charts.forEach(c => { try { c.destroy(); } catch (e) { /* ignore */ } }); S.charts = [];
         if (typeof Chart === 'undefined' || S.tab !== 'trends') return;
-        const hardOpen = S.findings.filter(f => f.status === 'open' && (f.severity || 'hard') === 'hard');
+        const hardOpen = S.findings.filter(f => f.status === 'open' && (f.severity || 'hard') === 'hard' && !REV_ONLY_KINDS.has(f.kind));
         const t = dayNum(todayStr());
         const days = Array.from({ length: 30 }, (_, i) => t - 29 + i);
         const checks = CHECK_ORDER.filter(c => c !== 'ORD' && hardOpen.some(f => f.check_code === c));
@@ -846,7 +964,7 @@
         const c2 = $('lkChartDept');
         if (c2) S.charts.push(new Chart(c2, { type: 'bar', data: { labels: top.map(x => x[0]), datasets: [{ data: top.map(x => x[1]), backgroundColor: '#ef4444' }] },
             options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } } }));
-        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard');
+        const hard = S.findings.filter(f => (f.severity || 'hard') === 'hard' && !REV_ONLY_KINDS.has(f.kind));
         const opened = {}, closed = {};
         hard.forEach(f => {
             const w1 = weekStart(String(f.first_seen || '').slice(0, 10)); if (w1 != null) opened[w1] = (opened[w1] || 0) + 1;
@@ -861,20 +979,20 @@
 
     function renderDismissed() {
         const q = normAr(S.dismissQ);
-        const rows = S.findings.filter(f => f.status === 'dismissed' && (!q || normAr(`${f.patient_name} ${f.national_id} ${f.resolution}`).includes(q)))
+        const rows = S.findings.filter(f => f.status === 'dismissed' && catOk(f) && (!q || normAr(`${f.patient_name} ${f.national_id} ${f.resolution}`).includes(q)))
             .sort((a, b) => String(b.resolved_at || '').localeCompare(String(a.resolved_at || '')));
         return `<div class="flex items-center justify-between mb-3 gap-2 flex-wrap">
                 <div class="text-xs text-gray-500">حالات "تمت مراجعتها وليست تسرّبًا". لا تعود للظهور إلا إذا ضغطت "تراجع".</div>
                 <input value="${esc(S.dismissQ)}" placeholder="بحث" class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm w-48" oninput="window._lk.dismissSearch(this.value)">
             </div>
             <div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
-                <th class="px-2 py-2 text-right">الفحص</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">تاريخ الحدث</th><th class="px-2 py-2 text-right">المبلغ</th><th class="px-2 py-2 text-right">السبب</th><th class="px-2 py-2 text-right">تاريخ الاستبعاد</th><th></th></tr></thead>
+                <th class="px-2 py-2 text-right">الفحص</th><th class="px-2 py-2 text-right">المريض</th><th class="px-2 py-2 text-right">تاريخ الحدث</th><th class="px-2 py-2 text-right">المبلغ</th><th class="px-2 py-2 text-right">الفئة المالية</th><th class="px-2 py-2 text-right">السبب</th><th class="px-2 py-2 text-right">تاريخ الاستبعاد</th><th></th></tr></thead>
                 <tbody>${rows.map(f => `<tr class="border-t border-gray-100"><td class="px-2 py-2">${checkBadge(f.check_code)}</td>
                     <td class="px-2 py-2">${esc(f.patient_name || '—')}<div class="text-[11px] text-gray-400 font-mono">${esc(f.national_id || f.nid_ev || '')}</div></td>
-                    <td class="px-2 py-2">${esc(String(f.event_date || '').slice(0, 10))}</td><td class="px-2 py-2">${egp(gapOf(f))}</td>
+                    <td class="px-2 py-2">${esc(String(f.event_date || '').slice(0, 10))}</td><td class="px-2 py-2">${egp(gapOf(f))}</td><td class="px-2 py-2">${catCell(f)}</td>
                     <td class="px-2 py-2 text-xs text-gray-600">${esc(f.resolution)}</td><td class="px-2 py-2 text-xs text-gray-500">${esc(fmtDateTime(f.resolved_at))}</td>
                     <td class="px-2 py-2"><button onclick="window._lk.undo(${f.id})" class="text-xs px-2 py-1 rounded border border-gray-200 text-gray-600 hover:bg-gray-50">تراجع</button></td></tr>`).join('')
-                    || '<tr><td colspan="7" class="text-center text-gray-400 py-8">لا توجد حالات مستبعدة</td></tr>'}</tbody></table></div>`;
+                    || '<tr><td colspan="8" class="text-center text-gray-400 py-8">لا توجد حالات مستبعدة</td></tr>'}</tbody></table></div>`;
     }
 
     function renderDups() {
@@ -913,8 +1031,8 @@
         const el = $(SECTION_ID); if (!el) return;
         const body = S.loading ? '<div class="text-center py-16 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>'
             : `${S.loadErrors.length ? `<div class="mb-3 p-2.5 rounded-lg bg-red-50 border border-red-100 text-xs text-red-700">تعذّر تحميل: ${S.loadErrors.map(esc).join(' · ')}<br>تأكد من تشغيل ملفات SQL (leakage_monitor, ingest_schema, leakage_engine_v2, leakage_ui_addons) وأن حسابك مدير أو مالك.</div>` : ''}
-               ${renderCoverage()}${renderKpis()}${renderTabs()}
-               ${{ list: renderList, stats: renderStats, trends: renderTrends, dismissed: renderDismissed, dups: renderDups, settings: renderSettings }[S.tab]()}`;
+               ${renderCoverage()}${renderKpis()}${S.tab === 'list' ? '' : renderCatBar()}${renderTabs()}
+               ${{ list: renderList, stats: renderStats, trends: renderTrends, dismissed: renderDismissed, audit: renderAudit, dups: renderDups, settings: renderSettings }[S.tab]()}`;
         // keep focus/caret in the search box across re-renders
         const hadFocus = document.activeElement && document.activeElement.id === 'lkQ';
         const caret = hadFocus ? document.activeElement.selectionStart : null;
@@ -931,21 +1049,160 @@
         drawCharts();
     }
 
+
+    // ── Audit / proof: every uploaded row and every revenue row has exactly one verdict ───────────────────
+    const AUDIT_SRC = { LAB: 'المعمل', PA: 'الباثولوجي', SCAN: 'الأشعة', PHARM: 'الصيدلية (كل الصيدليات)' };
+    const VERDICT_AR = { matched: 'مطابق', short: 'قيمة ناقصة', unsubmitted: 'لم يُسجَّل إيراد', excluded: 'مستبعد', allocated: 'له خدمة', unmatched: 'بلا خدمة', not_judged: 'لم يُحكم عليه' };
+    const REASON_AUDIT_AR = {
+        before_go_live: 'قبل تاريخ التشغيل', status_not_done: 'الحالة غير منتهية', cancelled: 'ملغي', no_patient_link: 'بلا ملف مريض',
+        too_recent: 'حديث (لم تنتهِ مهلة التسجيل)', no_test_lines: 'بلا بنود تحاليل', unknown_service_dept: 'قسم خدمة غير معروف', no_date: 'بلا تاريخ',
+        zero_value: 'قيمة صفر', net_not_positive: 'صافي اليوم صفر أو سالب', revenue_below_expected: 'الإيراد أقل من المتوقع',
+        no_revenue_in_window: 'لا إيراد بنفس تاريخ الخدمة',
+        visit_dept_not_direct: 'قسم الزيارة ليس من أقسام المعمل المباشرة (يُحصَّل في قسمه)', revenue_under_another_patient_file: 'الإيراد تحت ملف آخر لنفس الشخص',
+        upload_not_covering_date: 'الرفع لا يغطي هذا التاريخ', ir_revenue_not_in_scan_check: 'إيراد أشعة تداخلية (له فحصه الخاص)',
+        near_go_live_boundary: 'قرب تاريخ التشغيل',
+    };
+    async function loadAudit() {
+        const a = S.audit; if (a.loading) return;
+        a.loading = true; a.err = ''; render();
+        try { a.summary = await apiGet('v_leakage_audit_summary?select=*&order=source.asc'); if (a.src) await loadAuditRows(true); }
+        catch (e) { a.err = errMsg(e); }
+        a.loading = false; render();
+    }
+    async function loadAuditRows(silent) {
+        const a = S.audit; if (!a.src) return;
+        if (!silent) { a.loading = true; render(); }
+        try {
+            a.rows = await pagedGet(`v_leakage_audit?select=id,side,source,src_key,ev_key,patient_id,patient_name,national_id,svc_date,value,verdict,reason,expected_egp,recorded_egp,revenue_ids&side=eq.${a.side}&source=eq.${encodeURIComponent(a.src)}${a.verdict ? `&verdict=eq.${a.verdict}` : ''}&order=svc_date.desc`);
+        } catch (e) { a.err = errMsg(e); a.rows = []; }
+        try {   // financial category per audit row (file 05); the table still works without it
+            const cm = new Map((await pagedGet(`v_leakage_audit_cat?select=audit_id,fin_cat_id,fin_cat_src&side=eq.${a.side}&source=eq.${encodeURIComponent(a.src)}`)).map(c => [c.audit_id, c]));
+            (a.rows || []).forEach(r => { const c = cm.get(r.id); r.fin_cat_id = c ? c.fin_cat_id : null; r.fin_cat_src = c ? c.fin_cat_src : null; });
+        } catch (e2) { /* category view not installed yet */ }
+        if (!silent) { a.loading = false; render(); }
+    }
+    // Side-by-side proof: the audited row next to the revenue entries it was matched to (v_leakage_proof, file 04)
+    const pk = (r) => `${S.audit.side}|${S.audit.src}|${r.src_key}`;
+    async function loadProof(r) {
+        const a = S.audit, k = pk(r);
+        if (a.proof[k]) return;
+        a.proof[k] = { loading: true };
+        try {
+            const enc = encodeURIComponent;
+            const rev = await apiGet(`v_leakage_proof?select=*&side=eq.${a.side}&source=eq.${enc(a.src)}&src_key=eq.${enc(r.src_key)}`);
+            let svc = [];
+            if (a.side === 'revenue' && r.ev_key)
+                svc = await apiGet(`v_leakage_audit?select=src_key,svc_date,value,patient_name,verdict&side=eq.service&ev_key=eq.${enc(r.ev_key)}&order=svc_date.asc`);
+            a.proof[k] = { rev, svc };
+        } catch (e) { a.proof[k] = { err: errMsg(e) }; }
+        render();
+    }
+    function renderProof(r) {
+        const p = S.audit.proof[pk(r)];
+        if (!p || p.loading) return '<span class="text-xs text-gray-400"><i class="ri-loader-4-line animate-spin"></i> تحميل المقارنة…</span>';
+        if (p.err) return `<span class="text-xs text-red-500">تعذّر التحميل (شغّل ملف 04_proof_views.sql): ${esc(p.err)}</span>`;
+        const th = (t) => `<th class="px-2 py-0.5 text-right">${t}</th>`;
+        const rows = (p.rev || []).filter(x => x.revenue_id != null);
+        const left = S.audit.side === 'service'
+            ? `<div class="text-gray-600 mb-1">الصف المرفوع: <b>${esc(r.src_key)}</b> · ${esc(String(r.svc_date || '').slice(0, 10))} · ${esc(r.patient_name || '—')} · القيمة ${egp(num(r.value))} · المتوقع ${egp(num(r.expected_egp))}</div>`
+            : `<div class="text-gray-600 mb-1">قيد الإيراد: <b>${esc(r.src_key)}</b> · ${esc(String(r.svc_date || '').slice(0, 10))} · ${esc(r.patient_name || '—')} · ${egp(num(r.value))} ج.م</div>`;
+        const revTbl = rows.length
+            ? `<table class="text-[11px] border border-gray-200 rounded bg-white"><thead class="text-gray-400"><tr>${th('رقم القيد')}${th('التاريخ')}${th('القيمة')}${th('القسم')}${th('نوع الخدمة')}${th('المريض')}${th('الفرق بالأيام')}</tr></thead><tbody>
+                ${rows.map(x => `<tr><td class="px-2 py-0.5">${esc(x.revenue_id)}</td><td class="px-2 py-0.5">${esc(String(x.revenue_date || '').slice(0, 10))}</td><td class="px-2 py-0.5">${egp(num(x.revenue_value))}</td>
+                    <td class="px-2 py-0.5">${esc(x.revenue_dept || '')}</td><td class="px-2 py-0.5">${esc(x.revenue_service_type || '')}</td>
+                    <td class="px-2 py-0.5">${x.same_patient === false ? `<span class="text-red-600">${esc(x.revenue_patient_name || 'مريض آخر')}</span>` : esc(x.revenue_patient_name || '')}</td>
+                    <td class="px-2 py-0.5" dir="ltr">${x.days_from_service ?? ''}</td></tr>`).join('')}</tbody></table>`
+            : (S.audit.side === 'service' ? '<div class="text-red-600">لا يوجد قيد إيراد مرتبط بهذا الصف.</div>' : '');
+        const svcTbl = (p.svc && p.svc.length)
+            ? `<div class="mt-2 text-gray-500 mb-1">الخدمات المرفوعة التي خُصِّص لها هذا القيد:</div><table class="text-[11px] border border-gray-200 rounded bg-white"><tbody>
+                ${p.svc.map(x => `<tr><td class="px-2 py-0.5 font-mono">${esc(x.src_key)}</td><td class="px-2 py-0.5">${esc(String(x.svc_date || '').slice(0, 10))}</td><td class="px-2 py-0.5">${egp(num(x.value))}</td><td class="px-2 py-0.5">${esc(VERDICT_AR[x.verdict] || x.verdict)}</td></tr>`).join('')}</tbody></table>`
+            : (S.audit.side === 'revenue' && r.verdict === 'unmatched' ? '<div class="mt-2 text-rose-600">لا توجد خدمة مرفوعة مقابلة لهذا القيد (راجع تبويب القسم لرؤية المرشَّحات المحتملة لمريض خاطئ).</div>' : '');
+        return `<div class="text-xs">${left}${revTbl}${svcTbl}</div>`;
+    }
+
+    function exportAudit() {
+        const a = S.audit; if (typeof XLSX === 'undefined' || !a.rows) return;
+        const data = a.rows.filter(catOk).map(r => ({ 'Financial category': catName(r.fin_cat_id), Source: r.source, Side: r.side, Key: r.src_key, Date: r.svc_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '',
+            Value: r.value ?? '', Verdict: VERDICT_AR[r.verdict] || r.verdict, Reason: REASON_AUDIT_AR[r.reason] || r.reason || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '', 'Revenue ids': Array.isArray(r.revenue_ids) ? r.revenue_ids.join(',') : '' }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Audit');
+        XLSX.writeFile(wb, `leakage_audit_${a.src}_${a.side}_${a.verdict || 'all'}_${todayStr()}.xlsx`);
+    }
+    function renderAudit() {
+        const a = S.audit;
+        if (a.loading && !a.summary) return '<div class="text-center py-12 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>';
+        if (a.err && !a.summary) return `<div class="p-4 rounded-lg bg-amber-50 border border-amber-100 text-sm text-amber-800">التدقيق يحتاج تشغيل ملف SQL الخاص بالتدقيق (عرض v_leakage_audit_summary) ثم تشغيل فحص جديد.<div class="text-xs mt-1" dir="ltr">${esc(a.err)}</div></div>`;
+        const sum = a.summary || [];
+        if (!sum.length) return '<div class="text-sm text-gray-500 py-8 text-center">لا توجد بيانات تدقيق بعد — شغّل الفحص الآن.</div>';
+        const lnk = (src, side, verdict, n, cls) => n ? `<button class="underline decoration-dotted ${cls || ''}" onclick="window._lk.auditPick('${src}','${side}','${verdict}')">${Number(n).toLocaleString('en-US')}</button>` : '<span class="text-gray-300">0</span>';
+        const okAll = sum.every(r => Number(r.not_audited) === 0);
+        const head = `<div class="mb-3 p-3 rounded-xl border ${okAll ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-800'} text-sm">
+            ${okAll ? '✔ كل صف مرفوع في الجداول الأربعة له حكم واحد بالضبط (لا توجد صفوف بلا حكم).' : '✖ توجد صفوف مرفوعة بلا حكم — شغّل فحصًا جديدًا (غالبًا رُفعت بيانات بعد آخر فحص).'}
+            <span class="text-xs opacity-80"> · آخر تدقيق: ${esc(fmtDateTime(sum[0].audit_at))} (تشغيل ${esc(sum[0].audit_run_id)})</span>
+            <button onclick="window._lk.auditReload()" class="mr-2 text-xs underline">تحديث</button></div>`;
+        const svc = `<div class="text-sm font-semibold text-gray-700 mb-1">جهة الخدمات المرفوعة (كل صف مرفوع له حكم واحد)</div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl mb-4"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+            <th class="px-2 py-2 text-right">المصدر</th><th class="px-2 py-2 text-right">صفوف في الجدول</th><th class="px-2 py-2 text-right">صفوف لها حكم</th><th class="px-2 py-2 text-right">بلا حكم</th>
+            <th class="px-2 py-2 text-right">مطابق</th><th class="px-2 py-2 text-right">قيمة ناقصة</th><th class="px-2 py-2 text-right">لم يُسجَّل إيراد</th><th class="px-2 py-2 text-right">مستبعد</th><th class="px-2 py-2 text-right">أسباب الاستبعاد</th></tr></thead><tbody>
+            ${sum.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-2 font-medium">${esc(AUDIT_SRC[r.source] || r.source)}</td><td class="px-2 py-2">${Number(r.source_rows).toLocaleString('en-US')}</td>
+                <td class="px-2 py-2">${Number(r.audited_rows).toLocaleString('en-US')}</td><td class="px-2 py-2 font-bold ${Number(r.not_audited) ? 'text-red-600' : 'text-emerald-600'}">${Number(r.not_audited).toLocaleString('en-US')}</td>
+                <td class="px-2 py-2">${lnk(r.source, 'service', 'matched', r.matched, 'text-emerald-700')}</td><td class="px-2 py-2">${lnk(r.source, 'service', 'short', r.short, 'text-amber-700')}</td>
+                <td class="px-2 py-2">${lnk(r.source, 'service', 'unsubmitted', r.unsubmitted, 'text-red-700')}</td><td class="px-2 py-2">${lnk(r.source, 'service', 'excluded', r.excluded, 'text-gray-600')}</td>
+                <td class="px-2 py-2 text-[11px] text-gray-500">${Object.entries(r.excluded_reasons || {}).map(([k, n]) => `${esc(REASON_AUDIT_AR[k] || k)}: <b>${n}</b>`).join(' · ')}</td></tr>`).join('')}</tbody></table></div>`;
+        const rev = `<div class="text-sm font-semibold text-gray-700 mb-1">جهة قيود الإيراد (قيود المعمل/الباثولوجي/الأشعة/الدواء منذ تاريخ التشغيل)</div>
+            <div class="overflow-x-auto border border-gray-100 rounded-xl mb-4"><table class="w-full text-sm"><thead class="bg-gray-50 text-gray-500 text-xs"><tr>
+            <th class="px-2 py-2 text-right">المصدر</th><th class="px-2 py-2 text-right">قيود الإيراد</th><th class="px-2 py-2 text-right">لها خدمة</th><th class="px-2 py-2 text-right">بلا خدمة مقابلة</th><th class="px-2 py-2 text-right">قيمتها (ج.م)</th><th class="px-2 py-2 text-right">لم يُحكم عليها</th></tr></thead><tbody>
+            ${sum.filter(r => r.source !== 'PA' || Number(r.rev_rows)).map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-2 font-medium">${esc(AUDIT_SRC[r.source] || r.source)}</td><td class="px-2 py-2">${Number(r.rev_rows).toLocaleString('en-US')}</td>
+                <td class="px-2 py-2">${lnk(r.source, 'revenue', 'allocated', r.rev_allocated, 'text-emerald-700')}</td><td class="px-2 py-2">${lnk(r.source, 'revenue', 'unmatched', r.rev_unmatched, 'text-red-700')}</td>
+                <td class="px-2 py-2 text-gray-600">${egp(r.rev_unmatched_value)}</td><td class="px-2 py-2">${lnk(r.source, 'revenue', 'not_judged', r.rev_not_judged, 'text-gray-600')}</td></tr>`).join('')}</tbody></table></div>`;
+        let detail = '';
+        if (a.src) {
+            const rows = a.rows ? a.rows.filter(catOk) : a.rows, pageSize = 50, page = a.page || 1;
+            const pages = rows ? Math.max(1, Math.ceil(rows.length / pageSize)) : 1;
+            const slice = rows ? rows.slice((page - 1) * pageSize, page * pageSize) : [];
+            detail = `<div class="flex items-center justify-between flex-wrap gap-2 mb-2"><div class="text-sm font-semibold text-gray-700">${esc(AUDIT_SRC[a.src] || a.src)} · ${a.side === 'service' ? 'خدمات مرفوعة' : 'قيود إيراد'} · ${esc(VERDICT_AR[a.verdict] || a.verdict)} ${rows ? `(${rows.length.toLocaleString('en-US')})` : ''}</div>
+                <button onclick="window._lk.auditExport()" class="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 hover:bg-emerald-50 text-xs"><i class="ri-file-excel-2-line"></i> تصدير</button></div>
+                ${!rows ? '<div class="text-center py-8 text-gray-400"><i class="ri-loader-4-line animate-spin text-2xl"></i></div>' : `<div class="overflow-x-auto border border-gray-100 rounded-xl"><table class="w-full text-xs"><thead class="bg-gray-50 text-gray-500"><tr>
+                <th class="px-2 py-1.5 text-right">التاريخ</th><th class="px-2 py-1.5 text-right">المريض</th><th class="px-2 py-1.5 text-right">الفئة المالية</th><th class="px-2 py-1.5 text-right">المفتاح</th><th class="px-2 py-1.5 text-right">القيمة</th><th class="px-2 py-1.5 text-right">المتوقع</th><th class="px-2 py-1.5 text-right">المسجَّل</th><th class="px-2 py-1.5 text-right">السبب</th><th class="px-2 py-1.5 text-right">قيود الإيراد المرتبطة</th><th class="px-2 py-1.5"></th></tr></thead><tbody>
+                ${slice.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5 whitespace-nowrap">${esc(String(r.svc_date || '').slice(0, 10))}</td><td class="px-2 py-1.5">${esc(r.patient_name || '—')}<div class="text-[10px] text-gray-400 font-mono">${esc(r.national_id || '')}</div></td>
+                    <td class="px-2 py-1.5 whitespace-nowrap">${catCell(r)}</td>
+                    <td class="px-2 py-1.5 font-mono text-gray-500">${esc(r.src_key)}</td><td class="px-2 py-1.5">${egp(num(r.value))}</td><td class="px-2 py-1.5">${egp(num(r.expected_egp))}</td><td class="px-2 py-1.5">${egp(num(r.recorded_egp))}</td>
+                    <td class="px-2 py-1.5">${esc(REASON_AUDIT_AR[r.reason] || r.reason || '')}</td><td class="px-2 py-1.5 font-mono text-gray-500">${Array.isArray(r.revenue_ids) ? esc(r.revenue_ids.join('، ')) : ''}</td>
+                    <td class="px-2 py-1.5"><button onclick="window._lk.auditOpen('${esc(r.src_key)}')" class="text-[11px] px-2 py-0.5 rounded border border-gray-200 text-gray-600 hover:bg-gray-50">${a.open.has(r.src_key) ? 'إخفاء' : 'مقارنة'}</button></td></tr>
+                    ${a.open.has(r.src_key) ? `<tr class="bg-gray-50"><td colspan="10" class="px-3 py-2">${renderProof(r)}</td></tr>` : ''}`).join('') || '<tr><td colspan="10" class="text-center text-gray-400 py-6">لا توجد صفوف</td></tr>'}</tbody></table></div>
+                ${pages > 1 ? `<div class="flex items-center justify-between mt-2 text-xs text-gray-500"><div>صفحة ${page} من ${pages}</div><div class="flex gap-1"><button ${page <= 1 ? 'disabled' : ''} onclick="window._lk.auditPage(${page - 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">السابق</button><button ${page >= pages ? 'disabled' : ''} onclick="window._lk.auditPage(${page + 1})" class="px-3 py-1 rounded border border-gray-200 disabled:opacity-40">التالي</button></div></div>` : ''}`}`;
+        }
+        return `${head}${svc}${rev}${detail}
+            <div class="text-[11px] text-gray-400 mt-2">اضغط أي رقم لرؤية الصفوف نفسها. \"بلا حكم\" يجب أن يكون صفرًا دائمًا؛ وإلا فقد رُفعت بيانات بعد آخر فحص.</div>`;
+    }
+
     // ── Event handlers (inline onclick uses window._lk) ──────────────────
     let _qTimer = null;
     window._lk = {
-        tab: (t) => { S.tab = t; render(); },
+        tab: (t) => { S.tab = t; render(); if (t === 'audit' && !S.audit.summary) loadAudit(); },
+        auditReload: () => loadAudit(),
+        auditPick: (src, side, verdict) => { const a = S.audit; a.src = src; a.side = side; a.verdict = verdict; a.rows = null; a.page = 1; a.open = new Set(); loadAuditRows(); },
+        auditPage: (p) => { S.audit.page = p; render(); },
+        auditExport: () => exportAudit(),
+        auditOpen: (key) => {
+            const a = S.audit, r = (a.rows || []).find(x => x.src_key === key);
+            if (a.open.has(key)) a.open.delete(key); else { a.open.add(key); if (r) loadProof(r); }
+            render();
+        },
         reload: () => refresh(),
+        catOpen: (o) => { S.catOpen = !!o; },
+        catMode: (m) => { S.f.catMode = m; S.page = 1; render(); },
+        catToggle: (id, on) => { const s = new Set(S.f.cats); on ? s.add(String(id)) : s.delete(String(id)); S.f.cats = [...s]; S.page = 1; render(); },
+        catClear: () => { S.f.cats = []; S.page = 1; render(); },
         run: () => runNow(),
         setF: (k, v) => { S.f[k] = v; S.page = 1; if (k === 'check') { S.sub = 'disc'; S.side = 'data'; } render(); if (k === 'check' && subActive()) loadMatched(S.f.check); },
-        resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '' }; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); },
+        resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '', catMode: 'include', cats: [], revDept: '' }; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); },
         filterText: (v) => { S.f.q = v; S.page = 1; clearTimeout(_qTimer); _qTimer = setTimeout(render, 250); },
         pickCheck: (c) => { S.tab = 'list'; S.f.check = S.f.check === c ? '' : c; S.f.status = 'open'; S.f.severity = c === 'ORD' ? 'soft' : 'hard'; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); if (subActive()) loadMatched(S.f.check); },
         sub: (t) => { S.sub = t; S.page = 1; render(); if (t === 'matched' && subActive()) loadMatched(S.f.check); },
         side: (x) => { S.side = x; S.page = 1; render(); },
         exportMatched: () => {
             if (typeof XLSX === 'undefined') return;
-            const data = matchedRows().map(r => ({ Check: r.check_code, Department: r.dept_name || '', 'Event date': r.event_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '', Summary: r.summary || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '' }));
+            const data = matchedRows().map(r => ({ Check: r.check_code, Department: r.dept_name || '', 'Event date': r.event_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '', 'Financial category': catName(r.fin_cat_id), Summary: r.summary || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '' }));
             const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Matched'); XLSX.writeFile(wb, `leakage_matched_${S.f.check}_${todayStr()}.xlsx`);
         },
         sort: (k) => { S.sort = { key: k, dir: S.sort.key === k && S.sort.dir === 'desc' ? 'asc' : 'desc' }; render(); },
