@@ -1,6 +1,9 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.11 — KEYBOARD-FIRST FLOW: patient search is focused automatically (page open / after every save); Enter picks the patient, then the cursor walks by itself
+ *        patient → approval → date (month, day) → item search → quantity → Enter adds → … → Ctrl+Enter saves → back to the patient search. F2 = patient search, F4 = item search.
+ *        The empty page now shows a start panel (steps, today's counters, recent patients with Alt+1…9, shortcut list).
  * v4.10 — SEGMENTED DISPENSING DATE: fixed read-only current year + empty MM + DD parts; auto-jump month→day, ← → ↑ ↓ keys, paste support (see mountDateField).
  * v4.9 — PRICES KEEP TWO DECIMALS: all price parsing / rounding / display uses local helpers (pnum, round2, money2) → 17.6 is shown and saved as 17.60, never as 18.
  * v4.8 — MOST-USED ITEMS FIRST: the service search ranks items by how often they were dispensed (last POP_SAMPLE purchase lines). Relevance still wins when text is typed;
@@ -310,7 +313,7 @@
         function onDay() {
             let v = digits(D.value);
             if (v.length === 1) { D.value = +v > 3 ? '0' + v : v; commit(); return; }
-            if (v.length >= 2) { let d = v.slice(0, 2); if (+d > 31) d = '31'; if (d === '00') d = '01'; D.value = d; commit(); return; }
+            if (v.length >= 2) { let d = v.slice(0, 2); if (+d > 31) d = '31'; if (d === '00') d = '01'; D.value = d; commit(); if (isRealISO(inp.value) && document.activeElement === D) setTimeout(() => window.hiFocusItemSearch && window.hiFocusItemSearch(), 0); return; }   // v4.11: date complete → straight to the item search
             D.value = ''; commit();
         }
         M.addEventListener('input', onMonth); D.addEventListener('input', onDay);
@@ -320,6 +323,7 @@
         const step = (el, d, lo, hi) => { const cur = parseInt(el.value, 10); let n = isNaN(cur) ? (d > 0 ? lo : hi) : cur + d; if (n > hi) n = lo; if (n < lo) n = hi; el.value = String(n).padStart(2, '0'); commit(); try { el.select(); } catch (_) { /* ignore */ } };
         segs.addEventListener('keydown', ev => {
             const el = ev.target, k = ev.key;
+            if (k === 'Enter') { ev.preventDefault(); if (isRealISO(inp.value)) { if (window.hiFocusItemSearch) window.hiFocusItemSearch(); } else U.toast('أكمل الشهر واليوم أولاً', 'warning'); return; }   // v4.11
             if (k === 'ArrowLeft')  { ev.preventDefault(); if (el === D) go(M); else if (el === M) go(Y); return; }
             if (k === 'ArrowRight') { ev.preventDefault(); if (el === Y) go(M); else if (el === M) go(D); return; }
             if (k === 'ArrowUp' || k === 'ArrowDown') {
@@ -1060,12 +1064,14 @@
     }
 
     // ── Patient search ───────────────────────────────────────────────────────
+    let _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _curPatient = null;     // v4.11: keyboard flow state
     async function _searchPatientsNow() {
         const input = $('purchasePatientSearch');
         const resultsDiv = $('purchasePatientResults');
         if (!input || !resultsDiv) return;
         const term = input.value.trim();
-        if (term.length < 2) { resultsDiv.classList.add('hidden'); return; }
+        if (input.dataset.picked && input.dataset.picked === input.value) return;       // v4.11: a late debounced search must not re-open the list after a patient was chosen
+        if (term.length < 2) { resultsDiv.classList.add('hidden'); _ptLastTerm = ''; return; }
 
         const tok = _patientSeq.next();
         try {
@@ -1095,6 +1101,8 @@
                 resultsDiv.innerHTML = '<div class="pe-hint">لا توجد نتائج</div>';
             }
             resultsDiv.classList.remove('hidden');
+            _ptLastTerm = term; _ptActive = -1;
+            if (patients.length) ptSetActive(0);                                         // v4.11: first result is pre-selected → Enter takes it
         } catch (e) {
             console.error('Search error:', e);
             resultsDiv.innerHTML = '<div class="pe-hint" style="color:#dc2626">خطأ في البحث</div>';
@@ -1105,7 +1113,10 @@
 
     async function selectPatientForPurchase(id, name, nationalId) {
         injectStyles();
+        if (cart().length && !confirm('في السلة بنود لم تُحفظ بعد — سيتم تفريغها عند اختيار مريض آخر. هل تريد المتابعة؟')) { const r = $('purchasePatientResults'); if (r) r.classList.add('hidden'); return; }
         $('purchasePatientSearch').value = `${name}${nationalId ? ` (${nationalId})` : ''}`;
+        $('purchasePatientSearch').dataset.picked = $('purchasePatientSearch').value;
+        _curPatient = { id, name, nid: nationalId || '' };
         window.selectedPatientForPurchase = id;
         $('purchasePatientResults').classList.add('hidden');
         $('purchaseForm').classList.remove('hidden');
@@ -1155,6 +1166,8 @@
             U.toast('خطأ في تحميل الموافقات', 'error');
         }
         updateReady();
+        renderStartPanel();
+        focusAfterPatient();
     }
 
     function onApprovalChange() {
@@ -1607,8 +1620,8 @@
         }
         renderQuote(it);
         if (isStayItem(it)) showStayBox();                                   // optional from–to period for accommodation-type services
-        if (listPrice === null && priceInput) priceInput.focus();
-        else if ($('cartQuantity')) $('cartQuantity').focus();
+        if (listPrice === null && priceInput) { priceInput.focus(); try { priceInput.select(); } catch (_) { /* ignore */ } }
+        else if ($('cartQuantity')) { const q = $('cartQuantity'); q.focus(); try { q.select(); } catch (_) { /* ignore */ } }   // v4.11: typing a number replaces the default 1
     }
 
     // ── Cart ─────────────────────────────────────────────────────────────────
@@ -1935,6 +1948,7 @@
             await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, purchases,
                 { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
             saved = true;
+            logDispensing(items);                                      // v4.11: today's counters + recent patients
 
             U.toast(`تم تسجيل ${items.length} صنف بنجاح`, 'success');
             _copyFrom = null; editBanner();
@@ -1950,6 +1964,10 @@
             if ($('hiInsuranceBar')) $('hiInsuranceBar').innerHTML = '';
             hideQuote();
             window.selectedPatientForPurchase = null;
+            _curPatient = null; _ptLastTerm = ''; _ptActive = -1;
+            { const ps = $('purchasePatientSearch'); if (ps) ps.dataset.picked = ''; }
+            renderStartPanel();
+            focusPatientSearch();                                      // v4.11: ready for the next patient — no mouse needed
         } catch (e) {
             console.error('Submit error:', e);
             const raw = String(U.errMsg(e) || '');
@@ -1966,6 +1984,7 @@
         if (saved && window.HIDiagnosis) {
             try { await window.HIDiagnosis.ensureForApproval(approvalId); } catch (e) { console.warn('diagnosis check skipped:', e); }
         }
+        if (saved) focusPatientSearch();                               // v4.11: again, after the diagnosis dialog (if any) has closed
 
         // dashboard refresh is best-effort and must never look like a save failure
         if (saved && typeof window.loadDashboard === 'function') {
@@ -2069,12 +2088,200 @@
                     }
                 }
                 else if (ev.key === 'Escape' && open) { if (_ddView != null) backOneStep(); else dd.classList.add('hidden'); }   // Esc: variants → list → closed
-            } else if ((t.id === 'cartQuantity' || t.id === 'cartPrice') && ev.key === 'Enter') {
+            } else if ((t.id === 'cartQuantity' || t.id === 'cartPrice') && ev.key === 'Enter' && !(ev.ctrlKey || ev.metaKey)) {
                 ev.preventDefault(); addItemToCart();
             }
         }, true);
     }
     _wireDelegation();
+
+    // ══ v4.11 · KEYBOARD-FIRST FLOW + START PANEL ═════════════════════════════
+    //   patient search ─Enter→ patient ─→ approval (only if several; ↑↓ then Enter) ─→ month ─→ day ─auto→ item search ─Enter→ quantity ─Enter→ added ─→ … ─Ctrl+Enter→ saved ─→ patient search
+    //   F2 = patient search · F4 = item search · Ctrl+Enter = save · Alt+1…9 = one of today's recent patients · Esc closes the patient list
+    const isShown = el => !!el && el.offsetParent !== null;
+    function focusPatientSearch() {
+        const i = $('purchasePatientSearch'); if (!isShown(i)) return;
+        i.focus(); try { i.select(); } catch (_) { /* ignore */ }
+    }
+    function focusItemSearch() {
+        const i = $('serviceItemSearchInput'); if (!isShown(i)) return;
+        i.focus(); try { i.select(); } catch (_) { /* ignore */ }
+    }
+    window.hiFocusPatientSearch = focusPatientSearch;
+    window.hiFocusItemSearch = focusItemSearch;
+
+    function focusAfterPatient(force) {
+        if (!window.selectedPatientForPurchase) return;
+        const ae = document.activeElement;
+        if (!force && ae && ae !== document.body && ae.id !== 'purchasePatientSearch') return;     // the user already moved on — never steal focus
+        const sel = $('purchaseApproval');
+        if (sel && sel.value) { if (window.hiFocusDate) window.hiFocusDate(); }                    // one approval (auto-picked) → straight to the date
+        else if (sel && sel.options.length > 1) sel.focus();                                       // several → choose with ↑ ↓ then Enter
+        else focusPatientSearch();                                                                 // none → try another patient
+    }
+
+    // patient result list: ↑ ↓ move, Enter picks (a still-pending debounced search is run immediately first)
+    const ptRows = () => { const r = $('purchasePatientResults'); return r && !r.classList.contains('hidden') ? Array.from(r.querySelectorAll('.pe-patient-row')) : []; };
+    function ptSetActive(i) {
+        const rows = ptRows(); if (!rows.length) return;
+        _ptActive = (i + rows.length) % rows.length;
+        rows.forEach((r, k) => r.classList.toggle('hi-act', k === _ptActive));
+        try { rows[_ptActive].scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ }
+    }
+    async function ptEnter() {
+        if (_ptBusy) return;
+        const input = $('purchasePatientSearch'); if (!input) return;
+        const term = input.value.trim();
+        if (input.dataset.picked && input.dataset.picked === input.value && window.selectedPatientForPurchase) { focusAfterPatient(true); return; }
+        if (term.length < 2) { U.toast('اكتب رقم الملف أو الرقم القومي أو جزءًا من الاسم (حرفان على الأقل)', 'warning'); return; }
+        _ptBusy = true;
+        try {
+            if (_ptLastTerm !== term || !ptRows().length) await _searchPatientsNow();
+            const rows = ptRows(), row = rows[_ptActive >= 0 ? _ptActive : 0];
+            if (!row) { U.toast('لا يوجد مريض بهذا البحث', 'error'); try { input.select(); } catch (_) { /* ignore */ } return; }
+            await selectPatientForPurchase(row.dataset.id, row.dataset.name, row.dataset.nid);
+        } finally { _ptBusy = false; }
+    }
+
+    // today's counters + recent patients (browser-local, resets by itself every day)
+    function logRead() {
+        try { const o = JSON.parse(storageGet('hiDispLog') || 'null'); if (o && o.d === U.localISODate() && Array.isArray(o.list)) return o; } catch (_) { /* ignore */ }
+        return { d: U.localISODate(), list: [] };
+    }
+    function logDispensing(items) {
+        try {
+            const p = _curPatient, o = logRead();
+            const total = (items || []).reduce((a, i) => a + pnum(i.total), 0);
+            o.list.push({ id: p ? p.id : null, name: p ? p.name : '', nid: p ? p.nid : '', n: (items || []).length, total: round2(total), t: Date.now() });
+            o.list = o.list.slice(-300);
+            storageSet('hiDispLog', JSON.stringify(o));
+        } catch (_) { /* ignore */ }
+    }
+    function recentPatients() {
+        const seen = new Set(), out = [];
+        logRead().list.slice().reverse().forEach(r => { if (r.id != null && !seen.has(String(r.id)) && out.length < 9) { seen.add(String(r.id)); out.push(r); } });
+        return out;
+    }
+    function renderStartPanel() {
+        const form = $('purchaseForm'); if (!form || !form.parentNode) return;
+        let box = $('hiStart');
+        if (!box) { box = document.createElement('div'); box.id = 'hiStart'; box.dir = 'rtl'; form.parentNode.insertBefore(box, form); }
+        if (!form.classList.contains('hidden')) { box.style.display = 'none'; return; }
+        const log = logRead(), cnt = log.list.length, sum = log.list.reduce((a, r) => a + pnum(r.total), 0), lines = log.list.reduce((a, r) => a + (r.n || 0), 0);
+        const rec = recentPatients();
+        const key = k => `<kbd>${k}</kbd>`;
+        box.style.display = '';
+        box.innerHTML = `
+          <div class="hs-hero">
+            <div class="hs-title">⌨️ جاهز للصرف التالي</div>
+            <div class="hs-sub">اكتب <b>رقم الملف</b> أو <b>الرقم القومي</b> أو الاسم في الخانة بالأعلى ثم اضغط ${key('Enter')} — المؤشر ينتقل بعدها تلقائياً.</div>
+            <div class="hs-flow"><span>① المريض</span><i>←</i><span>② الموافقة</span><i>←</i><span>③ الشهر واليوم</span><i>←</i><span>④ الأصناف</span><i>←</i><span>⑤ ${key('Ctrl')}+${key('Enter')} حفظ</span></div>
+          </div>
+          <div class="hs-grid">
+            <div class="hs-card"><div class="hs-h">📊 صرف اليوم (على هذا الجهاز)</div>
+              <div class="hs-stats"><div><b>${cnt}</b><span>فاتورة</span></div><div><b>${lines}</b><span>بند</span></div><div><b>${money2(sum)}</b><span>جنيه</span></div></div>
+              ${cnt ? `<div class="hs-last">آخر حفظ: ${U.escapeHtml(log.list[cnt - 1].name || '—')} · ${new Date(log.list[cnt - 1].t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</div>` : '<div class="hs-last">لم يُحفظ شيء اليوم بعد</div>'}
+            </div>
+            <div class="hs-card"><div class="hs-h">🕘 مرضى صُرف لهم اليوم <small>(للصرف مرة أخرى)</small></div>
+              ${rec.length ? '<div class="hs-rec">' + rec.map((r, k) => `<button type="button" class="hs-chip" data-hs="${k}" title="Alt+${k + 1}"><kbd>${k + 1}</kbd> ${U.escapeHtml(r.name || '—')}</button>`).join('') + '</div>' : '<div class="hs-last">ستظهر هنا أسماء من تم الصرف لهم اليوم</div>'}
+            </div>
+            <div class="hs-card"><div class="hs-h">⌨️ اختصارات لوحة المفاتيح</div>
+              <table class="hs-keys">
+                <tr><td>${key('F2')}</td><td>الذهاب لخانة بحث المريض من أي مكان</td></tr>
+                <tr><td>${key('F4')}</td><td>الذهاب لخانة بحث الصنف</td></tr>
+                <tr><td>${key('↑')} ${key('↓')} ${key('Enter')}</td><td>اختيار مريض / صنف من القائمة</td></tr>
+                <tr><td>${key('Enter')}</td><td>في الكمية أو السعر: إضافة الصنف للسلة</td></tr>
+                <tr><td>${key('Ctrl')}+${key('Enter')}</td><td>حفظ الصرف والعودة لبحث مريض جديد</td></tr>
+                <tr><td>${key('Alt')}+${key('1')}…${key('9')}</td><td>اختيار أحد مرضى اليوم الأخيرين</td></tr>
+                <tr><td>${key('Esc')}</td><td>إغلاق القائمة المفتوحة</td></tr>
+              </table>
+            </div>
+          </div>`;
+    }
+    function pickRecent(k) {
+        const r = recentPatients()[k]; if (!r) return;
+        selectPatientForPurchase(r.id, r.name, r.nid);
+    }
+
+    function injectKeyStyles() {
+        if ($('hiKeyStyle')) return;
+        const st = document.createElement('style'); st.id = 'hiKeyStyle';
+        st.textContent = `
+        #purchasePatientResults .pe-patient-row.hi-act{background:#eef2ff;box-shadow:inset 0 0 0 2px #818cf8}
+        #hiStart{margin-top:16px}
+        #hiStart kbd{display:inline-block;min-width:22px;padding:1px 7px;border:1px solid #cbd5e1;border-bottom-width:2px;border-radius:7px;background:#f8fafc;font:700 12px/1.6 ui-monospace,Consolas,monospace;color:#334155;text-align:center}
+        #hiStart .hs-hero{background:linear-gradient(135deg,#eef2ff,#f5f3ff);border:1px solid #c7d2fe;border-radius:18px;padding:18px 20px}
+        #hiStart .hs-title{font-size:18px;font-weight:800;color:#3730a3}
+        #hiStart .hs-sub{margin-top:6px;font-size:13.5px;color:#475569;line-height:1.9}
+        #hiStart .hs-flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px;font-size:12.5px;font-weight:700;color:#334155}
+        #hiStart .hs-flow span{background:#fff;border:1px solid #e0e7ff;border-radius:999px;padding:5px 12px}
+        #hiStart .hs-flow i{font-style:normal;color:#a5b4fc}
+        #hiStart .hs-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:14px}
+        #hiStart .hs-card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:14px 16px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+        #hiStart .hs-h{font-size:13px;font-weight:800;color:#334155;margin-bottom:10px}
+        #hiStart .hs-h small{font-weight:600;color:#94a3b8}
+        #hiStart .hs-stats{display:flex;gap:10px}
+        #hiStart .hs-stats div{flex:1;background:#f8fafc;border-radius:12px;padding:8px 6px;text-align:center}
+        #hiStart .hs-stats b{display:block;font-size:18px;color:#0f172a}
+        #hiStart .hs-stats span{font-size:11.5px;color:#64748b}
+        #hiStart .hs-last{margin-top:10px;font-size:12px;color:#64748b}
+        #hiStart .hs-rec{display:flex;flex-wrap:wrap;gap:6px}
+        #hiStart .hs-chip{border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:999px;padding:5px 12px;font-size:12.5px;font-weight:700;cursor:pointer}
+        #hiStart .hs-chip:hover{background:#e0e7ff}
+        #hiStart .hs-keys{width:100%;font-size:12.5px;color:#475569;border-collapse:collapse}
+        #hiStart .hs-keys td{padding:4px 0;vertical-align:middle}
+        #hiStart .hs-keys td:first-child{white-space:nowrap;padding-inline-end:12px}
+        `;
+        document.head.appendChild(st);
+    }
+
+    document.addEventListener('click', ev => {
+        const c = ev.target && ev.target.closest && ev.target.closest('#hiStart .hs-chip'); if (c) pickRecent(parseInt(c.dataset.hs, 10));
+    });
+    document.addEventListener('input', ev => { if (ev.target && ev.target.id === 'purchasePatientSearch') _ptActive = -1; });
+    document.addEventListener('mousemove', ev => {                      // hovering a row makes it the active one, so mouse and keys never disagree
+        const r = ev.target && ev.target.closest && ev.target.closest('#purchasePatientResults .pe-patient-row');
+        if (r) { const rows = ptRows(), k = rows.indexOf(r); if (k >= 0 && k !== _ptActive) ptSetActive(k); }
+    });
+
+    document.addEventListener('keydown', ev => {
+        const t = ev.target, k = ev.key;
+        if (t && t.id === 'purchasePatientSearch') {
+            if (k === 'ArrowDown')      { if (ptRows().length) { ev.preventDefault(); ptSetActive(_ptActive + 1); } return; }
+            if (k === 'ArrowUp')        { if (ptRows().length) { ev.preventDefault(); ptSetActive(_ptActive - 1); } return; }
+            if (k === 'Enter')          { ev.preventDefault(); ptEnter(); return; }
+            if (k === 'Escape')         { const r = $('purchasePatientResults'); if (r) r.classList.add('hidden'); return; }
+        }
+        if (t && t.id === 'purchaseApproval' && k === 'Enter') { ev.preventDefault(); if (t.value && window.hiFocusDate) window.hiFocusDate(); return; }
+        if (k === 'F2' && isShown($('purchasePatientSearch'))) { ev.preventDefault(); focusPatientSearch(); return; }
+        if (k === 'F4' && isShown($('serviceItemSearchInput'))) { ev.preventDefault(); focusItemSearch(); return; }
+        if (k === 'Enter' && (ev.ctrlKey || ev.metaKey) && isShown($('purchaseForm'))) {
+            ev.preventDefault();
+            const pending = $('selectedServiceItemId') && $('selectedServiceItemId').value;
+            if (pending) { U.toast('صنف مُختار لم يُضف للسلة — اضغط Enter في الكمية لإضافته، أو امسح خانة البحث، ثم Ctrl+Enter للحفظ', 'warning'); return; }
+            submitMultiPurchase(); return;
+        }
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+            const m = /^(?:Digit|Numpad)([1-9])$/.exec(ev.code || '');
+            if (m && isShown($('purchasePatientSearch')) && $('purchaseForm') && $('purchaseForm').classList.contains('hidden')) { ev.preventDefault(); pickRecent(parseInt(m[1], 10) - 1); }
+        }
+    }, true);
+
+    // focus the patient search whenever this screen becomes visible (and nothing else is being typed in)
+    function watchPatientSearch() {
+        const i = $('purchasePatientSearch'); if (!i || i.dataset.hiWatch) return;
+        i.dataset.hiWatch = '1';
+        const kick = () => {
+            if (!isShown(i) || window.selectedPatientForPurchase) return;
+            const ae = document.activeElement;
+            if (!ae || !/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae === i) focusPatientSearch();
+        };
+        if ('IntersectionObserver' in window) new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) setTimeout(kick, 60); }).observe(i);
+        kick();
+    }
+    function initKeyboardFlow() { injectKeyStyles(); renderStartPanel(); watchPatientSearch(); }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initKeyboardFlow); else initKeyboardFlow();
+    setTimeout(initKeyboardFlow, 800);                                  // in case the screen markup is injected after this script runs
 
     // manual refresh (button under the category cards) — also useful right after running a catalogue migration
     async function refreshServiceCatalog() {
