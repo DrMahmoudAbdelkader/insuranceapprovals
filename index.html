@@ -17,7 +17,7 @@
     <link href="https://cdn.jsdelivr.net/npm/remixicon@4.2.0/fonts/remixicon.css" rel="stylesheet">
     <style>
         body, input, textarea, select, button, table { direction: rtl; font-family: 'Segoe UI', 'Tajawal', system-ui, sans-serif; }
-        .toast { position: fixed; bottom: 20px; right: 20px; z-index: 1000; padding: 12px 20px; border-radius: 8px; color: white; font-size: 14px; animation: slideIn 0.3s ease; box-shadow: 0 4px 12px rgba(0,0,0,0.15); z-index: 1000; }
+        .toast { position: fixed; bottom: 20px; right: 20px; z-index: 10100; padding: 12px 20px; border-radius: 8px; color: white; font-size: 14px; animation: slideIn 0.3s ease; box-shadow: 0 4px 12px rgba(0,0,0,0.15); z-index: 10100; }
         .toast-success { background-color: #22c55e; }
         .toast-error { background-color: #ef4444; }
         .toast-info { background-color: #3b82f6; }
@@ -149,7 +149,7 @@
                     <div class="bg-white rounded-xl shadow p-6">
                         <div class="mb-4">
                             <label class="block text-sm font-medium mb-2">بحث عن مريض</label>
-                            <input type="text" id="purchasePatientSearch" placeholder="أدخل رقم الملف أو الرقم القومي أو الاسم" class="w-full p-3 border rounded-xl" onkeyup="searchPatientsForPurchase()">
+                            <input type="text" id="purchasePatientSearch" placeholder="أدخل رقم الملف أو الرقم القومي أو الاسم" class="w-full p-3 border rounded-xl" autocomplete="off" oninput="searchPatientsForPurchase()">
                             <div id="purchasePatientResults" class="mt-2 border rounded-xl max-h-48 overflow-y-auto hidden bg-white"></div>
                         </div>
                         <div id="purchaseForm" class="hidden">
@@ -165,7 +165,7 @@
                                                class="w-full p-3 border rounded-xl" 
                                                autocomplete="off"
                                                onfocus="showServiceItemsDropdown()" 
-                                               onkeyup="filterServiceItemsDropdown()">
+                                               oninput="filterServiceItemsDropdown()">
                                         <div id="serviceItemsDropdown" class="dropdown-items hidden"></div>
                                         <input type="hidden" id="selectedServiceItemId">
                                     </div>
@@ -289,7 +289,7 @@
                             <div><label class="block text-sm font-medium mb-1">من تاريخ</label><input type="date" id="reportStartDate" class="w-full p-2 border rounded-lg"></div>
                             <div><label class="block text-sm font-medium mb-1">إلى تاريخ</label><input type="date" id="reportEndDate" class="w-full p-2 border rounded-lg"></div>
                             <div id="itemFilterDiv" class="hidden"><label class="block text-sm font-medium mb-1">اختر الصنف</label><select id="reportItemFilter" class="w-full p-2 border rounded-lg"><option value="">جميع الأصناف</option></select></div>
-                            <div><label class="block text-sm font-medium mb-1">حالة الموافقة</label><select id="reportApprovalStatus" class="w-full p-2 border rounded-lg"><option value="all">الجميع</option><option value="active">سارية</option><option value="expired">منتهية</option></select></div>
+                            <div><label class="block text-sm font-medium mb-1">حالة الموافقة</label><select id="reportApprovalStatus" class="w-full p-2 border rounded-lg"><option value="all">الجميع</option><option value="active">سارية</option><option value="expired">منتهية</option><option value="sent_to_insurance">أُرسلت للتأمين</option></select></div>
                             <div class="flex items-end"><button onclick="generateReport()" class="bg-indigo-600 text-white px-6 py-2 rounded-lg w-full">إنشاء التقرير</button></div>
                         </div>
                     </div>
@@ -349,6 +349,9 @@
     let totalPatientPages = 1;
 
     function showToast(msg, type='info'){ const t=document.createElement('div'); t.className=`toast toast-${type}`; t.innerHTML=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),4000); }
+    // local calendar date (YYYY-MM-DD). toISOString() is UTC: in Cairo it returns the PREVIOUS day between 00:00 and 02:00/03:00 and,
+    // for «first day of month» (local midnight), the last day of the previous month. Same rule as HIUI.today() in hi-ui.js.
+    function _localISODate(d){ d = d || new Date(); const p = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`; }
     function getHeaders(){ return {apikey:SUPABASE_ANON_KEY, 'Content-Type':'application/json', Authorization:localStorage.getItem('access_token')?`Bearer ${localStorage.getItem('access_token')}`:''}; }
 
     // ── Overlay helpers ───────────────────────────────────────────────────────
@@ -699,7 +702,7 @@
     }
 
     async function updateExpiredApprovals() {
-        const today = new Date().toISOString().split('T')[0];
+        const today = _localISODate();
         try {
             await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?expiry_date=lt.${today}&status=eq.active`, 
                 { status: 'expired' }, 
@@ -710,9 +713,9 @@
     async function loadDashboard() {
         try {
             const now = new Date();
-            const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-            const lastDay  = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
-            const today    = now.toISOString().split('T')[0];
+            const firstDay = _localISODate(new Date(now.getFullYear(), now.getMonth(), 1));
+            const lastDay  = _localISODate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+            const today    = _localISODate(now);
 
             const [revenueMonthRes, revenueTodayRes] = await Promise.all([
                 axios.get(`${SUPABASE_URL}/rest/v1/revenue_entries?select=department_id,sub_department_id,total_value,patient_id&revenue_date=gte.${firstDay}&revenue_date=lte.${lastDay}`, { headers: getHeaders() }),
@@ -1090,7 +1093,7 @@
             return;
         }
         
-        const status = expiry < new Date().toISOString().split('T')[0] ? 'expired' : 'active';
+        const status = expiry < _localISODate() ? 'expired' : 'active';
         try {
             await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, { 
                 patient_id: parseInt(pid), 
@@ -1719,6 +1722,6 @@
 <script src="modules/app_cache.js?v=20261022"></script>
 <script src="modules/keepalive.js?v=20261022"></script>
 <script src="modules/router.js?v=20261022"></script>
-<script src="modules/loader.js?v=20261022"></script>
+<script src="modules/loader.js?v=20261027"></script>
 </body>
 </html>
