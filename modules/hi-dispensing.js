@@ -1064,7 +1064,7 @@
     }
 
     // ── Patient search ───────────────────────────────────────────────────────
-    let _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _curPatient = null;     // v4.11: keyboard flow state
+    let _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _ptHover = false, _curPatient = null;     // v4.11: keyboard flow state
     async function _searchPatientsNow() {
         const input = $('purchasePatientSearch');
         const resultsDiv = $('purchasePatientResults');
@@ -1102,7 +1102,7 @@
             }
             resultsDiv.classList.remove('hidden');
             _ptLastTerm = term; _ptActive = -1;
-            if (patients.length) ptSetActive(0);                                         // v4.11: first result is pre-selected → Enter takes it
+            if (patients.length && !_ptHover) ptSetActive(0);                                         // v4.11: first result is pre-selected → Enter takes it
         } catch (e) {
             console.error('Search error:', e);
             resultsDiv.innerHTML = '<div class="pe-hint" style="color:#dc2626">خطأ في البحث</div>';
@@ -2122,11 +2122,11 @@
 
     // patient result list: ↑ ↓ move, Enter picks (a still-pending debounced search is run immediately first)
     const ptRows = () => { const r = $('purchasePatientResults'); return r && !r.classList.contains('hidden') ? Array.from(r.querySelectorAll('.pe-patient-row')) : []; };
-    function ptSetActive(i) {
+    function ptSetActive(i, noScroll) {
         const rows = ptRows(); if (!rows.length) return;
         _ptActive = (i + rows.length) % rows.length;
         rows.forEach((r, k) => r.classList.toggle('hi-act', k === _ptActive));
-        try { rows[_ptActive].scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ }
+        if (!noScroll) { try { rows[_ptActive].scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ } }
     }
     async function ptEnter() {
         if (_ptBusy) return;
@@ -2239,9 +2239,13 @@
         const c = ev.target && ev.target.closest && ev.target.closest('#hiStart .hs-chip'); if (c) pickRecent(parseInt(c.dataset.hs, 10));
     });
     document.addEventListener('input', ev => { if (ev.target && ev.target.id === 'purchasePatientSearch') _ptActive = -1; });
-    document.addEventListener('mousemove', ev => {                      // hovering a row makes it the active one, so mouse and keys never disagree
+    document.addEventListener('mouseover', ev => { _ptHover = !!(ev.target && ev.target.closest && ev.target.closest('#purchasePatientResults')); });
+    let _mx = -1, _my = -1;
+    document.addEventListener('mousemove', ev => {                      // only a REAL mouse move changes the highlight (a list re-draw under a still mouse must not), and it never scrolls
+        if (ev.clientX === _mx && ev.clientY === _my) return;
+        _mx = ev.clientX; _my = ev.clientY;
         const r = ev.target && ev.target.closest && ev.target.closest('#purchasePatientResults .pe-patient-row');
-        if (r) { const rows = ptRows(), k = rows.indexOf(r); if (k >= 0 && k !== _ptActive) ptSetActive(k); }
+        if (r) { const rows = ptRows(), k = rows.indexOf(r); if (k >= 0 && k !== _ptActive) ptSetActive(k, true); }
     });
 
     document.addEventListener('keydown', ev => {
