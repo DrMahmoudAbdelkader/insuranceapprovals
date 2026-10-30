@@ -1064,7 +1064,7 @@
     }
 
     // ── Patient search ───────────────────────────────────────────────────────
-    let _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _ptHover = false, _curPatient = null;     // v4.11: keyboard flow state
+    let _ptInflight = '', _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _ptHover = false, _curPatient = null;     // v4.11: keyboard flow state
     async function _searchPatientsNow() {
         const input = $('purchasePatientSearch');
         const resultsDiv = $('purchasePatientResults');
@@ -1072,8 +1072,12 @@
         const term = input.value.trim();
         if (input.dataset.picked && input.dataset.picked === input.value) return;       // v4.11: a late debounced search must not re-open the list after a patient was chosen
         if (term.length < 2) { resultsDiv.classList.add('hidden'); _ptLastTerm = ''; return; }
+        // v4.11: keys that don't change the text (arrows, Enter, Shift…) also reach this function through the page's own key handler → same term = nothing to do
+        if (term === _ptInflight) return;
+        if (term === _ptLastTerm && !resultsDiv.classList.contains('hidden')) return;
 
         const tok = _patientSeq.next();
+        _ptInflight = term;
         try {
             const safe = encodeURIComponent(U.searchTerm(term));
             const patients = typeof window.searchPatients === 'function'
@@ -1082,7 +1086,9 @@
                     `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,patient_file_number` +
                     `&or=(name.ilike.*${safe}*,national_id.ilike.*${safe}*,patient_file_number.ilike.*${safe}*)` +
                     `&order=name.asc&limit=50`, { headers: window.getHeaders() })).data || [];
+            _ptInflight = '';
             if (!_patientSeq.isCurrent(tok)) return;       // a newer keystroke already replaced this search
+            const prevHtml = resultsDiv.innerHTML, prevTerm = _ptLastTerm, prevAct = _ptActive, wasVis = !resultsDiv.classList.contains('hidden');
 
             if (patients.length) {
                 resultsDiv.innerHTML = patients.map(p => `
@@ -1102,8 +1108,10 @@
             }
             resultsDiv.classList.remove('hidden');
             _ptLastTerm = term; _ptActive = -1;
-            if (patients.length && !_ptHover) ptSetActive(0);                                         // v4.11: first result is pre-selected → Enter takes it
+            if (wasVis && prevTerm === term && prevHtml === resultsDiv.innerHTML && prevAct >= 0) ptSetActive(prevAct, true);   // identical re-draw (repeated search) → keep the highlight where it was
+            else if (patients.length && !_ptHover) ptSetActive(0, true);                                         // v4.11: first result is pre-selected → Enter takes it
         } catch (e) {
+            _ptInflight = '';
             console.error('Search error:', e);
             resultsDiv.innerHTML = '<div class="pe-hint" style="color:#dc2626">خطأ في البحث</div>';
             resultsDiv.classList.remove('hidden');
@@ -2126,6 +2134,7 @@
         const rows = ptRows(); if (!rows.length) return;
         _ptActive = (i + rows.length) % rows.length;
         rows.forEach((r, k) => r.classList.toggle('hi-act', k === _ptActive));
+        const box = $('purchasePatientResults'); if (box) box.classList.toggle('hi-kb', !noScroll);
         if (!noScroll) { try { rows[_ptActive].scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ } }
     }
     async function ptEnter() {
@@ -2208,6 +2217,8 @@
         const st = document.createElement('style'); st.id = 'hiKeyStyle';
         st.textContent = `
         #purchasePatientResults .pe-patient-row.hi-act{background:#eef2ff;box-shadow:inset 0 0 0 2px #818cf8}
+        #purchasePatientResults:hover:not(.hi-kb) .pe-patient-row.hi-act:not(:hover){background:transparent;box-shadow:none}
+        #purchasePatientResults .pe-patient-row:hover{background:#eef2ff;box-shadow:inset 0 0 0 2px #818cf8}
         #hiStart{margin-top:16px}
         #hiStart kbd{display:inline-block;min-width:22px;padding:1px 7px;border:1px solid #cbd5e1;border-bottom-width:2px;border-radius:7px;background:#f8fafc;font:700 12px/1.6 ui-monospace,Consolas,monospace;color:#334155;text-align:center}
         #hiStart .hs-hero{background:linear-gradient(135deg,#eef2ff,#f5f3ff);border:1px solid #c7d2fe;border-radius:18px;padding:18px 20px}
@@ -2244,6 +2255,7 @@
     document.addEventListener('mousemove', ev => {                      // only a REAL mouse move changes the highlight (a list re-draw under a still mouse must not), and it never scrolls
         if (ev.clientX === _mx && ev.clientY === _my) return;
         _mx = ev.clientX; _my = ev.clientY;
+        { const b = $('purchasePatientResults'); if (b) b.classList.remove('hi-kb'); }      // the mouse is in charge again
         const r = ev.target && ev.target.closest && ev.target.closest('#purchasePatientResults .pe-patient-row');
         if (r) { const rows = ptRows(), k = rows.indexOf(r); if (k >= 0 && k !== _ptActive) ptSetActive(k, true); }
     });
