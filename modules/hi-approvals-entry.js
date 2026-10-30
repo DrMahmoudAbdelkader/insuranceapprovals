@@ -312,17 +312,19 @@
         .hia-num{display:flex;gap:6px;direction:ltr;align-items:stretch}
         .hia-num .hia-in{font-family:ui-monospace,Consolas,monospace;font-size:14px}
         .hia-in[readonly]{background:#f1f5f9;color:#475569}
+        [data-dur]{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+        [data-dur].on{background:#4f46e5;color:#fff;border-color:#4f46e5}
         @media (max-width:640px){.hia-ov{padding:0}.hia-modal{max-height:100vh;max-height:100dvh;height:100%;border-radius:0}.hia-body,.hia-foot,.hia-mhead{padding-left:14px;padding-right:14px}}
         `;
         document.head.appendChild(st);
     }
 
     /* ══════════════════ ADD-APPROVAL MODAL ══════════════════ */
-    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0, numSeq: 0, prevOverflow: '' };
+    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0, numSeq: 0, prevOverflow: '', dur: 'month' };
 
     // anything the user typed/picked beyond the defaults? (then closing asks first)
     function isDirty() {
-        return !!(M.patient || M.desc || ($('hiaNumSuffix')?.value || '').trim() || $('hiaExpiry')?.value || ($('hiaNewDesc')?.value || '').trim() || ($('hiaDescQ')?.value || '').trim());
+        return !!(M.patient || M.desc || ($('hiaNumSuffix')?.value || '').trim() || M.dur !== 'month' || ($('hiaNewDesc')?.value || '').trim() || ($('hiaDescQ')?.value || '').trim());
     }
     function closeModal(force) {
         const o = $('hiaOverlay');
@@ -338,7 +340,7 @@
 
     async function openAddModal() {
         injectStyles(); closeModal(true);
-        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0 });
+        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month' });
         const today = localISO();
         const ov = document.createElement('div'); ov.id = 'hiaOverlay'; ov.className = 'hia-ov'; ov.dir = 'rtl';
         ov.innerHTML = `
@@ -369,8 +371,10 @@
                   <div id="hiaNumHint" style="font-size:11px;margin-top:2px;min-height:16px"></div>
                 </div>
                 <div><label class="hia-lbl" for="hiaIssue">تاريخ الإصدار</label><input id="hiaIssue" type="date" class="hia-in" value="${today}"></div>
-                <div><label class="hia-lbl" for="hiaExpiry">تاريخ الانتهاء</label><input id="hiaExpiry" type="date" class="hia-in">
-                  <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap" id="hiaQuick">${[30, 60, 90, 180, 365].map(n => `<button type="button" class="hia-chip" data-add="${n}" style="background:#eef2ff;color:#4338ca">+${n} يوم</button>`).join('')}</div>
+                <div><label class="hia-lbl">مدة الصلاحية</label>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap" id="hiaDurChips">${[['month', 'شهر'], ['60', '60 يوم'], ['90', '90 يوم'], ['custom', 'مدة محددة']].map(([k, t]) => `<button type="button" class="hia-chip" data-dur="${k}">${t}</button>`).join('')}</div>
+                  <div id="hiaCustomWrap" style="display:none;margin-top:6px;align-items:center;gap:6px"><input id="hiaCustomDays" type="number" min="1" max="365" inputmode="numeric" class="hia-in" style="max-width:110px" placeholder="7"><span style="font-size:12px;color:#475569">يوم من تاريخ الإصدار</span></div></div>
+                <div><label class="hia-lbl" for="hiaExpiry">تاريخ الانتهاء <span style="font-weight:400;color:#64748b">— يُحسب تلقائيًا</span></label><input id="hiaExpiry" type="date" class="hia-in" readonly>
                   <div id="hiaDur" style="font-size:11px;color:#64748b;margin-top:3px;min-height:16px"></div></div>
               </div>
             </section>
@@ -481,11 +485,29 @@
             const n = daysBetween(i, x); el.style.color = n < 0 ? '#dc2626' : '#64748b';
             el.textContent = n < 0 ? 'تاريخ الانتهاء قبل الإصدار' : `مدة الصلاحية: ${n} يوم`;
         };
-        $('hiaIssue').addEventListener('change', refreshDur); $('hiaExpiry').addEventListener('change', refreshDur);
-        $('hiaQuick').addEventListener('click', e => {
-            const b = e.target.closest('[data-add]'); if (!b) return;
-            const base = $('hiaIssue').value || localISO(); $('hiaExpiry').value = addDays(base, Number(b.dataset.add)); refreshDur();
+        // validity: one month by default (≈90% of approvals); 60 / 90 days; or a custom number of days (< 1 month, e.g. 7)
+        const addMonth = iso => { const [y, m, d] = iso.split('-').map(Number); const last = new Date(y, m + 1, 0).getDate(); return localISO(new Date(y, m, Math.min(d, last))); };
+        const applyDur = () => {
+            const issue = $('hiaIssue').value, ex = $('hiaExpiry'), wrap = $('hiaCustomWrap');
+            document.querySelectorAll('#hiaDurChips [data-dur]').forEach(b => b.classList.toggle('on', b.dataset.dur === M.dur));
+            wrap.style.display = M.dur === 'custom' ? 'flex' : 'none';
+            let x = '';
+            if (issue) {
+                if (M.dur === 'month') x = addMonth(issue);
+                else if (M.dur === '60') x = addDays(issue, 60);
+                else if (M.dur === '90') x = addDays(issue, 90);
+                else { const n = parseInt($('hiaCustomDays').value, 10); if (n >= 1 && n <= 365) x = addDays(issue, n); }
+            }
+            ex.value = x; refreshDur();
+        };
+        $('hiaIssue').addEventListener('change', applyDur);
+        $('hiaCustomDays').addEventListener('input', applyDur);
+        $('hiaDurChips').addEventListener('click', e => {
+            const b = e.target.closest('[data-dur]'); if (!b) return;
+            M.dur = b.dataset.dur; applyDur();
+            if (M.dur === 'custom') $('hiaCustomDays').focus();
         });
+        applyDur();
 
         // description picker
         $('hiaDescQ').addEventListener('input', debounce(renderDescList, 150));
@@ -582,7 +604,8 @@
         if (!$('hiaNumPrefix').readOnly) return err('ثبّت الجزء الثابت من رقم الموافقة أولًا (زر 🔒) أو اضغط Enter');
         if (!sfx) { $('hiaNumSuffix').focus(); return err('أدخل رقم الموافقة'); }
         if (!new RegExp(`^\\d{${SUFFIX_LEN}}$`).test(sfx)) { $('hiaNumSuffix').focus(); return err(`رقم الموافقة يجب أن يتكون من ${SUFFIX_LEN} أرقام بعد الجزء الثابت`); }
-        if (!issue || !expiry) return err('أكمل تاريخي الإصدار والانتهاء');
+        if (!issue) return err('أدخل تاريخ الإصدار');
+        if (!expiry) { if (M.dur === 'custom') $('hiaCustomDays').focus(); return err(M.dur === 'custom' ? 'أدخل عدد أيام الصلاحية (من 1 إلى 365)' : 'تعذر حساب تاريخ الانتهاء'); }
         const v = validateApprovalNumber(rawNum); if (!v.ok) return err(v.message);
         if (expiry < issue) return err('تاريخ الانتهاء قبل تاريخ الإصدار');
         if (v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
