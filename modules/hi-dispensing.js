@@ -1,6 +1,10 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.13 — FULL EDIT TRAIL: every saved edit of a bill writes one row to hi_purchase_edit_log (who · when · what: date / added / removed / qty / price). The bills list shows the creator AND the
+ *        last editor with time, per-line «added by / last edited by», and the whole edit history of a bill when it is opened (needs hi_purchase_edit_log.sql; works without it, showing only the last edit).
+ * v4.12 — «فواتير الصرف الأخيرة» list on the empty screen: every user sees the latest bills, HIS OWN FIRST and highlighted, each with «✏️ تعديل» (owner or admin).
+ *        Editing re-uses the v4.4 in-place edit; the patient AND the approval are LOCKED while editing (a bill on a wrong patient is refunded in the refund module, then re-entered).
  * v4.11 — KEYBOARD-FIRST FLOW: patient search is focused automatically (page open / after every save); Enter picks the patient, then the cursor walks by itself
  *        patient → approval → date (month, day) → item search → quantity → Enter adds → … → Ctrl+Enter saves → back to the patient search. F2 = patient search, F4 = item search.
  *        The empty page now shows a start panel (steps, today's counters, recent patients with Alt+1…9, shortcut list).
@@ -490,6 +494,9 @@
     // «استدعاء» loads the saved purchases rows of ONE previous submission (bill) of the chosen approval into the cart (each line remembers its row id).
     // On save the cart is compared with what was loaded: removed lines are DELETED, changed lines (qty / price / date) are PATCHED, new lines are INSERTED.
     function editBanner() {
+        { const locked = !!_edit, ps = $('purchasePatientSearch'), sel = $('purchaseApproval');      // v4.12: the patient and the approval of a saved bill can never be changed
+          if (ps) { ps.readOnly = locked; ps.classList.toggle('hi-locked', locked); }
+          if (sel) sel.disabled = locked; }
         let el = $('hiEditBanner');
         if (!_edit && !_copyFrom) { if (el) el.remove(); return; }
         if (!el) {
@@ -504,15 +511,17 @@
             return;
         }
         el.style.cssText = '';
-        el.innerHTML = `<span>✏️ وضع تعديل صرف سابق بتاريخ <b>${U.escapeHtml(_edit.date || '—')}</b> — احذف أو أضف أو عدّل البنود ثم اضغط حفظ، وسيُطبَّق التعديل على السجل مباشرة</span>
+        el.innerHTML = `<span>✏️ وضع تعديل صرف سابق بتاريخ <b>${U.escapeHtml(_edit.date || '—')}</b> — احذف أو أضف أو عدّل البنود ثم اضغط حفظ، وسيُطبَّق التعديل على السجل مباشرة<br><small>🔒 المريض والموافقة لا يُعدَّلان. إن كان الصرف على مريض خطأ: استرده من وحدة الاسترداد ثم سجّل صرفاً جديداً للمريض الصحيح.</small></span>
             <button type="button" data-act="canceledit">إلغاء التعديل</button>`;
     }
     function exitEdit(clearCart) {
         const was = !!_edit || !!_copyFrom;
+        const fromList = _fromList; _fromList = false;
         _edit = null; _copyFrom = null;
         if (was && clearCart) window.cartItems = [];
         editBanner();
         if (was) renderCartTable();
+        if (was && fromList && clearCart) goStart();                  // v4.12: the patient was opened only to edit that bill
     }
     function recallPurchases(gi, mode) {
         mode = mode === 'edit' ? 'edit' : 'copy';        // default = copy → saved as a NEW bill
@@ -529,7 +538,7 @@
         window.cartItems = rows.slice().reverse().map(r => {
             const cat = r.service_item_id != null ? catById[r.service_item_id] : null;
             const typeName = r.custom_type_id ? _typeNames[String(r.custom_type_id)] : (cat && cat._type);
-            if (mode === 'edit') orig[r.id] = { quantity: pnum(r.qty), unit_price: round2(r.price), service_date: r.date };
+            if (mode === 'edit') orig[r.id] = { quantity: pnum(r.qty), unit_price: round2(r.price), service_date: r.date, name: r.name };
             return {
                 ...(mode === 'edit' ? { _pid: r.id } : {}),
                 service_item_id: r.service_item_id || null, item_name: r.name, quantity: pnum(r.qty), unit_price: round2(r.price),
@@ -570,6 +579,14 @@
         const fresh = items.filter(i => i._pid == null);
         if (!delIds.length && !patches.length && !fresh.length) { U.toast('لا توجد تغييرات للحفظ', 'info'); return false; }
 
+        const changes = {                                                  // v4.13: what exactly this edit did — written to hi_purchase_edit_log after a successful save
+            date: dateChanged ? [_edit.date, serviceDate] : null,
+            added: fresh.map(i => ({ name: i.item_name, qty: pnum(i.quantity), price: round2(i.unit_price) })),
+            removed: delIds.map(id => ({ name: (_edit.rows[id] || {}).name || ('#' + id), qty: (_edit.rows[id] || {}).quantity, price: (_edit.rows[id] || {}).unit_price })),
+            changed: items.filter(i => i._pid != null).map(i => { const o = _edit.rows[i._pid]; const q = pnum(i.quantity) !== o.quantity, pr = round2(i.unit_price) !== o.unit_price;
+                return (q || pr) ? { name: i.item_name || o.name, qty: q ? [o.quantity, pnum(i.quantity)] : null, price: pr ? [o.unit_price, round2(i.unit_price)] : null } : null; }).filter(Boolean)
+        };
+        const billAt = _edit.at || null, billDate0 = _edit.date || null;
         const parts = [];
         if (fresh.length) parts.push(`إضافة ${fresh.length}`);
         if (patches.length) parts.push(`تعديل ${patches.length}`);
@@ -618,10 +635,13 @@
             const btn = $('hiHistPanel') && document.querySelector('[data-act="togglehist"]'); if (btn) { $('hiHistPanel').innerHTML = ''; toggleHistory(btn); }
             return false;
         }
+        await logBillEdit(approvalId, billAt, billDate0, changes);          // v4.13 (best effort — never turns a saved edit into an error)
+        _billsAt = 0;
         U.toast('تم حفظ التعديل على الصرف السابق', 'success');
         _edit = null; editBanner(); window.cartItems = []; _lastVariant = ''; renderCartTable();
         resetDispenseDate();
         updateReady();
+        if (_fromList) { goStart(); return true; }                        // v4.12: edited from the bills list → back to the list (it reloads) and to the patient search
         const btn = document.querySelector('[data-act="togglehist"]');       // refresh the open history panel
         if (btn && $('hiHistPanel')) { $('hiHistPanel').innerHTML = ''; await toggleHistory(btn); }
         return true;
@@ -1064,6 +1084,7 @@
     }
 
     // ── Patient search ───────────────────────────────────────────────────────
+    let _fromList = false, _bills = [], _billsAt = 0, _billsLoading = false, _billsQ = '', _billsAll = false;
     let _ptInflight = '', _ptLastTerm = '', _ptActive = -1, _ptBusy = false, _ptHover = false, _curPatient = null;     // v4.11: keyboard flow state
     async function _searchPatientsNow() {
         const input = $('purchasePatientSearch');
@@ -2163,7 +2184,7 @@
             const total = (items || []).reduce((a, i) => a + pnum(i.total), 0);
             o.list.push({ id: p ? p.id : null, name: p ? p.name : '', nid: p ? p.nid : '', n: (items || []).length, total: round2(total), t: Date.now() });
             o.list = o.list.slice(-300);
-            storageSet('hiDispLog', JSON.stringify(o));
+            storageSet('hiDispLog', JSON.stringify(o)); _billsAt = 0;
         } catch (_) { /* ignore */ }
     }
     function recentPatients() {
@@ -2175,6 +2196,7 @@
         const form = $('purchaseForm'); if (!form || !form.parentNode) return;
         let box = $('hiStart');
         if (!box) { box = document.createElement('div'); box.id = 'hiStart'; box.dir = 'rtl'; form.parentNode.insertBefore(box, form); }
+        renderBillsPanel();
         if (!form.classList.contains('hidden')) { box.style.display = 'none'; return; }
         const log = logRead(), cnt = log.list.length, sum = log.list.reduce((a, r) => a + pnum(r.total), 0), lines = log.list.reduce((a, r) => a + (r.n || 0), 0);
         const rec = recentPatients();
@@ -2212,6 +2234,218 @@
         selectPatientForPurchase(r.id, r.name, r.nid);
     }
 
+    // ══ v4.12 · RECENT BILLS LIST (mine first) + EDIT ═════════════════════════
+    //   One «bill» = the rows saved by one submission (same approval + same تاريخ الصرف + same وقت التسجيل) — exactly how the history panel groups them.
+    //   Creator = the user of the bill's OLDEST line. Owner (or admin) can edit; everyone else sees it read-only.
+    async function fetchIn(table, cols, col, ids) {
+        const list = [...new Set((ids || []).map(U.intId).filter(x => x !== null))]; if (!list.length) return [];
+        const chunks = []; for (let i = 0; i < list.length; i += 80) chunks.push(list.slice(i, i + 80));
+        const res = await Promise.all(chunks.map(c => axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=${cols}&${col}=in.(${c.join(',')})&limit=1000`, { headers: window.getHeaders() })));
+        return res.flatMap(r => r.data || []);
+    }
+    async function fetchBillRows() {
+        const H = { headers: window.getHeaders() };
+        const uid = window.currentUser?.user?.id || null;
+        const BASE = 'id,approval_id,service_item_id,quantity,unit_price,service_date,created_by,created_at';
+        const tries = [BASE + ',custom_item_name,last_edited_by,last_edited_at', BASE + ',custom_item_name', BASE];      // widest first; a column not migrated yet → next one
+        const q = (cols, f) => `${SUPABASE_URL}/rest/v1/purchases?select=${cols}${f}&order=created_at.desc,id.desc&limit=400`;
+        const filters = uid ? [`&created_by=eq.${encodeURIComponent(uid)}`, `&or=(created_by.is.null,created_by.neq.${encodeURIComponent(uid)})`] : [''];
+        for (const cols of tries) {
+            try {
+                const res = await Promise.all(filters.map(f => axios.get(q(cols, f), H)));
+                const m = new Map(); res.forEach(r => (r.data || []).forEach(x => m.set(x.id, x)));
+                return Array.from(m.values());
+            } catch (e) { if (e?.response?.status !== 400) throw e; }
+        }
+        throw new Error('تعذر تحميل الفواتير');
+    }
+    async function loadBills(force) {
+        if (_billsLoading) return;
+        if (!force && _bills.length && Date.now() - _billsAt < 20000) { renderBillsList(); return; }
+        _billsLoading = true; paintBills('<div class="pe-hint">جارٍ تحميل فواتير الصرف الأخيرة…</div>');
+        try {
+            const rows = await fetchBillRows();
+            const apps = await fetchIn('approvals', 'id,approval_number,patient_id', 'id', rows.map(r => r.approval_id));
+            const pats = await fetchIn('patients', 'id,name,national_id,patient_file_number', 'id', apps.map(a => a.patient_id));
+            const appById = {}; apps.forEach(a => { appById[a.id] = a; });
+            const patById = {}; pats.forEach(p => { patById[p.id] = p; });
+            const names = {};
+            (window.allServiceItemsForSearch || []).forEach(i => { names[i.id] = clean(i.item_name); });
+            const missing = [...new Set(rows.map(r => r.service_item_id))].filter(id => id != null && !(id in names));
+            if (missing.length) { try { (await fetchIn('service_items_backup', 'id,item_name', 'id', missing)).forEach(i => { names[i.id] = clean(i.item_name); }); } catch (_) { /* names fall back to #id */ } }
+            const users = await AUD.userNames(rows.flatMap(r => [r.created_by, r.last_edited_by]));
+            const uid = window.currentUser?.user?.id || null;
+            const gm = {};
+            rows.forEach(r => { const k = r.approval_id + '|' + (r.service_date || '') + '|' + (r.created_at || ''); (gm[k] = gm[k] || { approvalId: r.approval_id, date: r.service_date || '', at: r.created_at || '', rows: [] }).rows.push(r); });
+            _bills = Object.values(gm).map(g => {
+                const first = g.rows.reduce((a, r) => (a == null || pnum(r.id) < pnum(a.id)) ? r : a, null);
+                const ed = g.rows.filter(r => r.last_edited_at).sort((a, b) => String(b.last_edited_at).localeCompare(String(a.last_edited_at)))[0];
+                const ap = appById[g.approvalId] || {}, pt = patById[ap.patient_id] || {};
+                g.byId = first ? first.created_by : null;
+                g.by = g.byId ? (users[String(g.byId)] || '—') : '—';
+                g.mine = !!(uid && g.byId && String(g.byId) === String(uid));
+                g.edit = ed ? { by: ed.last_edited_by ? users[String(ed.last_edited_by)] : '', at: ed.last_edited_at } : null;
+                g.approvalNo = ap.approval_number || ''; g.patientId = ap.patient_id; g.patientName = pt.name || ''; g.nid = pt.national_id || ''; g.fileNo = pt.patient_file_number || '';
+                g.lines = g.rows.slice().sort((a, b) => pnum(a.id) - pnum(b.id)).map(r => ({ name: r.custom_item_name ? clean(r.custom_item_name) : (names[r.service_item_id] || ('#' + r.service_item_id)), qty: pnum(r.quantity), price: pnum(r.unit_price),
+                    by: r.created_by ? (users[String(r.created_by)] || '—') : '—', edBy: r.last_edited_by ? (users[String(r.last_edited_by)] || '—') : '', edAt: r.last_edited_at || '' }));
+                g.log = null;
+                g.total = g.lines.reduce((a, l) => a + l.qty * l.price, 0);
+                return g;
+            }).sort((x, y) => String(y.at).localeCompare(String(x.at)) || String(y.date).localeCompare(String(x.date)));
+            _billsAt = Date.now();
+        } catch (e) {
+            console.error('bills list error', e);
+            _billsLoading = false;
+            paintBills('<div class="pe-hint" style="color:#dc2626">تعذر تحميل الفواتير: ' + U.escapeHtml(U.errMsg(e)) + ' <button type="button" class="hb-btn" data-hb="reload">إعادة المحاولة</button></div>');
+            return;
+        }
+        _billsLoading = false;
+        renderBillsList();
+    }
+    function paintBills(html) { const l = $('hiBillsList'); if (l) l.innerHTML = html; }
+    function ensureBillsBox() {
+        let b = $('hiBills');
+        if (!b) { const st = $('hiStart'); if (!st || !st.parentNode) return null; b = document.createElement('div'); b.id = 'hiBills'; b.dir = 'rtl'; st.parentNode.insertBefore(b, st); }
+        return b;
+    }
+    function renderBillsPanel() {
+        const b = ensureBillsBox(); if (!b) return;
+        const form = $('purchaseForm');
+        if (form && !form.classList.contains('hidden')) { b.style.display = 'none'; return; }
+        b.style.display = '';
+        if (!b.dataset.built) {
+            b.dataset.built = '1';
+            b.innerHTML = `<div class="hb-top"><div class="hb-title">📄 فواتير الصرف الأخيرة <small>فواتيري أولاً ومميّزة — اضغط على الفاتورة لعرض بنودها</small></div>
+              <div class="hb-tools"><input id="hiBillsQ" type="text" autocomplete="off" placeholder="بحث: اسم المريض / رقم الملف / الرقم القومي / رقم الموافقة / التاريخ"><button type="button" class="hb-btn" data-hb="reload">🔄 تحديث</button></div></div>
+              <div id="hiBillsList"></div>
+              <div class="hb-note">🔒 عند التعديل لا يمكن تغيير المريض أو الموافقة. إن سُجّل الصرف على مريض خطأ: استرده من وحدة الاسترداد ثم سجّل الصرف من جديد للمريض الصحيح.</div>`;
+        }
+        loadBills(false);
+    }
+    // ── v4.13 · FULL EDIT TRAIL (hi_purchase_edit_log): one row per saved edit — who, when, what ──
+    let _logWarned = false;
+    async function logBillEdit(approvalId, billAt, billDate, changes) {
+        try {
+            const uid = window.currentUser?.user?.id || null;
+            await axios.post(`${SUPABASE_URL}/rest/v1/hi_purchase_edit_log`,
+                { approval_id: approvalId, bill_created_at: billAt, bill_date: billDate, edited_by: uid, changes },
+                { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
+        } catch (e) {
+            console.warn('edit log not written:', e);
+            if (!_logWarned) { _logWarned = true; U.toast('تم حفظ التعديل، لكن سجل التعديلات التفصيلي غير مفعّل — نفّذ ملف hi_purchase_edit_log.sql في قاعدة البيانات', 'warning'); }
+        }
+    }
+    function describeEdit(c) {
+        const e = U.escapeHtml, out = [];
+        if (!c) return '';
+        if (c.date) out.push(`تاريخ الصرف: ${e(c.date[0] || '—')} ← <b>${e(c.date[1])}</b>`);
+        (c.added || []).forEach(a => out.push(`➕ إضافة: ${e(a.name)} × ${e(a.qty)} بسعر ${e(money2(a.price))}`));
+        (c.removed || []).forEach(a => out.push(`🗑 حذف: ${e(a.name)} × ${e(a.qty)} بسعر ${e(money2(a.price))}`));
+        (c.changed || []).forEach(a => out.push(`✏️ ${e(a.name)}:` + (a.qty ? ` الكمية ${e(a.qty[0])} ← <b>${e(a.qty[1])}</b>` : '') + (a.price ? ` السعر ${e(money2(a.price[0]))} ← <b>${e(money2(a.price[1]))}</b>` : '')));
+        return out.join(' · ');
+    }
+    async function loadBillLog(i) {
+        const b = _bills[i], box = $('hiBillLog' + i); if (!b || !box) return;
+        if (b.log) { box.innerHTML = b.log; return; }
+        if (!b.edit) { box.innerHTML = ''; return; }                                   // never edited → nothing to trace
+        box.innerHTML = '<div class="pe-hint">جارٍ تحميل سجل التعديلات…</div>';
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/hi_purchase_edit_log?select=edited_by,edited_at,changes&approval_id=eq.${U.intId(b.approvalId)}` +
+                `&bill_created_at=eq.${encodeURIComponent(b.at)}&order=edited_at.asc,id.asc&limit=200`, { headers: window.getHeaders() });
+            const rows = r.data || [];
+            const users = await AUD.userNames(rows.map(x => x.edited_by));
+            const e = U.escapeHtml;
+            b.log = `<div class="hb-logt">🧾 سجل التعديلات (${rows.length})</div>` + (rows.length
+                ? rows.map((x, k) => `<div class="hb-logr"><b>${k + 1}.</b> <span class="hb-lw">${e((x.edited_by && users[String(x.edited_by)]) || '—')}</span> <span class="hb-m">${e(AUD.cairoTime(x.edited_at))}</span> — ${describeEdit(x.changes) || 'تعديل'}</div>`).join('')
+                : '<div class="hb-m">لا توجد تفاصيل مسجّلة لتعديلات هذه الفاتورة (قد تكون عُدّلت قبل تفعيل السجل). آخر تعديل ظاهر أعلاه.</div>');
+        } catch (er) {
+            console.warn('edit log read failed:', er);
+            b.log = '<div class="hb-m">سجل التعديلات التفصيلي غير مفعّل بعد (نفّذ hi_purchase_edit_log.sql) — المعروض أعلاه هو آخر تعديل فقط.</div>';
+        }
+        box.innerHTML = b.log;
+    }
+
+    function canEditBill(b) { return !!(b && (b.mine || isAdminUser())); }
+    function billHtml(b, i) {
+        const e = U.escapeHtml;
+        const detail = `<table><thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th><th>أُضيف بواسطة</th><th>آخر تعديل للسطر</th></tr></thead><tbody>` +
+            b.lines.map(l => `<tr><td>${e(l.name)}</td><td class="c"><b>${e(l.qty)}</b></td><td class="c">${e(money2(l.price))}</td><td class="c"><b>${e(money2(l.qty * l.price))}</b></td>` +
+                `<td class="c${l.by !== b.by ? ' hb-diff' : ''}">${e(l.by)}</td><td class="c">${l.edAt ? e(l.edBy || '—') + ' · ' + e(AUD.cairoTime(l.edAt)) : '—'}</td></tr>`).join('') +
+            `</tbody></table><div class="hb-log" id="hiBillLog${i}"></div>`;
+        return `<div class="hb-row${b.mine ? ' mine' : ''}">
+          <div class="hb-head" data-hb="toggle" data-bi="${i}">
+            <span class="hb-arrow">◂</span>
+            ${b.mine ? '<span class="hb-badge">⭐ فاتورتي</span>' : ''}
+            <b>${e(b.date || '—')}</b>
+            <span class="hb-pt">👤 ${e(b.patientName || '—')}</span>
+            <span class="hb-m">${e(b.fileNo ? 'ملف ' + b.fileNo : (b.nid || ''))} · موافقة ${e(b.approvalNo || '—')}</span>
+            <span>${b.lines.length} بند · <b>${e(money2(b.total))}</b> ج.م</span>
+            <span class="hb-cr">👤 أنشأها: <b>${e(b.by)}</b> · ${e(AUD.cairoTime(b.at))}</span>
+            ${b.edit ? `<span class="hb-ed">✏️ آخر تعديل: <b>${e(b.edit.by || '—')}</b> · ${e(AUD.cairoTime(b.edit.at))}</span>` : '<span class="hb-m">لم تُعدَّل</span>'}
+            ${canEditBill(b) ? `<button type="button" class="hb-edit" data-hb="edit" data-bi="${i}">✏️ تعديل</button>` : '<span class="hb-m">عرض فقط</span>'}
+          </div>
+          <div class="hb-body" id="hiBillBody${i}" style="display:none">${detail}</div></div>`;
+    }
+    function renderBillsList() {
+        if (!$('hiBillsList')) return;
+        const q = norm(_billsQ || '');
+        const match = b => !q || norm([b.patientName, b.nid, b.fileNo, b.approvalNo, b.date, b.by].join(' ')).includes(q);
+        const idx = _bills.map((b, i) => i).filter(i => match(_bills[i]));
+        const mine = idx.filter(i => _bills[i].mine), others = idx.filter(i => !_bills[i].mine);
+        const CAP = 25;
+        const sec = (title, list) => !list.length ? '' : `<div class="hb-sec">${title} <span>(${list.length})</span></div>` + (_billsAll ? list : list.slice(0, CAP)).map(i => billHtml(_bills[i], i)).join('');
+        let html = sec('⭐ فواتيري', mine) + sec('فواتير الزملاء', others);
+        if (!html) html = '<div class="pe-hint">' + (_bills.length ? 'لا توجد فواتير مطابقة للبحث' : 'لا توجد فواتير صرف بعد') + '</div>';
+        if (!_billsAll && (mine.length > CAP || others.length > CAP)) html += '<div style="text-align:center;margin-top:8px"><button type="button" class="hb-btn" data-hb="all">عرض كل الفواتير</button></div>';
+        paintBills(html);
+    }
+
+    // open one bill for editing: patient → approval → that bill's lines in the cart (the v4.4 «✏️ تعديل هذا الصرف نفسه» path), patient + approval locked
+    async function openBillForEdit(i) {
+        const b = _bills[i];
+        if (!b) return;
+        if (!canEditBill(b)) { U.toast('يمكنك تعديل فواتيرك فقط', 'warning'); return; }
+        if (!b.patientId) { U.toast('تعذر تحديد مريض هذه الفاتورة', 'error'); return; }
+        U.toast('جارٍ فتح الفاتورة للتعديل…', 'info');
+        await selectPatientForPurchase(b.patientId, b.patientName, b.nid);
+        if (String(window.selectedPatientForPurchase) !== String(b.patientId)) return;               // the unsaved-cart question was answered «no»
+        const sel = $('purchaseApproval'); if (!sel) return;
+        if (!Array.from(sel.options).some(o => o.value === String(b.approvalId))) {                  // an expired approval is not in the list for ordinary users — keep it selectable for this bill
+            const o = document.createElement('option'); o.value = String(b.approvalId); o.textContent = b.approvalNo || ('#' + b.approvalId); sel.appendChild(o);
+        }
+        sel.value = String(b.approvalId);
+        onApprovalChange();
+        await loadHistoryPanel(String(b.approvalId));
+        const hb = document.querySelector('[data-act="togglehist"]'); if (hb) hb.textContent = '🔼 إخفاء الصرف السابق';
+        const gi = _histGroups.findIndex(g => g.date === b.date && g.at === b.at);
+        if (gi < 0) { U.toast('تعذر العثور على هذه الفاتورة في سجل الموافقة — حدّث القائمة وأعد المحاولة', 'error'); goStart(); return; }
+        recallPurchases(gi, 'edit');
+        if (_edit) { _fromList = true; editBanner(); }
+    }
+    function goStart() {                                    // back to the empty screen (patient closed, list reloaded, cursor in the patient search)
+        _fromList = false; _edit = null; _copyFrom = null; editBanner();
+        window.cartItems = []; _lastVariant = ''; renderCartTable();
+        const f = $('purchaseForm'); if (f) f.classList.add('hidden');
+        const ps = $('purchasePatientSearch'); if (ps) { ps.value = ''; ps.dataset.picked = ''; }
+        resetDispenseDate();
+        const ap = $('purchaseApproval'); if (ap) ap.innerHTML = '<option value="">اختر الموافقة</option>';
+        if ($('approvalDescription')) $('approvalDescription').innerText = '';
+        resetHistory('');
+        if ($('hiInsuranceBar')) $('hiInsuranceBar').innerHTML = '';
+        hideQuote();
+        window.selectedPatientForPurchase = null; _curPatient = null; _ptLastTerm = ''; _ptActive = -1; _billsAt = 0;
+        renderStartPanel(); focusPatientSearch();
+    }
+    document.addEventListener('click', ev => {
+        const t = ev.target && ev.target.closest && ev.target.closest('[data-hb]'); if (!t) return;
+        const a = t.dataset.hb, bi = parseInt(t.dataset.bi, 10);
+        if (a === 'edit') { ev.stopPropagation(); openBillForEdit(bi); return; }
+        if (a === 'toggle') { const body = $('hiBillBody' + bi); if (body) { const open = body.style.display === 'none'; body.style.display = open ? 'block' : 'none'; t.closest('.hb-row').classList.toggle('open', open); if (open) loadBillLog(bi); } return; }
+        if (a === 'reload') { loadBills(true); return; }
+        if (a === 'all') { _billsAll = true; renderBillsList(); }
+    });
+    document.addEventListener('input', ev => { if (ev.target && ev.target.id === 'hiBillsQ') { _billsQ = ev.target.value; _billsAll = false; renderBillsList(); } });
+
     function injectKeyStyles() {
         if ($('hiKeyStyle')) return;
         const st = document.createElement('style'); st.id = 'hiKeyStyle';
@@ -2219,6 +2453,41 @@
         #purchasePatientResults .pe-patient-row.hi-act{background:#eef2ff;box-shadow:inset 0 0 0 2px #818cf8}
         #purchasePatientResults:hover:not(.hi-kb) .pe-patient-row.hi-act:not(:hover){background:transparent;box-shadow:none}
         #purchasePatientResults .pe-patient-row:hover{background:#eef2ff;box-shadow:inset 0 0 0 2px #818cf8}
+        #hiBills{margin-top:16px}
+        #hiBills .hb-top{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:10px}
+        #hiBills .hb-title{font-size:16px;font-weight:800;color:#0f172a}
+        #hiBills .hb-title small{font-weight:600;font-size:12px;color:#94a3b8;margin-inline-start:6px}
+        #hiBills .hb-tools{display:flex;gap:8px;flex:1;min-width:260px;max-width:560px}
+        #hiBills .hb-tools input{flex:1;border:1.5px solid #e2e8f0;border-radius:12px;padding:8px 12px;font-size:13px;background:#fff}
+        #hiBills .hb-tools input:focus{outline:none;border-color:#6366f1;box-shadow:0 0 0 4px rgba(99,102,241,.14)}
+        #hiBills .hb-btn{border:1px solid #cbd5e1;background:#fff;border-radius:10px;padding:6px 12px;font-size:12.5px;font-weight:700;color:#334155;cursor:pointer}
+        #hiBills .hb-sec{margin:14px 0 6px;font-size:13px;font-weight:800;color:#334155}
+        #hiBills .hb-sec span{color:#94a3b8;font-weight:600}
+        #hiBills .hb-row{background:#fff;border:1px solid #e2e8f0;border-radius:14px;margin-bottom:8px;overflow:hidden}
+        #hiBills .hb-row.mine{background:#eef2ff;border:2px solid #818cf8;box-shadow:0 6px 16px -10px rgba(79,70,229,.6)}
+        #hiBills .hb-head{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:10px 14px;cursor:pointer;font-size:13px;color:#1e293b}
+        #hiBills .hb-head:hover{background:rgba(99,102,241,.06)}
+        #hiBills .hb-arrow{display:inline-block;transition:transform .15s;color:#94a3b8}
+        #hiBills .hb-row.open .hb-arrow{transform:rotate(-90deg)}
+        #hiBills .hb-badge{background:#4f46e5;color:#fff;border-radius:999px;padding:2px 10px;font-size:11.5px;font-weight:800}
+        #hiBills .hb-pt{font-weight:800}
+        #hiBills .hb-m{color:#64748b;font-size:12px}
+        #hiBills .hb-ed{color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:999px;padding:1px 10px;font-size:11.5px}
+        #hiBills .hb-edit{margin-inline-start:auto;border:0;border-radius:10px;padding:6px 14px;font-size:12.5px;font-weight:800;color:#fff;background:#4f46e5;cursor:pointer}
+        #hiBills .hb-edit:hover{background:#4338ca}
+        #hiBills .hb-body{padding:6px 14px 12px;background:#fff;border-top:1px dashed #e2e8f0;overflow-x:auto}
+        #hiBills .hb-body table{width:100%;font-size:12.5px;border-collapse:collapse}
+        #hiBills .hb-body th{text-align:right;color:#64748b;font-weight:700;padding:4px 6px;border-bottom:1px solid #e2e8f0}
+        #hiBills .hb-body td{padding:4px 6px;border-bottom:1px solid #f1f5f9}
+        #hiBills .hb-body .c{text-align:center}
+        #hiBills .hb-cr{color:#334155;font-size:12px}
+        #hiBills .hb-diff{color:#b45309;font-weight:800}
+        #hiBills .hb-log{margin-top:10px}
+        #hiBills .hb-logt{font-size:12.5px;font-weight:800;color:#334155;margin-bottom:4px}
+        #hiBills .hb-logr{font-size:12.5px;color:#334155;padding:5px 8px;border-inline-start:3px solid #f59e0b;background:#fffbeb;border-radius:6px;margin-bottom:4px;line-height:1.8}
+        #hiBills .hb-lw{font-weight:800;color:#92400e}
+        #hiBills .hb-note{margin-top:10px;font-size:12px;color:#64748b;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:8px 12px}
+        #purchasePatientSearch.hi-locked,#purchaseApproval:disabled{background:#f1f5f9!important;color:#64748b;cursor:not-allowed}
         #hiStart{margin-top:16px}
         #hiStart kbd{display:inline-block;min-width:22px;padding:1px 7px;border:1px solid #cbd5e1;border-bottom-width:2px;border-radius:7px;background:#f8fafc;font:700 12px/1.6 ui-monospace,Consolas,monospace;color:#334155;text-align:center}
         #hiStart .hs-hero{background:linear-gradient(135deg,#eef2ff,#f5f3ff);border:1px solid #c7d2fe;border-radius:18px;padding:18px 20px}
