@@ -20,6 +20,16 @@
  *              sorting by patient id / name / approval no. / insurance no. / law / issue / expiry / status (click a header or use the
  *              sort box), paging, summary chips, Excel export.
  *
+ * v3 — what changed
+ *  DUPLICATE BUTTON  mountToolbar() awaited the law list BEFORE inserting the toolbar, so two near-simultaneous loadApprovals() calls both
+ *              passed the «already mounted?» check and inserted two toolbars (two «موافقة جديدة» buttons). Mounting is now single-flight and any
+ *              stale toolbar is removed before the new one is inserted. Legacy add-approval buttons from index.html (inline onclick) are hidden.
+ *  DIALOG VANISHING  The overlay itself was the scroll container, so grabbing its scroll bar fired mousedown/mouseup on the overlay = «click on
+ *              the backdrop» = the dialog closed and all typed data was lost. Now: the backdrop never closes the dialog, the scroll bar belongs
+ *              to the dialog body (header + footer with the save button stay visible), and ✕ / Cancel / Esc ask before discarding typed data.
+ *  APPROVAL NUMBER  Fixed part (default «<current year>-3147B000») is pre-filled and editable (🔒/✏️ toggle, remembered on this browser);
+ *              the user types only the 8 digits after it. A full number can be pasted — the fixed part is split off automatically.
+ *
  * Globals overridden (index.html stays untouched; modules load after it):  loadApprovals · showAddApprovalModal · addApproval
  * Public API: window.HIApprovals { descriptions: {...}, validateApprovalNumber, openAddModal, reload }
  *             window.InsuranceApprovals.validateApprovalNumber  (kept for backward compatibility)
@@ -34,6 +44,20 @@
     window.hiApprovalsEntryReady = false;
 
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    // Approval-number format: <fixed prefix><SUFFIX_LEN digits>. Change SUFFIX_LEN / default tail here if the insurer's format changes;
+    // the prefix itself can also be edited from the dialog (✏️) and is remembered per browser.
+    const SUFFIX_LEN = 8;
+    const PREFIX_TAIL = '3147B000';
+    const PREFIX_KEY = 'hiApprovalPrefix';
+    const defaultPrefix = () => `${new Date().getFullYear()}-${PREFIX_TAIL}`;
+    function loadPrefix() {
+        try {
+            const v = String(localStorage.getItem(PREFIX_KEY) || '').trim().toUpperCase();
+            if (/^\d{4}-[0-9A-Z]+$/.test(v)) return v;
+        } catch (_) { /* storage may be blocked */ }
+        return defaultPrefix();
+    }
+    function savePrefix(v) { try { if (v === defaultPrefix()) localStorage.removeItem(PREFIX_KEY); else localStorage.setItem(PREFIX_KEY, v); } catch (_) { /* ignore */ } }
     const U = window.RCM;
     const esc = v => (U && U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c])));
     const $ = id => document.getElementById(id);
@@ -280,30 +304,50 @@
         .hia-pick{max-height:260px;overflow:auto;border:1px solid #cbd5e1;border-radius:10px;background:#fff}
         .hia-pick-row{padding:8px 10px;border-bottom:1px solid #f1f5f9;cursor:pointer;font-size:13px;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
         .hia-pick-row:hover,.hia-pick-row.sel{background:#eef2ff}
-        .hia-ov{position:fixed;inset:0;z-index:10040;background:rgba(15,23,42,.55);display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto}
-        .hia-modal{background:#fff;border-radius:18px;box-shadow:0 25px 60px rgba(0,0,0,.35);width:100%;max-width:880px}
+        .hia-ov{position:fixed;inset:0;z-index:10040;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;padding:12px;overflow:hidden}
+        .hia-modal{background:#fff;border-radius:18px;box-shadow:0 25px 60px rgba(0,0,0,.35);width:100%;max-width:880px;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);display:flex;flex-direction:column;overflow:hidden}
+        .hia-mhead{flex:0 0 auto;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;padding:16px 22px;display:flex;justify-content:space-between;align-items:center}
+        .hia-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:18px 22px;display:grid;gap:16px;align-content:start}
+        .hia-foot{flex:0 0 auto;border-top:1px solid #e2e8f0;background:#f8fafc;padding:12px 22px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+        .hia-num{display:flex;gap:6px;direction:ltr;align-items:stretch}
+        .hia-num .hia-in{font-family:ui-monospace,Consolas,monospace;font-size:14px}
+        .hia-in[readonly]{background:#f1f5f9;color:#475569}
+        @media (max-width:640px){.hia-ov{padding:0}.hia-modal{max-height:100vh;max-height:100dvh;height:100%;border-radius:0}.hia-body,.hia-foot,.hia-mhead{padding-left:14px;padding-right:14px}}
         `;
         document.head.appendChild(st);
     }
 
     /* ══════════════════ ADD-APPROVAL MODAL ══════════════════ */
-    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0 };
+    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0, numSeq: 0, prevOverflow: '' };
 
-    function closeModal() { const o = $('hiaOverlay'); if (o) o.remove(); document.removeEventListener('keydown', onEsc); }
-    function onEsc(e) { if (e.key === 'Escape') closeModal(); }
+    // anything the user typed/picked beyond the defaults? (then closing asks first)
+    function isDirty() {
+        return !!(M.patient || M.desc || ($('hiaNumSuffix')?.value || '').trim() || $('hiaExpiry')?.value || ($('hiaNewDesc')?.value || '').trim() || ($('hiaDescQ')?.value || '').trim());
+    }
+    function closeModal(force) {
+        const o = $('hiaOverlay');
+        if (o && force !== true && !M.saving && isDirty() && !confirm('ستفقد البيانات التي أدخلتها. هل تريد إغلاق النافذة؟')) return false;
+        if (o) { o.remove(); document.body.style.overflow = M.prevOverflow || ''; }
+        document.removeEventListener('keydown', onEsc);
+        return true;
+    }
+    function onEsc(e) { if (e.key === 'Escape' && !M.saving) closeModal(); }
+
+    // approval number = fixed prefix + typed digits
+    const fullNumber = () => (($('hiaNumPrefix')?.value || '').trim().toUpperCase() + ($('hiaNumSuffix')?.value || '').trim());
 
     async function openAddModal() {
-        injectStyles(); closeModal();
-        Object.assign(M, { patient: null, desc: '', pick: null, saving: false });
+        injectStyles(); closeModal(true);
+        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0 });
         const today = localISO();
         const ov = document.createElement('div'); ov.id = 'hiaOverlay'; ov.className = 'hia-ov'; ov.dir = 'rtl';
         ov.innerHTML = `
-        <div class="hia-modal">
-          <div style="background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;padding:18px 22px;border-radius:18px 18px 0 0;display:flex;justify-content:space-between;align-items:center">
+        <div class="hia-modal" role="dialog" aria-modal="true" aria-label="إضافة موافقة تأمين صحي جديدة">
+          <div class="hia-mhead">
             <div><div style="font-size:18px;font-weight:800">إضافة موافقة تأمين صحي جديدة</div><div style="font-size:12px;opacity:.85">اختر المريض ثم أدخل بيانات الموافقة والوصف</div></div>
-            <button type="button" id="hiaClose" style="background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;width:34px;height:34px;font-size:18px;cursor:pointer">✕</button>
+            <button type="button" id="hiaClose" title="إغلاق" aria-label="إغلاق" style="background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;width:34px;height:34px;font-size:18px;cursor:pointer">✕</button>
           </div>
-          <div style="padding:20px 22px;display:grid;gap:18px">
+          <div class="hia-body" id="hiaBody">
             <section class="hia-card" style="padding:14px">
               <div style="font-weight:800;margin-bottom:8px">1) المريض</div>
               <input id="hiaPatientQ" class="hia-in" placeholder="ابحث بالاسم أو الرقم القومي أو رقم الملف (حرفان على الأقل)" autocomplete="off">
@@ -313,10 +357,19 @@
             </section>
             <section class="hia-card" style="padding:14px">
               <div style="font-weight:800;margin-bottom:8px">2) بيانات الموافقة</div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-                <div><label class="hia-lbl">رقم الموافقة</label><input id="hiaNum" class="hia-in" dir="ltr" placeholder="2025-3147B0006706391" autocomplete="off"><div id="hiaNumHint" style="font-size:11px;margin-top:3px;min-height:16px"></div></div>
-                <div><label class="hia-lbl">تاريخ الإصدار</label><input id="hiaIssue" type="date" class="hia-in" value="${today}"></div>
-                <div><label class="hia-lbl">تاريخ الانتهاء</label><input id="hiaExpiry" type="date" class="hia-in">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
+                <div>
+                  <label class="hia-lbl" for="hiaNumSuffix">رقم الموافقة <span style="font-weight:400;color:#64748b">— اكتب الـ ${SUFFIX_LEN} أرقام الأخيرة فقط</span></label>
+                  <div class="hia-num">
+                    <input id="hiaNumPrefix" class="hia-in" style="flex:1 1 50%;min-width:0" value="${esc(loadPrefix())}" readonly title="الجزء الثابت من الرقم" autocomplete="off" spellcheck="false">
+                    <button type="button" id="hiaPrefixEdit" class="hia-chip" title="تعديل الجزء الثابت" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️</button>
+                    <input id="hiaNumSuffix" class="hia-in" style="flex:1 1 40%;min-width:0;letter-spacing:1px" inputmode="numeric" maxlength="${SUFFIX_LEN}" placeholder="${'0'.repeat(SUFFIX_LEN)}" autocomplete="off">
+                  </div>
+                  <div id="hiaNumPreview" dir="ltr" style="font:12px ui-monospace,Consolas,monospace;color:#475569;margin-top:4px;min-height:16px;text-align:left"></div>
+                  <div id="hiaNumHint" style="font-size:11px;margin-top:2px;min-height:16px"></div>
+                </div>
+                <div><label class="hia-lbl" for="hiaIssue">تاريخ الإصدار</label><input id="hiaIssue" type="date" class="hia-in" value="${today}"></div>
+                <div><label class="hia-lbl" for="hiaExpiry">تاريخ الانتهاء</label><input id="hiaExpiry" type="date" class="hia-in">
                   <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap" id="hiaQuick">${[30, 60, 90, 180, 365].map(n => `<button type="button" class="hia-chip" data-add="${n}" style="background:#eef2ff;color:#4338ca">+${n} يوم</button>`).join('')}</div>
                   <div id="hiaDur" style="font-size:11px;color:#64748b;margin-top:3px;min-height:16px"></div></div>
               </div>
@@ -330,20 +383,21 @@
               <div id="hiaDescList" class="hia-pick" style="margin-top:6px"><div style="padding:14px;text-align:center;color:#94a3b8">جاري تحميل الأوصاف…</div></div>
               <div id="hiaDescChosen" style="margin-top:8px"></div>
               <div style="margin-top:10px;border-top:1px dashed #cbd5e1;padding-top:10px">
-                <label class="hia-lbl">لا يوجد وصف مناسب؟ اكتب وصفًا جديدًا (يُقارَن تلقائيًا بالأوصاف الموجودة قبل الإضافة)</label>
+                <label class="hia-lbl" for="hiaNewDesc">لا يوجد وصف مناسب؟ اكتب وصفًا جديدًا (يُقارَن تلقائيًا بالأوصاف الموجودة قبل الإضافة)</label>
                 <div style="display:flex;gap:8px;flex-wrap:wrap"><textarea id="hiaNewDesc" rows="2" class="hia-in" style="flex:1;min-width:220px" placeholder="نص الوصف الجديد"></textarea>
                 <button type="button" id="hiaAddDesc" class="hia-btn hia-btn-ghost" style="align-self:flex-start">➕ إضافة كوصف جاهز</button></div>
                 <div id="hiaNewDescMsg" style="margin-top:8px"></div>
               </div>
             </section>
-            <div id="hiaErr" style="color:#dc2626;font-weight:700;min-height:18px"></div>
-            <div style="display:flex;gap:10px;justify-content:flex-start">
-              <button type="button" id="hiaSave" class="hia-btn hia-btn-primary" style="min-width:140px">حفظ الموافقة</button>
-              <button type="button" id="hiaCancel" class="hia-btn hia-btn-ghost">إلغاء</button>
-            </div>
+          </div>
+          <div class="hia-foot">
+            <button type="button" id="hiaSave" class="hia-btn hia-btn-primary" style="min-width:140px">حفظ الموافقة</button>
+            <button type="button" id="hiaCancel" class="hia-btn hia-btn-ghost">إلغاء</button>
+            <div id="hiaErr" role="alert" style="color:#dc2626;font-weight:700;font-size:13px;flex:1;min-width:180px"></div>
           </div>
         </div>`;
         document.body.appendChild(ov);
+        M.prevOverflow = document.body.style.overflow; document.body.style.overflow = 'hidden';   // the page behind never scrolls
         document.addEventListener('keydown', onEsc);
         wireModal();
         // descriptions load in the background; the rest of the form is usable immediately
@@ -353,9 +407,8 @@
     }
 
     function wireModal() {
-        $('hiaClose').onclick = $('hiaCancel').onclick = closeModal;
-        $('hiaOverlay').addEventListener('mousedown', e => { if (e.target.id === 'hiaOverlay') e.target.dataset.down = '1'; });
-        $('hiaOverlay').addEventListener('mouseup', e => { if (e.target.id === 'hiaOverlay' && e.target.dataset.down) closeModal(); });
+        $('hiaClose').onclick = $('hiaCancel').onclick = () => { closeModal(); };
+        // NOTE: clicking the dark backdrop deliberately does nothing — it used to close the dialog (and lose the data) when the scroll bar was touched
 
         // patient search (debounced, stale responses ignored)
         $('hiaPatientQ').addEventListener('input', debounce(async () => {
@@ -375,22 +428,51 @@
             const p = ($('hiaPatientRes')._rows || []).find(x => String(x.id) === row.dataset.pid); if (p) choosePatient(p);
         });
 
-        // approval number
-        const num = $('hiaNum');
-        num.addEventListener('input', () => {
-            const pos = num.selectionStart; num.value = num.value.toUpperCase().replace(/\s+/g, ''); try { num.setSelectionRange(pos, pos); } catch (_) {}
-            const h = $('hiaNumHint'); if (!num.value) { h.textContent = ''; return; }
-            const v = validateApprovalNumber(num.value);
-            h.style.color = v.ok ? '#16a34a' : '#dc2626';
-            h.textContent = v.ok ? (v.year === new Date().getFullYear() ? '✓ الصيغة صحيحة' : `✓ الصيغة صحيحة — سنة ${v.year} تختلف عن السنة الحالية`) : 'الصيغة: السنة (4 أرقام) - ثم أحرف/أرقام';
-        });
-        num.addEventListener('blur', debounce(async () => {
-            const v = validateApprovalNumber(num.value); if (!v.ok) return;
+        // approval number = fixed prefix (editable) + SUFFIX_LEN digits
+        const pre = $('hiaNumPrefix'), suf = $('hiaNumSuffix');
+        const toLatinDigits = t => String(t ?? '').replace(/[٠-٩]/g, d => AR_DIGITS.indexOf(d)).replace(/[۰-۹]/g, d => FA_DIGITS.indexOf(d));
+        const setHint = (msg, ok) => { const h = $('hiaNumHint'); h.style.color = ok === true ? '#16a34a' : ok === false ? '#dc2626' : '#64748b'; h.textContent = msg || ''; };
+        const refreshNum = () => {
+            const sfx = suf.value, full = fullNumber();
+            $('hiaNumPreview').textContent = sfx ? full : '';
+            if (!sfx) { setHint(''); return; }
+            if (sfx.length < SUFFIX_LEN) { setHint(`${sfx.length} من ${SUFFIX_LEN} أرقام`, null); return; }
+            const v = validateApprovalNumber(full);
+            if (!v.ok) { setHint('الجزء الثابت غير صحيح — يجب أن يبدأ بالسنة (4 أرقام) ثم - ثم أحرف/أرقام', false); return; }
+            setHint(v.year === new Date().getFullYear() ? '✓ الصيغة صحيحة' : `✓ الصيغة صحيحة — سنة ${v.year} تختلف عن السنة الحالية`, true);
+            checkDup(v.value);
+        };
+        const checkDup = debounce(async value => {
+            const seq = ++M.numSeq;
             try {
-                const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,patients(name)&approval_number=eq.${encodeURIComponent(v.value)}&limit=1`, { headers: hdrs() });
-                if (r.data && r.data.length) { const h = $('hiaNumHint'); h.style.color = '#dc2626'; h.textContent = `⚠ رقم الموافقة مسجل بالفعل${r.data[0].patients?.name ? ' للمريض ' + r.data[0].patients.name : ''}`; }
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,patients(name)&approval_number=eq.${encodeURIComponent(value)}&limit=1`, { headers: hdrs() });
+                if (seq !== M.numSeq || fullNumber() !== value) return;
+                if (r.data && r.data.length) setHint(`⚠ رقم الموافقة مسجل بالفعل${r.data[0].patients?.name ? ' للمريض ' + r.data[0].patients.name : ''}`, false);
             } catch (_) { /* the save-time check is authoritative */ }
-        }, 50));
+        }, 300);
+        suf.addEventListener('input', () => {
+            let t = toLatinDigits(suf.value).toUpperCase().replace(/\s+/g, '');
+            // a whole approval number pasted/typed here: split the fixed part off
+            const P = pre.value.trim().toUpperCase();
+            if (P && t.startsWith(P)) t = t.slice(P.length);
+            else { const m = t.match(new RegExp(`^(\\d{4}-[0-9A-Z]*?)(\\d{${SUFFIX_LEN}})$`)); if (m) { pre.value = m[1]; savePrefix(m[1]); t = m[2]; } }
+            suf.value = t.replace(/\D/g, '').slice(0, SUFFIX_LEN);
+            refreshNum();
+        });
+        suf.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('hiaIssue').focus(); } });
+        $('hiaPrefixEdit').onclick = () => {
+            if (pre.readOnly) { pre.readOnly = false; pre.focus(); pre.select(); $('hiaPrefixEdit').textContent = '🔒'; $('hiaPrefixEdit').title = 'تثبيت الجزء الثابت'; }
+            else { lockPrefix(); }
+        };
+        function lockPrefix() {
+            const v = pre.value.trim().toUpperCase().replace(/\s+/g, '');
+            if (!/^\d{4}-[0-9A-Z]+$/.test(v)) { setHint('الجزء الثابت غير صحيح — مثال: ' + defaultPrefix(), false); pre.focus(); return false; }
+            pre.value = v; savePrefix(v); pre.readOnly = true; $('hiaPrefixEdit').textContent = '✏️'; $('hiaPrefixEdit').title = 'تعديل الجزء الثابت';
+            refreshNum(); suf.focus(); return true;
+        }
+        pre.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); lockPrefix(); } });
+        pre.addEventListener('input', () => { pre.value = pre.value.toUpperCase().replace(/\s+/g, ''); refreshNum(); });
+        refreshNum();
 
         // dates
         const refreshDur = () => {
@@ -425,6 +507,7 @@
         M.patient = p; $('hiaPatientRes').style.display = 'none'; $('hiaPatientQ').value = '';
         $('hiaPatientChosen').innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;padding:8px 12px"><div><b>${esc(p.name)}</b> <span dir="ltr" style="color:#64748b;font-size:12px">${esc(p.national_id || '')}</span></div><button type="button" id="hiaChange" class="hia-chip" style="background:#fff;color:#4338ca;border-color:#c7d2fe">تغيير</button></div>`;
         $('hiaChange').onclick = () => { M.patient = null; $('hiaPatientChosen').innerHTML = ''; $('hiaInsBar').innerHTML = ''; $('hiaPatientQ').focus(); };
+        setTimeout(() => { const n = $('hiaNumSuffix'); if (n && !n.value) n.focus(); }, 0);   // next thing to type is the approval number
         const bar = $('hiaInsBar');
         if (window.HIPatientInsurance) window.HIPatientInsurance.mountBar(bar, p.id).then(() => { if (bar && bar.firstElementChild) { const s = bar.querySelector('span[style*="92400e"]'); if (s) s.textContent = 'سيُطلب إدخاله إلزاميًا عند حفظ الموافقة'; } });
     }
@@ -493,10 +576,13 @@
         if (M.saving) return;
         const err = m => { const el = $('hiaErr'); if (el) el.textContent = m || ''; };
         err('');
-        const pid = M.patient?.id, rawNum = $('hiaNum').value, issue = $('hiaIssue').value, expiry = $('hiaExpiry').value;
+        const pid = M.patient?.id, sfx = ($('hiaNumSuffix').value || '').trim(), rawNum = fullNumber(), issue = $('hiaIssue').value, expiry = $('hiaExpiry').value;
         let desc = M.desc;
         if (!pid) return err('اختر المريض أولًا');
-        if (!rawNum.trim() || !issue || !expiry) return err('أكمل رقم الموافقة وتاريخي الإصدار والانتهاء');
+        if (!$('hiaNumPrefix').readOnly) return err('ثبّت الجزء الثابت من رقم الموافقة أولًا (زر 🔒) أو اضغط Enter');
+        if (!sfx) { $('hiaNumSuffix').focus(); return err('أدخل رقم الموافقة'); }
+        if (!new RegExp(`^\\d{${SUFFIX_LEN}}$`).test(sfx)) { $('hiaNumSuffix').focus(); return err(`رقم الموافقة يجب أن يتكون من ${SUFFIX_LEN} أرقام بعد الجزء الثابت`); }
+        if (!issue || !expiry) return err('أكمل تاريخي الإصدار والانتهاء');
         const v = validateApprovalNumber(rawNum); if (!v.ok) return err(v.message);
         if (expiry < issue) return err('تاريخ الانتهاء قبل تاريخ الإصدار');
         if (v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
@@ -534,7 +620,7 @@
 
             if (window.HIDiagnosis) { try { await window.HIDiagnosis.inheritForPatient(pid, M.patient?.national_id); } catch (_) { /* best effort */ } }   // v8: the new approval gets the patient's known diagnosis
             D.invalidate();                                              // the new approval changes the usage counts
-            closeModal();
+            closeModal(true);
             if (typeof window.loadDashboard === 'function') { try { await window.loadDashboard(); } catch (_) {} }
             await loadApprovals();
             toast('تمت الإضافة', 'success');
@@ -651,8 +737,22 @@
         });
     }
 
-    async function mountToolbar(box) {
-        if ($('hiaToolbar')) return;
+    // hide add-approval buttons that index.html declares with an inline onclick (they would duplicate #hiaNew)
+    function hideLegacyAddButtons() {
+        document.querySelectorAll('[onclick]').forEach(el => {
+            if (el.id === 'hiaNew' || el.closest('#hiaOverlay') || el.closest('#hiaToolbar')) return;
+            if (/^\s*(?:window\.)?(?:showAddApprovalModal|addApproval)\s*\(/.test(el.getAttribute('onclick') || '')) { el.style.display = 'none'; el.dataset.hiaHidden = '1'; }
+        });
+    }
+    let mounting = null;
+    function mountToolbar(box) {
+        const cur = $('hiaToolbar');
+        if (cur && cur.nextElementSibling === box) return Promise.resolve();   // already mounted right above this list
+        if (mounting) return mounting;                                         // single-flight: concurrent loads share one mount
+        mounting = mountToolbarOnce(box).finally(() => { mounting = null; });
+        return mounting;
+    }
+    async function mountToolbarOnce(box) {
         injectStyles();
         const bar = document.createElement('div'); bar.id = 'hiaToolbar'; bar.dir = 'rtl'; bar.className = 'hia-card'; bar.style.cssText = 'padding:14px;margin-bottom:14px';
         let laws = []; try { laws = window.HIPatientInsurance ? await window.HIPatientInsurance.getLawOptions() : []; } catch (_) {}
@@ -679,6 +779,7 @@
             <div style="display:flex;align-items:flex-end"><button type="button" id="hiaReset" class="hia-btn hia-btn-ghost" style="width:100%">إعادة ضبط</button></div>
           </div>
           <div id="hiaChips" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"></div>`;
+        document.querySelectorAll('#hiaToolbar').forEach(n => n.remove());     // never two toolbars (= never two «موافقة جديدة» buttons)
         box.parentNode.insertBefore(bar, box);
         const reload = () => { L.page = 1; loadApprovals(); };
         const rerender = () => { L.page = 1; render(); };
@@ -702,7 +803,8 @@
             const [k, v] = c.dataset.chip.split(':');
             if (k === 'status') { L.status = v; $('hiaStatus').value = v; reload(); } else if (k === 'ins') { L.ins = v; $('hiaIns').value = v; rerender(); }
         });
-        box.addEventListener('click', e => {
+        const wiredBefore = box._hiaWired; box._hiaWired = true;
+        if (!wiredBefore) box.addEventListener('click', e => {
             const th = e.target.closest('th[data-sort]');
             if (th) { const k = th.dataset.sort; if (L.sort === k) L.dir = L.dir === 'asc' ? 'desc' : 'asc'; else { L.sort = k; L.dir = (k === 'id' || k.endsWith('_date')) ? 'desc' : 'asc'; } $('hiaSort').value = L.sort; sortChanged(); return; }
             const ed = e.target.closest('[data-hi-edit-patient]');
@@ -710,6 +812,9 @@
             const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
             const cp = e.target.closest('[data-copy]'); if (cp && navigator.clipboard) { navigator.clipboard.writeText(cp.dataset.copy).then(() => toast('تم النسخ', 'success')); }
         });
+        // a re-mounted toolbar starts from the current filter state, not from defaults
+        $('hiaQ').value = L.q; $('hiaMode').value = L.mode; $('hiaStatus').value = L.status; $('hiaIns').value = L.ins; $('hiaLaw').value = L.law;
+        $('hiaDateField').value = L.dateField; $('hiaFrom').value = L.from; $('hiaTo').value = L.to; $('hiaSort').value = L.sort; $('hiaSize').value = String(L.size);
         L.mounted = true;
     }
     // server-side sort needs a re-fetch only when the capped set could differ (big sets); small sets sort locally
@@ -770,6 +875,7 @@
     async function loadApprovals() {
         const box = $('approvalsList'); if (!box) return;
         await mountToolbar(box);
+        hideLegacyAddButtons();
         const seq = ++L.seq;
         box.innerHTML = '<div class="hia-card" style="padding:30px;text-align:center;color:#94a3b8">جاري التحميل…</div>';
         try {
