@@ -1,6 +1,11 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.10 — SEGMENTED DISPENSING DATE: fixed read-only current year + empty MM + DD parts; auto-jump month→day, ← → ↑ ↓ keys, paste support (see mountDateField).
+ * v4.9 — PRICES KEEP TWO DECIMALS: all price parsing / rounding / display uses local helpers (pnum, round2, money2) → 17.6 is shown and saved as 17.60, never as 18.
+ * v4.8 — MOST-USED ITEMS FIRST: the service search ranks items by how often they were dispensed (last POP_SAMPLE purchase lines). Relevance still wins when text is typed;
+ *        popularity breaks ties, and orders the list when nothing is typed. Items above POP_BADGE uses get a «🔥 شائع» tag. Counts are cached in localStorage (6h) and refreshed in the background.
+ *        Bundle loading is now paged (previously silently truncated at 1000 bundle items).
  * v4.7 — (1) BUNDLES: the saved bundles (hi_bundles + hi_bundle_items, built in «تكوين الحِزم») appear as one-click buttons above the service search.
  *            One click copies ALL the bundle's items into the cart with the bundle quantities and the CURRENT catalogue price; a warning banner asks the user to
  *            review quantities/prices (every line stays editable), delete the lines he does not want in this bill, or add other items the normal way. Nothing is saved until «حفظ».
@@ -47,6 +52,11 @@
 
     if (!window.RCM) { console.error('purchases-enhanced: shared-utils.js (window.RCM) is required'); return; }
     const U = window.RCM;
+    // v4.9 · PRICES KEEP THEIR PIASTRES — local number helpers, so a price such as 17.6 is read as 17.60 and never rounded to 18
+    // (independent of any rounding inside the shared window.RCM helpers).
+    const pnum   = v => { if (v == null || v === '') return 0; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/,/g, '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).trim()); return isFinite(n) ? n : 0; };
+    const round2 = v => Math.round((pnum(v) + Number.EPSILON) * 100) / 100;
+    const money2 = (v, d) => { const k = (d == null ? 2 : d); return pnum(v).toLocaleString('en-US', { minimumFractionDigits: k, maximumFractionDigits: k }); };
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const $ = id => document.getElementById(id);
     const MAX_DROPDOWN = 60;
@@ -154,7 +164,7 @@
     function storageSet(k, v) { try { window.localStorage.setItem(k, v); } catch (_) { /* private mode — ignore */ } }
 
     function effPrice(r) {
-        const pub = U.num(r.public_price), hi = U.num(r.hi_price);
+        const pub = pnum(r.public_price), hi = pnum(r.hi_price);
         if (PRICE_MODE === 'hi' && hi > 0) return { v: hi, src: 'hi' };
         return pub > 0 ? { v: pub, src: PRICE_MODE === 'hi' ? 'public-fallback' : 'public' } : { v: 0, src: 'none' };
     }
@@ -208,6 +218,7 @@
         const ok = isRealISO(inp.value);
         inp.classList.toggle('pe-date-ok', ok);
         inp.classList.toggle('pe-date-bad', !ok);
+        const sg = $('hiDateSegs'); if (sg) { sg.classList.toggle('pe-date-ok', ok); sg.classList.toggle('pe-date-bad', !ok); }
     }
     function resetDispenseDate() {
         const inp = $('purchaseDate'); if (!inp) return;
@@ -238,38 +249,106 @@
         if (!deleting && sepEnd && Y.length === 4 && D.length !== 2 && (M.length === 0 || M.length === 2)) out += '-';
         return out;
     }
+    // ── v4.10 · SEGMENTED DISPENSING DATE:  [2026 fixed] - [MM] - [DD] ──
+    // The year is the current year, read-only and never removed. The cursor starts on the MONTH (empty): type 1 0 → it jumps to the day by itself → type 2 8 → done.
+    //   ← / → move between the parts · ↑ / ↓ change the value · «/» «-» «.» or space = next part · Backspace on an empty day goes back to the month.
+    //   Year part: only ↑ / ↓ can change it (for a dispensing made in December and entered in January). The real #purchaseDate input stays the single source of truth
+    //   (same .value API as before: «YYYY-MM-DD», or incomplete → refused at save), so every other part of the module works unchanged.
     function mountDateField() {
         const inp = $('purchaseDate'); if (!inp || inp.dataset.hiDate) return;
         inp.dataset.hiDate = '1';
         const keep = isRealISO(inp.value) ? inp.value : '';
-        try { inp.type = 'text'; } catch (_) { /* very old browser: stays a date input */ }
-        inp.removeAttribute('min'); inp.removeAttribute('max');
-        inp.setAttribute('inputmode', 'numeric'); inp.setAttribute('maxlength', '10'); inp.setAttribute('autocomplete', 'off');
-        inp.setAttribute('placeholder', yearPrefix() + 'MM-DD'); inp.dir = 'ltr'; inp.style.textAlign = 'left';
-        // wrapper: [text field][📅] + hidden native calendar + reminder line
+        try { inp.type = 'text'; } catch (_) { /* stays a date input — still hidden below */ }
+        inp.removeAttribute('min'); inp.removeAttribute('max'); inp.removeAttribute('required');
+        inp.style.display = 'none'; inp.tabIndex = -1; inp.setAttribute('aria-hidden', 'true');
+        const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
         const wrap = document.createElement('div'); wrap.id = 'hiDateWrap'; wrap.style.cssText = 'display:flex;gap:6px;align-items:stretch;position:relative';
         inp.parentNode.insertBefore(wrap, inp); wrap.appendChild(inp);
-        inp.style.flex = '1 1 auto'; inp.style.minWidth = '0';
-        const cal = document.createElement('button'); cal.type = 'button'; cal.id = 'hiDateCal'; cal.title = 'اختيار التاريخ من التقويم'; cal.textContent = '📅';
+        const segs = document.createElement('div'); segs.id = 'hiDateSegs'; segs.className = 'hi-segs'; segs.dir = 'ltr';
+        segs.innerHTML = '<input id="hiDateY" class="hi-seg y" readonly tabindex="-1" size="4" aria-label="السنة (ثابتة)" title="السنة ثابتة — ↑ ↓ لتغييرها عند الضرورة">' +
+            '<span class="hi-sep">-</span><input id="hiDateM" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="MM" autocomplete="off" aria-label="الشهر">' +
+            '<span class="hi-sep">-</span><input id="hiDateD" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="DD" autocomplete="off" aria-label="اليوم">';
+        wrap.appendChild(segs);
+        const Y = segs.querySelector('#hiDateY'), M = segs.querySelector('#hiDateM'), D = segs.querySelector('#hiDateD');
+        const cal = document.createElement('button'); cal.type = 'button'; cal.id = 'hiDateCal'; cal.tabIndex = -1; cal.title = 'اختيار التاريخ من التقويم'; cal.textContent = '📅';
         const pk = document.createElement('input'); pk.type = 'date'; pk.id = 'hiDatePicker'; pk.tabIndex = -1; pk.setAttribute('aria-hidden', 'true');
         pk.style.cssText = 'position:absolute;opacity:0;pointer-events:none;width:1px;height:1px;left:0;bottom:0;padding:0;border:0';
         wrap.appendChild(cal); wrap.appendChild(pk);
         const hint = document.createElement('div'); hint.id = 'hiDateHint'; hint.dir = 'rtl';
-        hint.innerHTML = '⚠ تاريخ الصرف <b>لا يُملأ تلقائياً</b> — اكتب الشهر واليوم أو اختر من 📅. لن يُحفظ الصرف قبل إدخال التاريخ الصحيح.';
+        hint.innerHTML = '⚠ تاريخ الصرف <b>لا يُملأ تلقائياً</b> — السنة ثابتة: اكتب <b>الشهر</b> ثم <b>اليوم</b> (ينتقل المؤشر تلقائياً) · الأسهم ← → للتنقل و ↑ ↓ لتغيير القيمة.';
         wrap.parentNode.insertBefore(hint, wrap.nextSibling);
-        inp.value = keep || yearPrefix(); markDate();
+
+        const digits = v => String(v || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\D/g, '');
+        const setNative = v => proto.set.call(inp, v);
+        const compose = () => Y.value + '-' + M.value + (D.value ? '-' + D.value : '');
+        function fill(v) {                                          // value written by other code («2026-», «2026-10-28», a recalled bill's date) → segments
+            const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ''), y = /^(\d{4})/.exec(v || '');
+            Y.value = m ? m[1] : (y ? y[1] : String(new Date().getFullYear()));
+            M.value = m ? m[2] : ''; D.value = m ? m[3] : '';
+        }
+        function commit() {                                         // segments → the real input + readiness + colour
+            setNative(compose()); markDate();
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            if (isRealISO(inp.value)) inp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        Object.defineProperty(inp, 'value', { configurable: true, get() { return proto.get.call(inp); }, set(v) { proto.set.call(inp, v); fill(String(v == null ? '' : v)); markDate(); } });
+        const go = (el, atEnd) => { el.focus(); setTimeout(() => { try { el.select(); } catch (_) { /* ignore */ } }, 0); };
+        window.hiFocusDate = () => go(M);
+
+        function onMonth() {
+            let v = digits(M.value), carry = '';
+            if (v.length === 1) { if (+v > 1) { M.value = '0' + v; commit(); go(D); return; } M.value = v; commit(); return; }
+            if (v.length >= 2) {
+                if (v[0] === '1' && +v[1] > 2) { M.value = '01'; carry = v.slice(1); }        // «1» then «5» = month 1, day starting with 5
+                else { M.value = v.slice(0, 2) === '00' ? '01' : v.slice(0, 2); carry = v.slice(2); }
+                commit(); go(D);
+                if (carry) { D.value = carry; onDay(); }
+                return;
+            }
+            M.value = ''; commit();
+        }
+        function onDay() {
+            let v = digits(D.value);
+            if (v.length === 1) { D.value = +v > 3 ? '0' + v : v; commit(); return; }
+            if (v.length >= 2) { let d = v.slice(0, 2); if (+d > 31) d = '31'; if (d === '00') d = '01'; D.value = d; commit(); return; }
+            D.value = ''; commit();
+        }
+        M.addEventListener('input', onMonth); D.addEventListener('input', onDay);
+        [M, D].forEach(el => { el.addEventListener('focus', () => setTimeout(() => { try { el.select(); } catch (_) { /* ignore */ } }, 0)); el.addEventListener('click', () => { try { el.select(); } catch (_) { /* ignore */ } }); });
+        Y.addEventListener('focus', () => { try { Y.select(); } catch (_) { /* ignore */ } });
+
+        const step = (el, d, lo, hi) => { const cur = parseInt(el.value, 10); let n = isNaN(cur) ? (d > 0 ? lo : hi) : cur + d; if (n > hi) n = lo; if (n < lo) n = hi; el.value = String(n).padStart(2, '0'); commit(); try { el.select(); } catch (_) { /* ignore */ } };
+        segs.addEventListener('keydown', ev => {
+            const el = ev.target, k = ev.key;
+            if (k === 'ArrowLeft')  { ev.preventDefault(); if (el === D) go(M); else if (el === M) go(Y); return; }
+            if (k === 'ArrowRight') { ev.preventDefault(); if (el === Y) go(M); else if (el === M) go(D); return; }
+            if (k === 'ArrowUp' || k === 'ArrowDown') {
+                ev.preventDefault(); const d = k === 'ArrowUp' ? 1 : -1;
+                if (el === M) step(M, d, 1, 12); else if (el === D) step(D, d, 1, 31);
+                else if (el === Y) { Y.value = String((parseInt(Y.value, 10) || new Date().getFullYear()) + d); commit(); try { Y.select(); } catch (_) { /* ignore */ } }
+                return;
+            }
+            if (el === Y) { if (k.length === 1 || k === 'Backspace' || k === 'Delete') ev.preventDefault(); return; }       // the year can never be typed over or erased
+            if (k === 'Backspace' && !el.value && el === D) { ev.preventDefault(); go(M); return; }
+            if (/^[\/\-.,\s]$/.test(k)) {                              // separator = "this part is finished"
+                ev.preventDefault();
+                if (el === M && M.value) { if (M.value.length === 1) M.value = '0' + M.value; commit(); go(D); }
+                else if (el === D && D.value.length === 1) { D.value = '0' + D.value; commit(); }
+            }
+        });
+        segs.addEventListener('paste', ev => {                          // «28/10/2026» or «2026-10-28» pasted into any part
+            const t = (ev.clipboardData && ev.clipboardData.getData('text')) || '';
+            let m = /(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/.exec(t), y, mo, d;
+            if (m) { y = m[1]; mo = m[2]; d = m[3]; } else if ((m = /(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/.exec(t))) { d = m[1]; mo = m[2]; y = m[3]; } else return;
+            ev.preventDefault(); Y.value = y; M.value = mo.padStart(2, '0'); D.value = d.padStart(2, '0'); commit(); go(D);
+        });
+
+        fill(keep || yearPrefix()); markDate();
         cal.addEventListener('click', () => {
             pk.value = isRealISO(inp.value) ? inp.value : '';
             try { if (pk.showPicker) pk.showPicker(); else { pk.focus(); pk.click(); } } catch (_) { pk.focus(); pk.click(); }
         });
-        pk.addEventListener('change', () => { if (pk.value) { inp.value = pk.value; markDate(); updateReady(); } });
-        inp.addEventListener('input', ev => {
-            const del = !!(ev.inputType && ev.inputType.indexOf('delete') === 0);
-            const v = maskDate(inp.value, del);
-            if (v !== inp.value) inp.value = v;
-            markDate();
-        });
-        inp.addEventListener('blur', () => { if (!/\d{4}/.test(inp.value)) inp.value = yearPrefix(); markDate(); });
+        pk.addEventListener('change', () => { if (pk.value) { inp.value = pk.value; markDate(); inp.dispatchEvent(new Event('input', { bubbles: true })); updateReady(); } });
     }
 
     function relabelDispenseDate() {
@@ -362,7 +441,7 @@
         if (my !== _histSeq) return;                                  // user picked another approval / closed the panel meanwhile
         if (!rows.length) { panel.innerHTML = '<div class="pe-hint">لا يوجد صرف سابق مسجَّل على هذه الموافقة</div>'; return; }
         const e = U.escapeHtml;
-        const total = rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
+        const total = rows.reduce((a, r) => a + pnum(r.qty) * pnum(r.price), 0);
         // one «bill» = the rows saved by ONE submission (same تاريخ الصرف + same وقت التسجيل); newest first
         const gmap = {};
         rows.forEach(r => { const k = (r.date || '') + '|' + (r.at || ''); (gmap[k] = gmap[k] || { date: r.date || '', at: r.at || '', by: r.by, rows: [] }).rows.push(r); });
@@ -370,22 +449,22 @@
         // The bill's CREATOR is the user of its OLDEST line (lines added later by an edit have higher ids and carry the editor's id),
         // so editing a bill can never turn the editor into its creator. The LAST EDIT is the newest edit stamp among the lines left.
         _histGroups.forEach(g => {
-            const first = g.rows.reduce((a, r) => (a == null || U.num(r.id) < U.num(a.id)) ? r : a, null);
+            const first = g.rows.reduce((a, r) => (a == null || pnum(r.id) < pnum(a.id)) ? r : a, null);
             if (first) { g.by = first.by; g.byId = first.byId; }
             const ed = g.rows.filter(r => r.editedAt).sort((a, b) => String(b.editedAt).localeCompare(String(a.editedAt)))[0];
             g.edit = ed ? { by: ed.editedBy, at: ed.editedAt } : null;
         });
         const detail = g => `<table>
               <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
-              <tbody>${g.rows.map(r => `<tr><td>${e(r.item)}</td><td class="c"><b>${e(r.qty)}</b></td><td class="c">${e(U.money(U.num(r.price), 2))}</td><td class="c"><b>${e(U.money(U.num(r.qty) * U.num(r.price), 2))}</b></td></tr>`).join('')}</tbody></table>`;
+              <tbody>${g.rows.map(r => `<tr><td>${e(r.item)}</td><td class="c"><b>${e(r.qty)}</b></td><td class="c">${e(money2(pnum(r.price), 2))}</td><td class="c"><b>${e(money2(pnum(r.qty) * pnum(r.price), 2))}</b></td></tr>`).join('')}</tbody></table>`;
         const lines = _histGroups.map((g, gi) => {
-            const gt = g.rows.reduce((a, r) => a + U.num(r.qty) * U.num(r.price), 0);
+            const gt = g.rows.reduce((a, r) => a + pnum(r.qty) * pnum(r.price), 0);
             return `<div class="pe-bill">
               <div class="pe-bill-head" data-act="togglebill" data-gi="${gi}">
                 <span class="pe-bill-arrow">◂</span>
                 <b>${e(g.date || 'بدون تاريخ')}</b>
                 <span>${g.rows.length} بند</span>
-                <span>${e(U.money(gt, 2))} ج.م</span>
+                <span>${e(money2(gt, 2))} ج.م</span>
                 <span class="m">👤 أنشأه: <b>${e(g.by)}</b> · ${e(AUD.cairoTime(g.at))}</span>
                 ${g.edit ? `<span class="m pe-edited">✏️ آخر تعديل: <b>${e(g.edit.by)}</b> · ${e(AUD.cairoTime(g.edit.at))}</span>` : ''}
                 <button type="button" class="pe-recall pe-recall-new" data-act="recall" data-mode="copy" data-gi="${gi}">📋 صرف جديد من هذا الصرف</button>
@@ -397,7 +476,7 @@
         panel.innerHTML = `
           <div class="pe-hist">
             <div class="pe-hist-top"><b>سجل الصرف السابق على هذه الموافقة</b>
-              <span>${_histGroups.length} صرف · ${rows.length} سطر · إجمالي القيمة ${e(U.money(total, 2))} ج.م</span></div>
+              <span>${_histGroups.length} صرف · ${rows.length} سطر · إجمالي القيمة ${e(money2(total, 2))} ج.م</span></div>
             <div class="pe-hist-scroll">${lines}</div>
           </div>`;
     }
@@ -446,11 +525,11 @@
         window.cartItems = rows.slice().reverse().map(r => {
             const cat = r.service_item_id != null ? catById[r.service_item_id] : null;
             const typeName = r.custom_type_id ? _typeNames[String(r.custom_type_id)] : (cat && cat._type);
-            if (mode === 'edit') orig[r.id] = { quantity: U.num(r.qty), unit_price: U.round2(r.price), service_date: r.date };
+            if (mode === 'edit') orig[r.id] = { quantity: pnum(r.qty), unit_price: round2(r.price), service_date: r.date };
             return {
                 ...(mode === 'edit' ? { _pid: r.id } : {}),
-                service_item_id: r.service_item_id || null, item_name: r.name, quantity: U.num(r.qty), unit_price: U.round2(r.price),
-                total: U.round2(U.num(r.qty) * U.num(r.price)), list_price: null, type_name: typeName ? catUI(typeName).label : '',
+                service_item_id: r.service_item_id || null, item_name: r.name, quantity: pnum(r.qty), unit_price: round2(r.price),
+                total: round2(pnum(r.qty) * pnum(r.price)), list_price: null, type_name: typeName ? catUI(typeName).label : '',
                 custom_item_name: r.custom_item_name, custom_type_id: r.custom_type_id, stay_from: r.stay_from, stay_to: r.stay_to
             };
         });
@@ -479,8 +558,8 @@
         const dateChanged = serviceDate !== _edit.date;
         const patches = items.filter(i => i._pid != null).map(i => {
             const o = _edit.rows[i._pid]; const body = {};
-            if (U.num(i.quantity) !== o.quantity) body.quantity = i.quantity;
-            if (U.round2(i.unit_price) !== o.unit_price) body.unit_price = i.unit_price;
+            if (pnum(i.quantity) !== o.quantity) body.quantity = i.quantity;
+            if (round2(i.unit_price) !== o.unit_price) body.unit_price = i.unit_price;
             if (dateChanged) body.service_date = serviceDate;
             return Object.keys(body).length ? { id: i._pid, body } : null;
         }).filter(Boolean);
@@ -705,10 +784,17 @@
         /* v4.7 dispensing date */
         #purchaseForm #purchaseDate.pe-date-bad{border-color:#f59e0b;background:#fffbeb}
         #purchaseForm #purchaseDate.pe-date-ok{border-color:#10b981;background:#f0fdf4}
+        .hi-segs{display:flex;align-items:center;gap:2px;flex:1 1 auto;min-width:0;border:1.5px solid #cbd5e1;border-radius:12px;padding:6px 14px;background:#fff;font-size:17px;direction:ltr}
+        .hi-segs:focus-within{border-color:#6366f1;box-shadow:0 0 0 3px #c7d2fe}
+        .hi-segs.pe-date-bad{border-color:#f59e0b;background:#fffbeb}.hi-segs.pe-date-ok{border-color:#10b981;background:#f0fdf4}
+        .hi-segs .hi-seg{border:0!important;outline:0!important;box-shadow:none!important;background:transparent!important;text-align:center;font-weight:800;padding:2px 0!important;margin:0!important;width:3.2ch!important;min-width:0}
+        .hi-segs .hi-seg.y{width:4.8ch!important;color:#475569;cursor:default;background:#f1f5f9!important;border-radius:6px!important}
+        .hi-segs .hi-seg::placeholder{color:#cbd5e1;font-weight:600}.hi-sep{color:#94a3b8;font-weight:700}
         #hiDateCal{flex:0 0 auto;border:1.5px solid #c7d2fe;background:#eef2ff;border-radius:12px;padding:0 14px;cursor:pointer;font-size:19px;line-height:1}
         #hiDateCal:hover{background:#e0e7ff}
         #hiDateHint{margin-top:5px;font-size:11.5px;line-height:1.7;color:#92400e}
         /* v4.7 bundles */
+        .pe-tag.hot{background:#ffedd5;color:#9a3412}
         #hiBundleBox:not(:empty){margin:2px 0 12px}
         .pe-bd{border:1px solid #99f6e4;background:linear-gradient(180deg,#f0fdfa,#f8fffe);border-radius:14px;padding:10px 14px}
         .pe-bd-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:#475569}
@@ -804,6 +890,44 @@
         }
     }
 
+    // ── v4.8 · item popularity — items that appear most in saved bills come first in the search list ──
+    // Counts how often each catalogue item was dispensed in the most recent POP_SAMPLE purchase lines («صنف آخر» lines have no id and are skipped).
+    // Cached in localStorage for POP_TTL_MS so opening the screen never waits for it; refreshed in the background.
+    const POP_SAMPLE = 8000, POP_TTL_MS = 6 * 3600 * 1000, POP_KEY = 'hiItemPop_v1', POP_BADGE = 5;
+    function applyPopularity(rows, map) {
+        (rows || []).forEach(r => { r._pop = map ? (map[String(r.id)] || 0) : 0; });
+    }
+    let _popBusy = false;
+    async function refreshPopularity() {
+        if (_popBusy) return; _popBusy = true;
+        try {
+            const H = { headers: window.getHeaders() };
+            const counts = {};
+            for (let off = 0; off < POP_SAMPLE; off += PAGE) {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id&service_item_id=not.is.null&order=id.desc&limit=${PAGE}&offset=${off}`, H);
+                const d = Array.isArray(r.data) ? r.data : [];
+                d.forEach(x => { const k = String(x.service_item_id); counts[k] = (counts[k] || 0) + 1; });
+                if (d.length < PAGE) break;
+            }
+            storageSet(POP_KEY, JSON.stringify({ at: Date.now(), map: counts }));
+            window.__hiPop = counts;
+            applyPopularity(window.allServiceItemsForSearch, counts);
+            _lastRenderKey = null;                                   // next dropdown render uses the new order
+        } catch (e) { console.warn('item popularity could not be loaded', e?.message); }
+        finally { _popBusy = false; }
+    }
+    function initPopularity(rows) {
+        let cached = null;
+        try { cached = JSON.parse(storageGet(POP_KEY) || 'null'); } catch (_) { cached = null; }
+        if (cached && cached.map) { window.__hiPop = cached.map; applyPopularity(rows, cached.map); }
+        if (!cached || !cached.at || Date.now() - cached.at > POP_TTL_MS) refreshPopularity();     // background, never awaited
+    }
+    window.hiRefreshItemPopularity = refreshPopularity;      // also usable from the bundle builder / console
+    // the bundle builder fires this after every save / edit / toggle / delete → the one-click bundle buttons reload without a page refresh
+    // the price tab of the bundle builder fires this after it updates hi_price → reload the catalogue so new prices are proposed immediately
+    window.addEventListener('hi-prices-changed', () => { ensureCatalog(true).catch(() => {}); });
+    window.addEventListener('hi-bundles-changed', () => { _bundles = null; loadBundles(true).then(renderBundleBox).catch(() => {}); });
+
     async function ensureCatalog(force) {
         // purchases.service_item_id references service_items_backup (not service_items): always use this FK-backed catalogue.
         if (force) window.__purchaseCatalogPromise = null;
@@ -841,6 +965,7 @@
                 rows.sort((a, b) => String(a.item_name || '').localeCompare(String(b.item_name || ''), 'ar'));
                 window.allServiceItemsForSearch = rows;
                 window.allServiceItems = rows;
+                initPopularity(rows);
                 _loadInfo = { count: rows.length, at: new Date(), error: null };
                 return rows;
             })().catch(error => {
@@ -1087,22 +1212,23 @@
         return norm(term) ? clean(term).toLowerCase().split(/\s+/).filter(Boolean) : [];
     }
 
+    const popDesc = (a, b) => ((b._pop || 0) - (a._pop || 0));        // v4.8: most frequently dispensed first (Array.sort is stable → ties keep the alphabetical order)
     function searchItems(term, typeId) {
         let list = window.allServiceItemsForSearch || [];
         if (typeId) list = list.filter(i => String(i.type_id) === String(typeId));
         const w = parseWild(term);
         if (w) {
-            if (!w.segs.length) return list;                          // only stars typed → everything
+            if (!w.segs.length) return [...list].sort(popDesc);        // only stars typed → everything, popular first
             const hits = [];
             for (const i of list) {
                 const span = wildMatch(i._n || norm(i.item_name), w);
                 if (span >= 0) hits.push([span, i]);
             }
-            hits.sort((a, b) => a[0] - b[0]);                         // tightest match first; ties keep the alphabetical order
+            hits.sort((a, b) => (a[0] - b[0]) || popDesc(a[1], b[1]));   // tightest match first; ties → most used, then alphabetical
             return hits.map(x => x[1]);
         }
         const n = norm(term);
-        if (!n) return list;
+        if (!n) return [...list].sort(popDesc);                       // nothing typed → the most used items (of the chosen category) on top
         const toks = n.split(' ');
         const scored = [];
         for (const i of list) {
@@ -1115,7 +1241,7 @@
             }
             if (ok) scored.push([score, i]);
         }
-        scored.sort((a, b) => b[0] - a[0]);          // stable: equal scores keep the alphabetical order
+        scored.sort((a, b) => (b[0] - a[0]) || popDesc(a[1], b[1]));   // best match first; equal matches → most used first, then alphabetical
         return scored.map(x => x[1]);
     }
 
@@ -1135,7 +1261,7 @@
 
     function priceHtml(item) {
         if (!(item._price > 0)) return '<div class="pe-it-price none">بدون سعر — أدخله يدويًا</div>';
-        return `<div class="pe-it-price">${U.money(item._price, 2)}<small>ج.م${item._psrc === 'public-fallback' ? ' · سعر عام' : ''}</small></div>`;
+        return `<div class="pe-it-price">${money2(item._price, 2)}<small>ج.م${item._psrc === 'public-fallback' ? ' · سعر عام' : ''}</small></div>`;
     }
 
     function itemRowHtml(item, tokens) {
@@ -1148,6 +1274,7 @@
                     ${item.variant_label ? `<span class="pe-tag var">${e(item.variant_label)}</span>` : ''}
                     ${item._psrc === 'public-fallback' ? '<span class="pe-tag fb">لا يوجد سعر تأمين</span>' : ''}
                     ${item.price_review ? '<span class="pe-tag warn">⚠ يحتاج مراجعة</span>' : ''}
+                    ${(item._pop || 0) >= POP_BADGE ? `<span class="pe-tag hot" title="صُرف ${item._pop} مرة في الفواتير الأخيرة">🔥 شائع</span>` : ''}
                 </div>
             </div>
             ${priceHtml(item)}
@@ -1165,9 +1292,10 @@
                 <div class="pe-it-meta">
                     ${first._type ? `<span class="pe-tag">${e(catUI(first._type).label)}</span>` : ''}
                     <span class="pe-tag grp">${g.items.length} خيارات حسب ${e(dimOf(g.items))}</span>
+                    ${g.items.reduce((m, i) => m + (i._pop || 0), 0) >= POP_BADGE ? '<span class="pe-tag hot">🔥 شائع</span>' : ''}
                 </div>
             </div>
-            <div class="pe-it-price">${prices.length ? (lo === hi ? U.money(lo, 2) : 'من ' + U.money(lo, 2)) : 'بدون سعر'}<small>${prices.length && lo !== hi ? 'إلى ' + U.money(hi, 2) + ' ج.م ‹' : 'ج.م ‹'}</small></div>
+            <div class="pe-it-price">${prices.length ? (lo === hi ? money2(lo, 2) : 'من ' + money2(lo, 2)) : 'بدون سعر'}<small>${prices.length && lo !== hi ? 'إلى ' + money2(hi, 2) + ' ج.م ‹' : 'ج.م ‹'}</small></div>
         </div>`;
     }
 
@@ -1274,7 +1402,7 @@
                 const cnt = pool.filter(it => variantParts(it, depth)[lvl] === v).length;
                 return `<div class="pe-item-row pe-row pe-vstep-row" role="option" data-vi="${vi}">
                 <div style="min-width:0"><div class="pe-var-label">${e(v)}</div><div class="pe-it-meta"><span class="pe-tag grp">${cnt} خيارات ›</span></div></div>
-                <div class="pe-it-price">${ps.length ? (lo === hi ? U.money(lo, 2) : 'من ' + U.money(lo, 2)) : 'بدون سعر'}<small>${ps.length && lo !== hi ? 'إلى ' + U.money(hi, 2) + ' ج.م' : 'ج.م'}</small></div>
+                <div class="pe-it-price">${ps.length ? (lo === hi ? money2(lo, 2) : 'من ' + money2(lo, 2)) : 'بدون سعر'}<small>${ps.length && lo !== hi ? 'إلى ' + money2(hi, 2) + ' ج.م' : 'ج.م'}</small></div>
             </div>`;
             }).join('');
         }
@@ -1381,14 +1509,14 @@
         const f = $('hiStayFields'); if (f) f.style.display = on ? 'block' : 'none';
         const qty = $('cartQuantity'), sum = $('hiStaySum');
         if (!on) { if (qty) qty.readOnly = false; if (sum) sum.textContent = ''; return; }
-        const st = readStay(), price = U.num($('cartPrice') && $('cartPrice').value);
+        const st = readStay(), price = pnum($('cartPrice') && $('cartPrice').value);
         if (qty) { qty.readOnly = true; if (st.days > 0) qty.value = String(st.days); }
         if (!sum) return;
         const bad = !st.from || !st.to || st.days <= 0;
         sum.classList.toggle('bad', bad);
         if (st.from && st.to && st.to < st.from) { sum.textContent = '⚠ تاريخ النهاية قبل تاريخ البداية'; return; }
         sum.innerHTML = bad ? 'اختر تاريخ البداية وتاريخ النهاية لحساب المدة.'
-            : `مدة الإقامة: <b>${st.days}</b> يوم` + (price > 0 ? ` × ${U.money(price, 2)} = <b>${U.money(U.round2(st.days * price), 2)}</b> ج.م` : ' — أدخل سعر اليوم الواحد');
+            : `مدة الإقامة: <b>${st.days}</b> يوم` + (price > 0 ? ` × ${money2(price, 2)} = <b>${money2(round2(st.days * price), 2)}</b> ج.م` : ' — أدخل سعر اليوم الواحد');
     }
 
     function selectCustomItem() {
@@ -1407,11 +1535,11 @@
     }
     function updatePriceNote() {
         const el = $('hiQuoteDelta'); if (!el) return;
-        const cur = U.num($('cartPrice') && $('cartPrice').value);
-        if (_listPrice === null || !(cur > 0) || U.round2(cur) === U.round2(_listPrice)) { el.style.display = 'none'; el.textContent = ''; return; }
-        const diff = U.round2(cur - _listPrice), pct = _listPrice ? Math.round((diff / _listPrice) * 1000) / 10 : 0;
+        const cur = pnum($('cartPrice') && $('cartPrice').value);
+        if (_listPrice === null || !(cur > 0) || round2(cur) === round2(_listPrice)) { el.style.display = 'none'; el.textContent = ''; return; }
+        const diff = round2(cur - _listPrice), pct = _listPrice ? Math.round((diff / _listPrice) * 1000) / 10 : 0;
         el.style.display = 'block';
-        el.textContent = `⚠ تم تعديل السعر: المقترح ${U.money(_listPrice, 2)} ← ${U.money(cur, 2)} (${diff > 0 ? '+' : ''}${U.money(diff, 2)} ج.م، ${pct > 0 ? '+' : ''}${pct}%)`;
+        el.textContent = `⚠ تم تعديل السعر: المقترح ${money2(_listPrice, 2)} ← ${money2(cur, 2)} (${diff > 0 ? '+' : ''}${money2(diff, 2)} ج.م، ${pct > 0 ? '+' : ''}${pct}%)`;
     }
     async function renderQuote(item) {
         const box = quoteBox(); if (!box) return;
@@ -1422,7 +1550,7 @@
         if (_quoteItem !== item) return;                                   // another item was chosen meanwhile
         const b = item.price_basis_code ? bases[item.price_basis_code] : null;
         const hasPrice = item._price > 0;
-        const pub = U.num(item.public_price);
+        const pub = pnum(item.public_price);
         box.innerHTML = `<div class="pe-q">
             <div class="pe-q-top">
                 <div>
@@ -1432,8 +1560,8 @@
                         ${item.variant_label ? `<span class="pe-tag var">${e(item.variant_label)}</span>` : ''}
                     </div>
                 </div>
-                <div class="pe-q-price">${b ? 'عرض السعر — ' + e(b.title) + '<br>' : (item._psrc === 'hi' ? 'سعر التأمين المقترح<br>' : 'السعر المقترح<br>')}<b>${hasPrice ? U.money(item._price, 2) + ' ج.م' : 'غير محدد'}</b>${item.price_year ? ' <span>(أسعار ' + e(item.price_year) + ')</span>' : ''}
-                    ${item._psrc === 'hi' && pub > 0 && U.round2(pub) !== U.round2(item._price) ? `<br><span style="color:#94a3b8">السعر العام للمرجعية: ${U.money(pub, 2)}</span>` : ''}</div>
+                <div class="pe-q-price">${b ? 'عرض السعر — ' + e(b.title) + '<br>' : (item._psrc === 'hi' ? 'سعر التأمين المقترح<br>' : 'السعر المقترح<br>')}<b>${hasPrice ? money2(item._price, 2) + ' ج.م' : 'غير محدد'}</b>${item.price_year ? ' <span>(أسعار ' + e(item.price_year) + ')</span>' : ''}
+                    ${item._psrc === 'hi' && pub > 0 && round2(pub) !== round2(item._price) ? `<br><span style="color:#94a3b8">السعر العام للمرجعية: ${money2(pub, 2)}</span>` : ''}</div>
             </div>
             ${!hasPrice ? '<div class="pe-note">هذه الخدمة بدون سعر في القائمة — أدخل السعر يدويًا في خانة «السعر».</div>' : ''}
             ${item._psrc === 'public-fallback' ? '<div class="pe-note">لا يوجد سعر تأمين لهذه الخدمة — تم اقتراح السعر العام، راجعه قبل الإضافة.</div>' : ''}
@@ -1453,6 +1581,7 @@
     function unlockPrice() {
         const pi = document.getElementById('cartPrice'); if (!pi) return;
         pi.readOnly = false; pi.disabled = false;
+        pi.step = '0.01'; if (!pi.min) pi.min = '0';                 // v4.9: the price box accepts piastres (a step of 1 would flag 17.60 as invalid)
         pi.removeAttribute('readonly'); pi.removeAttribute('disabled');
         pi.style.pointerEvents = 'auto'; pi.style.userSelect = 'text';
         pi.classList.remove('bg-gray-100', 'cursor-not-allowed', 'opacity-50');
@@ -1467,7 +1596,7 @@
         hideExtras();
         if (it && it._gk && it.variant_label) { const pr = splitVariant(it.variant_label); _lastVariant = pr[pr.length - 1]; }     // remember the grade chosen for the next compound-price service
         let p = it ? it._price : price;
-        const listPrice = (p !== undefined && p !== null && p !== '' && U.num(p) > 0) ? U.num(p) : null;
+        const listPrice = (p !== undefined && p !== null && p !== '' && pnum(p) > 0) ? pnum(p) : null;
         _listPrice = listPrice;
         const priceInput = $('cartPrice');
         unlockPrice();
@@ -1485,7 +1614,7 @@
     // ── Cart ─────────────────────────────────────────────────────────────────
     function addItemToCart() {
         const quantity0 = parseInt($('cartQuantity').value, 10);
-        const price    = U.round2($('cartPrice').value);
+        const price    = round2($('cartPrice').value);
         const items = cart();
 
         // ── one-off «صنف آخر» ───────────────────────────────────────────
@@ -1497,10 +1626,10 @@
             if (!typeName)                     { U.toast('اختر تصنيف الخدمة من القائمة — إلزامي ليُدرج الصنف تحته في المطالبة', 'error'); return; }
             if (!(quantity0 > 0))              { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
             if (!(price > 0))                  { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
-            const same = items.find(i => !i.service_item_id && i.custom_type_id === typeId && norm(i.item_name) === norm(name) && U.round2(i.unit_price) === price);
-            if (same) { same.quantity += quantity0; same.total = U.round2(same.quantity * same.unit_price); }
+            const same = items.find(i => !i.service_item_id && i.custom_type_id === typeId && norm(i.item_name) === norm(name) && round2(i.unit_price) === price);
+            if (same) { same.quantity += quantity0; same.total = round2(same.quantity * same.unit_price); }
             else items.push({ service_item_id: null, item_name: name, custom_item_name: name, custom_type_id: typeId, quantity: quantity0, unit_price: price,
-                              total: U.round2(quantity0 * price), list_price: null, type_name: catUI(typeName).label, stay_from: null, stay_to: null });
+                              total: round2(quantity0 * price), list_price: null, type_name: catUI(typeName).label, stay_from: null, stay_to: null });
             return afterAdd();
         }
 
@@ -1521,13 +1650,13 @@
         if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
 
         // merge only when it is the same item AT THE SAME PRICE (a line with a stay period is never merged: its dates are part of it)
-        const existing = st ? null : items.find(i => i.service_item_id === itemId && !i.stay_from && U.round2(i.unit_price) === price);
+        const existing = st ? null : items.find(i => i.service_item_id === itemId && !i.stay_from && round2(i.unit_price) === price);
         if (existing) {
             existing.quantity += quantity;
-            existing.total = U.round2(existing.quantity * existing.unit_price);
+            existing.total = round2(existing.quantity * existing.unit_price);
         } else {
             items.push({
-                service_item_id: itemId, item_name: itemName, quantity, unit_price: price, total: U.round2(quantity * price),
+                service_item_id: itemId, item_name: itemName, quantity, unit_price: price, total: round2(quantity * price),
                 list_price: (cat && cat._price > 0) ? cat._price : null, type_name: (cat && cat._type) ? catUI(cat._type).label : '',
                 custom_item_name: null, custom_type_id: null, stay_from: st ? st.from : null, stay_to: st ? st.to : null
             });
@@ -1587,21 +1716,21 @@
         let total = 0, qty = 0;
         tbody.innerHTML = items.map((item, idx) => {
             total += item.total; qty += item.quantity;
-            const edited = item.list_price != null && U.round2(item.unit_price) !== U.round2(item.list_price);
+            const edited = item.list_price != null && round2(item.unit_price) !== round2(item.list_price);
             return `<tr class="border-b pe-line">
-                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${item._bundle ? `<span class="pe-ln-bd">🧩 ${U.escapeHtml(item._bundle)}</span>` : ''}${!(U.num(item.unit_price) > 0) ? '<span class="pe-ln-np">⚠ بدون سعر — أدخله</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
+                <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${item._bundle ? `<span class="pe-ln-bd">🧩 ${U.escapeHtml(item._bundle)}</span>` : ''}${!(pnum(item.unit_price) > 0) ? '<span class="pe-ln-np">⚠ بدون سعر — أدخله</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
                     ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
                     <input type="number" min="1" step="1" class="pe-line-qty" data-idx="${idx}" value="${U.escapeHtml(item.quantity)}">
                     <button type="button" data-act="inc" data-idx="${idx}" aria-label="زيادة">+</button></span>`}</td>
                 <td class="p-2 text-center"><input type="number" min="0" step="0.01" class="pe-price-in pe-line-price" data-idx="${idx}" value="${U.escapeHtml(item.unit_price)}">
-                    ${edited ? `<span class="pe-edited">⚠ المقترح ${U.money(item.list_price, 2)}</span>` : ''}</td>
-                <td class="p-2 text-center font-semibold">${U.money(item.total, 2)}</td>
+                    ${edited ? `<span class="pe-edited">⚠ المقترح ${money2(item.list_price, 2)}</span>` : ''}</td>
+                <td class="p-2 text-center font-semibold">${money2(item.total, 2)}</td>
                 <td class="p-2 text-center"><button type="button" class="pe-del" data-act="del" data-idx="${idx}" aria-label="حذف"><i class="ri-delete-bin-line"></i></button></td>
             </tr>`;
         }).join('');
-        $('cartTotal').innerText = U.money(total, 2);
+        $('cartTotal').innerText = money2(total, 2);
         if (sum) sum.innerHTML = `<span class="pe-pill">البنود: <b>${items.length}</b></span><span class="pe-pill">إجمالي الكميات: <b>${qty}</b></span>
             <button type="button" data-act="clear">تفريغ السلة</button>`;
         updateReady();
@@ -1618,8 +1747,8 @@
             if (it.stay_from) { U.toast('كمية بند الإقامة تُحسب من الفترة — احذف البند وأضفه بفترة جديدة', 'info'); renderCartTable(); return; }
             const q = parseInt(patch.quantity, 10); if (q > 0) it.quantity = q;
         }
-        if (patch.unit_price !== undefined) { const p = U.round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); }
-        it.total = U.round2(it.quantity * it.unit_price);
+        if (patch.unit_price !== undefined) { const p = round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); }
+        it.total = round2(it.quantity * it.unit_price);
         renderCartTable();
     }
 
@@ -1633,11 +1762,14 @@
             const r = await axios.get(`${SUPABASE_URL}/rest/v1/hi_bundles?select=id,name,note,sort_order&is_active=eq.true&order=sort_order.asc,id.asc&limit=1000`, H);
             const bs = r.data || [];
             const items = [];
-            for (let i = 0; i < bs.length; i += 100) {
-                const ids = bs.slice(i, i + 100).map(b => U.intId(b.id)).filter(x => x !== null);
+            for (let i = 0; i < bs.length; i += 25) {                      // v4.8: 25 bundles per request + paging → never truncated at 1000 rows
+                const ids = bs.slice(i, i + 25).map(b => U.intId(b.id)).filter(x => x !== null);
                 if (!ids.length) continue;
-                const ri = await axios.get(`${SUPABASE_URL}/rest/v1/hi_bundle_items?select=bundle_id,service_item_id,quantity,sort_order&bundle_id=in.(${ids.join(',')})&order=sort_order.asc&limit=1000`, H);
-                items.push(...(ri.data || []));
+                for (let off = 0; ; off += 1000) {
+                    const ri = await axios.get(`${SUPABASE_URL}/rest/v1/hi_bundle_items?select=bundle_id,service_item_id,quantity,sort_order&bundle_id=in.(${ids.join(',')})&order=bundle_id.asc,sort_order.asc,service_item_id.asc&limit=1000&offset=${off}`, H);
+                    const d = ri.data || []; items.push(...d);
+                    if (d.length < 1000) break;
+                }
             }
             const by = {}; items.forEach(it => { (by[String(it.bundle_id)] = by[String(it.bundle_id)] || []).push(it); });
             _bundles = bs.map(b => ({ id: b.id, name: clean(b.name), note: b.note || '', items: by[String(b.id)] || [] })).filter(b => b.items.length);
@@ -1680,15 +1812,15 @@
             let added = 0; const missing = [], noPrice = [];
             b.items.forEach(bi => {
                 const cat = catById[String(bi.service_item_id)];
-                const qty = U.num(bi.quantity);
+                const qty = pnum(bi.quantity);
                 if (!cat) { missing.push('#' + bi.service_item_id); return; }
                 if (!(qty > 0)) return;
-                const price = U.round2(cat._price > 0 ? cat._price : 0);
+                const price = round2(cat._price > 0 ? cat._price : 0);
                 if (!(price > 0)) noPrice.push(clean(cat.item_name));
-                const same = items.find(i => i.service_item_id === cat.id && !i.stay_from && U.round2(i.unit_price) === price);
-                if (same) { same.quantity += qty; same.total = U.round2(same.quantity * same.unit_price); if (!same._bundle) same._bundle = b.name; }
+                const same = items.find(i => i.service_item_id === cat.id && !i.stay_from && round2(i.unit_price) === price);
+                if (same) { same.quantity += qty; same.total = round2(same.quantity * same.unit_price); if (!same._bundle) same._bundle = b.name; }
                 else items.push({
-                    service_item_id: cat.id, item_name: clean(cat.item_name), quantity: qty, unit_price: price, total: U.round2(qty * price),
+                    service_item_id: cat.id, item_name: clean(cat.item_name), quantity: qty, unit_price: price, total: round2(qty * price),
                     list_price: cat._price > 0 ? cat._price : null, type_name: cat._type ? catUI(cat._type).label : '',
                     custom_item_name: null, custom_type_id: null, stay_from: null, stay_to: null, _bundle: b.name
                 });
@@ -1733,17 +1865,17 @@
         if (!isRealISO(serviceDate)) {                      // v4.7: incomplete («2026-») or impossible date → nothing is saved
             markDate();
             U.toast('لم يتم حفظ الصرف: أدخل تاريخ الصرف الفعلي كاملاً (الشهر واليوم) أو اختره من التقويم 📅 — لا يُسجَّل الصرف بتاريخ اليوم تلقائياً', 'error');
-            const di = $('purchaseDate'); if (di) { di.focus(); if (di.scrollIntoView) di.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+            const di = $('hiDateSegs') || $('purchaseDate'); if (window.hiFocusDate) window.hiFocusDate(); if (di && di.scrollIntoView) di.scrollIntoView({ behavior: 'smooth', block: 'center' });
             return;
         }
         if (!items.length && !_edit)    { U.toast('أضف أصنافاً', 'error'); return; }
         if (_edit && _edit.approvalId !== approvalId) { U.toast('الموافقة المختارة تغيّرت — ألغِ التعديل وأعد الاستدعاء', 'error'); return; }
         if (serviceDate > U.localISODate() && !confirm('تاريخ الخدمة في المستقبل. هل تريد المتابعة؟')) return;
         if (Math.abs(Number(serviceDate.slice(0, 4)) - new Date().getFullYear()) > 1 && !confirm(`⚠ سنة تاريخ الصرف (${serviceDate.slice(0, 4)}) تختلف عن السنة الحالية. هل التاريخ ${serviceDate} صحيح؟`)) return;
-        const noPrice = items.filter(i => i._pid == null && !(U.num(i.unit_price) > 0));
+        const noPrice = items.filter(i => i._pid == null && !(pnum(i.unit_price) > 0));
         if (noPrice.length) { U.toast(`بند بدون سعر: «${noPrice[0].item_name}» — أدخل السعر أو احذف البند قبل الحفظ`, 'error'); return; }
         if (!_bundleAck && items.some(i => i._bundle) && !confirm('⚠ أضفت حزمة ولم تضغط «راجعت الكميات والأسعار».\nهل راجعت كل البنود (الكميات والأسعار) وحذفت ما لا تريد حفظه، وتريد الحفظ الآن؟')) return;
-        const edited = items.filter(i => i.list_price != null && U.round2(i.unit_price) !== U.round2(i.list_price)).length;
+        const edited = items.filter(i => i.list_price != null && round2(i.unit_price) !== round2(i.list_price)).length;
         if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
 
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]');
@@ -1970,5 +2102,5 @@
     unlockPrice();
     relabelDispenseDate();
     updateReady();
-    console.log('✅ Purchases Enhanced module loaded (v4.7 — one-click bundles + mandatory dispensing date, v4.4 — recall & edit past dispensing, v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
+    console.log('✅ Purchases Enhanced module loaded (v4.8 — most-used items first in search, v4.7 — one-click bundles + mandatory dispensing date, v4.4 — recall & edit past dispensing, v4.3 — wildcard search, on-demand previous dispensings, v4.2: one-off «صنف آخر», stay periods, admin late purchases, past-entries dialog, unified categories, compound-price steps, guided UI)');
 })();

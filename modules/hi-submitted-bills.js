@@ -245,10 +245,9 @@
     }
 
     async function load() {
-        if (S.loading) return;
         if (!S.from || !S.to) { toast('اختر الفترة أولًا', 'error'); return; }
         if (S.from > S.to) { toast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
-        const seq = ++S.seq; S.loading = true; S.error = ''; renderStatus();
+        const seq = ++S.seq, rng = { from: S.from, to: S.to, dateBy: S.dateBy }; S.loading = true; S.error = ''; renderStatus();
         try {
             await Promise.all([probeDiagnosis(), loadTypes()]);
             const { rows: lines, truncated } = await fetchLines();
@@ -260,7 +259,7 @@
             const users = await names(lines.flatMap(r => [r.created_by, r.last_edited_by]));
             if (seq !== S.seq) return;
             S.bills = buildBills(lines, approvals, items, claims, users);
-            S.lineCount = lines.length; S.truncated = truncated; S.loadedAt = new Date(); S.page = 1;
+            S.lineCount = lines.length; S.truncated = truncated; S.loaded = rng; S.loadedAt = new Date(); S.page = 1;
             S.expanded = new Set([...S.expanded].filter(k => S.bills.some(b => b.key === k)));
             fillFilterOptions();
         } catch (e) {
@@ -461,9 +460,12 @@
         const slice = view.slice((S.page - 1) * S.size, S.page * S.size);
         // summary over everything that passes the filters (not just the page)
         const tot = view.reduce((s, b) => s + b.total, 0), refd = view.reduce((s, b) => s + b.refundedValue, 0);
+        const asOf = todayCairo(); let bExp = 0, bAct = 0, bClm = 0, bRef = 0;
+        view.forEach(b => b.lines.forEach(l => { if (l.refunded) bRef += l.total; else if (l.claimId) bClm += l.total; else if (b.approvalExpiry && b.approvalExpiry < asOf) bExp += l.total; else bAct += l.total; }));
+        const rg = S.loaded ? `<span dir="ltr" style="font-size:12px">${esc(S.loaded.from)} → ${esc(S.loaded.to)}</span> ${S.loaded.dateBy === 'submitted' ? '(تسجيل)' : '(صرف)'}` : '—';
         const pats = new Set(view.map(b => b.patientName + '|' + b.nid)), usr = new Set(view.map(b => b.by));
         $('sbSum').innerHTML = [['الفواتير', view.length.toLocaleString()], ['البنود', view.reduce((s, b) => s + b.lines.length, 0).toLocaleString()], ['إجمالي القيمة', money(tot) + ' ج.م'],
-            ...(refd > 0 ? [['منها مرتجع', money(refd) + ' ج.م']] : []), ['المرضى', pats.size.toLocaleString()], ['المستخدمون', usr.size.toLocaleString()]]
+            ...(refd > 0 ? [['منها مرتجع', money(refd) + ' ج.م']] : []), ['الفترة المحمّلة فعليًا', rg], ['مفتوح · موافقة منتهية (يظهر في المطالبات)', money(bExp) + ' ج.م'], ['مفتوح · موافقة سارية', money(bAct) + ' ج.م'], ['مُطالَب به', money(bClm) + ' ج.م'], ['مرتجع', money(bRef) + ' ج.م'], ['المرضى', pats.size.toLocaleString()], ['المستخدمون', usr.size.toLocaleString()]]
             .map(([l, v]) => `<div>${l}<b>${v}</b></div>`).join('') + (S.loadedAt ? `<div>آخر تحديث<b dir="ltr">${esc(cairoTime(S.loadedAt.toISOString()).slice(11))}</b></div>` : '');
         const arrow = k => S.sort === k ? (S.dir === 'asc' ? ' ▲' : ' ▼') : '';
         const gTot = {}; if (S.group !== 'none') view.forEach(b => { const k = groupKey(b); (gTot[k] = gTot[k] || { n: 0, t: 0 }); gTot[k].n++; gTot[k].t += b.total; });
