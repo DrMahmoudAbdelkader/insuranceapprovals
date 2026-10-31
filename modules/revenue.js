@@ -1523,7 +1523,7 @@ async function _revSelectRetry(query, run) {
                 <td class="p-2 border">${r.revenue_date}</td>
                 <td class="p-2 border font-mono text-xs">${r.decree_number || '-'}</td>
                 <td class="p-2 border">${r.patients?.name || '-'}</td>
-                <td class="p-2 border font-mono text-xs">${r.patients?.national_id || '-'}</td>
+                <td class="p-2 border text-xs">${revNidBtn(r.patients?.national_id)}</td>
                 <td class="p-2 border text-xs">${r.main_department?.name_ar || '-'}${r.economy_actual_department_name ? `<div class="mt-0.5 text-sky-700 bg-sky-50 border border-sky-200 rounded px-1 inline-block">📍 ${r.economy_actual_department_name}</div>` : ''}</td>
                 <td class="p-2 border text-xs ${isCross ? 'text-orange-700 font-semibold' : ''}">${r.sub_department?.name_ar || '-'}</td>
                 <td class="p-2 border text-xs">${r.financial_categories?.category_name || '-'}</td>
@@ -1584,6 +1584,32 @@ async function _revSelectRetry(query, run) {
             }
         }, 300);
     }
+
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    function revNidBtn(nid) {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v || v === '-') return '-';
+        const safe = v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        return `<button type="button" onclick="revCopyNid(this)" data-value="${safe}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${safe}</button>`;
+    }
+    window.revCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const toast = (m, t) => { if (window.showToast) window.showToast(m, t); };
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                toast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { toast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
 
     function selectPatientForRevenue(id, name, nationalId) {
         document.getElementById('revenuePatientSearch').value = `${name} (${nationalId})`;

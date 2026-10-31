@@ -493,6 +493,31 @@ alter table patient_admissions
         const age = new Date().getFullYear() - birthYear;
         return age >= 0 ? age : null;
     }
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    function admNidBtn(nid) {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v || v === '-') return '-';
+        const safe = v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        return `<button type="button" onclick="event.stopPropagation(); window.admCopyNid(this)" data-value="${safe}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${safe}</button>`;
+    }
+    global.admCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                admToast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { admToast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => admToast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
+
     function ageCell(nationalId) {
         const age = computeAgeFromNationalId(nationalId);
         return age == null ? '—' : `${age} سنة`;
@@ -611,19 +636,23 @@ alter table patient_admissions
 
     let financialCategoryCache = null; // [{id, category_name}] | null = not fetched yet
     async function fetchFinancialCategories() {
-        if (financialCategoryCache) return financialCategoryCache;
+        // Only a NON-EMPTY successful result is cached: a failed/empty fetch (RLS, network blip, is_active
+        // flags) must not leave the check-in select with only the blank option for the rest of the session.
+        if (financialCategoryCache && financialCategoryCache.length) return financialCategoryCache;
         const headers = global.getHeaders ? global.getHeaders() : {};
         try {
             const r = await axios.get(
                 `${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&is_active=eq.true&order=display_order.asc`,
                 { headers }
             );
-            financialCategoryCache = r.data || [];
+            const rows = r.data || [];
+            if (rows.length) financialCategoryCache = rows;
+            else console.warn('fetchFinancialCategories: 0 active categories returned');
+            return rows;
         } catch (e) {
             console.error('fetchFinancialCategories failed:', e);
-            financialCategoryCache = [];
+            return financialCategoryCache || [];
         }
-        return financialCategoryCache;
     }
     // id -> category_name lookup, built lazily from the cache above (call
     // fetchFinancialCategories() at least once first — every render path
@@ -830,11 +859,13 @@ alter table patient_admissions
     // path that can change it afterwards, and it's a deliberate, explicit
     // user action (edit icon → confirm), not something that happens by
     // accident while scrolling/clicking the active-patients list.
-    async function updateCheckInDate(admissionId, newCheckInDate) {
+    async function updateCheckInDate(admissionId, newCheckInDate, financialCategoryId) {
         const headers = global.getHeaders ? global.getHeaders() : {};
-        const r = await axios.patch(`${SUPABASE_URL}/rest/v1/patient_admissions?id=eq.${admissionId}`, {
-            check_in_date: newCheckInDate,
-        }, { headers: { ...headers, Prefer: 'return=representation' } });
+        const payload = { check_in_date: newCheckInDate };
+        // undefined = leave the stored financial category untouched
+        if (financialCategoryId !== undefined) payload.financial_category_id = financialCategoryId;
+        const r = await axios.patch(`${SUPABASE_URL}/rest/v1/patient_admissions?id=eq.${admissionId}`, payload,
+            { headers: { ...headers, Prefer: 'return=representation' } });
         return assertRowAffected(r, 'تعديل تاريخ الدخول');
     }
 
@@ -893,7 +924,7 @@ alter table patient_admissions
     // departure type would be meaningless), and re-adding a check-out
     // stamps whichever type the user picked in the edit row — which is how
     // a discharge recorded earlier as normal gets corrected to a died case.
-    async function updateAdmissionDates(admissionId, checkInDate, checkOutDate, departureType, note) {
+    async function updateAdmissionDates(admissionId, checkInDate, checkOutDate, departureType, note, financialCategoryId) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const uid = global.currentUser?.user?.id || null;
         const supported = await probeDepartureSupport();
@@ -908,6 +939,8 @@ alter table patient_admissions
             check_in_date: checkInDate,
             check_out_date: checkOutDate || null,
         };
+        // undefined = leave the stored financial category untouched
+        if (financialCategoryId !== undefined) payload.financial_category_id = financialCategoryId;
         if (checkOutDate) {
             payload.checked_out_by = uid;
             payload.checked_out_at = new Date().toISOString();
@@ -1962,12 +1995,13 @@ alter table patient_admissions
                                             ${activeStatusPill()}
                                         </div>
                                         <div class="text-xs text-gray-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                                            <span>${a.patients?.national_id || '-'}</span>
+                                            <span>${admNidBtn(a.patients?.national_id)}</span>
                                             <span class="text-gray-300">|</span>
                                             <span>العمر: ${ageCell(a.patients?.national_id)}</span>
-                                            ${(deptKey === 'ICU' || deptKey === 'BMT') && a.financial_category_id != null ? `
+                                            ${showFinCat ? `
                                             <span class="text-gray-300">|</span>
-                                            <span class="text-indigo-600 font-medium">${financialCategoryName(a.financial_category_id) || 'فئة غير معروفة'}</span>` : ''}
+                                            <span id="adm_${ctx}_cfin_view_${a.id}" class="text-indigo-600 font-medium">${a.financial_category_id != null ? (financialCategoryName(a.financial_category_id) || 'فئة غير معروفة') : 'بدون فئة'}</span>
+                                            ${finCatEditSelectHTML(`adm_${ctx}_cfin_edit_${a.id}`, a.financial_category_id, 'hidden')}` : ''}
                                             ${deptKey === 'ICU' && a.is_neuro_surgery ? `
                                             <span class="inline-flex items-center gap-0.5 text-[10px] font-semibold text-violet-700 bg-violet-50 px-1.5 py-0.5 rounded-full border border-violet-100">
                                                 <i class="ri-brain-line"></i> جراحة أعصاب
@@ -2008,7 +2042,7 @@ alter table patient_admissions
                                     <!-- The two per-entry actions: edit the check-in date, or remove the
                                          record entirely. -->
                                     <button id="adm_${ctx}_cid_editbtn_${a.id}" onclick="window._admPanel.editCheckIn('${ctx}', ${a.id})"
-                                            class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل تاريخ الدخول">
+                                            class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل تاريخ الدخول والفئة المالية">
                                         <i class="ri-pencil-line"></i>
                                     </button>
                                     <button onclick="window._admPanel.deleteAdmissionRow('${ctx}', ${a.id})"
@@ -2110,6 +2144,26 @@ alter table patient_admissions
         return `<span class="text-emerald-700 font-medium">${nights} يوم (مستمر)</span>`;
     }
 
+    // Financial-category column/edit is only meaningful for ICU / BMT, and only
+    // when patient_admissions.financial_category_id exists.
+    function histFinCatShown(ctx) {
+        const k = panelState[ctx] && panelState[ctx].deptKey;
+        return (k === 'ICU' || k === 'BMT') && icuCategorySupport !== false;
+    }
+    function finCatEditSelectHTML(id, currentId, cls) {
+        const cats = financialCategoryCache || [];
+        const hasCurrent = currentId == null || cats.some(c => Number(c.id) === Number(currentId));
+        return `<select id="${id}" class="${cls || ''} p-1 border border-gray-200 rounded-lg text-xs w-40 bg-white">
+            <option value="">— بدون تغيير / غير محدد —</option>
+            ${cats.map(c => `<option value="${c.id}" ${Number(c.id) === Number(currentId) ? 'selected' : ''}>${c.category_name}</option>`).join('')}
+            ${hasCurrent ? '' : `<option value="${currentId}" selected>${financialCategoryName(currentId) || 'فئة غير معروفة / غير فعّالة'}</option>`}
+        </select>`;
+    }
+    function readFinCatEdit(id) {
+        const v = document.getElementById(id)?.value;
+        return v ? Number(v) : undefined;
+    }
+
     function historyTableHTML(ctx) {
         const hs = historyState[ctx];
         const rows = hs.rows || [];
@@ -2124,6 +2178,7 @@ alter table patient_admissions
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">تاريخ الدخول</th>
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">تاريخ الخروج</th>
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">نوع الخروج</th>
+                                ${histFinCatShown(ctx) ? '<th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">الفئة المالية</th>' : ''}
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">مدة الإقامة</th>
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">سجّله</th>
                                 <th class="text-right py-2.5 px-3 font-semibold text-gray-500 text-xs uppercase tracking-wide">إجراءات</th>
@@ -2133,7 +2188,7 @@ alter table patient_admissions
                             ${rows.length ? rows.map(r => `
                                 <tr class="hover:bg-indigo-50/40 transition-colors">
                                     <td class="py-2.5 px-3 font-medium text-gray-700 whitespace-nowrap">${r.patients?.name || 'غير معروف'}</td>
-                                    <td class="py-2.5 px-3 text-gray-500 whitespace-nowrap">${r.patients?.national_id || '-'}</td>
+                                    <td class="py-2.5 px-3 text-gray-500 whitespace-nowrap">${admNidBtn(r.patients?.national_id)}</td>
                                     <td class="py-2.5 px-3 whitespace-nowrap">
                                         <span id="adm_${ctx}_hcid_view_${r.id}">${r.check_in_date}</span>
                                         <!-- Intentionally no min/max: correcting to a past date must work. -->
@@ -2164,6 +2219,10 @@ alter table patient_admissions
                                                    placeholder="ملاحظة (اختياري)" class="p-1 border border-gray-200 rounded-lg text-xs w-32">
                                         </span>
                                     </td>
+                                    ${histFinCatShown(ctx) ? `<td class="py-2.5 px-3 whitespace-nowrap">
+                                        <span id="adm_${ctx}_hfin_view_${r.id}" class="text-indigo-700 text-xs font-medium">${r.financial_category_id != null ? (financialCategoryName(r.financial_category_id) || 'فئة غير معروفة') : '-'}</span>
+                                        ${finCatEditSelectHTML(`adm_${ctx}_hfin_edit_${r.id}`, r.financial_category_id, 'hidden')}
+                                    </td>` : ''}
                                     <td class="py-2.5 px-3 whitespace-nowrap">${occupationCell(r.check_in_date, r.check_out_date)}</td>
                                     <td class="py-2.5 px-3 text-gray-500 whitespace-nowrap">${r._creatorLabel || '-'}</td>
                                     <td class="py-2.5 px-3">
@@ -2171,7 +2230,7 @@ alter table patient_admissions
                                             <!-- The two per-record actions: edit both dates, or remove the
                                                  record entirely. -->
                                             <button id="adm_${ctx}_hedit_${r.id}" onclick="window._admPanel.editHistoryDates('${ctx}', ${r.id})"
-                                                    class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل تواريخ الدخول والخروج">
+                                                    class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors" title="تعديل التواريخ ونوع الخروج والفئة المالية">
                                                 <i class="ri-pencil-line"></i>
                                             </button>
                                             <button id="adm_${ctx}_hdel_${r.id}" onclick="window._admPanel.deleteHistoryRow('${ctx}', ${r.id})"
@@ -2185,7 +2244,7 @@ alter table patient_admissions
                                         </div>
                                     </td>
                                 </tr>
-                            `).join('') : `<tr><td colspan="8" class="py-10 text-center text-gray-400"><i class="ri-inbox-line text-2xl block mb-1.5 text-gray-300"></i>لا توجد نتائج مطابقة</td></tr>`}
+                            `).join('') : `<tr><td colspan="${histFinCatShown(ctx) ? 9 : 8}" class="py-10 text-center text-gray-400"><i class="ri-inbox-line text-2xl block mb-1.5 text-gray-300"></i>لا توجد نتائج مطابقة</td></tr>`}
                         </tbody>
                     </table>
                 </div>
@@ -2281,6 +2340,13 @@ alter table patient_admissions
             if (!checkInDate) { admToast('اختر تاريخ الدخول.', 'error'); return; }
             const finCatEl = document.getElementById(`adm_${ctx}_finCat`);
             const neuroEl = document.getElementById(`adm_${ctx}_neuro`);
+            // ICU / BMT: the financial category is mandatory - a blank one silently drops the admission out of
+            // the state-fund billing trackers (bmt_billing_tracker.py / icu_billing_tracker.py read category 4 only).
+            if (finCatEl && !finCatEl.value) {
+                admToast('اختر فئة التحصيل المالية قبل تسجيل الدخول.', 'error');
+                finCatEl.focus();
+                return;
+            }
             const icuCategory = finCatEl ? {
                 financialCategoryId: finCatEl.value || null,
                 isNeuroSurgery: neuroEl ? neuroEl.checked : false,
@@ -2295,6 +2361,8 @@ alter table patient_admissions
             }
         },
         editCheckIn(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_cfin_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_cfin_edit_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_cid_view_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_cid_editbtn_${admissionId}`)?.classList.add('hidden');
@@ -2302,6 +2370,8 @@ alter table patient_admissions
             document.getElementById(`adm_${ctx}_cid_cancelbtn_${admissionId}`)?.classList.remove('hidden');
         },
         cancelCheckInEdit(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_cfin_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_cfin_edit_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_cid_view_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_cid_edit_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_cid_editbtn_${admissionId}`)?.classList.remove('hidden');
@@ -2314,7 +2384,7 @@ alter table patient_admissions
             if (!newDate) { admToast('اختر تاريخاً صحيحاً.', 'error'); return; }
             if (!confirm(`تأكيد تعديل تاريخ الدخول إلى ${newDate}؟\nهذا التصحيح يُستخدم فقط لتصحيح خطأ حقيقي عند التسجيل.`)) return;
             try {
-                await updateCheckInDate(admissionId, newDate);
+                await updateCheckInDate(admissionId, newDate, readFinCatEdit(`adm_${ctx}_cfin_edit_${admissionId}`));
                 await renderPanel(ctx);
                 admToast('تم حفظ التعديل بنجاح.', 'success');
             } catch (e) {
@@ -2334,6 +2404,8 @@ alter table patient_admissions
             }
         },
         editHistoryDates(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_hfin_view_${admissionId}`)?.classList.add('hidden');
+            document.getElementById(`adm_${ctx}_hfin_edit_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_hdtype_view_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_hdtype_editwrap_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_hcid_view_${admissionId}`)?.classList.add('hidden');
@@ -2346,6 +2418,8 @@ alter table patient_admissions
             document.getElementById(`adm_${ctx}_hcancel_${admissionId}`)?.classList.remove('hidden');
         },
         cancelHistoryDatesEdit(ctx, admissionId) {
+            document.getElementById(`adm_${ctx}_hfin_view_${admissionId}`)?.classList.remove('hidden');
+            document.getElementById(`adm_${ctx}_hfin_edit_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_hdtype_view_${admissionId}`)?.classList.remove('hidden');
             document.getElementById(`adm_${ctx}_hdtype_editwrap_${admissionId}`)?.classList.add('hidden');
             document.getElementById(`adm_${ctx}_hcid_view_${admissionId}`)?.classList.remove('hidden');
@@ -2371,7 +2445,8 @@ alter table patient_admissions
                 : 'تأكيد حفظ التعديلات على هذا السجل؟';
             if (!confirm(confirmMsg)) return;
             try {
-                await updateAdmissionDates(admissionId, newCheckIn, newCheckOut || null, dtype, dnote);
+                await updateAdmissionDates(admissionId, newCheckIn, newCheckOut || null, dtype, dnote,
+                    readFinCatEdit(`adm_${ctx}_hfin_edit_${admissionId}`));
                 await renderPanel(ctx);
                 admToast('تم حفظ التعديلات بنجاح.', 'success');
             } catch (e) {
@@ -2798,6 +2873,18 @@ alter table patient_admissions
         }
     }
 
+    // Edit an existing admission case (department/service, date, financial category, notes).
+    // The patient itself is never changed here.
+    async function updateCase(id, patch) {
+        const headers = global.getHeaders ? global.getHeaders() : {};
+        const r = await axios.patch(`${SUPABASE_URL}/rest/v1/${CASES_TABLE}?id=eq.${id}`, patch,
+            { headers: { ...headers, Prefer: 'return=representation' } });
+        if (!Array.isArray(r.data) || !r.data.length) {
+            throw new Error('لم يتم تعديل السجل — على الأغلب سياسة RLS على جدول admission_cases تمنع التعديل لحسابك الحالي (أضف سياسة UPDATE).');
+        }
+        return r.data[0];
+    }
+
     async function fetchPatientFull(patientId) {
         const headers = global.getHeaders ? global.getHeaders() : {};
         const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=*&id=eq.${patientId}`, { headers });
@@ -3147,13 +3234,14 @@ alter table patient_admissions
             return `<tr class="border-b border-gray-50 hover:bg-gray-50/60">
                 <td class="px-3 py-2.5 whitespace-nowrap text-gray-700">${r.admission_date}</td>
                 <td class="px-3 py-2.5"><div class="font-semibold text-gray-800">${esc(r.patients?.name || 'غير معروف')}</div>
-                    <div class="text-xs text-gray-500">${esc(r.patients?.national_id || '-')}</div></td>
+                    <div class="text-xs text-gray-500">${admNidBtn(r.patients?.national_id)}</div></td>
                 <td class="px-3 py-2.5 whitespace-nowrap"><span class="text-[11px] font-bold px-2 py-0.5 rounded-full border ${CASE_TONES[g?.tone || 'gray']}">${g ? g.label : esc(r.case_group)}</span></td>
                 <td class="px-3 py-2.5 text-gray-800">${esc([r.service_label, r.sub_category_label].filter(Boolean).join(' — ')) || '-'} ${icu}</td>
                 <td class="px-3 py-2.5 text-xs text-indigo-700">${esc(financialCategoryName(r.financial_category_id) || '-')}</td>
                 <td class="px-3 py-2.5 text-xs text-gray-600"><div>${esc(r.created_by_name || '-')}</div><div class="text-gray-400">${fmtStamp(r.created_at)}</div></td>
                 <td class="px-3 py-2.5 text-xs text-gray-500 max-w-[12rem] truncate" title="${esc(r.notes || '')}">${esc(r.notes || '')}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap">
+                    <button onclick="window._admCases.openEdit(${r.id})" class="text-gray-400 hover:text-amber-600 p-1.5 rounded-lg hover:bg-amber-50" title="تعديل السجل"><i class="ri-edit-2-line"></i></button>
                     <button onclick="window._admCases.reprint(${r.id})" class="text-gray-400 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50" title="طباعة الإقرار"><i class="ri-printer-line"></i></button>
                     <button onclick="window._admCases.remove(${r.id})" class="text-gray-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50" title="حذف السجل"><i class="ri-delete-bin-line"></i></button>
                 </td></tr>`;
@@ -3338,6 +3426,79 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
     }
 
     // ── public handlers ──────────────────────────────────────────────
+    /* ── Edit an entered case (department / service / date / financial category / notes) ── */
+    const casesEdit = { id: null, groupKey: null, serviceKey: null, subKey: null };
+    const CASES_EDIT_INPUT = 'w-full p-2.5 border border-gray-200 rounded-xl bg-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/40 focus:border-amber-400 transition shadow-sm';
+
+    function casesEditDynamicHTML() {
+        const g = CASE_GROUP_BY_KEY[casesEdit.groupKey];
+        const svcs = g ? g.services : [];
+        const svc = CASE_SERVICE_BY_KEY[casesEdit.serviceKey];
+        const subs = svc?.subServices || [];
+        let html = '';
+        if (svcs.length) {
+            html += `<div><label class="block text-xs font-semibold text-gray-500 mb-1.5">الإجراء / سبب الدخول</label>
+                <select id="adm_cases_e_service" class="${CASES_EDIT_INPUT}" onchange="window._admCases.editServiceChange()">
+                    <option value="">— اختر الإجراء —</option>
+                    ${svcs.map(x => `<option value="${x.key}" ${x.key === casesEdit.serviceKey ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}
+                </select></div>`;
+        }
+        if (subs.length) {
+            html += `<div><label class="block text-xs font-semibold text-gray-500 mb-1.5">السبب الفرعي</label>
+                <select id="adm_cases_e_sub" class="${CASES_EDIT_INPUT}">
+                    <option value="">— اختر السبب الفرعي —</option>
+                    ${subs.map(x => `<option value="${x.key}" ${x.key === casesEdit.subKey ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}
+                </select></div>`;
+        }
+        return html;
+    }
+
+    function casesEditModalHTML(row, finCats) {
+        const hasCurrent = row.financial_category_id == null || finCats.some(c => Number(c.id) === Number(row.financial_category_id));
+        const finOptions = finCats.map(c => `<option value="${c.id}" ${Number(c.id) === Number(row.financial_category_id) ? 'selected' : ''}>${esc(c.category_name)}</option>`).join('')
+            + (hasCurrent ? '' : `<option value="${row.financial_category_id}" selected>${esc(financialCategoryName(row.financial_category_id) || 'فئة غير معروفة / غير فعّالة')}</option>`);
+        return `
+        <div class="bg-white rounded-3xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto" dir="rtl">
+            <div class="p-5 border-b border-gray-100 flex items-center justify-between sticky top-0 bg-white/95 backdrop-blur rounded-t-3xl">
+                <h3 class="text-base font-bold text-gray-800 flex items-center gap-2"><i class="ri-edit-2-line text-amber-500"></i> تعديل حالة الدخول</h3>
+                <button onclick="window._admCases.closeEdit()" class="text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg p-1.5"><i class="ri-close-line text-xl"></i></button>
+            </div>
+            <div class="p-5 space-y-4">
+                <div class="bg-gray-50 border border-gray-100 rounded-xl p-3">
+                    <div class="font-semibold text-gray-800 text-sm">${esc(row.patients?.name || 'غير معروف')}</div>
+                    <div class="text-xs text-gray-500 mt-0.5">${admNidBtn(row.patients?.national_id)}</div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-gray-500 mb-1.5">القسم / التصنيف</label>
+                    <select id="adm_cases_e_group" class="${CASES_EDIT_INPUT}" onchange="window._admCases.editGroupChange()">
+                        ${CASE_GROUPS.map(g => `<option value="${g.key}" ${g.key === casesEdit.groupKey ? 'selected' : ''}>${esc(g.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div id="adm_cases_e_dynamic" class="space-y-4">${casesEditDynamicHTML()}</div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-500 mb-1.5">تاريخ الدخول</label>
+                        <input type="date" id="adm_cases_e_date" value="${esc(row.admission_date || '')}" class="${CASES_EDIT_INPUT}">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-500 mb-1.5">فئة التحصيل المالية</label>
+                        <select id="adm_cases_e_finCat" class="${CASES_EDIT_INPUT}">
+                            <option value="">— اختر الفئة —</option>${finOptions}
+                        </select>
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-gray-500 mb-1.5">ملاحظات</label>
+                    <input type="text" id="adm_cases_e_notes" value="${esc(row.notes || '')}" class="${CASES_EDIT_INPUT}" placeholder="ملاحظات">
+                </div>
+                <div class="flex items-center gap-2 pt-1">
+                    <button id="adm_cases_e_saveBtn" onclick="window._admCases.saveEdit()" class="inline-flex items-center gap-1.5 bg-amber-500 hover:bg-amber-600 text-white px-4 py-2.5 rounded-xl text-sm font-bold shadow-sm disabled:opacity-50"><i class="ri-save-line"></i> حفظ التعديل</button>
+                    <button onclick="window._admCases.closeEdit()" class="text-sm text-gray-500 hover:text-gray-800 px-3 py-2.5">إلغاء</button>
+                </div>
+            </div>
+        </div>`;
+    }
+
     window._admCases = {
         pickGroup(key) {
             casesForm.groupKey = key; casesForm.serviceKey = null; casesForm.subCategoryKey = null;
@@ -3412,6 +3573,72 @@ html,body{margin:0;padding:0;background:#fff;color:#000;font-family:Arial,Tahoma
                 renderCasesStats('page');
                 loadCasesHistory(true);
             } catch (e) { admToast('فشل الحذف: ' + (e.message || e), 'error'); }
+        },
+        async openEdit(id) {
+            const row = casesHist.rows.find(r => r.id === id);
+            if (!row) return;
+            const finCats = await fetchFinancialCategories();
+            Object.assign(casesEdit, { id, groupKey: row.case_group, serviceKey: row.service_key || null, subKey: row.sub_category_key || null });
+            let overlay = document.getElementById('adm_cases_editOverlay');
+            if (!overlay) {
+                overlay = document.createElement('div');
+                overlay.id = 'adm_cases_editOverlay';
+                overlay.className = 'fixed inset-0 bg-black/40 backdrop-blur-sm z-[999] flex items-center justify-center p-4';
+                document.body.appendChild(overlay);
+            }
+            overlay.innerHTML = casesEditModalHTML(row, finCats);
+        },
+        closeEdit() {
+            const overlay = document.getElementById('adm_cases_editOverlay');
+            if (overlay) overlay.remove();
+            casesEdit.id = null;
+        },
+        editGroupChange() {
+            casesEdit.groupKey = document.getElementById('adm_cases_e_group').value;
+            const g = CASE_GROUP_BY_KEY[casesEdit.groupKey];
+            casesEdit.serviceKey = g && g.services.length === 1 ? g.services[0].key : null;
+            casesEdit.subKey = null;
+            document.getElementById('adm_cases_e_dynamic').innerHTML = casesEditDynamicHTML();
+        },
+        editServiceChange() {
+            casesEdit.serviceKey = document.getElementById('adm_cases_e_service').value || null;
+            casesEdit.subKey = null;
+            document.getElementById('adm_cases_e_dynamic').innerHTML = casesEditDynamicHTML();
+        },
+        async saveEdit() {
+            const id = casesEdit.id;
+            if (id == null) return;
+            const group = CASE_GROUP_BY_KEY[document.getElementById('adm_cases_e_group')?.value];
+            const svcKey = document.getElementById('adm_cases_e_service')?.value || null;
+            const svc = svcKey ? CASE_SERVICE_BY_KEY[svcKey] : null;
+            const subKey = document.getElementById('adm_cases_e_sub')?.value || null;
+            const sub = svc?.subServices?.length && subKey ? CASE_SUBSERVICE_BY_KEY[subKey] : null;
+            const date = document.getElementById('adm_cases_e_date')?.value;
+            const finCat = document.getElementById('adm_cases_e_finCat')?.value;
+            const notes = (document.getElementById('adm_cases_e_notes')?.value || '').trim();
+            if (!group) { admToast('اختر القسم / التصنيف.', 'error'); return; }
+            if (group.services.length && !svc) { admToast('اختر الإجراء / سبب الدخول.', 'error'); return; }
+            if (svc?.subServices?.length && !sub) { admToast('اختر السبب الفرعي.', 'error'); return; }
+            if (!date) { admToast('اختر تاريخ الدخول.', 'error'); return; }
+            if (!finCat) { admToast('اختر فئة التحصيل المالية.', 'error'); return; }
+            const btn = document.getElementById('adm_cases_e_saveBtn');
+            if (btn) btn.disabled = true;
+            try {
+                await updateCase(id, {
+                    case_group: group.key,
+                    service_key: svc?.key || null, service_label: svc?.label || null,
+                    sub_category_key: sub?.key || null, sub_category_label: sub?.label || null,
+                    admission_date: date, financial_category_id: finCat, notes: notes || null,
+                });
+                window._admCases.closeEdit();
+                admToast('تم تعديل حالة الدخول بنجاح.', 'success');
+                renderCasesStats('page');
+                loadCasesHistory(true);
+            } catch (e) {
+                console.error('Edit admission case failed:', e);
+                if (btn) btn.disabled = false;
+                admToast('فشل التعديل: ' + (e.message || e), 'error');
+            }
         },
         filterGroupChange() {
             casesHist.group = document.getElementById('adm_cases_f_group').value;

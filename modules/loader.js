@@ -42,6 +42,7 @@
         userManagement: false, passwordChange: false, physicianPrescription: false, prescriptionImport: false,
         rcmAuthorization: false, patientBilling: false, icuBill: false,
         icuRevenueCycle: false,
+        bmtRevenueCycle: false,
         orBill: false,
         prescribingDashboard: false,
         prescribingPptxExport: false,
@@ -409,6 +410,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
         { id: 'icurevenuecycle',  title: 'ICU Audit — تدقيق فوترة العناية',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'bmtrevenuecycle',  title: 'BMT Audit — تدقيق فوترة زرع النخاع', icon: 'ri-heart-pulse-line',         allowedRoles: ['admin','manager','supervisor'] },
         { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
         { id: 'patientBalances',  title: 'Patient Balances Across Depts',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
@@ -530,7 +532,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','revenuecycleledger','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
+            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',
@@ -585,6 +587,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             icubill:          'icuBillSection',
             orbill:           'orBillSection',
             icurevenuecycle:  'icuRevenueCycleSection',
+            bmtrevenuecycle:  'bmtRevenueCycleSection',
             revenuecycleledger: 'revenueCycleLedgerSection',
             prescribingdashboard: 'prescribingDashboardSection',
             mrcodeimporter:   'mrCodeImporterSection',
@@ -742,6 +745,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'dataingest' && window.loadDataIngest) window.loadDataIngest();
         if (id === 'leakagemonitor' && window.loadLeakageMonitor) window.loadLeakageMonitor();
         if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
+        if (id === 'bmtrevenuecycle' && window.loadBmtRevenueCycle) window.loadBmtRevenueCycle();
         if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
@@ -1076,6 +1080,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['icuBill',               'modules/icu-bill.js'],
             ['orBill',                'modules/or-bill.js'],
             ['icuRevenueCycle',       'modules/icu_state_fund_audit.js'],
+            ['bmtRevenueCycle',       'modules/bmt_state_fund_audit.js'],
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],
             ['decreeRenewal',         'modules/decree-renewal.js'],
@@ -1164,6 +1169,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.icuBillReady)               ensureSection('icuBillSection',           'فاتورة العناية المركزة');
             if (window.orBillReady)                ensureSection('orBillSection',            'فاتورة غرفة العمليات');
             if (window.icuRevenueCycleReady)       ensureSection('icuRevenueCycleSection',   'دورة إيرادات العناية');
+            if (window.bmtRevenueCycleReady)       ensureSection('bmtRevenueCycleSection',   'دورة إيرادات زرع النخاع');
             if (window.prescribingDashboardReady)  ensureSection('prescribingDashboardSection', 'Prescriptions-Tracker-Dashboard');
             if (window.mrCodeImporterReady)        ensureSection('mrCodeImporterSection',     'ربط الأكواد الطبية بالأرقام القومية');
             if (window.decreeRenewalReady)         ensureSection('decreeRenewalSection',      'تجديد القرارات العلاجية');

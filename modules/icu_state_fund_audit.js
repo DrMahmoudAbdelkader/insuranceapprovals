@@ -8,6 +8,7 @@
  * Tabs
  *   A - الحالات      : one row per ICU stay, stage, next due date, delay, outcome
  *   B - سجل التأخيرات : permanent delay record (adherence reference), with excuses
+ *   C - المستحقات    : accruals = ICU bill total - value already billed on SMC, per patient / month / period
  *
  * Writes (the only two things the app may change, enforced by DB grants):
  *   icu_stay_tracking : manual_status / manual_reason / manual_by / manual_at
@@ -54,6 +55,7 @@
     let _tab = 'stays';
     let _loading = false;
     let _allStays = [], _allBills = [];   // everything discharged from ICU (any category) - used for the coverage check
+    let _accData = null, _accFiltered = [], _accPage = 1;   // accruals tab
 
     /* ─── helpers ───────────────────────────────────────────────────────────── */
     function esc(v) {
@@ -65,6 +67,29 @@
         return Object.assign({}, window.getHeaders ? window.getHeaders() : {}, extra || {});
     }
     function toast(msg, type) { if (window.showToast) window.showToast(msg, type || 'info'); }
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    function nidBtn(nid) {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v) return '—';
+        return `<button type="button" onclick="icuCopyNid(this)" data-value="${esc(v)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${esc(v)}</button>`;
+    }
+    window.icuCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                toast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { toast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
     function money(v) {
         if (v == null || v === '') return '—';
         return Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -383,6 +408,10 @@
                     class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:bg-gray-50 transition">
                     <i class="ri-alarm-warning-line"></i> سجل التأخيرات (الالتزام بالمواعيد)
                 </button>
+                <button onclick="ircSwitchTab('accruals')" id="ircTabAccruals"
+                    class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:bg-gray-50 transition">
+                    <i class="ri-hand-coin-line"></i> المستحقات (لم تُفوتر بعد)
+                </button>
             </div>
 
             <div id="ircPanelStays" class="p-5">
@@ -453,6 +482,40 @@
                 <div id="ircBreachTable"></div>
                 <div id="ircBreachPager" class="flex justify-center items-center gap-3 mt-4 text-sm"></div>
             </div>
+
+            <div id="ircPanelAccruals" class="p-5 hidden">
+                <p class="text-xs text-gray-500 mb-3">
+                    المستحق على كل مريض = قيمة فاتورة العناية في التطبيق − ما تم تفويتره فعلياً على المجالس الطبية (إيصالات القرارات التي رصدها الـ workflow).
+                    كل إيصال جديد يرصده الـ workflow يُخصم تلقائياً من مستحق المريض ومن مستحق الشهر ومن إجمالي الفترة.
+                </p>
+                <div id="ircAccCards" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4"></div>
+                <div class="grid grid-cols-1 md:grid-cols-5 gap-3 mb-4">
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">الشهر حسب</label>
+                        <select id="ircAccBasis" onchange="ircAccRender()" class="${inp}">
+                            <option value="discharge">شهر الخروج من العناية</option>
+                            <option value="bill">شهر إنشاء الفاتورة</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">الشهر</label>
+                        <select id="ircAccMonth" onchange="ircAccFilter()" class="${inp}"><option value="">كل الفترة</option></select>
+                    </div>
+                    <div class="md:col-span-2">
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">بحث (اسم / رقم قومي / رقم فاتورة)</label>
+                        <input id="ircAccSearch" oninput="ircAccFilter()" class="${inp}" placeholder="بحث...">
+                    </div>
+                    <div class="flex items-end pb-2">
+                        <label class="text-xs text-gray-700 flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" id="ircAccOnlyOpen" checked onchange="ircAccFilter()"> المرضى الذين عليهم مستحقات فقط
+                        </label>
+                    </div>
+                </div>
+                <div id="ircAccMonths" class="mb-5"></div>
+                <div id="ircAccNotes" class="mb-3"></div>
+                <div id="ircAccTable"></div>
+                <div id="ircAccPager" class="flex justify-center items-center gap-3 mt-4 text-sm"></div>
+            </div>
         </div>
 
         <div id="ircModalHost"></div>`;
@@ -461,7 +524,7 @@
     /* ─── tabs ──────────────────────────────────────────────────────────────── */
     window.ircSwitchTab = function (tab) {
         _tab = tab;
-        const map = { stays: ['ircPanelStays', 'ircTabStays'], breaches: ['ircPanelBreaches', 'ircTabBreaches'] };
+        const map = { stays: ['ircPanelStays', 'ircTabStays'], breaches: ['ircPanelBreaches', 'ircTabBreaches'], accruals: ['ircPanelAccruals', 'ircTabAccruals'] };
         Object.keys(map).forEach(k => {
             const p = document.getElementById(map[k][0]);
             const t = document.getElementById(map[k][1]);
@@ -518,6 +581,7 @@
         ircApplyFilters();
         ircApplyBreachFilters();
         renderCards();
+        renderAccruals();
     }
 
     function renderLastCheck() {
@@ -656,7 +720,7 @@
                 const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ مراجعة غير مكتملة</div>` : '';
                 return `
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
-                    <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${esc(r.patient_nid || '')}</div></td>
+                    <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(r.patient_nid)}</div></td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
                     <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وستُؤكَّد في المراجعة الآلية القادمة">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
@@ -786,16 +850,25 @@
             covered += alloc;
             const list = (recsBy[d.decree_number] || []).slice().sort((a, b) => String(a.registered_on || '9999').localeCompare(String(b.registered_on || '9999')) || String(a.receipt_id).localeCompare(String(b.receipt_id)));
             const counted = list.filter(c => c.counted !== false);
-            const billed = list.length ? counted.reduce((s, c) => s + (Number(c.value) || 0), 0) : (Number(d.receipts_total) || 0);
+            // SMC's own balance is the truth: billed = decree value - value left (receipt statuses do not matter)
+            const hasLeft = d.value_left != null && d.value_left !== '';
+            const consumed = hasLeft ? Math.max(0, Math.min(value, value - Number(d.value_left))) : null;
+            const billed = hasLeft ? (billTotal ? Math.min(consumed, alloc) : consumed)
+                : (list.length ? counted.reduce((s, c) => s + (Number(c.value) || 0), 0) : (Number(d.receipts_total) || 0));
             let doneOn = null, cum = 0;
-            if (alloc > MONEY_EPS) for (const c of counted) { cum += Number(c.value) || 0; if (cum >= alloc - MONEY_EPS) { doneOn = d10(c.registered_on); break; } }
+            if (hasLeft) {
+                if (alloc > MONEY_EPS && billed >= alloc - MONEY_EPS) {
+                    const dated = list.map(c => d10(c.registered_on)).filter(Boolean).sort();
+                    doneOn = dated.length ? dated[dated.length - 1] : d10(d.decree_date);
+                }
+            } else if (alloc > MONEY_EPS) for (const c of counted) { cum += Number(c.value) || 0; if (cum >= alloc - MONEY_EPS) { doneOn = d10(c.registered_on); break; } }
             const dueBill = addWorkDays(d10(d.decree_date), BILL_UNDER_DECREE_DAYS);
             let cont = null;
             if (billTotal && covered < billTotal - MONEY_EPS) {
                 const nx = nextOf[d.request_number] || null;
                 cont = { needed: billTotal - covered, due: addWorkDays(d10(d.decree_date), CONTINUATION_DAYS), nextReq: nx, nextDec: nx ? (decByReq[nx.request_number] || null) : null };
             }
-            return { d, idx, value, alloc, list, billed, doneOn, dueBill, left: Math.max(0, value - billed),
+            return { d, idx, value, alloc, list, billed, doneOn, dueBill, left: hasLeft ? Math.max(0, Number(d.value_left)) : Math.max(0, value - billed),
                      unbilled: Math.max(0, alloc - billed), excess: Math.max(0, value - alloc), cont, coveredAfter: covered };
         });
         const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
@@ -820,7 +893,7 @@
             <div class="flex justify-between items-start mb-3">
                 <div>
                     <h3 class="text-lg font-bold flex items-center gap-2 flex-wrap">${esc(r.patient_name || '')} ${badge(eff)}</h3>
-                    <div class="text-xs text-gray-500 mt-1">الرقم القومي: ${esc(r.patient_nid || '—')}</div>
+                    <div class="text-xs text-gray-500 mt-1">الرقم القومي: ${nidBtn(r.patient_nid)}</div>
                 </div>
                 <button onclick="ircCloseModal()" class="text-gray-400 hover:text-gray-700 text-xl"><i class="ri-close-line"></i></button>
             </div>
@@ -1052,7 +1125,7 @@
         if (r._unchecked) { toast('يتاح إغلاق الحالة بعد إتمام أول مراجعة آلية لها', 'info'); return; }
         modal(`
             <h3 class="text-lg font-bold mb-1">إغلاق الحالة / تم التحصيل</h3>
-            <p class="text-xs text-gray-500 mb-4">${esc(r.patient_name || '')} - ${esc(r.patient_nid || '')}. التأخيرات المسجلة سابقاً تبقى في السجل ولا تتغير.</p>
+            <p class="text-xs text-gray-500 mb-4">${esc(r.patient_name || '')} - ${nidBtn(r.patient_nid)}. التأخيرات المسجلة سابقاً تبقى في السجل ولا تتغير.</p>
             <label class="block text-xs font-semibold mb-1">الإجراء</label>
             <select id="ircOvStatus" class="w-full p-2 border rounded-lg text-sm mb-3">
                 <option value="closed">إغلاق الحالة - تم التحصيل</option>
@@ -1145,7 +1218,7 @@
             ${slice.map(b => {
                 const s = stayOf(b.admission_id);
                 return `<tr class="border-b hover:bg-gray-50">
-                    <td class="p-2"><div class="font-semibold">${esc(s.patient_name || '—')}</div><div class="text-xs text-gray-500">${esc(s.patient_nid || '')}</div></td>
+                    <td class="p-2"><div class="font-semibold">${esc(s.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(s.patient_nid)}</div></td>
                     <td class="p-2 text-xs">${esc(STAGE_LABELS[b.stage] || b.stage)}</td>
                     <td class="p-2 text-xs">${esc(b.ref || '—')}</td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(b.due_date)}</td>
@@ -1200,6 +1273,234 @@
         }
     };
 
+    /* ─── accruals tab (المستحقات = فواتير لم تُفوتر بعد) ─────────────────────────
+     * accrual of a stay = ICU bill total (icu_bills.grand_total, read live from the app)
+     *                   - value already billed on SMC (icu_stay_tracking.billed_value = sum of the receipts
+     *                     icu_billing_tracker.py found under the stay's decrees).
+     * Nothing is stored: every tracker run rewrites billed_value, so a newly detected receipt lowers the
+     * patient's accrual - and therefore the month's and the whole period's - on the next load.
+     * Not counted: stays without an ICU bill yet (nothing to accrue), stays whose follow-up was waived.
+     * A stay closed manually as "collected" counts as fully billed.                                     */
+    const r2 = v => Math.round((Number(v) || 0) * 100) / 100;
+
+    function accrualOf(r) {
+        if (r.manual_status === 'waived') return { excluded: 'waived' };
+        const bill = r2(r.bill_total);
+        if (!bill) return { excluded: 'nobill' };
+        const manual = r.manual_status === 'closed';
+        const billed = manual ? bill : r2(r.billed_value);
+        const accrued = Math.max(0, r2(bill - billed));
+        // part of the accrual a decree already covers (value left on the decrees) vs part still needing a decree
+        const underDecree = manual || r.covered_value == null ? 0 : Math.min(accrued, Math.max(0, r2(Number(r.covered_value) - billed)));
+        return {
+            bill, billed, underDecree, notCovered: r2(accrued - underDecree),
+            accrued,
+            over: billed > bill + 0.005 ? r2(billed - bill) : 0,
+            manual, unchecked: !!r._unchecked, stale: r.last_check_ok === false,
+        };
+    }
+    function accMonthKey(r, basis) {
+        const d = basis === 'bill' ? r.bill_created_on : r.check_out_date;
+        return d ? String(d).slice(0, 7) : '';
+    }
+    function accMonthLabel(key) {
+        if (!key) return 'بدون تاريخ';
+        const [y, m] = key.split('-').map(Number);
+        return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('ar-EG-u-nu-latn', { month: 'long', year: 'numeric', timeZone: 'UTC' }) + ' (' + key + ')';
+    }
+
+    function buildAccruals() {
+        const basis = document.getElementById('ircAccBasis')?.value || 'discharge';
+        const items = [], excluded = { waived: 0, nobill: 0 };
+        _rows.forEach(r => {
+            const a = accrualOf(r);
+            if (a.excluded) { excluded[a.excluded]++; return; }
+            items.push(Object.assign({ r, month: accMonthKey(r, basis) }, a));
+        });
+        const byMonth = new Map();
+        items.forEach(it => {
+            if (!byMonth.has(it.month)) byMonth.set(it.month, { key: it.month, patients: 0, withAcc: 0, bill: 0, billed: 0, accrued: 0 });
+            const m = byMonth.get(it.month);
+            m.patients++; if (it.accrued > 0) m.withAcc++;
+            m.bill += it.bill; m.accrued += it.accrued; m.billed += it.bill - it.accrued;   // bill = billed + accrued, always
+        });
+        const months = [...byMonth.values()].sort((a, b) => String(b.key).localeCompare(String(a.key)));
+        months.forEach(m => { m.bill = r2(m.bill); m.billed = r2(m.billed); m.accrued = r2(m.accrued); });
+        return { items, months, excluded, basis };
+    }
+    function sumMonths(list) {
+        const t = { patients: 0, withAcc: 0, bill: 0, billed: 0, accrued: 0 };
+        list.forEach(m => { t.patients += m.patients; t.withAcc += m.withAcc; t.bill += m.bill; t.billed += m.billed; t.accrued += m.accrued; });
+        t.bill = r2(t.bill); t.billed = r2(t.billed); t.accrued = r2(t.accrued);
+        return t;
+    }
+
+    function renderAccruals() {
+        if (!document.getElementById('ircAccTable')) return;
+        _accData = buildAccruals();
+        const sel = document.getElementById('ircAccMonth');
+        const keep = sel.value;
+        sel.innerHTML = '<option value="">كل الفترة</option>' + _accData.months.map(m => {
+            const v = m.key || '_none';
+            return `<option value="${esc(v)}">${esc(accMonthLabel(m.key))}</option>`;
+        }).join('');
+        if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+        renderAccMonths();
+        ircAccFilter();
+    }
+    window.ircAccRender = function () { document.getElementById('ircAccMonth').value = ''; renderAccruals(); };
+    window.ircAccPickMonth = function (v) {
+        const sel = document.getElementById('ircAccMonth');
+        sel.value = sel.value === v ? '' : v;           // click again = back to the whole period
+        renderAccMonths(); ircAccFilter();
+    };
+    window.ircAccPage = function (d) { _accPage += d; renderAccTable(); };
+
+    function renderAccMonths() {
+        const host = document.getElementById('ircAccMonths');
+        if (!host || !_accData) return;
+        const picked = document.getElementById('ircAccMonth')?.value || '';
+        const tot = sumMonths(_accData.months);
+        if (!_accData.months.length) { host.innerHTML = '<div class="text-center text-gray-400 py-6 text-sm">لا توجد فواتير عناية بعد</div>'; return; }
+        const pct = m => m.bill ? Math.round((m.billed / m.bill) * 100) + '%' : '—';
+        host.innerHTML = `
+        <div class="text-xs font-semibold text-gray-600 mb-1">المستحقات حسب الشهر <span class="font-normal text-gray-400">(اضغط على شهر لعرض مرضاه)</span></div>
+        <div class="overflow-x-auto border rounded-xl">
+        <table class="w-full text-sm text-right">
+            <thead class="bg-gray-100 text-gray-600 text-xs"><tr>
+                <th class="p-2">الشهر</th><th class="p-2">عدد المرضى</th><th class="p-2">منهم عليهم مستحقات</th>
+                <th class="p-2">قيمة الفواتير</th><th class="p-2">المُفوتر</th><th class="p-2">المستحق (لم يُفوتر)</th><th class="p-2">نسبة التفويتر</th>
+            </tr></thead>
+            <tbody>
+            ${_accData.months.map(m => {
+                const v = m.key || '_none';
+                return `<tr onclick="ircAccPickMonth('${esc(v)}')" class="border-b cursor-pointer hover:bg-teal-50 ${picked === v ? 'bg-teal-50 font-semibold' : ''}">
+                    <td class="p-2">${esc(accMonthLabel(m.key))}</td><td class="p-2">${m.patients}</td><td class="p-2">${m.withAcc}</td>
+                    <td class="p-2 whitespace-nowrap">${money(m.bill)}</td><td class="p-2 whitespace-nowrap">${money(m.billed)}</td>
+                    <td class="p-2 whitespace-nowrap font-bold ${m.accrued > 0 ? 'text-amber-700' : 'text-emerald-700'}">${money(m.accrued)}</td>
+                    <td class="p-2">${pct(m)}</td></tr>`;
+            }).join('')}
+            </tbody>
+            <tfoot><tr class="bg-slate-100 font-bold">
+                <td class="p-2">إجمالي الفترة</td><td class="p-2">${tot.patients}</td><td class="p-2">${tot.withAcc}</td>
+                <td class="p-2 whitespace-nowrap">${money(tot.bill)}</td><td class="p-2 whitespace-nowrap">${money(tot.billed)}</td>
+                <td class="p-2 whitespace-nowrap text-amber-700">${money(tot.accrued)}</td><td class="p-2">${pct(tot)}</td>
+            </tr></tfoot>
+        </table></div>`;
+    }
+
+    window.ircAccFilter = function () {
+        if (!_accData) return;
+        const q = (document.getElementById('ircAccSearch')?.value || '').trim().toLowerCase();
+        const month = document.getElementById('ircAccMonth')?.value || '';
+        const only = !!document.getElementById('ircAccOnlyOpen')?.checked;
+        const scope = _accData.items.filter(it => !month || (it.month || '_none') === month);
+        _accFiltered = scope.filter(it => {
+            if (only && !(it.accrued > 0)) return false;
+            if (q && !`${it.r.patient_name || ''} ${it.r.patient_nid || ''} ${it.r.icu_bill_number || ''}`.toLowerCase().includes(q)) return false;
+            return true;
+        }).sort((a, b) => (b.accrued - a.accrued) || String(a.r.patient_name || '').localeCompare(String(b.r.patient_name || ''), 'ar'));
+        _accPage = 1;
+        renderAccMonths();
+        renderAccCards(scope, month);
+        renderAccTable();
+    };
+
+    function renderAccCards(scope, month) {
+        const host = document.getElementById('ircAccCards');
+        if (!host) return;
+        let bill = 0, billed = 0, accrued = 0, withAcc = 0;
+        scope.forEach(it => { bill += it.bill; accrued += it.accrued; billed += it.bill - it.accrued; if (it.accrued > 0) withAcc++; });
+        const card = (n, label, c) => `
+            <div class="bg-${c}-50 border border-${c}-200 rounded-xl p-3 text-center">
+                <div class="text-xl font-extrabold text-${c}-700">${n}</div>
+                <div class="text-xs text-${c}-600 mt-1">${label}</div>
+            </div>`;
+        const scopeTxt = month ? accMonthLabel(month === '_none' ? '' : month) : 'إجمالي الفترة';
+        host.innerHTML =
+            card(money(accrued), 'المستحق (لم يُفوتر) - ' + esc(scopeTxt), 'amber') +
+            card(withAcc + ' من ' + scope.length, 'مرضى عليهم مستحقات', 'purple') +
+            card(money(bill), 'قيمة الفواتير', 'blue') +
+            card(money(billed), 'تم تفويتره', 'emerald');
+    }
+
+    function renderAccTable() {
+        const host = document.getElementById('ircAccTable');
+        const notes = document.getElementById('ircAccNotes');
+        if (!host || !_accData) return;
+        const ex = _accData.excluded;
+        notes.innerHTML = (ex.nobill || ex.waived) ? `<div class="bg-slate-50 border rounded-lg p-2 text-xs text-gray-600">غير محتسب في المستحقات:
+            ${ex.nobill ? `<b>${ex.nobill}</b> حالة بلا فاتورة عناية بعد (لا مستحق قبل إنشاء الفاتورة)` : ''}${ex.nobill && ex.waived ? ' ، ' : ''}
+            ${ex.waived ? `<b>${ex.waived}</b> حالة متابعتها موقوفة يدوياً` : ''}</div>` : '';
+        if (!_accFiltered.length) {
+            host.innerHTML = '<div class="text-center text-gray-400 py-10 text-sm">لا توجد حالات مطابقة</div>';
+            document.getElementById('ircAccPager').innerHTML = '';
+            return;
+        }
+        const pages = Math.ceil(_accFiltered.length / PAGE_SIZE);
+        _accPage = Math.min(Math.max(_accPage, 1), pages);
+        const slice = _accFiltered.slice((_accPage - 1) * PAGE_SIZE, _accPage * PAGE_SIZE);
+        host.innerHTML = `
+        <div class="overflow-x-auto"><table class="w-full text-sm text-right">
+            <thead class="bg-gray-100 text-gray-600 text-xs"><tr>
+                <th class="p-2">المريض</th><th class="p-2">الدخول / الخروج</th><th class="p-2">فاتورة العناية</th>
+                <th class="p-2">المجالس الطبية</th><th class="p-2">قيمة الفاتورة</th><th class="p-2">المُفوتر</th>
+                <th class="p-2">المستحق المطلوب فوترته</th><th class="p-2">منه: تحت قرار (يُفوتر الآن)</th><th class="p-2">منه: بلا قرار بعد</th><th class="p-2">ملاحظات</th><th class="p-2"></th>
+            </tr></thead>
+            <tbody>
+            ${slice.map(it => {
+                const r = it.r;
+                const flags = [];
+                if (it.manual) flags.push('<span class="text-gray-600">أُغلقت يدوياً (تم التحصيل)</span>');
+                if (it.unchecked) flags.push('<span class="text-blue-700">بانتظار أول مراجعة - المُفوتر غير معروف بعد</span>');
+                if (it.stale) flags.push('<span class="text-amber-600">⚠ آخر مراجعة لم تكتمل - المُفوتر قد يكون غير محدّث</span>');
+                if (it.over) flags.push(`<span class="text-red-600">المُفوتر يزيد عن الفاتورة بـ ${money(it.over)}</span>`);
+                return `<tr class="border-b hover:bg-gray-50">
+                    <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(r.patient_nid)}</div></td>
+                    <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
+                    <td class="p-2">${esc(r.icu_bill_number || '—')}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div></td>
+                    <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
+                    <td class="p-2 whitespace-nowrap">${money(it.bill)}</td>
+                    <td class="p-2 whitespace-nowrap">${money(it.billed)}</td>
+                    <td class="p-2 whitespace-nowrap font-bold ${it.accrued > 0 ? 'text-amber-700' : 'text-emerald-700'}">${money(it.accrued)}</td>
+                    <td class="p-2 whitespace-nowrap">${money(it.underDecree)}</td>
+                    <td class="p-2 whitespace-nowrap">${money(it.notCovered)}</td>
+                    <td class="p-2 text-xs">${flags.join('<br>') || '—'}</td>
+                    <td class="p-2"><button onclick="ircDetails(${Number(r.admission_id)})" class="text-teal-700 hover:underline text-xs">تفاصيل</button></td>
+                </tr>`;
+            }).join('')}
+            </tbody>
+        </table></div>`;
+        document.getElementById('ircAccPager').innerHTML = pagerHTML(_accPage, pages, 'ircAccPage', _accFiltered.length);
+    }
+
+    function exportAccruals(today) {
+        if (!_accData) renderAccruals();
+        const tot = sumMonths(_accData.months);
+        const monthRows = _accData.months.map(m => ({
+            'الشهر': accMonthLabel(m.key), 'عدد المرضى': m.patients, 'منهم عليهم مستحقات': m.withAcc,
+            'قيمة الفواتير': m.bill, 'المُفوتر': m.billed, 'المستحق (لم يُفوتر)': m.accrued,
+        }));
+        if (monthRows.length) monthRows.push({
+            'الشهر': 'إجمالي الفترة', 'عدد المرضى': tot.patients, 'منهم عليهم مستحقات': tot.withAcc,
+            'قيمة الفواتير': tot.bill, 'المُفوتر': tot.billed, 'المستحق (لم يُفوتر)': tot.accrued,
+        });
+        const patientRows = _accFiltered.map(it => ({
+            'الشهر': accMonthLabel(it.month), 'المريض': it.r.patient_name || '', 'الرقم القومي': it.r.patient_nid || '',
+            'تاريخ الدخول': fmtDate(it.r.check_in_date), 'تاريخ الخروج': fmtDate(it.r.check_out_date),
+            'رقم الفاتورة': it.r.icu_bill_number || '', 'تاريخ الفاتورة': fmtDate(it.r.bill_created_on),
+            'حالة المجالس الطبية': SMC_LABELS[it.r.smc_summary] || '',
+            'قيمة الفاتورة': it.bill, 'المُفوتر': it.billed, 'المستحق المطلوب فوترته': it.accrued,
+            'منه: تحت قرار (يُفوتر الآن)': it.underDecree, 'منه: بلا قرار بعد': it.notCovered,
+            'ملاحظات': [it.manual ? 'أُغلقت يدوياً' : '', it.unchecked ? 'بانتظار أول مراجعة' : '', it.stale ? 'مراجعة غير مكتملة' : '', it.over ? 'المُفوتر يزيد عن الفاتورة' : ''].filter(Boolean).join(' / '),
+        }));
+        if (!monthRows.length && !patientRows.length) { toast('لا توجد بيانات للتصدير', 'error'); return; }
+        const wb = XLSX.utils.book_new();
+        if (monthRows.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(monthRows), 'ملخص شهري');
+        if (patientRows.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(patientRows), 'تفصيل المرضى');
+        XLSX.writeFile(wb, `مستحقات_العناية_${today}.xlsx`);
+    }
+
     /* ─── Excel export (exports exactly what the active tab shows) ──────────── */
     function ensureXLSX() {
         if (window.XLSX) return Promise.resolve();
@@ -1218,6 +1519,7 @@
         try {
             await ensureXLSX();
             const today = todayCairo();
+            if (_tab === 'accruals') { exportAccruals(today); return; }
             let rows, name;
             if (_tab === 'breaches') {
                 name = 'سجل_تأخيرات_العناية';

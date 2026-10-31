@@ -833,7 +833,11 @@
             const ed = e.target.closest('[data-hi-edit-patient]');
             if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => loadApprovals() }); return; }
             const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
-            const cp = e.target.closest('[data-copy]'); if (cp && navigator.clipboard) { navigator.clipboard.writeText(cp.dataset.copy).then(() => toast('تم النسخ', 'success')); }
+            const cp = e.target.closest('[data-copy]'); if (cp) {
+                const val = cp.dataset.copy;
+                const fb = () => { try { const ta = document.createElement('textarea'); ta.value = val; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); document.body.removeChild(ta); toast(ok ? 'تم النسخ' : 'تعذر النسخ', ok ? 'success' : 'error'); } catch (_) { toast('تعذر النسخ', 'error'); } };
+                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(val).then(() => toast('تم النسخ', 'success')).catch(fb); else fb();
+            }
         });
         // a re-mounted toolbar starts from the current filter state, not from defaults
         $('hiaQ').value = L.q; $('hiaMode').value = L.mode; $('hiaStatus').value = L.status; $('hiaIns').value = L.ins; $('hiaLaw').value = L.law;
@@ -875,7 +879,7 @@
             const stBadge = st === 'active' ? 'background:#dcfce7;color:#166534' : st === 'expired' ? 'background:#fee2e2;color:#991b1b' : 'background:#dbeafe;color:#1e40af';
             const leftTxt = st === 'active' && left !== null ? `<div style="font-size:11px;color:${left <= 14 ? '#c2410c' : '#64748b'}">متبقي ${left} يوم</div>` : (st === 'expired' && left !== null ? `<div style="font-size:11px;color:#94a3b8">منذ ${-left} يوم</div>` : '');
             return `<tr>
-              <td><div style="font-weight:700">${esc(p.name || 'غير محدد')}</div><div style="font-size:11px;color:#64748b" dir="ltr">${esc(p.national_id || '')} · #${esc(a.patient_id ?? '')}</div></td>
+              <td><div style="font-weight:700">${esc(p.name || 'غير محدد')}</div><div style="font-size:11px;color:#64748b" dir="ltr">${p.national_id ? `<button type="button" data-copy="${esc(p.national_id)}" title="نسخ الرقم القومي" style="display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:6px;border:1px solid #e2e8f0;background:#f1f5f9;color:#334155;font-family:monospace;font-size:11px;font-weight:600;cursor:pointer">⧉ ${esc(p.national_id)}</button>` : ''} · #${esc(a.patient_id ?? '')}</div></td>
               <td><span dir="ltr" style="font-family:monospace">${esc(a.approval_number)}</span> <button type="button" data-copy="${esc(a.approval_number)}" title="نسخ" style="border:0;background:none;cursor:pointer;color:#94a3b8">⧉</button></td>
               <td><span class="hia-badge" style="${stBadge}">${esc(STATUS_AR[st] || st)}</span>${leftTxt}</td>
               <td style="white-space:nowrap"><div>${esc(a.issue_date || '')}</div><div style="color:#64748b">${esc(a.expiry_date || '')}</div></td>

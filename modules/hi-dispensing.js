@@ -2396,12 +2396,37 @@
                 `<td class="c${l.by !== b.by ? ' hb-diff' : ''}">${e(l.by)}</td><td class="c">${l.edAt ? e(l.edBy || '—') + ' · ' + e(AUD.cairoTime(l.edAt)) : '—'}</td></tr>`).join('') +
             `</tbody></table><div class="hb-log" id="hiBillLog${i}"></div>`;
     }
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    function nidBtn(nid) {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v || v === '—' || v === '-') return '—';
+        const safe = U.escapeHtml(v);
+        return `<button type="button" onclick="event.stopPropagation(); hiDispCopyNid(this)" data-value="${safe}" title="نسخ الرقم القومي" style="display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:6px;border:1px solid #e2e8f0;background:#f1f5f9;color:#334155;font-family:monospace;font-size:11px;font-weight:600;cursor:pointer">⧉ ${safe}</button>`;
+    }
+    window.hiDispCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const toast = (m, t) => { if (U && U.toast) U.toast(m, t); else if (window.showToast) window.showToast(m, t); };
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                toast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { toast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
     function billRow(b, i) {
         const e = U.escapeHtml, at = String(AUD.cairoTime(b.at) || '').split(' ');
         return `<tr class="hb-r${b.mine ? ' mine' : ''}" data-hb="toggle" data-bi="${i}">
             <td class="c hb-nw">${e(at[0] || '—')}<div class="hb-s">${e(at[1] || '')}</div></td>
             <td><div class="hb-pt">${e(b.patientName || '—')}</div><div class="hb-s">${b.fileNo ? 'ملف ' + e(b.fileNo) : ''}</div></td>
-            <td class="c hb-nw">${e(b.nid || '—')}</td>
+            <td class="c hb-nw">${nidBtn(b.nid)}</td>
             <td class="c hb-nw">${e(b.approvalNo || '—')}</td>
             <td class="c hb-nw">${e(b.date || '—')}</td>
             <td class="c">${b.lines.length}</td>

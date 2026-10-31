@@ -42,6 +42,29 @@
     const esc = v => String(v == null ? '' : v).replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
     const hdr = () => (window.getHeaders ? window.getHeaders() : {});
     const toast = (m, t) => { if (window.showToast) window.showToast(m, t || 'info'); else console.log(m); };
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    const nidBtn = nid => {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v) return '—';
+        return `<button type="button" onclick="event.stopPropagation(); hiSbCopyNid(this)" data-value="${esc(v)}" title="نسخ الرقم القومي" dir="ltr" style="display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:6px;border:1px solid #e2e8f0;background:#f1f5f9;color:#334155;font-family:monospace;font-size:11px;font-weight:600;cursor:pointer">⧉ ${esc(v)}</button>`;
+    };
+    window.hiSbCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                toast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { toast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
     const num = v => { const n = Number(v); return isFinite(n) ? n : 0; };
     const round2 = v => Math.round((num(v) + Number.EPSILON) * 100) / 100;
     const money = v => round2(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -97,7 +120,7 @@
         { k: 'total',    label: 'القيمة (ج.م)',             num: true,  get: b => b.total,        cell: b => `<b>${money(b.total)}</b>${b.refundedValue > 0 ? `<div class="sb-sub" style="color:#be123c">مرتجع ${money(b.refundedValue)}</div>` : ''}` },
         { k: 'by',       label: 'سُجّل بواسطة',             get: b => b.byName,                   cell: b => `${esc(b.byName)}${b.edit ? `<div class="sb-sub" style="color:#b45309">✏️ ${esc(b.edit.by)} · ${esc(cairoTime(b.edit.at))}</div>` : ''}` },
         { k: 'patient',  label: 'المريض',                   get: b => b.patientName,              cell: b => `<b>${esc(b.patientName || '—')}</b>` },
-        { k: 'nid',      label: 'الرقم القومي',             get: b => b.nid,                      cell: b => `<span dir="ltr">${esc(b.nid || '—')}</span>` },
+        { k: 'nid',      label: 'الرقم القومي',             get: b => b.nid,                      cell: b => nidBtn(b.nid) },
         { k: 'ins',      label: 'الرقم التأميني',           get: b => b.insNo,                    cell: b => `<span dir="ltr">${esc(b.insNo || '—')}</span>` },
         { k: 'dx',       label: 'التشخيص',                  get: b => b.dx,                       cell: b => `<span title="${esc(b.dx)}">${esc(b.dx ? (b.dx.length > 40 ? b.dx.slice(0, 40) + '…' : b.dx) : '—')}</span>` },
         { k: 'law',      label: 'قانون الانتفاع',           get: b => b.law,                      cell: b => esc(b.law || '—') },

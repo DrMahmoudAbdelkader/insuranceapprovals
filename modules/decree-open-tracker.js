@@ -41,6 +41,31 @@
         d.textContent = String(t);
         return d.innerHTML;
     };
+    // Click-to-copy national ID button (same behaviour as the SMC submissions module)
+    const nidBtn = (nid) => {
+        const v = String(nid == null ? '' : nid).trim();
+        if (!v) return '—';
+        const safe = v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        return `<button type="button" onclick="dotCopyNid(this)" data-value="${safe}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${safe}</button>`;
+    };
+    window.dotCopyNid = function (btn) {
+        const value = (btn && btn.dataset && btn.dataset.value) || '';
+        if (!value) return;
+        const toast = (m, t) => { if (window.showToast) window.showToast(m, t); };
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = value; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                document.body.appendChild(ta); ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                toast(ok ? 'تم نسخ الرقم القومي' : 'تعذر نسخ الرقم القومي', ok ? 'success' : 'error');
+            } catch (e) { toast('تعذر نسخ الرقم القومي', 'error'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(fallback);
+        } else fallback();
+    };
     const num = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
     const money = (v) => (v === null || v === undefined ? '—' :
         Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
@@ -310,7 +335,7 @@
                 <tr class="border-b hover:bg-gray-50 ${x.over_value_left ? 'bg-rose-50' : ''} ${selected.has(x.decree_number) ? 'bg-amber-50' : ''}">
                     <td class="p-2 text-center"><input type="checkbox" ${selected.has(x.decree_number) ? 'checked' : ''} onchange="dotToggleRow('${esc(x.decree_number)}', this)"></td>
                     <td class="p-2 font-mono">${esc(x.decree_number)}</td>
-                    <td class="p-2">${esc(x.patient_name || '—')}${x.national_id ? `<div class="text-xs text-gray-400 font-mono">${esc(x.national_id)}</div>` : ''}</td>
+                    <td class="p-2">${esc(x.patient_name || '—')}${x.national_id ? `<div class="text-xs text-gray-400">${nidBtn(x.national_id)}</div>` : ''}</td>
                     <td class="p-2">${statusBadge(x)}${x.last_error ? `<div class="text-xs text-amber-700">${esc(x.last_error)}</div>` : ''}</td>
                     <td class="p-2">${money(x.decree_value)}</td>
                     <td class="p-2">${money(x.value_left)}</td>

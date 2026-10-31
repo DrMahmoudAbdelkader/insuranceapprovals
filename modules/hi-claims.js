@@ -1,4 +1,4 @@
-/* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «المطالبات المالية» · v4 (expired-by-default + sorting + redesigned selection screen) ══ */
+/* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «المطالبات المالية» · v4 (expired-by-default + sorting + redesigned selection screen) · v9 medical report: medication type (service_items_backup.med_class, else drug-name rules) ══ */
 /**
  * Financial Claims Module - Complete claim generation system
  * FIX: Eliminated N+1 query loops with batch fetching
@@ -25,6 +25,9 @@
     let _generating = false;                    // double-click guard
     // approval-letter wording that older data left in the diagnosis column is NOT a diagnosis → treated as «not recorded» (hi-diagnosis.js cleanDx)
     const dxOf = v => { const s = String(v || '').trim(); return (s && window.HIDiagnosis) ? window.HIDiagnosis.cleanDx(s) : s; };
+    let MC_READY = true;                        // service_items_backup.med_class exists (sql/hi_med_class.sql) — falls back to the name rules when it does not
+    const sib = () => `service_items_backup(item_name,type_id${MC_READY ? ',med_class' : ''},service_types(type_name))`;
+    const isMissingMedClass = e => e?.response?.data?.code === '42703' || /med_class/i.test(String(e?.response?.data?.message || e?.message || ''));
     let DX_READY = true;                        // approvals.diagnosis exists (hi_workflow_v6.sql)
     
     // Store current claim data
@@ -357,18 +360,19 @@
             const headers = window.getHeaders ? window.getHeaders() : {};
             // UNCLAIMED, non-refunded purchases in the service_date range (claim_id IS NULL = never billed twice). Paged: PostgREST caps at 1000.
             await loadDiscountRules();
-            const allPurchases = await window.fetchAllPages(
+            const buildPurchasesUrl = () =>
                 `${SUPABASE_URL}/rest/v1/purchases` +
                 `?select=id,quantity,unit_price,service_date,approval_id,is_refunded,` +
                 `custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,` +
-                `service_items_backup(item_name,type_id,service_types(type_name)),approvals!inner(id)` +
+                `${sib()},approvals!inner(id)` +
                 // v5: purchases are picked by the APPROVAL's dates, never by the dispensing date:
                 // every unclaimed purchase of an approval that is expired at the as-of date is taken, whenever it was dispensed
                 (V.includeActive ? `&approvals.issue_date=lte.${encodeURIComponent(dateTo)}` : `&approvals.expiry_date=lt.${encodeURIComponent(V.asOf)}`) +
                 (dateFrom ? `&approvals.expiry_date=gte.${encodeURIComponent(dateFrom)}` : '') +
-                `&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`,
-                headers
-            );
+                `&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`;
+            let allPurchases;
+            try { allPurchases = await window.fetchAllPages(buildPurchasesUrl(), headers); }
+            catch (e) { if (MC_READY && isMissingMedClass(e)) { MC_READY = false; allPurchases = await window.fetchAllPages(buildPurchasesUrl(), headers); } else throw e; }
             if (allPurchases.length === 0) {
                 window.showToast('لا توجد مشتريات غير مُطالَب بها لموافقات منتهية قبل تاريخ الاحتساب', 'info');
                 currentApprovals = []; selectedApprovalIds = new Set(); renderClaimsView();
@@ -594,7 +598,8 @@
             totalValue = U.round2(totalValue + itemTotal);
             if (!purchasesByType[typeId]) purchasesByType[typeId] = { type_name: typeName, items: [], subtotal: 0, isDiscounted: isDiscountedService(typeName) };
             purchasesByType[typeId].items.push({ item_name: purchaseItemName(p), quantity: p.quantity, unit_price: p.unit_price, total: itemTotal,
-                service_date: p.service_date || '-', stay_from: p.stay_from || '', stay_to: p.stay_to || '', is_custom: isCustomLine(p) });
+                service_date: p.service_date || '-', stay_from: p.stay_from || '', stay_to: p.stay_to || '', is_custom: isCustomLine(p),
+                med_class: isCustomLine(p) ? '' : String(p.service_items_backup?.med_class || '').trim() });
             purchasesByType[typeId].subtotal = U.round2(purchasesByType[typeId].subtotal + itemTotal);
         }
         // «صنف آخر» lines go after the catalogue lines of their category (same bill, same subtotal, same discount)
@@ -693,7 +698,7 @@
             try {
                 const purchases = await window.fetchAllPages(
                     `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,` +
-                    `service_items_backup(item_name,type_id,service_types(type_name))&claim_id=eq.${encodeURIComponent(r.claim_id)}&order=approval_id.asc,id.asc`, headers);
+                    `${sib()}&claim_id=eq.${encodeURIComponent(r.claim_id)}&order=approval_id.asc,id.asc`, headers);
                 const byAp = {}; purchases.forEach(p => (byAp[p.approval_id] = byAp[p.approval_id] || []).push(p));
                 const serialByApproval = {}; (r.serials || []).forEach(x => { serialByApproval[x.approval_id] = x.serial; });
                 const drift = [];
@@ -903,17 +908,102 @@
     //   is derived from the record, dates are real service dates printed DD/MM/YYYY, so none of the manual-typing mistakes can occur.
     //   Structure follows Insurance_Medical_Report_Template_Spec.md: header, ID table, Diagnosis, [admission], dated encounters, [closing summary], signature + stamp.
     // ═══════════════════════════════════════════════════════════════════════════
-    const REPORT_CHEMO_RE = /alimta|pemetrex|cisplatin|carboplatin|oxaliplatin|velcade|bortezomib|endoxan|cyclophosph|zometa|zoledron|methotrexate|\bmtx\b|oncovin|vincristin|purinethol|puri-?nethol|mercaptopurin|asparaginase|erwinase|adriamycin|doxorubic|cytosar|cytarabin|gemzar|gemcitab|taxol|paclitax|docetax|taxotere|etoposid|vepesid|ifosfam|fluorouracil|5-?fu|capecitab|xeloda|imatinib|glivec|rituxim|mabthera|herceptin|trastuz|avastin|bevacizum|revlimid|lenalidom|thalidom|bleomycin|dacarbaz|temozolom|irinotecan|vinorelbin|navelbine|vinblastin/i;
-    const REPORT_GROUPS = [
-        ['labs', 'Labs'], ['chemo', 'Chemotherapy'], ['supportive', 'Supportive treatment'], ['blood', 'Blood transfusion'],
-        ['radiology', 'Radiology / Investigations'], ['pathology', 'Pathology'], ['procedures', 'Procedures / Interventions'],
-        ['consult', 'Medical care & consultations'], ['specialty', 'Specialty & therapy services'], ['accommodation', 'Accommodation'], ['other', 'Other services']
+    // ── v9: medication TYPE for the medical report ──────────────────────────────
+    // service_items has ONE «Medication» category, so the type of a drug is read from its name (brand or generic; the Arabic part is ignored).
+    // The first rule that matches wins, in this order: hormonal → targeted → chemotherapy → contrast → anaesthesia.
+    // A medication that matches nothing is «supportive» (antibiotics, antiemetics, steroids, fluids, vitamins, calcium, painkillers …).
+    // To correct ONE item without touching the patterns, add a lower-case fragment of its name to REPORT_MED_OVERRIDES.
+    const REPORT_MED_OVERRIDES = {
+        // 'name fragment': any class key of REPORT_GROUPS, e.g. 'chemo' | 'antibiotic' | 'bone' | 'supportive'
+    };
+    const REPORT_MED_RULES = [
+        ['other', /daycare|day care/],   // chemo day-care session fee: a service, not a drug
+        ['contrast', /omnipaque|omniscan|iohexol|iodixanol|visipaque|ultravist|optiray|gadolin/],   // contrast media dispensed with a scan
+        ['anesthesia', /isoflurane|sevoflurane|desflurane|propofol|atracurium|rocuronium|sugammadex|thiopental|bupivac|sunnypivacaine|precedex|dexmedetomidin|medrelaxmidine|ketam|midazolam|midathetic|lidocaine|lignocaine|debocaine|mepecaine|articaine|alexadricaine|epistigmin|neostigmin/],   // anaesthetics, sedation, neuromuscular blockers / reversal, local anaesthetics
+        ['somatostatin', /octreotid|sandostatin|lanreotid|somatuline/],   // somatostatin analogues
+        ['hormonal', /letroz|aromalock|femapent|ovutroz|letroume|trexozola|anastroz|aromasin|exemestan|tamoxif|nolvadex|fulvestrant|faslodex|zoladex|goserelin|casodex|bicalutamid|zytiga|abirater|erleada|apalutamid|enzalutamid|xtandi|leuprol|lupron|triptorelin|decapeptyl|megestrol|nateran/],   // anti-cancer endocrine therapy only
+        ['targeted', /verzenio|abemaciclib|ibrance|palbokim|palbociclib|kisqali|ribociclib|calquence|acalabrutinib|imbruvica|ibrutinib|venclexta|venetoclax|tasigna|nilotinib|dasatinib|dassiword|imatinib|carcemia|glivec|gefitinib|iressa|erlotinib|tarceva|osimertinib|tagrisso|lapatinib|tykerb|votrient|pazopanib|sunitinib|suninevel|sutent|sorafenib|nexavar|regorafenib|lenvatinib|everolimus|afinitor|jakavi|ruxolitinib|lynparza|olaparib|niraparib|zejula|velcade|bortezomib|lenalidom|immunomide|revlimid|thalidom|vesanoid|\btretinoin|avegra|avastin|abevmy|bevacizum|kadcyla|enhertu|herceptin|herticad|ogivri|trastuz|phesgo|pertuzum|perjeta|rixathon|acellbia|mabthera|rituxim|vectibix|panitumum|erbitux|cetuximab|polivy|adcertis|adcetris|brentuximab|darzalex|daratumum|rybrevant|amivantamab|tecentriq|atezolizumab|keytruda|pembrolizum|opdivo|nivolumab|imfinzi|durvalumab|yervoy|ipilimumab|lobrena|lorbrena|lorlatinib|deruxtecan/],   // targeted agents, monoclonal antibodies, immunotherapy, CDK4/6, PARP, kinase and proteasome inhibitors
+        ['chemo', /endoxan|cyclophosph|holoxan|ifosfam|tabine|cytarabin|cytosar|eupizar|gemciabin|gemcitab|gemzar|bleocel|bleomycin|capecitab|capecitagit|xeloda|carbotinol|carboplatin|cisplatin|oxaliplatin|paclitax|unitaxel|taxol|docetax|eutaxer|taxotere|doxorubic|doxorex|adricin|adriamycin|epirubicin|idarubicin|daunorubicin|etopul|etoposid|vepesid|fludara|fludarabin|cladribine|cosmegen|dactinomycin|dacarbazin|irinotel|irinovar|irinotecan|topotecan|hydroxyurea|mercaptopurin|purinethol|methotrexate|unitrexate|\bmtx\b|pemetrex|eupitrexed|alimta|melphalan|myleran|busulfan|santrone|mitoxantron|mitomycin|mustbenda|bendamustin|navelbine|vinorelbin|vinblastin|vinracine|vincristin|oncovin|spectrila|asparaginase|erwinase|lonsurf|temodal|temozolom|chemtheraz|evralicare|unistin|utoral|azacitidine|vidaza|decitabine|\b5-?fu\b|fluorouracil|chemtherez/],   // cytotoxic chemotherapy
+        ['chemoprotect', /folinobiogen|nyrin|uromes|mesna|leucovorin|calcium folinate|dexrazox|amifostin|rasburic/],   // rescue / protectants given with chemotherapy
+        ['hematopoietic', /filgrastim|zarzio|geneleukim|nplate|romiplostim|neupogen|pegfilgrastim|epoetin|eprex|darbepoetin|versapenia|eltrombopag|mozifor|plerixafor/],   // G-CSF, thrombopoietin and erythropoietin products
+        ['immuno', /sandimmun|neoral|cyclospor|prograf|adport|tacrolim|cellcept|mycophenol|simponi|golimumab|actemra|tocilizumab|azathioprin|imuran/],   // immunosuppressants and non-oncology biologics
+        ['endocrine', /euthyrox|t4-thyro|levothyrox|carbimazol|steronate|norethister|desmopressin|cabergolin/],   // thyroid and other non-cancer hormones
+        ['corticosteroid', /dexamethason|methabiogen|epicopred|prednisol|predsol|xilone|methylpred|solu-medrol|hydrocortison|cortilon|betafos|betamethason/],   // systemic corticosteroids
+        ['antiemetic', /ondametic|ondansetron|danset|danasetron|ondalenz|rotadansetron|granitryl|em ex|granisetron|palono|emegrand|palotech|emend|aprepitant|vomifraton|primperan|metoclop|motilium|domperidon/],   // 5-HT3 / NK1 antagonists, metoclopramide, domperidone
+        ['analgesic', /adwiflam|anti-cox|celecoxib|diclac|dolphin|olfen|diclofenac|declophen|medexaflam|amadol|tramadol|fentanyl|fentadure|nalfin|nalufine|nalbuphin|sunny morph|morphin|paracetamol|cetal|pentamol|paracpimol|rotapyrtic|medalgesic|ibuprofen|adolor|ketorol|brufen|alphintern|xolamol|oplex|ibuprofin|sunnymorph/],   // analgesics, NSAIDs, opioids
+        ['antifungal', /ambisome|conazoglob|fluconazol|unifungi|fungican|trefluc|ergoconazol|fungilimit|vfend|voricon|ecalta|candistan|micona|terbin|lamifen|nystatin|itracon|miconaz|naviluca/],   // antifungals
+        ['antiviral', /aciclovir|acyclovir|aciglotir|acivirax|zovirax|virustat|valcyte|valganciclovir|ganciclovir|gavir|exosirylic/],   // antivirals
+        ['antibiotic', /alfaclindamycin|clindam|amikacin|\be mox|\be-mox|\bemox|megamox|augmentin|ultracillin|sulbin|validoctam|cefaxone|epicphin|ceftriax|pimfast|kempopim|cefepim|cefotax|plucefox|zavicefta|fortum|velosef|duricef|ciprocin|\bcipro|quinospan|levofloxacin|lebactovo|tavanic|moxiflox|colomy|colixin|rotacolibiotic|colisti|vanco|vetopharm|tygacil|tigacyclex|tegasterk|linezol|averozolid|elixozolid|linezox|lizezomentin|oxazolid|ameropem|winpenem|sunnymerop|meropenem|tazocin|zithotrac|azyldrox|azithro|metrogypton|cidogyl|flazol|trichogyl|metronidazol|flagyl|septazole|sutrim|co-trimoxazol|epigent|gentamicin|macrofuran|vibramycin|mupirax|mupiro|fusidic|unistafusin|gramycin|gastrobiotic|rifaximin|xithrone|zactaject|aztreonam|trustnal|bivatracin|tobrin|amoxicillin|ampicillin|sulfamethoxazol|trimethoprim|averzolid/],   // antibacterials (incl. topical antibacterials)
+        ['topical', /dexatrol|epidexone|tobradex|kenacomb|quadriderm|daktacort|texacort|babay|helarium|hepta panthenol|extrauma|algesal|ointment|cream|oral spray|orex|tears naturale|betadine|uccmadin|oxogen peroxide|lead sub acetate|calamine|hyfresh|tantum|polyfresh|sediproct|iruxol|faktu|rivivoderm|revivoderm|hyalo|frost topical|sulfax|thrombexx|gtn|ekmasonid|wouncure|topical powder/],   // non-anti-infective creams, ointments, eye/ear drops, antiseptics
+        ['bone', /xgeva|prolia|denosumab|osteozomet|bonemic|calbitin|zoledron|zometa|bone care|alfacalcidol|cal preg|d\.dep|\bcalcium\b(?! gluconate)|sunnyshift|boneimc/],   // bone-modifying agents, calcium, vitamin D
+        ['vitamin', /folic|b-com|vitayami|feroglobin|ruta-c|octozinc|zinctron|methyltechno|methylcobal|carnitol|l-carnitine|omega-3|sideral|\biron\b|ferro|ferrous|vitamin|\bzinc\b|milga|c-retard/],   // vitamins, minerals, supplements
+        ['anticoag', /clexane|enoxaparin|arixtra|fondaparinux|heparin|eliquis|apixaban|rivaflowva|rivarospire|rivaroxaban|brilique|ticagrelor|aggrex|clopex|clopidogrel|juspirin|aspirin|sedonase|streptokinase|warfarin|juspr|iksaront|pixcolt|andoriv/],   // anticoagulants, antiplatelets, thrombolytics
+        ['hemostatic', /dicynone|ethamsylat|tranex|hemoxamine|haemokion|novoseven|etamsylat|vitamin k/],   // hemostatics
+        ['antidiabetic', /insulin|lantus|actrapid|diamicron|galvus|forxiga|metformin|glucophage|gliclazid/],   // antidiabetics and insulin
+        ['antihistamine', /\bavil|zyrtec|levohistam|nostamine|chlorpheniramine|cetirizin|loratadin/],   // antihistamines
+        ['respiratory', /ambroxol|bronchicum|pulmicort|flixotide|asmakast|montelukast|ipratropium|asmatropim|aminophylline|farcolin|acetylcysteine|mucobrave|tussistop|salbutamol/],   // respiratory agents and mucolytics
+        ['renal', /renavelamer|sevelamer|urosolvin|omnic|tamsulosin|no uric|feburic|allopurinol|febuxostat|aminorenocare|ketosteril|starkoprex|viavag|tadalafil|sildenafil/],   // renal, urological, gout
+        ['neuro', /levepex|levnoseiz|tiratam|levetiracetam|phenytin|phenytoin|epicopentin|octoconval|gabalepsy|conventin|andopentin|gralipentin|gabapentin|duloxetin|tryptizol|amitriptylin|quetiapin|melatonin|night calm|sirdalud|tizanidin|dantrelax|chloral|olapex|olanzapin|karbalta|inadilvox|epilog|cerebromab/],   // anticonvulsants, neuropathic-pain agents, psychotropics, muscle relaxants
+        ['cardio', /amlodipin|amillo|amilo|vasopine|regcor|norvasc|aldomet|bisocard|concor|bisoprolol|carvid|carvedilol|captopril|cardura|cardixin|digoxin|cordarone|amiodaron|exforge|erastapex|nitromak|nitronal|nitrong|isoptin|verapamil|inderal|propranolol|procoralan|vastarel|metacardia|tritace|ramipril|rosuvastatin|\bator\b|lipona|selokenzoc|metoprolol|lasilactone|furosemid|spironolacton|midodrine|omegapress|trental|daflon|nimodopin|nimodipin|epilat|nevilob|nebivolol|examide|betacor|alkapress|amiron|aprezine|bradipect|tareg|fleboton|methyldopa|diosmin/],   // cardiovascular, lipid-lowering, diuretics, vasoactive
+        ['critical', /adrenamax|adrenalin|epinephrin|noradrenalin|norephrine|levopharine|dobutamin|ephedrin|atropin|phenylephrin|vasopressin/],   // emergency / critical-care vasoactive drugs
+        ['fluids', /glucose|sodium chloride|ringer|potassium|magnesium sulf|sodium bicarbonate|mannitol|calcium gluconate|sterile water|purified water|glycophos|dextrose|sanso potassium|voluven|human albumin|albumin/],   // IV fluids, electrolytes, plasma expanders
+        ['nutrition', /amiparen|aminoleban|kidmin|aminoven|smofkabiven|dipeptiven|addaven|forticare|ensure|pediasure|peptamen|neo-mune|blendra|supportan|bio gainers|growth formula|paediment|nutri/],   // parenteral and enteral nutrition
+        ['gastro', /downoprazole|esmatac|ezogast|esovaxole|esomeprazol|neximash|pangestazol|pantopi|antopral|pantroglob|protofix|pantoprazol|rabep|controloc|esmoproton|futapan|vonoprazan|famotak|famotidin|antodine|mucosta|ganaton|itomash|alkapride|flatidyl|gasiflatyl|simethicon|stomigas|constipride|duphalac|golden lax|minalax|picolax|enemax|glycerin magnesia|lolawest|mepasil|hepamarin|lacteol|enterogermina|pravotin|racecarrhea|stoprrhea|lopranest|loperamid|eucarbon|spasmofree|visceralgine|spasmotalin|gast-reg|gastro|treato ulc|ambezim|bengride|purgaton|bional|epicogel|glycerin|conistova|tritone|prucalopride/],   // acid suppression, motility, laxatives, antispasmodics, probiotics, hepatic
     ];
-    // category (service_types.type_name) → report group; medication is split into chemotherapy / supportive by drug name
-    function reportClassify(typeName, itemName) {
-        const c = canonType(typeName), n = String(itemName || '');
+    function classifyMedication(itemName) {
+        const n = String(itemName || '').toLowerCase().replace(/\s+/g, ' ');
+        for (const k of Object.keys(REPORT_MED_OVERRIDES)) if (k && n.includes(String(k).toLowerCase())) return { group: REPORT_MED_OVERRIDES[k], rule: 'override: ' + k };
+        for (const [g, re] of REPORT_MED_RULES) { const m = re.exec(n); if (m) return { group: g, rule: m[0] }; }
+        return { group: 'supportive', rule: '' };
+    }
+    const REPORT_GROUPS = [
+        ['labs', 'Labs'],
+        ['chemo', 'Chemotherapy'],
+        ['targeted', 'Targeted therapy / immunotherapy'],
+        ['hormonal', 'Hormonal treatment'],
+        ['somatostatin', 'Somatostatin analogues'],
+        ['chemoprotect', 'Chemotherapy rescue / protectants'],
+        ['hematopoietic', 'Hematopoietic growth factors'],
+        ['immuno', 'Immunosuppressants & biologics'],
+        ['corticosteroid', 'Corticosteroids'],
+        ['antiemetic', 'Antiemetics & prokinetics'],
+        ['analgesic', 'Analgesics & anti-inflammatory'],
+        ['antibiotic', 'Antibiotics'],
+        ['antifungal', 'Antifungals'],
+        ['antiviral', 'Antivirals'],
+        ['bone', 'Bone agents, calcium & vitamin D'],
+        ['vitamin', 'Vitamins & minerals'],
+        ['gastro', 'Gastrointestinal & hepatic'],
+        ['anticoag', 'Anticoagulants / antiplatelets / thrombolytics'],
+        ['hemostatic', 'Hemostatics'],
+        ['cardio', 'Cardiovascular'],
+        ['antidiabetic', 'Antidiabetic / insulin'],
+        ['respiratory', 'Respiratory & mucolytics'],
+        ['antihistamine', 'Antihistamines'],
+        ['neuro', 'Neuro-psychiatric / anticonvulsants / muscle relaxants'],
+        ['endocrine', 'Endocrine (thyroid & other hormones)'],
+        ['renal', 'Renal / urological / gout'],
+        ['fluids', 'IV fluids & electrolytes'],
+        ['nutrition', 'Nutritional support'],
+        ['topical', 'Topical, eye / ear & antiseptics'],
+        ['critical', 'Emergency & critical-care drugs'],
+        ['supportive', 'Other supportive medications'],
+        ['anesthesia', 'Anaesthetics & sedation'],
+        ['contrast', 'Contrast media'],
+        ['blood', 'Blood transfusion'],
+        ['radiology', 'Radiology / Investigations'],
+        ['pathology', 'Pathology'],
+        ['procedures', 'Procedures / Interventions'],
+        ['consult', 'Medical care & consultations'],
+        ['specialty', 'Specialty & therapy services'],
+        ['accommodation', 'Accommodation'],
+        ['other', 'Other services']
+    ];
+    // category (service_types.type_name) → report group; medication is split by drug name (chemo / targeted / hormonal / supportive …, see classifyMedication)
+    function reportClassify(typeName, itemName, medClass) {
+        const c = canonType(typeName), n = String(itemName || ''), mc = String(medClass || '').trim().toLowerCase();
         switch (c) {
-            case 'Medication': return REPORT_CHEMO_RE.test(n) ? 'chemo' : 'supportive';
+            case 'Medication': return mc || classifyMedication(n).group;
             case 'Consumables': return 'supplies';
             case 'Lab Investigation': return 'labs';
             case 'Blood Transfusion': return 'blood';
@@ -926,7 +1016,7 @@
             case 'Other_Services': return 'other';
         }
         const t = String(c).toLowerCase();                       // unknown category: best-effort by words
-        if (/medicat|دواء|ادوية|أدوية|صيدل/.test(t)) return REPORT_CHEMO_RE.test(n) ? 'chemo' : 'supportive';
+        if (/medicat|دواء|ادوية|أدوية|صيدل/.test(t)) return mc || classifyMedication(n).group;
         if (/consumable|مستهلك|مستلزم|suppl/.test(t)) return 'supplies';
         if (/lab|معمل|تحليل|تحاليل/.test(t)) return 'labs';
         if (/blood|دم/.test(t)) return 'blood';
@@ -984,7 +1074,7 @@
                 const date = /^\d{4}-\d{2}-\d{2}/.test(it.service_date) ? it.service_date.slice(0, 10) : '';
                 if (it.stay_from && it.stay_to) stays.push([it.stay_from.slice(0, 10), it.stay_to.slice(0, 10)]);
                 if (!date) continue;
-                const g = reportClassify(t.type_name, it.item_name);
+                const g = reportClassify(t.type_name, it.item_name, it.med_class);
                 if (!enc.has(date)) enc.set(date, { supplies: false, groups: {} });
                 const e = enc.get(date);
                 if (g === 'supplies') { e.supplies = true; continue; }
@@ -1009,14 +1099,19 @@
         const list = set => [...set].map(esc).join(', ');
         const encounters = dates.map(d => {
             const e = enc.get(d);
-            const lines = REPORT_GROUPS.filter(([k]) => e.groups[k] && e.groups[k].size).map(([k, label]) => `<div class="ln"><b>${label}:</b> ${list(e.groups[k])}</div>`).join('');
+            const knownKeys = new Set(REPORT_GROUPS.map(x => x[0]));
+            const extraGroups = Object.keys(e.groups).filter(k => !knownKeys.has(k)).map(k => [k, k.charAt(0).toUpperCase() + k.slice(1)]);   // a free-text med_class prints as its own heading
+            const lines = [...REPORT_GROUPS, ...extraGroups].filter(([k]) => e.groups[k] && e.groups[k].size).map(([k, label]) => `<div class="ln"><b>${label}:</b> ${list(e.groups[k])}</div>`).join('');
             return `<div class="enc"><div class="dt">On ${dmy(d)}</div>${lines}${e.supplies ? '<div class="ln"><b>Medical supplies:</b> consumed</div>' : ''}</div>`;
         }).join('') || '<div class="ln">No dated services.</div>';
         // closing summary (inpatient): merged from all encounters
         let closing = '';
         if (inpatient) {
             const all = k => { const s = new Set(); enc.forEach(e => (e.groups[k] || []).forEach(x => s.add(x))); return s; };
-            const drugs = new Set([...all('chemo'), ...all('supportive')]);
+            const NON_DRUG = new Set(['contrast', 'anesthesia', 'other']);   // every drug class printed above goes into the protocol, except these
+            const TREAT = REPORT_MED_RULES.map(r => r[0]).concat(['supportive']).filter(k => !NON_DRUG.has(k));   // drug groups listed in the closing «Treatment protocol»; a free-text class counts as one too
+            const drugs = new Set();
+            enc.forEach(x => Object.keys(x.groups).forEach(k => { if (TREAT.includes(k) || !REPORT_GROUPS.some(g => g[0] === k)) all(k).forEach(n => drugs.add(n)); }));
             const anySupplies = [...enc.values()].some(e => e.supplies);
             closing = `<div class="sum">
                 ${drugs.size ? `<div class="ln"><b>Treatment protocol:</b> ${list(drugs)}</div>` : ''}
@@ -1061,7 +1156,7 @@
         .pv-mark { position: fixed; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 9999; }
         .pv-mark span { font-size: 80px; font-weight: bold; color: rgba(200,0,0,.12); transform: rotate(-25deg); white-space: nowrap; }
         html, body { height: auto; } body > *:last-child { page-break-after: avoid; break-after: avoid; }`;
-    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, parseNationalId, reportName, reportIssues, canonType };
+    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, classifyMedication, parseNationalId, reportName, reportIssues, canonType };
 
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
         opts = opts || {};
