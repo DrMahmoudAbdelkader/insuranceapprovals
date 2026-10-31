@@ -103,22 +103,18 @@
     const KINDS = {
         TOPUP: { label: 'التجديد في نهاية المدة', short: 'تجديد', intro: 'طلبات رُفضت بخطاب إداري يتضمن «التجديد في نهاية المده» (للخطط التي لها قاعدة تجديد فقط). أدخل عدد الدورات، راجع الفواتير الموقّعة للقرارات السابقة، ثم أنشئ طلب التجديد.',
             tabs: TOPUP_TABS },
-        PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل». يبحث النظام عن أحدث قرار سابق لنفس الخطة ويستخرج فواتيره الموقّعة، ثم تنشئ الطلب من جديد. لا يلزم بروتوكول ولا عدد جرعات ولا تعديل في التقرير الطبي.',
+        PREV_INCLUSIVE: { label: 'القرار السابق شامل', short: 'سابق شامل', intro: 'طلبات رُفضت بخطاب إداري يفيد بأن «القرار السابق شامل». يبحث النظام عن أحدث قرار سابق لنفس الخطة ويستخرج فواتيره الموقّعة، ثم تنشئ الطلب من جديد. لا يلزم بروتوكول ولا عدد جرعات ولا تعديل في التقرير الطبي. إن كان على القرار السابق صرف لم تتم فوترته بعد (من وحدة المتابعة المحسّنة) تُضاف تلقائياً صفحة «كشف حساب» بعد الفواتير. يشمل هذا القسم أيضاً الخطابات التي تطلب «قرار اللجنة السابقة».',
             tabs: [
                 { key: 'incl_nodec', label: '🔎 بلا قرار سابق لنفس الخطة — قرارك', test: r => EV_OPEN(r) && needsWork(r) && isInclNoPrev(r) },
                 ...TOPUP_TABS.filter(t => t.key !== 'needs_counts')
                     .map(t => t.key === 'ev_err' ? { ...t, test: r => t.test(r) && !isInclNoPrev(r) } : t)] },
-        PREV_REPORT: { label: 'طلب ارفاق القرار السابق', short: 'تقرير سابق', intro: 'خطابات تطلب «قرار اللجنة السابقة». يطلب النظام تلقائياً تقرير آخر قرار صدر لنفس الخطة (توصية المجلس الطبي المتخصص) ويُرفقه بالطلب الجديد. راجع التقرير ثم أنشئ الطلب.',
-            tabs: [
-                { key: 'rp_pending', label: '⏳ بانتظار التقرير', test: r => EV_OPEN(r) && needsWork(r) && (EV_QUEUED.includes(r.evidence_status) || (r.status === 'EVIDENCE_PENDING' && !EV_PROBLEM.includes(r.evidence_status))) },
-                { key: 'rp_err', label: '⚠ تعذّر طلب التقرير / يحتاج مراجعة', test: r => EV_OPEN(r) && needsWork(r) && EV_PROBLEM.includes(r.evidence_status) },
-                { key: 'rp_ready', label: 'جاهز لإنشاء الطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] },
         ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. يفحص النظام أرشيف DMS كل 24 ساعة: إن وُجدت ورقة مؤرخة في يوم استلام الخطاب أو بعده يستخرجها لك ويحوّل الطلب إلى «تم التصحيح — جاهز للطلب» لتراجعها (إن لم تكن بطاقة سارية اضغط «البطاقة غير سارية» فيعود إلى الانتظار)، وإلا يبقى في «بانتظار بطاقة سارية جديدة». عند إنشاء الطلب تُدرج ورقة الأرشيف الجديدة تلقائياً في ملف المريض.',
             tabs: [
                 { key: 'id_open', label: 'بانتظار بطاقة سارية جديدة', test: r => r.status === 'DETECTED' && needsWork(r) },
                 { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] }
     };
-    const kindOf = r => (r && r.kind) || 'TOPUP';
+    // «طلب ارفاق القرار السابق» (PREV_REPORT) was merged into «القرار السابق شامل»: any old row shows there.
+    const kindOf = r => { const k = (r && r.kind) || 'TOPUP'; return k === 'PREV_REPORT' ? 'PREV_INCLUSIVE' : k; };
 
     // ─── continuous regimens + "no previous decree" + overlapping hormonal/Zoladex protocols ───────────────
     // Same rules as topup_gate._adjust() / topup_overlap.py / the edge function. Keep the three lists in step.
@@ -1313,8 +1309,8 @@
         activeTab = KINDS.TOPUP.tabs[0].key;
         await refresh(false);
         // open on the first kind / tab that actually has work (tabs 1-3 of each kind are the work queues)
-        const hasWork = k => KINDS[k].tabs.slice(0, isTopupLike(k) ? 3 : k === 'PREV_REPORT' ? 2 : 2).some(t => rows.some(r => kindOf(r) === k && t.test(r)));
-        const kind0 = ['TOPUP', 'PREV_INCLUSIVE', 'PREV_REPORT', 'ID_CARD'].find(hasWork);
+        const hasWork = k => KINDS[k].tabs.slice(0, isTopupLike(k) ? 3 : 2).some(t => rows.some(r => kindOf(r) === k && t.test(r)));
+        const kind0 = ['TOPUP', 'PREV_INCLUSIVE', 'ID_CARD'].find(hasWork);
         if (kind0) {
             activeKind = kind0;
             const t0 = KINDS[kind0].tabs.find(t => rows.some(r => kindOf(r) === kind0 && t.test(r)));

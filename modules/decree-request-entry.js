@@ -4325,6 +4325,27 @@
         }
     }
 
+    // Admin-letter warning (top-up module). Informational ONLY - never blocks. Letters older than DUPLICATE_LOOKBACK_DAYS
+    // (30 days) are ignored completely. Fails silent: a failed lookup shows nothing.
+    async function checkRecentAdminLetters(patientId) {
+        try {
+            const cutoff = new Date(Date.now() - DUPLICATE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/decree_topup_candidates?select=id,kind,request_number,detected_at,status`
+                + `&patient_id=eq.${Number(patientId)}&status=not.in.(SUBMITTED,DISMISSED,RESOLVED)&detected_at=gte.${encodeURIComponent(cutoff)}&order=detected_at.desc&limit=10`,
+                { headers: getHeaders() });
+            return Array.isArray(res.data) ? res.data : [];
+        } catch (error) {
+            console.warn('checkRecentAdminLetters failed', error);
+            return [];
+        }
+    }
+
+    function buildAdminLetterWarning(letters) {
+        const lines = letters.map(l => `• خطاب إداري${l.request_number ? ` (طلب #${l.request_number})` : ''} — بتاريخ ${formatDDMMYYYY(l.detected_at)}`).join('\n');
+        return `⚠️ تنبيه: استلم هذا المريض خلال آخر ${DUPLICATE_LOOKBACK_DAYS} يوماً خطاباً إدارياً لم يُغلق بعد:\n${lines}\n\nراجع صفحة «متابعة الخطابات الإدارية» للتأكد من الخطة قبل إنشاء الطلب (قد يلزم إرفاق فواتير القرار السابق).`;
+    }
+
     function formatDDMMYYYY(dateStr) {
         if (!dateStr) return 'تاريخ غير معروف';
         const d = new Date(dateStr);
@@ -4404,6 +4425,9 @@
             const proceed = global.confirm(buildDuplicateWarningMessage(duplicateMatches));
             if (!proceed) return;
         }
+        // Warning only (never a block): an open administrative letter received in the last 30 days.
+        const recentLetters = await checkRecentAdminLetters(selectedPatient.id);
+        if (recentLetters.length && !global.confirm(buildAdminLetterWarning(recentLetters) + '\n\nهل تريد المتابعة؟')) return;
 
         submitting = true;
         const button = section.querySelector('#dreSubmitBtn');
