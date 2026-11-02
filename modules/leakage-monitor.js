@@ -31,7 +31,7 @@
     const SECTION_ID = 'leakageMonitorSection';
     const RUN_FN_TIMEOUT_MS = 150000;
     const POLL_EVERY_MS = 5000;
-    const POLL_MAX_MS = 6 * 60 * 1000;
+    const POLL_MAX_MS = 45 * 60 * 1000;
     const STALE_UPLOAD_DAYS = 3;       // upload coverage older than this → amber
     const STALE_RUN_HOURS = 36;        // no successful run for this long → red
     const PAGE_SIZES = [25, 50, 100, 200];
@@ -255,6 +255,19 @@
         return all;
     }
 
+    // Keyset paging: every page reads only its own 1000 rows through the primary key.
+    // (offset paging re-sorted and re-read the whole table for every page)
+    async function keysetGet(baseQuery, idCol) {
+        let all = [], last = 0;
+        for (;;) {
+            const rows = await apiGet(`${baseQuery}&${idCol}=gt.${last}&order=${idCol}.asc&limit=1000`);
+            all = all.concat(rows);
+            if (rows.length < 1000) break;
+            last = rows[rows.length - 1][idCol];
+        }
+        return all;
+    }
+
     // ── Derived values ───────────────────────────────────────────────────
     // Money at stake for one finding. null = no price on file (never silently 0).
     function gapOf(f) {
@@ -327,14 +340,14 @@
         S.loadErrors = [];
         const guard = (label, p) => p.catch(e => { S.loadErrors.push(`${label}: ${errMsg(e)}`); return null; });
         const [findings, runs, cov, settings, cats, catRows] = await Promise.all([
-            guard('النتائج', pagedGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id,ownd:evidence->>in_own_dept,rdn:evidence->>rev_dept_name,adn:evidence->>actual_dept_name,rd0:evidence->recorded_rows->0->>dept_name&order=event_date.desc,id.desc')),
+            guard('النتائج', keysetGet('v_leakage_findings?select=id,finding_key,check_code,kind,patient_id,department_id,event_date,expected_egp,recorded_egp,gap_egp,severity,summary,status,first_seen,last_seen,resolved_at,resolution,patient_name,national_id,dept_name,pc:evidence->>price_complete,al:evidence->alias,nid_ev:evidence->>national_id,ownd:evidence->>in_own_dept,rdn:evidence->>rev_dept_name,adn:evidence->>actual_dept_name,rd0:evidence->recorded_rows->0->>dept_name', 'id')),
             guard('سجل التشغيل', apiGet('leakage_runs?select=id,trigger,started_at,finished_at,status,counts,error&order=id.desc&limit=30')),
             guard('تغطية الرفع', apiGet('v_ingest_coverage?select=*')),
             guard('الإعدادات', apiGet('leakage_settings?select=key,value,updated_at&order=key.asc')),
             guard('الفئات المالية', (window.getCachedReferenceData
                 ? window.getCachedReferenceData('financial_categories_lk', () => apiGet('financial_categories?select=id,category_name'), 30 * 60 * 1000)
                 : apiGet('financial_categories?select=id,category_name'))),
-            guard('الفئة المالية للحالات (شغّل ملف 05)', pagedGet('v_leakage_cat?select=finding_id,fin_cat_id,fin_cat_src')),
+            guard('الفئة المالية للحالات (شغّل ملف 05)', keysetGet('v_leakage_cat?select=finding_id,fin_cat_id,fin_cat_src', 'finding_id')),
         ]);
         if (findings) {
             const cm = new Map((catRows || []).map(c => [c.finding_id, c]));
@@ -365,7 +378,7 @@
     // ── Run now ──────────────────────────────────────────────────────────
     async function runNow() {
         if (S.running) return;
-        if (!confirm('تشغيل فحص التسرب الآن؟\nيبدأ الفحص خلال دقيقة ويستغرق من ثوانٍ إلى بضع دقائق، ويمكنك ترك الصفحة مفتوحة.')) return;
+        if (!confirm('تشغيل فحص التسرب الآن؟\nيبدأ الفحص خلال دقيقة ويستغرق حتى 15 دقيقة، ولا تظهر النتيجة إلا عند اكتماله. يمكنك ترك الصفحة مفتوحة، ولا داعي للضغط مرة ثانية.')) return;
         S.running = true; S.runMsg = 'جاري إرسال الطلب…'; render();
         const lastId = S.runs.length ? S.runs[0].id : 0;
         try {
@@ -398,23 +411,42 @@
         }
     }
     async function pollForRun(afterId, reqId) {
+        // The whole run is ONE database transaction: its run row, its picked_at flag and its results only become
+        // visible when it COMMITS. So "nothing visible yet" does not mean "not started". We ask the server whether
+        // the job is executing right now (leakage_run_status) and keep waiting while it is.
         const t0 = Date.now();
+        let hasStatusFn = true, idleSince = null;
         while (Date.now() - t0 < POLL_MAX_MS) {
             await sleep(POLL_EVERY_MS);
+            const mins = Math.floor((Date.now() - t0) / 60000);
             const runs = await apiGet(`leakage_runs?select=id,status&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
             if (runs && runs[0]) {
                 if (runs[0].status !== 'running') return;
                 S.runMsg = 'الفحص قيد التنفيذ…'; render();
                 continue;
             }
-            // Nothing started yet. After 2 minutes an unpicked request means the cron job is not running.
-            if (Date.now() - t0 > 120000) {
+            let st = null;
+            if (hasStatusFn) {
+                try { st = await rpc('leakage_run_status', {}); }
+                catch (e) { if (isMissingFn(e)) hasStatusFn = false; else st = null; }
+            }
+            if (st && st.executing) {
+                idleSince = null;
+                S.runMsg = `الفحص قيد التنفيذ منذ ${mins} دقيقة — قد يستغرق حتى 15 دقيقة، لا تضغط مرة أخرى…`; render();
+                continue;
+            }
+            S.runMsg = 'الطلب في الانتظار — يبدأ الفحص خلال دقيقة…'; render();
+            if (idleSince === null) idleSince = Date.now();
+            // Not executing and still not started: the cron job is not picking requests up.
+            // With the status function we can say so after 3 minutes; without it, only after 20 (the run may be executing unseen).
+            const limit = hasStatusFn ? 3 * 60000 : 20 * 60000;
+            if (Date.now() - idleSince > limit) {
                 const rq = await apiGet(`leakage_run_requests?select=id,picked_at&id=eq.${Number(reqId)}`);
                 if (rq && rq[0] && !rq[0].picked_at)
-                    throw new Error('لم يبدأ الفحص: مهمة pg_cron غير مفعّلة.\nشغّل هذا السطر مرة واحدة في Supabase SQL Editor:\nselect cron.schedule(\'leakage-requests\', \'* * * * *\', $$select leakage_process_requests()$$);');
+                    throw new Error('لم يبدأ الفحص: مهمة الجدولة لا تلتقط الطلبات.\nراجع جدول leakage_pickup_log وسجل cron.job_run_details في Supabase.');
             }
         }
-        throw new Error('لم يكتمل الفحص خلال 6 دقائق. راجع سجل التشغيل أو خطأ المهمة في leakage_runs.');
+        throw new Error('لم يكتمل الفحص خلال 45 دقيقة. راجع سجل التشغيل أو خطأ المهمة في cron.job_run_details.');
     }
 
     // ── Dismiss / undo ───────────────────────────────────────────────────
