@@ -1,6 +1,7 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.16 — RESTORED: Tab on the approval box jumps straight to the item search (window-level capture listener, auto-picks a single approval, retries focus; isShown no longer fails for position:fixed parents).
  * v4.15 — (1) APPROVAL PICKER: option text now starts with the EXPIRY DATE (+ days left) and a shortened description; the full description + expiry badge show in the panel under the select.
  *        (2) PRICE RANGE FILTER «من / إلى» + sort next to the item search (price used = hi_price, else public_price; items without a price are hidden while a price limit is set).
  * v4.14 — BILLS LIST REDESIGNED AS A TABLE (lower half of the screen): sortable columns, filters (text · my bills only · user · submission/dispensing date range), paging. Row click = items + edit history.
@@ -2296,7 +2297,7 @@
     // ══ v4.11 · KEYBOARD-FIRST FLOW + START PANEL ═════════════════════════════
     //   patient search ─Enter→ patient ─→ approval (only if several; ↑↓ then Enter) ─→ month ─→ day ─auto→ item search ─Enter→ quantity ─Enter→ added ─→ … ─Ctrl+Enter→ saved ─→ patient search
     //   F2 = patient search · F3 = date (month) · F4 = item search · Ctrl+Enter = save · Alt+1…9 = one of today's recent patients · Esc closes the patient list
-    const isShown = el => !!el && el.offsetParent !== null;
+    const isShown = el => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);   // v4.16: offsetParent alone is null for position:fixed parents → F4/Tab silently did nothing
     function focusPatientSearch() {
         const i = $('purchasePatientSearch'); if (!isShown(i)) return;
         i.focus(); try { i.select(); } catch (_) { /* ignore */ }
@@ -2823,13 +2824,7 @@
             if (k === 'Enter')          { ev.preventDefault(); ptEnter(); return; }
             if (k === 'Escape')         { const r = $('purchasePatientResults'); if (r) r.classList.add('hidden'); return; }
         }
-        if (t && t.id === 'purchaseApproval' && k === 'Tab' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {      // v4.15: one Tab = straight to the item search (date: F3 or the mouse)
-            if (t.value) {
-                const dd = $('approvalDescription'); if (dd && !dd.innerHTML) onApprovalChange();            // the arrow-key choice was not processed yet
-                ev.preventDefault(); focusItemSearch();
-            }
-            return;
-        }
+        // v4.16: Tab on the approval box is handled by the window-level listener below (hiApprovalTab)
         if (t && t.id === 'purchaseApproval' && k === 'Enter') { ev.preventDefault(); if (t.value && window.hiFocusDate) window.hiFocusDate(); return; }
         if (k === 'F2' && isShown($('purchasePatientSearch'))) { ev.preventDefault(); focusPatientSearch(); return; }
         if (k === 'F4' && isShown($('serviceItemSearchInput'))) { ev.preventDefault(); focusItemSearch(); return; }
@@ -2844,6 +2839,32 @@
             const m = /^(?:Digit|Numpad)([1-9])$/.exec(ev.code || '');
             if (m && isShown($('purchasePatientSearch')) && $('purchaseForm') && $('purchaseForm').classList.contains('hidden')) { ev.preventDefault(); pickRecent(parseInt(m[1], 10) - 1); }
         }
+    }, true);
+
+    // v4.16 · APPROVAL → TAB → ITEM SEARCH (restored + hardened)
+    //   Registered on WINDOW in the capture phase so no other keydown handler can swallow it first.
+    //   • Tab on the approval box (patient already chosen) jumps straight to the item-search box.
+    //   • If the approval box still shows the placeholder but the patient has exactly ONE approval, Tab picks it and goes on.
+    //   • The jump retries once after 60 ms in case something else grabbed focus meanwhile.
+    function jumpToItemSearch() {
+        const i = $('serviceItemSearchInput'); if (!i) return false;
+        focusItemSearch();
+        if (document.activeElement !== i) { try { i.focus(); i.select(); } catch (_) { /* ignore */ } }
+        setTimeout(() => { if (document.activeElement !== i) { try { i.focus(); i.select(); } catch (_) { /* ignore */ } } }, 60);
+        return true;
+    }
+    window.addEventListener('keydown', ev => {
+        if (ev.key !== 'Tab' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+        const t = ev.target;
+        if (!t || t.id !== 'purchaseApproval' || !window.selectedPatientForPurchase) return;
+        if (!t.value) {                                                      // nothing chosen: auto-pick the only real approval, otherwise leave Tab alone
+            const real = Array.from(t.options || []).filter(o => o.value);
+            if (real.length !== 1) return;
+            t.value = real[0].value;
+        }
+        const dd = $('approvalDescription'); if (!dd || !dd.innerHTML) onApprovalChange();   // arrow-key choice not processed yet
+        ev.preventDefault(); ev.stopPropagation();
+        jumpToItemSearch();
     }, true);
 
     // focus the patient search whenever this screen becomes visible (and nothing else is being typed in)
