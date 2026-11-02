@@ -1,13 +1,15 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.15 — (1) APPROVAL PICKER: option text now starts with the EXPIRY DATE (+ days left) and a shortened description; the full description + expiry badge show in the panel under the select.
+ *        (2) PRICE RANGE FILTER «من / إلى» + sort next to the item search (price used = hi_price, else public_price; items without a price are hidden while a price limit is set).
  * v4.14 — BILLS LIST REDESIGNED AS A TABLE (lower half of the screen): sortable columns, filters (text · my bills only · user · submission/dispensing date range), paging. Row click = items + edit history.
  * v4.13 — FULL EDIT TRAIL: every saved edit of a bill writes one row to hi_purchase_edit_log (who · when · what: date / added / removed / qty / price). The bills list shows the creator AND the
  *        last editor with time, per-line «added by / last edited by», and the whole edit history of a bill when it is opened (needs hi_purchase_edit_log.sql; works without it, showing only the last edit).
  * v4.12 — «فواتير الصرف الأخيرة» list on the empty screen: every user sees the latest bills, HIS OWN FIRST and highlighted, each with «✏️ تعديل» (owner or admin).
  *        Editing re-uses the v4.4 in-place edit; the patient AND the approval are LOCKED while editing (a bill on a wrong patient is refunded in the refund module, then re-entered).
  * v4.11 — KEYBOARD-FIRST FLOW: patient search is focused automatically (page open / after every save); Enter picks the patient, then the cursor walks by itself
- *        patient → approval → date (month, day) → item search → quantity → Enter adds → … → Ctrl+Enter saves → back to the patient search. F2 = patient search, F4 = item search.
+ *        patient → approval → date (month, day) → item search → quantity → Enter adds → … → Ctrl+Enter saves → back to the patient search. F2 = patient search, F3 = date (month), F4 = item search.
  *        The empty page now shows a start panel (steps, today's counters, recent patients with Alt+1…9, shortcut list).
  * v4.10 — SEGMENTED DISPENSING DATE: fixed read-only current year + empty MM + DD parts; auto-jump month→day, ← → ↑ ↓ keys, paste support (see mountDateField).
  * v4.9 — PRICES KEEP TWO DECIMALS: all price parsing / rounding / display uses local helpers (pnum, round2, money2) → 17.6 is shown and saved as 17.60, never as 18.
@@ -146,6 +148,7 @@
     let _edit = null;           // v4.4: {approvalId, date, rows:{id→original row}} while a past dispensing is recalled for editing; null = normal new dispensing
     let _histGroups = [];       // previous dispensings (bills) of the history panel currently shown — source for «استدعاء»
     let _typeFilter = '';       // '' = all categories
+    let _pf = { from: null, to: null, sort: 'auto' };   // v4.15: price-range filter + sort of the item search
     let _lastRenderKey = null;  // search term + category of the list on screen (avoids re-rendering — and losing the highlight — on focus/click/keyup)
     let _activeIdx = -1;        // keyboard highlight in the dropdown
     let _typeNames = {};        // id -> name (fresh)
@@ -730,6 +733,26 @@
         .pe-it-price{flex:0 0 auto;text-align:left;font-weight:800;color:#047857;font-size:14px;white-space:nowrap}
         .pe-it-price small{display:block;font-size:10px;font-weight:600;color:#94a3b8}
         .pe-it-price.none{color:#b45309;font-weight:700;font-size:12px}
+        #serviceItemSearchInput{scroll-margin-top:14px}
+        #purchaseApproval{text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+        #approvalDescription .ap-top{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px}
+        #approvalDescription .ap-no{font-weight:800;color:#0f172a}
+        #approvalDescription .ap-exp{padding:2px 10px;border-radius:999px;font-weight:800;font-size:12px;border:1px solid transparent}
+        #approvalDescription .ap-exp.ok{background:#dcfce7;color:#166534;border-color:#86efac}
+        #approvalDescription .ap-exp.soon{background:#fef3c7;color:#92400e;border-color:#fcd34d}
+        #approvalDescription .ap-exp.bad{background:#fee2e2;color:#991b1b;border-color:#fca5a5}
+        #approvalDescription .ap-exp.none{background:#e2e8f0;color:#475569}
+        #approvalDescription .ap-desc{white-space:normal;word-break:break-word;line-height:1.9;max-height:none}
+        #approvalDescription .ap-warn{margin-top:6px;color:#b91c1c;font-weight:700}
+        #hiPriceFilter{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;padding:8px 10px;border:1px dashed #cbd5e1;border-radius:12px;background:#f8fafc}
+        #hiPriceFilter.on{border-color:#f59e0b;background:#fffbeb}
+        #hiPriceFilter .pf-lab{font-size:12.5px;font-weight:800;color:#334155}
+        #hiPriceFilter .pf-f{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#475569}
+        #purchaseForm #hiPriceFilter input{width:110px;padding:7px 10px;border-radius:10px;text-align:center}
+        #purchaseForm #hiPriceFilter select{width:auto;padding:7px 10px;border-radius:10px;font-size:12.5px}
+        #hiPriceFilter button{border:0;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;color:#475569;cursor:pointer}
+        #hiPriceFilter button:hover{background:#fee2e2;color:#991b1b}
+        #hiPriceFilter .pf-info{font-size:12px;font-weight:700;color:#92400e}
         .pe-hint{padding:10px 12px;color:#64748b;font-size:12.5px;text-align:center}
         .pe-skel{height:44px;margin:6px;border-radius:10px;background:linear-gradient(90deg,#f1f5f9,#e2e8f0,#f1f5f9);background-size:200% 100%;animation:peSk 1.1s infinite}
         @keyframes peSk{to{background-position:-200% 0}}
@@ -820,15 +843,26 @@
         #hiDateHint{margin-top:5px;font-size:11.5px;line-height:1.7;color:#92400e}
         /* v4.7 bundles */
         .pe-tag.hot{background:#ffedd5;color:#9a3412}
-        #hiBundleBox:not(:empty){margin:2px 0 12px}
-        .pe-bd{border:1px solid #99f6e4;background:linear-gradient(180deg,#f0fdfa,#f8fffe);border-radius:14px;padding:10px 14px}
-        .pe-bd-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:#475569}
-        .pe-bd-top b{font-size:13px;color:#0f766e}
-        .pe-bd-top button{margin-inline-start:auto;border:0;background:#fff;border-radius:8px;padding:2px 10px;font-weight:700;color:#475569;cursor:pointer}
-        .pe-bd-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;max-height:150px;overflow:auto}
-        .pe-bd-btn{display:inline-flex;align-items:center;gap:8px;border:1.5px solid #5eead4;background:#fff;color:#0f766e;border-radius:11px;padding:7px 12px;font-weight:800;font-size:13px;cursor:pointer;transition:background .12s}
-        .pe-bd-btn:hover{background:#ccfbf1}.pe-bd-btn:disabled{opacity:.5;cursor:wait}
-        .pe-bd-btn small{font-weight:700;color:#64748b;font-size:11px}
+        #hiBundleBox:not(:empty){margin:2px 0 14px;flex:1 1 100%;width:100%;min-width:0;grid-column:1/-1}
+        .pe-bd{border:1px solid #99f6e4;background:linear-gradient(180deg,#f0fdfa,#f8fffe);border-radius:16px;padding:14px 16px}
+        .pe-bd-top{display:flex;gap:10px 14px;align-items:center;flex-wrap:wrap}
+        .pe-bd-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:800;color:#0f766e}
+        .pe-bd-count{font-size:11px;font-weight:800;background:#ccfbf1;color:#0f766e;border-radius:999px;padding:1px 9px}
+        .pe-bd-sub{flex:1 1 260px;font-size:12px;line-height:1.7;color:#64748b}
+        .pe-bd-tools{display:flex;gap:8px;align-items:center;margin-inline-start:auto}
+        .pe-bd-find{width:190px;max-width:100%;border:1.5px solid #99f6e4;background:#fff;border-radius:10px;padding:5px 10px;font-size:12.5px;outline:0}
+        .pe-bd-find:focus{border-color:#14b8a6;box-shadow:0 0 0 3px rgba(20,184,166,.15)}
+        .pe-bd-top button{border:1px solid #99f6e4;background:#fff;border-radius:10px;padding:5px 12px;font-size:12px;font-weight:700;color:#0f766e;cursor:pointer}
+        .pe-bd-top button:hover{background:#ccfbf1}
+        .pe-bd-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:12px;max-height:min(46vh,340px);overflow-y:auto;padding:2px 2px 4px;overscroll-behavior:contain;scrollbar-width:thin}
+        .pe-bd-btn{display:flex;align-items:center;gap:10px;min-width:0;text-align:start;border:1.5px solid #99f6e4;background:#fff;color:#0f766e;border-radius:12px;padding:10px 12px;cursor:pointer;transition:background .12s,border-color .12s,box-shadow .12s,transform .12s}
+        .pe-bd-btn:hover{background:#f0fdfa;border-color:#14b8a6;box-shadow:0 6px 16px -10px rgba(13,148,136,.7);transform:translateY(-1px)}
+        .pe-bd-btn:disabled{opacity:.5;cursor:wait;transform:none}
+        .pe-bd-plus{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:8px;background:#ccfbf1;color:#0f766e;font-size:16px;font-weight:800;line-height:1}
+        .pe-bd-btn:hover .pe-bd-plus{background:#0d9488;color:#fff}
+        .pe-bd-nm{flex:1;min-width:0;font-size:13px;font-weight:800;line-height:1.5;color:#115e59;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+        .pe-bd-btn small{flex:0 0 auto;font-weight:700;color:#475569;font-size:11px;background:#f1f5f9;border-radius:999px;padding:2px 8px;white-space:nowrap}
+        .pe-bd-none{grid-column:1/-1;text-align:center;font-size:12.5px;color:#94a3b8;padding:14px 0}
         #hiBundleWarn{margin:10px 0;padding:12px 14px;border:2px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:12px;font-size:13px;font-weight:700;line-height:1.9}
         #hiBundleWarn button{display:block;margin-top:8px;border:0;background:#059669;color:#fff;border-radius:9px;padding:6px 16px;font-weight:800;cursor:pointer}
         #cartItemsBody .pe-ln-bd{display:inline-block;font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:#ccfbf1;color:#0f766e;margin-inline-start:6px}
@@ -1013,6 +1047,13 @@
             wrap = document.createElement('div'); wrap.id = 'hiSearchWrap';
             input.parentNode.insertBefore(wrap, input);
             wrap.appendChild(input); wrap.appendChild(dd);
+            const pf = document.createElement('div'); pf.id = 'hiPriceFilter'; pf.dir = 'rtl';
+            pf.innerHTML = '<span class="pf-lab">💰 فلترة بالسعر</span>' +
+                '<span class="pf-f">من <input id="hiPriceFrom" type="text" inputmode="decimal" autocomplete="off" placeholder="أقل سعر"></span>' +
+                '<span class="pf-f">إلى <input id="hiPriceTo" type="text" inputmode="decimal" autocomplete="off" placeholder="أعلى سعر"></span>' +
+                '<select id="hiPriceSort" tabindex="-1" title="ترتيب النتائج"><option value="auto">ترتيب: الأنسب</option><option value="asc">السعر: الأقل أولاً</option><option value="desc">السعر: الأعلى أولاً</option></select>' +
+                '<button type="button" id="hiPriceClear" tabindex="-1" style="display:none">✕ مسح الفلتر</button><span class="pf-info" id="hiPriceInfo"></span>';
+            wrap.appendChild(pf);
             const hint = document.createElement('div'); hint.id = 'hiSearchHint'; wrap.appendChild(hint);
             input.setAttribute('autocomplete', 'off');
         }
@@ -1181,10 +1222,10 @@
             );
             const rows = res.data || [];
             if (rows.length) {
-                selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' + rows.map(a =>
-                    `<option value="${U.escapeHtml(a.id)}" data-desc="${U.escapeHtml(a.description || '')}" data-expired="${approvalIsExpired(a, today) ? '1' : ''}">` +
-                    `${approvalIsExpired(a, today) ? '⛔ منتهية · ' : ''}${U.escapeHtml(a.approval_number)} - ${U.escapeHtml(a.description || 'بدون وصف')}` +
-                    `${a.expiry_date ? ' (ينتهي ' + U.escapeHtml(a.expiry_date) + ')' : ''}</option>`).join('');
+                selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' + rows.map(a => {
+                    const lab = approvalLabel(a, today);
+                    return `<option value="${U.escapeHtml(a.id)}" title="${U.escapeHtml(lab.full)}" data-no="${U.escapeHtml(a.approval_number || '')}" data-desc="${U.escapeHtml(a.description || '')}" data-expiry="${U.escapeHtml(a.expiry_date || '')}" data-expired="${approvalIsExpired(a, today) ? '1' : ''}">${U.escapeHtml(lab.short)}</option>`;
+                }).join('');
                 if (rows.length === 1) { selectApproval.value = String(rows[0].id); onApprovalChange(); }   // convenience
             } else {
                 selectApproval.innerHTML = '<option value="">لا توجد موافقات سارية لهذا المريض</option>';
@@ -1200,13 +1241,34 @@
         focusAfterPatient();
     }
 
+    // v4.15 — approval helpers
+    function fmtDMY(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? `${m[3]}/${m[2]}/${m[1]}` : (iso || ''); }
+    function approvalLabel(a, today) {
+        const expired = approvalIsExpired(a, today);
+        const d = clean(a.description || '') || 'بدون وصف';
+        const left = a.expiry_date ? Math.round((isoToUtc(a.expiry_date) - isoToUtc(today)) / 86400000) : null;
+        const exp = a.expiry_date ? `⏳ ${left < 0 ? 'انتهت' : 'تنتهي'} ${fmtDMY(a.expiry_date)}${left >= 0 ? ' (' + left + ' يوم)' : ''} · ` : '';
+        const head = `${expired ? '⛔ ' : ''}${exp}${a.approval_number || ''}`;
+        const short = head + ' · ' + (d.length > 38 ? d.slice(0, 38) + '…' : d);
+        return { short, full: head + ' · ' + d };
+    }
+
     function onApprovalChange() {
         if (_edit || _copyFrom) exitEdit(true);   // a recalled dispensing belongs to ONE approval
         const sel = $('purchaseApproval');
         const descDiv = $('approvalDescription');
         if (!sel || !descDiv) { updateReady(); return; }
         const opt = sel.options[sel.selectedIndex];
-        descDiv.innerText = (sel.value && opt) ? 'الوصف: ' + (opt.dataset.desc || '') + (opt.dataset.expired ? '\n⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط' : '') : '';
+        if (sel.value && opt) {
+            const e = U.escapeHtml, exp = opt.dataset.expiry || '', today = U.localISODate();
+            const left = exp ? Math.round((isoToUtc(exp) - isoToUtc(today)) / 86400000) : null;
+            const cls = !exp ? 'none' : (opt.dataset.expired || left < 0) ? 'bad' : (left <= 30 ? 'soon' : 'ok');
+            const txt = !exp ? 'بدون تاريخ انتهاء' : (left < 0 ? `انتهت في ${fmtDMY(exp)} (منذ ${-left} يوم)` : left === 0 ? `تنتهي اليوم ${fmtDMY(exp)}` : `تنتهي في ${fmtDMY(exp)} · متبقي ${left} يوم`);
+            descDiv.innerHTML = `<div class="ap-top"><span class="ap-no">رقم الموافقة: ${e(opt.dataset.no || '')}</span><span class="ap-exp ${cls}">⏳ ${e(txt)}</span></div>` +
+                `<div class="ap-desc"><b>الوصف:</b> ${e(opt.dataset.desc || 'بدون وصف')}</div>` +
+                (opt.dataset.expired ? '<div class="ap-warn">⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط</div>' : '');
+            sel.title = opt.title || '';
+        } else { descDiv.innerHTML = ''; sel.title = ''; }
         updateReady();
         resetHistory(sel.value);                 // v4.3: just a «عرض الصرف السابق» button — the details open only when it is pressed
     }
@@ -1256,7 +1318,7 @@
     }
 
     const popDesc = (a, b) => ((b._pop || 0) - (a._pop || 0));        // v4.8: most frequently dispensed first (Array.sort is stable → ties keep the alphabetical order)
-    function searchItems(term, typeId) {
+    function searchItemsBase(term, typeId) {
         let list = window.allServiceItemsForSearch || [];
         if (typeId) list = list.filter(i => String(i.type_id) === String(typeId));
         const w = parseWild(term);
@@ -1289,14 +1351,82 @@
     }
 
     // one entry per compound-price group (all its variants are reached in the 2nd step), one entry per ordinary service
-    function toEntries(list) {
+    // v4.15 — PRICE RANGE FILTER + SORT.  Price used = item._price (hi_price, else public_price). Items without a price never pass while a limit is set.
+    function pfParse(v) {
+        const t = String(v == null ? '' : v).replace(/[٠-٩]/g, d => AR_DIGITS.indexOf(d)).replace(/[٬,\s]/g, '').replace(/٫/g, '.');
+        if (!t) return null;
+        const n = parseFloat(t); return isFinite(n) && n >= 0 ? n : null;
+    }
+    function pfBounds() {
+        let lo = _pf.from, hi = _pf.to;
+        if (lo == null && hi == null) return null;
+        if (lo != null && hi != null && lo > hi) { const x = lo; lo = hi; hi = x; }      // «من» bigger than «إلى» → treated as the same window
+        return { lo, hi };
+    }
+    const pfIn = b => i => i._price > 0 && (b.lo == null || i._price >= b.lo - 1e-9) && (b.hi == null || i._price <= b.hi + 1e-9);
+    const pfKey = () => (_pf.from == null ? '' : _pf.from) + '~' + (_pf.to == null ? '' : _pf.to) + '~' + _pf.sort;
+    function searchItems(term, typeId) {
+        let res = searchItemsBase(term, typeId);
+        const b = pfBounds();
+        if (b) res = res.filter(pfIn(b));
+        const typed = !!(parseWild(term) ? true : norm(term));
+        let mode = _pf.sort;
+        if (mode === 'auto') mode = (b && !typed) ? ((b.lo == null && b.hi != null) ? 'desc' : 'asc') : 'rel';   // limit set, nothing typed → by price (only «إلى» → closest to the limit first)
+        if (mode === 'asc')  res = [...res].sort((x, y) => ((x._price > 0 ? x._price : Infinity) - (y._price > 0 ? y._price : Infinity)) || 0);
+        if (mode === 'desc') res = [...res].sort((x, y) => (y._price || 0) - (x._price || 0));
+        return res;
+    }
+    function pfSync(n) {
+        const box = $('hiPriceFilter'); if (!box) return;
+        const b = pfBounds(), clr = $('hiPriceClear'), info = $('hiPriceInfo');
+        box.classList.toggle('on', !!b || _pf.sort !== 'auto');
+        if (clr) clr.style.display = (b || _pf.sort !== 'auto' || $('hiPriceFrom').value || $('hiPriceTo').value) ? '' : 'none';
+        if (info) info.textContent = b ? ((n == null ? '' : n + ' نتيجة · ') + 'الفلتر مفعّل' + (_pf.from != null && _pf.to != null && _pf.from > _pf.to ? ' (تم تبديل الحدّين)' : '') + ' — الأصناف بلا سعر مخفية') : (n == null ? '' : '');
+    }
+    function pfClear() {
+        _pf = { from: null, to: null, sort: 'auto' };
+        const f = $('hiPriceFrom'), t = $('hiPriceTo'), s = $('hiPriceSort');
+        if (f) f.value = ''; if (t) t.value = ''; if (s) s.value = 'auto';
+        pfSync(); _ddView = null; _ddPath = []; _lastRenderKey = null; showServiceItemsDropdown(true);
+    }
+    function _wirePriceFilter() {
+        const refresh = U.debounce(() => { _ddView = null; _ddPath = []; _lastRenderKey = null; showServiceItemsDropdown(true); }, 180);
+        document.addEventListener('input', ev => {
+            const t = ev.target; if (!t || (t.id !== 'hiPriceFrom' && t.id !== 'hiPriceTo')) return;
+            _pf.from = pfParse($('hiPriceFrom').value); _pf.to = pfParse($('hiPriceTo').value);
+            pfSync(); refresh();
+        });
+        document.addEventListener('change', ev => {
+            const t = ev.target; if (!t || t.id !== 'hiPriceSort') return;
+            _pf.sort = t.value; pfSync(); refresh();
+        });
+        document.addEventListener('click', ev => {
+            const t = ev.target; if (t && t.closest && t.closest('#hiPriceClear')) pfClear();
+        });
+        document.addEventListener('keydown', ev => {
+            const t = ev.target; if (!t) return;
+            // Tab in the item search → «من» → «إلى» (↑ ↓ in the item search keep choosing items from the list, exactly as before)
+            if (t.id === 'serviceItemSearchInput' && ev.key === 'Tab' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+                const f = $('hiPriceFrom'); if (f && isShown(f)) { ev.preventDefault(); f.focus(); try { f.select(); } catch (_) { /* ignore */ } }
+                return;
+            }
+            if (t.id !== 'hiPriceFrom' && t.id !== 'hiPriceTo') return;
+            if (ev.key === 'Enter') {                                   // Enter in a price box → back to the item search with the filtered list open
+                ev.preventDefault();
+                if (t.id === 'hiPriceFrom' && ev.key === 'Enter' && !$('hiPriceTo').value) { $('hiPriceTo').focus(); return; }
+                const i = $('serviceItemSearchInput'); if (i) { i.focus(); showServiceItemsDropdown(true); }
+            }
+        }, true);
+    }
+
+    function toEntries(list, pb) {
         const groups = window.__hiGroups || new Map();
         const seen = new Set(), out = [];
         for (const it of list) {
             if (it._gk && groups.has(it._gk)) {
                 if (seen.has(it._gk)) continue;
                 seen.add(it._gk);
-                out.push({ kind: 'group', key: it._gk, items: groups.get(it._gk) });
+                out.push({ kind: 'group', key: it._gk, items: pb ? groups.get(it._gk).filter(pfIn(pb)) : groups.get(it._gk) });
             } else out.push({ kind: 'item', item: it });
         }
         return out;
@@ -1369,7 +1499,7 @@
         if (!searchInput || !dropdown) return;
         // a focus / click event on the search box must NOT throw away the choices step that was just opened
         if (_ddView != null && force !== true && !dropdown.classList.contains('hidden')) return;
-        const _key = searchInput.value.trim() + '|' + (_typeFilter || '');
+        const _key = searchInput.value.trim() + '|' + (_typeFilter || '') + '|' + pfKey();
         if (force !== true && _ddView == null && !dropdown.classList.contains('hidden') && _key === _lastRenderKey && dropdown.querySelector('.pe-row')) return;
         _ddView = null; _ddPath = [];
 
@@ -1389,7 +1519,8 @@
 
         const term = searchInput.value.trim();
         const filtered = searchItems(term, _typeFilter);
-        const entries = toEntries(filtered);
+        const entries = toEntries(filtered, pfBounds());
+        pfSync(entries.length);
         const tokens = searchTokens(term);
 
         if (entries.length) {
@@ -1398,11 +1529,16 @@
                 (entries.length > shown.length
                     ? `<div class="pe-hint">يوجد ${entries.length - shown.length} نتيجة أخرى — أكمل الكتابة أو اختر نوع الخدمة لتضييق النتائج</div>` : '') + customRowHtml();
         } else {
-            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>' + customRowHtml();
+            dropdown.innerHTML = '<div class="pe-hint">❌ لا توجد خدمات تطابق البحث' + (pfBounds() ? ' ضمن نطاق السعر المحدد — وسّع النطاق أو اضغط «مسح الفلتر»' : '') + (_typeFilter ? ' في هذا النوع — جرّب «كل الخدمات»' : '') + '</div>' + customRowHtml();
         }
         _activeIdx = -1;
         _lastRenderKey = _key;
         dropdown.classList.remove('hidden');
+        // v4.15: typing at the bottom of the screen → lift the search box so the list under it is visible (never scrolls when the list already fits)
+        if (document.activeElement === searchInput) {
+            const r = searchInput.getBoundingClientRect(), d = dropdown.getBoundingClientRect();
+            if (r.top > 140 && d.bottom > window.innerHeight - 8) { try { searchInput.scrollIntoView({ block: 'start', inline: 'nearest' }); } catch (_) { /* ignore */ } }
+        }
     }
     const filterServiceItemsDropdown = U.debounce(showServiceItemsDropdown, 150);
 
@@ -1828,6 +1964,17 @@
         if (!ref || !ref.parentNode) return null;
         box = document.createElement('div'); box.id = 'hiBundleBox'; box.dir = 'rtl';
         ref.parentNode.insertBefore(box, ref);
+        // the bundles box gets its own full-width row (if the parent is a flex row it wraps instead of squeezing the box next to the guide)
+        try { if (/flex/.test(getComputedStyle(ref.parentNode).display)) ref.parentNode.style.flexWrap = 'wrap'; } catch (_) {}
+        if (ref.id === 'hiTypeBar') { ref.style.flex = '1 1 100%'; ref.style.minWidth = '0'; }
+        // live filter of the bundle cards (only shown when there are many bundles)
+        box.addEventListener('input', ev => {
+            const t = ev.target; if (!t || !t.classList || !t.classList.contains('pe-bd-find')) return;
+            const q = clean(t.value).toLowerCase(); let shown = 0;
+            box.querySelectorAll('.pe-bd-btn').forEach(btn => { const ok = !q || (btn.dataset.nm || '').includes(q); btn.style.display = ok ? '' : 'none'; if (ok) shown++; });
+            const none = box.querySelector('.pe-bd-none'); if (none) none.style.display = shown ? 'none' : '';
+        });
+        box.addEventListener('keydown', ev => { if (ev.target && ev.target.classList && ev.target.classList.contains('pe-bd-find')) ev.stopPropagation(); });
         return box;
     }
     function renderBundleBox() {
@@ -1836,9 +1983,13 @@
         if (!list.length) { box.innerHTML = ''; return; }
         const e = U.escapeHtml;
         box.innerHTML = `<div class="pe-bd">
-            <div class="pe-bd-top"><b>🧩 الحِزم الجاهزة</b><span>اضغط على حزمة لإضافة كل أصنافها للسلة دفعة واحدة — ثم راجع الكميات والأسعار قبل الحفظ</span>
-                <button type="button" data-act="reloadbundles" title="تحديث قائمة الحِزم">↻ تحديث</button></div>
-            <div class="pe-bd-list">${list.map(b => `<button type="button" class="pe-bd-btn" data-act="addbundle" data-bid="${e(b.id)}" title="${e(b.note || b.name)}">➕ ${e(b.name)} <small>${b.items.length} صنف</small></button>`).join('')}</div>
+            <div class="pe-bd-top">
+                <div class="pe-bd-title">🧩 الحِزم الجاهزة <span class="pe-bd-count">${list.length}</span></div>
+                <div class="pe-bd-sub">اضغط على حزمة لإضافة كل أصنافها للسلة دفعة واحدة — ثم راجع الكميات والأسعار قبل الحفظ</div>
+                <div class="pe-bd-tools">${list.length > 8 ? '<input type="search" class="pe-bd-find" placeholder="🔎 ابحث في الحِزم…" autocomplete="off">' : ''}
+                    <button type="button" data-act="reloadbundles" title="تحديث قائمة الحِزم">↻ تحديث</button></div>
+            </div>
+            <div class="pe-bd-list">${list.map(b => `<button type="button" class="pe-bd-btn" data-act="addbundle" data-bid="${e(b.id)}" data-nm="${e(String(b.name).toLowerCase())}" title="${e(b.note || b.name)}"><span class="pe-bd-plus">+</span><span class="pe-bd-nm">${e(b.name)}</span><small>${b.items.length} صنف</small></button>`).join('')}<div class="pe-bd-none" style="display:none">لا توجد حزمة بهذا الاسم</div></div>
         </div>`;
     }
 
@@ -2068,7 +2219,7 @@
             }
             // click elsewhere closes the two dropdowns
             const dd = $('serviceItemsDropdown');
-            if (dd && !dd.classList.contains('hidden') && !t.closest('#serviceItemsDropdown') && t.id !== 'serviceItemSearchInput') { dd.classList.add('hidden'); _ddView = null; _ddPath = []; }
+            if (dd && !dd.classList.contains('hidden') && !t.closest('#serviceItemsDropdown') && !t.closest('#hiPriceFilter') && t.id !== 'serviceItemSearchInput') { dd.classList.add('hidden'); _ddView = null; _ddPath = []; }
             const pr = $('purchasePatientResults');
             if (pr && !pr.classList.contains('hidden') && !t.closest('#purchasePatientResults') && t.id !== 'purchasePatientSearch') pr.classList.add('hidden');
         });
@@ -2132,18 +2283,35 @@
         }, true);
     }
     _wireDelegation();
+    _wirePriceFilter();
+    // v4.15: the result list closes by itself as soon as the cursor leaves the item search (F3 / Tab / click into the date, quantity, etc.) — the search box, its list and the price boxes count as «inside»
+    document.addEventListener('focusin', ev => {
+        const t = ev.target; if (!t || !t.closest) return;
+        const dd = $('serviceItemsDropdown');
+        if (!dd || dd.classList.contains('hidden')) return;
+        if (t.closest('#hiSearchWrap')) return;
+        dd.classList.add('hidden'); _ddView = null; _ddPath = [];
+    });
 
     // ══ v4.11 · KEYBOARD-FIRST FLOW + START PANEL ═════════════════════════════
     //   patient search ─Enter→ patient ─→ approval (only if several; ↑↓ then Enter) ─→ month ─→ day ─auto→ item search ─Enter→ quantity ─Enter→ added ─→ … ─Ctrl+Enter→ saved ─→ patient search
-    //   F2 = patient search · F4 = item search · Ctrl+Enter = save · Alt+1…9 = one of today's recent patients · Esc closes the patient list
+    //   F2 = patient search · F3 = date (month) · F4 = item search · Ctrl+Enter = save · Alt+1…9 = one of today's recent patients · Esc closes the patient list
     const isShown = el => !!el && el.offsetParent !== null;
     function focusPatientSearch() {
         const i = $('purchasePatientSearch'); if (!isShown(i)) return;
         i.focus(); try { i.select(); } catch (_) { /* ignore */ }
     }
+    // v4.15: the item search is brought to the TOP of the visible area, so the result list that opens under it is fully on screen (works for window scroll and for inner scroll containers)
+    function scrollSearchToTop() {
+        const i = $('serviceItemSearchInput'); if (!isShown(i)) return;
+        try { i.scrollIntoView({ block: 'start', inline: 'nearest' }); } catch (_) { i.scrollIntoView(true); }
+    }
     function focusItemSearch() {
         const i = $('serviceItemSearchInput'); if (!isShown(i)) return;
-        i.focus(); try { i.select(); } catch (_) { /* ignore */ }
+        try { i.focus({ preventScroll: true }); } catch (_) { i.focus(); }
+        try { i.select(); } catch (_) { /* ignore */ }
+        scrollSearchToTop();
+        setTimeout(scrollSearchToTop, 120);                    // again once the result list has opened (the page may have grown)
     }
     window.hiFocusPatientSearch = focusPatientSearch;
     window.hiFocusItemSearch = focusItemSearch;
@@ -2153,8 +2321,7 @@
         const ae = document.activeElement;
         if (!force && ae && ae !== document.body && ae.id !== 'purchasePatientSearch') return;     // the user already moved on — never steal focus
         const sel = $('purchaseApproval');
-        if (sel && sel.value) { if (window.hiFocusDate) window.hiFocusDate(); }                    // one approval (auto-picked) → straight to the date
-        else if (sel && sel.options.length > 1) sel.focus();                                       // several → choose with ↑ ↓ then Enter
+        if (sel && sel.options.length > 1) sel.focus();                                            // v4.15: ALWAYS land on the approval box (even when one was auto-picked) → ↑ ↓ to choose, then Tab → item search
         else focusPatientSearch();                                                                 // none → try another patient
     }
 
@@ -2228,6 +2395,7 @@
             <div class="hs-card"><div class="hs-h">⌨️ اختصارات لوحة المفاتيح</div>
               <table class="hs-keys">
                 <tr><td>${key('F2')}</td><td>الذهاب لخانة بحث المريض من أي مكان</td></tr>
+                <tr><td>${key('F3')}</td><td>الذهاب مباشرة لخانة الشهر في تاريخ الصرف</td></tr>
                 <tr><td>${key('F4')}</td><td>الذهاب لخانة بحث الصنف</td></tr>
                 <tr><td>${key('↑')} ${key('↓')} ${key('Enter')}</td><td>اختيار مريض / صنف من القائمة</td></tr>
                 <tr><td>${key('Enter')}</td><td>في الكمية أو السعر: إضافة الصنف للسلة</td></tr>
@@ -2655,9 +2823,17 @@
             if (k === 'Enter')          { ev.preventDefault(); ptEnter(); return; }
             if (k === 'Escape')         { const r = $('purchasePatientResults'); if (r) r.classList.add('hidden'); return; }
         }
+        if (t && t.id === 'purchaseApproval' && k === 'Tab' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {      // v4.15: one Tab = straight to the item search (date: F3 or the mouse)
+            if (t.value) {
+                const dd = $('approvalDescription'); if (dd && !dd.innerHTML) onApprovalChange();            // the arrow-key choice was not processed yet
+                ev.preventDefault(); focusItemSearch();
+            }
+            return;
+        }
         if (t && t.id === 'purchaseApproval' && k === 'Enter') { ev.preventDefault(); if (t.value && window.hiFocusDate) window.hiFocusDate(); return; }
         if (k === 'F2' && isShown($('purchasePatientSearch'))) { ev.preventDefault(); focusPatientSearch(); return; }
         if (k === 'F4' && isShown($('serviceItemSearchInput'))) { ev.preventDefault(); focusItemSearch(); return; }
+        if (k === 'F3' && !ev.ctrlKey && !ev.altKey && !ev.metaKey && isShown($('hiDateSegs'))) { ev.preventDefault(); if (window.hiFocusDate) window.hiFocusDate(); return; }   // F3 = jump straight to the MONTH part of the dispensing date
         if (k === 'Enter' && (ev.ctrlKey || ev.metaKey) && isShown($('purchaseForm'))) {
             ev.preventDefault();
             const pending = $('selectedServiceItemId') && $('selectedServiceItemId').value;
