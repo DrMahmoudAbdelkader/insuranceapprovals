@@ -300,6 +300,7 @@
 
   function renderTabs() {
     const t = [["cases", "Cases"], ["actions", "Action Log"], ["contacts", outreachDue ? `Patient Contacts (${outreachDue})` : "Patient Contacts"], ["new", "+ Register Case"], ["pending", "My Pending Actions"]];
+    if (misCount > 0) t.push(["realloc", `Reallocate (${misCount})`]);
     if (isSupervisor()) t.push(["import", "Import Patients"]);
     if (isSupervisor()) t.push(["perf", "Performance"]);
     $("cmTabs").innerHTML = t
@@ -328,6 +329,7 @@
       if (reporting === "supinc_search") return supIncSearch(b);
       if (openCase) return reporting === "issue" ? await issueForm(b) : reporting === "ovr" ? await incidentForm(b) : reporting === "action" ? await actionForm4(b) : reporting === "claim" ? await claimForm(b) : reporting === "supinc" ? await supIncForm(b) : reporting === "outreach" ? await outreachForm(b) : await caseDetail(b);
       if (tab === "contacts") return await contactsTab(b);
+      if (tab === "realloc") return await reallocTab(b);
       if (tab === "import" && isSupervisor()) return await importTab(b);
       if (tab === "actions") return await actionLogTab(b);
       if (tab === "new") return newCase(b);
@@ -389,13 +391,13 @@
     "Medical equipment not available": "معدات طبية غير متوفرة", "Medical equipment misuse": "سوء استخدام معدات طبية", "Medical equipment malfunction": "عطل في معدات طبية", "Chemical spill": "انسكاب كيميائي", "Gas/water leak": "تسرب غاز/مياه", "Property damage": "تلف ممتلكات", "Improper disposal of waste": "تخلص غير سليم من النفايات", "Staff injury": "إصابة موظف",
     "Non-Compliance with Policy": "عدم الالتزام بالسياسة", "Policy's Name": "اسم السياسة",
     "Patient Contacts": "التواصل مع المرضى", "Import Patients": "استيراد المرضى",
-    "⏰ {0} patient(s) need a contact (call or WhatsApp) to stay within the 21-day cycle.": "⏰ {0} مريض بحاجة إلى تواصل (اتصال أو واتساب) للالتزام بدورة الـ 21 يومًا.", "{0} of them are already overdue.": "{0} منهم تجاوزوا الموعد بالفعل.", "Open Patient Contacts": "فتح التواصل مع المرضى",
-    "Every active patient must be contacted (outbound call or WhatsApp) at least once every 21 days.": "يجب التواصل مع كل مريض نشط (اتصال صادر أو رسالة واتساب) مرة واحدة على الأقل كل 21 يومًا.",
-    "From day 20 the patient is shown as Contact now and a reminder appears at the top of every page.": "ابتداءً من اليوم 20 يظهر المريض بحالة «تواصل الآن» ويظهر تنبيه أعلى كل صفحة.",
+    "⏰ {0} patient(s) need a contact (call or WhatsApp) to stay within the 30-day cycle.": "⏰ {0} مريض بحاجة إلى تواصل (اتصال أو واتساب) للالتزام بدورة الـ 30 يومًا.", "{0} of them are already overdue.": "{0} منهم تجاوزوا الموعد بالفعل.", "Open Patient Contacts": "فتح التواصل مع المرضى",
+    "Every active patient must be contacted (outbound call or WhatsApp) at least once every 30 days.": "يجب التواصل مع كل مريض نشط (اتصال صادر أو رسالة واتساب) مرة واحدة على الأقل كل 30 يومًا.",
+    "From day 29 the patient is shown as Contact now and a reminder appears at the top of every page.": "ابتداءً من اليوم 30 يظهر المريض بحالة «تواصل الآن» ويظهر تنبيه أعلى كل صفحة.",
     "After contacting the patient press Log contact and record the result: no claim or request, a claim or request raised (it is recorded for you), or could not reach the patient.": "بعد التواصل مع المريض اضغط «تسجيل تواصل» وسجّل النتيجة: لا شكوى ولا طلب، أو طرح المريض شكوى أو طلبًا (يُسجَّل لك تلقائيًا)، أو تعذّر الوصول إلى المريض.",
     "A contact where the patient could not be reached does not stop the clock: try again.": "التواصل الذي تعذّر فيه الوصول إلى المريض لا يوقف العدّاد: حاول مرة أخرى.",
     "Show only patients who need a contact": "عرض المرضى الذين يحتاجون إلى تواصل فقط", "Show my team's patients (supervisor)": "عرض مرضى فريقي (للمشرف)",
-    "Overdue": "متأخر", "Contact now (day 20+)": "تواصل الآن (اليوم 20 فأكثر)", "Up to date": "محدّث", "Phone": "الهاتف", "Last contact": "آخر تواصل", "Days since": "الأيام منذ ذلك", "Due by": "الموعد النهائي",
+    "Overdue": "متأخر", "Contact now (day 29+)": "تواصل الآن (اليوم 30 فأكثر)", "Up to date": "محدّث", "Phone": "الهاتف", "Last contact": "آخر تواصل", "Days since": "الأيام منذ ذلك", "Due by": "الموعد النهائي",
     "No contact yet": "لا يوجد تواصل بعد", "WhatsApp": "واتساب", "Contact now": "تواصل الآن", "Log contact": "تسجيل تواصل", "No patients to show": "لا يوجد مرضى للعرض",
     "Log patient contact": "تسجيل تواصل مع المريض", "Contact channel": "قناة التواصل", "Result of the contact": "نتيجة التواصل", "Outbound call": "اتصال صادر", "WhatsApp message": "رسالة واتساب",
     "Reached: the patient has no claim or request": "تم الوصول: لا توجد شكوى أو طلب", "Reached: the patient raised a claim / difficulty": "تم الوصول: طرح المريض شكوى / صعوبة", "Reached: the patient asked for something (request)": "تم الوصول: طلب المريض شيئًا (طلب)", "Could not reach the patient": "تعذّر الوصول إلى المريض",
@@ -1427,7 +1429,7 @@
   }
 
   /* ---- Action Log tab ---- */
-  /* ================= Patient contacts: every active patient is contacted at least every 21 days ================= */
+  /* ================= Patient contacts: every active patient is contacted at least every 30 days ================= */
   const OUT_CHANNELS = [["call", "Outbound call"], ["whatsapp", "WhatsApp message"]];
   const OUT_RESULTS = [["no_issue", "Reached: the patient has no claim or request"], ["claim_raised", "Reached: the patient raised a claim / difficulty"], ["request_raised", "Reached: the patient asked for something (request)"], ["unable_to_reach", "Could not reach the patient"]];
   let outreachDue = 0, outreachOver = 0, ctOnlyDue = true, ctTeam = false;
@@ -1438,9 +1440,17 @@
     return `https://wa.me/${d}`;
   };
 
-  // number of MY active patients that are in day 20+ of the cycle: shown on the tab and as a banner at the top of every page
+  // number of MY active patients that are in day 29+ of the cycle: shown on the tab and as a banner at the top of every page
+  // 30-day cycle: the DB view cm_v4_outreach_v adds cx_ columns (timer restarts on ANY logged action; patients never contacted show as "future phase")
+  const OUT_DAYS = 30;
+  const cxMap = (x) => { if (x.cx_state != null) { x.state = x.cx_state; x.days_since = x.cx_days_since; x.last_contact_at = x.cx_last_activity_at; if (x.cx_last_activity_at) x.due_at = new Date(new Date(x.cx_last_activity_at).getTime() + OUT_DAYS * 864e5).toISOString(); } return x; };
+  let misCount = 0;
+  async function refreshMisCount() {
+    try { const r = await axios.get(url("cm_misallocated_v"), { headers: { ...headers(), Prefer: "count=exact", Range: "0-0" }, params: { select: "case_id", ...(isSupervisor() ? {} : { current_manager_id: `eq.${uid()}` }) } }); const n = Number(/\/(\d+)$/.exec(r.headers?.["content-range"] || "")?.[1] || 0); if (n !== misCount) { misCount = n; renderTabs(); } } catch (_) { /* reallocation objects not installed yet */ }
+  }
   let outreachAt = 0;
   async function refreshOutreachBanner() {
+    refreshMisCount();
     if (Date.now() - outreachAt > 180000) { // at most one check every 3 minutes, and it only asks for COUNTS
       outreachAt = Date.now();
       const count = async (extra) => {
@@ -1454,29 +1464,40 @@
     const slot = $("cmBanner");
     if (!slot) return;
     if (!outreachDue || tab === "contacts" || reporting === "outreach") { slot.innerHTML = ""; return; }
-    slot.innerHTML = `<div id="cmOutAlert" class="mb-4 p-3 rounded border border-amber-300 bg-amber-50 text-amber-900 text-sm flex flex-wrap gap-3 justify-between items-center"><div><div>⏰ ${outreachDue} patient(s) need a contact (call or WhatsApp) to stay within the 21-day cycle.</div>${outreachOver ? `<div class="text-red-700">${outreachOver} of them are already overdue.</div>` : ""}</div><button id="cmOutGo" class="bg-amber-600 text-white px-3 py-2 rounded">Open Patient Contacts</button></div>`;
+    slot.innerHTML = `<div id="cmOutAlert" class="mb-4 p-3 rounded border border-amber-300 bg-amber-50 text-amber-900 text-sm flex flex-wrap gap-3 justify-between items-center"><div><div>⏰ ${outreachDue} patient(s) need a contact (call or WhatsApp) to stay within the 30-day cycle.</div>${outreachOver ? `<div class="text-red-700">${outreachOver} of them are already overdue.</div>` : ""}</div><button id="cmOutGo" class="bg-amber-600 text-white px-3 py-2 rounded">Open Patient Contacts</button></div>`;
     $("cmOutGo").onclick = () => { tab = "contacts"; openCase = null; reporting = null; render(); };
     applyUiLanguage();
+  }
+
+  /* ---- patients that belong to another case manager: send them back with one click ---- */
+  async function reallocTab(b) {
+    const r = await get("cm_misallocated_v", { select: "*", ...(isSupervisor() ? {} : { current_manager_id: `eq.${uid()}` }), limit: 2000 });
+    const rows = r.data || [];
+    b.innerHTML = `<div class="mb-3"><h3 class="font-bold text-lg">Patients that belong to another case manager</h3><p class="text-xs text-gray-500">These patients are on the reallocation list of a different case manager. Send each one back so it appears in the right worklist. Nothing is lost: the full case history moves with the patient.</p></div>
+    <div class="bg-white rounded shadow overflow-auto"><table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Patient", "Case No.", "Currently with", "Belongs to", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${
+      rows.map((x) => `<tr class="border-b"><td class="p-2">${esc(x.patient_name)}</td><td class="p-2">${esc(x.case_number)}</td><td class="p-2">${esc(pname(x.current_manager_id))}</td><td class="p-2 font-medium">${esc(pname(x.intended_manager_id))}</td><td class="p-2"><button class="px-3 py-1 bg-indigo-600 text-white rounded text-xs" data-ret="${x.case_id}">Send to ${esc(pname(x.intended_manager_id))}</button></td></tr>`).join("") ||
+      '<tr><td colspan="5" class="p-6 text-center text-gray-400">Every patient is with the case manager they belong to</td></tr>'}</tbody></table></div>`;
+    b.querySelectorAll("[data-ret]").forEach((btn) => (btn.onclick = async () => { btn.disabled = true; await v4Call("cm_return_case", { p_case_id: Number(btn.dataset.ret) }, "Patient sent back to the right case manager", "Could not send the patient back", () => { refreshMisCount(); render(); }); btn.disabled = false; }));
   }
 
   async function contactsTab(b) {
     const team = ctTeam && isSupervisor();
     const mgrKey = team ? "supervisor_id" : "case_manager_id";
     const scopeF = team && isSuper() ? {} : { [mgrKey]: `eq.${uid()}` }; // the super-supervisor's team view = every patient
-    const r = await get("cm_v4_outreach_v", { select: "*", ...scopeF, order: "days_since.desc", limit: 5000 });
+    const r = await get("cm_v4_outreach_v", { select: "*", ...scopeF, limit: 5000 });
     const nid = {}, dms = {};
     await casesByIds((r.data || []).map((x) => x.case_id));
     (r.data || []).forEach((x) => { const c = idCache[x.case_id] || {}; nid[x.case_id] = c.patient_national_id; dms[x.case_id] = c.patient_dms_number; });
     const nidOf = (x) => x.patient_national_id || nid[x.case_id] || "";
-    const all = r.data || [];
-    const base = ctOnlyDue ? all.filter((x) => x.state !== "ok") : all;
+    const all = (r.data || []).map(cxMap);
+    const base = ctOnlyDue ? all.filter((x) => x.state === "due_soon" || x.state === "overdue") : all;
     const cnt = (s) => all.filter((x) => x.state === s).length;
     const box = (cls, n, l) => `<div class="p-3 rounded border ${cls}"><div class="text-2xl font-bold">${n}</div><div class="text-xs">${l}</div></div>`;
-    const stBadge = (s) => (s === "overdue" ? badge("Overdue", "bg-red-100 text-red-800") : s === "due_soon" ? badge("Contact now", "bg-amber-100 text-amber-800") : badge("Up to date", "bg-emerald-100 text-emerald-800"));
+    const stBadge = (s) => (s === "overdue" ? badge("Overdue", "bg-red-100 text-red-800") : s === "due_soon" ? badge("Contact now", "bg-amber-100 text-amber-800") : s === "future_phase" ? badge("Future phase", "bg-gray-100 text-gray-700") : badge("Up to date", "bg-emerald-100 text-emerald-800"));
     const head = ["Patient", "National ID", "Phone", "Case No.", ...(team ? ["Case Manager"] : []), "Last contact", "Days since", "Due by", "Status", ""];
     const SORTS = [["days_desc", "Most days since contact first"], ["days_asc", "Fewest days since contact first"], ["last_asc", "Last contact: oldest first"], ["last_desc", "Last contact: newest first"],
       ["due_asc", "Due date: soonest first"], ["name_asc", "Patient name: A → Z"], ["case_asc", "Case No.: low → high"]];
-    const F = [["state", "Status", [["overdue", "Overdue"], ["due_soon", "Contact now"], ["ok", "Up to date"]]]];
+    const F = [["state", "Status", [["overdue", "Overdue"], ["due_soon", "Contact now"], ["ok", "Up to date"], ["future_phase", "Future phase (not yet contacted)"]]]];
     const CMP = {
       days_desc: (a, z) => Number(z.days_since) - Number(a.days_since),
       days_asc: (a, z) => Number(a.days_since) - Number(z.days_since),
@@ -1486,8 +1507,8 @@
       name_asc: (a, z) => cmpS(a.patient_name, z.patient_name),
       case_asc: (a, z) => cmpS(a.case_number, z.case_number),
     };
-    b.innerHTML = `${guide("What to do here", ["Every active patient must be contacted (outbound call or WhatsApp) at least once every 21 days.", "From day 20 the patient is shown as Contact now and a reminder appears at the top of every page.", "After contacting the patient press Log contact and record the result: no claim or request, a claim or request raised (it is recorded for you), or could not reach the patient.", "A contact where the patient could not be reached does not stop the clock: try again."])}
-    <div class="grid md:grid-cols-3 gap-3 mb-3">${box("bg-red-50 border-red-200", cnt("overdue"), "Overdue")}${box("bg-amber-50 border-amber-200", cnt("due_soon"), "Contact now (day 20+)")}${box("bg-emerald-50 border-emerald-200", cnt("ok"), "Up to date")}</div>
+    b.innerHTML = `${guide("What to do here", ["Every active patient must be contacted (outbound call or WhatsApp) at least once every 30 days.", "From day 29 the patient is shown as Contact now and a reminder appears at the top of every page.", "After contacting the patient press Log contact and record the result: no claim or request, a claim or request raised (it is recorded for you), or could not reach the patient.", "A contact where the patient could not be reached does not stop the clock: try again."])}
+    <div class="grid md:grid-cols-3 gap-3 mb-3">${box("bg-red-50 border-red-200", cnt("overdue"), "Overdue")}${box("bg-amber-50 border-amber-200", cnt("due_soon"), "Contact now (day 29+)")}${box("bg-emerald-50 border-emerald-200", cnt("ok"), "Up to date")}</div>
     <div class="flex gap-5 flex-wrap mb-3"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="ctDue" ${ctOnlyDue ? "checked" : ""}> <span>Show only patients who need a contact</span></label>${isSupervisor() ? `<label class="flex items-center gap-2 text-sm"><input type="checkbox" id="ctTeam" ${ctTeam ? "checked" : ""}> <span>Show my team's patients (supervisor)</span></label>` : ""}</div>
     ${tbar("ct", SS.contacts, "Search by patient name, national ID, phone, DMS number, case number or case manager", SORTS, F)}
     <div id="ctList"></div>`;
