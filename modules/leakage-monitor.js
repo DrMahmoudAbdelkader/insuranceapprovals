@@ -30,7 +30,7 @@
     const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
     const SECTION_ID = 'leakageMonitorSection';
     const RUN_FN_TIMEOUT_MS = 150000;
-    const POLL_EVERY_MS = 5000;
+    const POLL_EVERY_MS = 10000;   // was 5000: every poll is a DB call, and the DB is the thing that freezes
     const POLL_MAX_MS = 45 * 60 * 1000;
     const STALE_UPLOAD_DAYS = 3;       // upload coverage older than this → amber
     const STALE_RUN_HOURS = 36;        // no successful run for this long → red
@@ -140,6 +140,7 @@
         evCache: new Map(),
         running: false,
         runMsg: '',
+        runUi: null,          // live run report: phases, steps, log, error, per-department diff
         dups: null,
         dupsLoading: false,
         dupsError: '',
@@ -375,55 +376,194 @@
         return ev;
     }
 
-    // ── Run now ──────────────────────────────────────────────────────────
+    // ── Run now: fail-fast phases, live progress, per-department diff ────
+    // Phases run strictly in order. The first error stops the whole run, is written to the log and stays on screen
+    // (no alert, no silent continue). Weights only drive the percentage bar.
+    const RUN_PHASES = [
+        { key: 'snap',    ar: 'تسجيل الوضع الحالي للأقسام', w: 2 },
+        { key: 'request', ar: 'إرسال طلب الفحص',            w: 3 },
+        { key: 'engine',  ar: 'تشغيل محرك الفحص',           w: 80 },
+        { key: 'adm',     ar: 'فحص حالات الدخول (زراعة/عمليات/تداخلية)', w: 8 },
+        { key: 'reload',  ar: 'تحميل النتائج الجديدة',       w: 5 },
+        { key: 'diff',    ar: 'مقارنة الأقسام قبل/بعد',      w: 2 },
+    ];
+    let _tick = null, _stepsMissing = false;
+
+    class RunError extends Error { constructor(phase, msg) { super(msg); this.phase = phase; } }
+
+    function newRunUi() {
+        return {
+            t0: Date.now(), status: 'running', phase: null, error: null, cancel: false,
+            ph: Object.fromEntries(RUN_PHASES.map(p => [p.key, { st: 'pending', t0: null, t1: null, note: '' }])),
+            steps: [], log: [], before: null, diff: null, expected: null,
+        };
+    }
+    function runLog(level, msg) {
+        const u = S.runUi; if (!u) return;
+        u.log.push({ t: Date.now(), level, msg }); if (u.log.length > 300) u.log.shift();
+        paintRunPanel();
+    }
+    function phaseStart(key, note) {
+        const u = S.runUi, p = u.ph[key]; u.phase = key; p.st = 'running'; p.t0 = Date.now(); p.note = note || '';
+        S.runMsg = (RUN_PHASES.find(x => x.key === key) || {}).ar || ''; runLog('info', `بدأ: ${S.runMsg}`);
+    }
+    function phaseDone(key, note) {
+        const p = S.runUi.ph[key]; p.st = 'ok'; p.t1 = Date.now(); if (note) p.note = note;
+        runLog('ok', `اكتمل: ${(RUN_PHASES.find(x => x.key === key) || {}).ar}${note ? ' — ' + note : ''} (${fmtDur(p.t1 - p.t0)})`);
+    }
+    function phaseFail(key, msg) {
+        const u = S.runUi, p = u.ph[key]; p.st = 'failed'; p.t1 = Date.now(); p.note = msg;
+        u.error = { phase: key, msg }; u.status = 'failed';
+        runLog('error', `فشل: ${(RUN_PHASES.find(x => x.key === key) || {}).ar} — ${msg}`);
+    }
+    function fmtDur(ms) {
+        const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60);
+        return m >= 60 ? `${Math.floor(m / 60)}س ${m % 60}د` : m ? `${m}د ${String(s % 60).padStart(2, '0')}ث` : `${s}ث`;
+    }
+    function expectedRunMs() {   // median of the last successful runs; the engine is one transaction so its own progress is invisible
+        const d = S.runs.filter(r => r.status === 'ok' && r.started_at && r.finished_at)
+            .map(r => new Date(r.finished_at) - new Date(r.started_at)).filter(x => x > 0).slice(0, 5).sort((a, b) => a - b);
+        return d.length ? d[Math.floor(d.length / 2)] : 15 * 60000;
+    }
+    function runProgress() {   // → { pct, etaMs, over }
+        const u = S.runUi; let done = 0, tot = 0, over = false, etaMs = null;
+        RUN_PHASES.forEach(p => {
+            tot += p.w; const st = u.ph[p.key];
+            if (st.st === 'ok') done += p.w;
+            else if (st.st === 'running') {
+                let frac = 0;
+                if (p.key === 'engine') {
+                    const steps = u.steps.filter(s => s.status !== 'skipped');
+                    if (steps.length) {
+                        const fin = steps.filter(s => s.status === 'ok').length;
+                        frac = fin / steps.length;
+                        const el = Date.now() - st.t0;
+                        etaMs = fin > 0 ? el / fin * (steps.length - fin) : null;
+                    } else {
+                        const exp = u.expected || 15 * 60000, el = Date.now() - st.t0;
+                        frac = Math.min(0.95, el / exp); over = el > exp; etaMs = over ? null : exp - el;
+                    }
+                }
+                done += p.w * frac;
+            }
+        });
+        return { pct: Math.min(100, Math.round(done / tot * 100)), etaMs, over };
+    }
+
+    // Per-department snapshot / diff (client side, from v_leakage_findings: nothing is re-computed here)
+    function snapshotFindings() {
+        const m = new Map();
+        S.findings.forEach(f => m.set(f.finding_key || ('id' + f.id), { check: f.check_code, status: f.status, sev: f.severity || 'hard', gap: num(f.gap_egp) || 0 }));
+        return m;
+    }
+    function buildDiff(before, after) {
+        const rows = new Map(), row = (c) => { if (!rows.has(c)) rows.set(c, { check: c, openB: 0, openA: 0, gapB: 0, gapA: 0, added: 0, closed: 0 }); return rows.get(c); };
+        before.forEach(b => { const r = row(b.check); if (b.status === 'open') { r.openB++; if (b.sev === 'hard') r.gapB += b.gap; } });
+        after.forEach((a, k) => {
+            const r = row(a.check), b = before.get(k);
+            if (a.status === 'open') { r.openA++; if (a.sev === 'hard') r.gapA += a.gap; }
+            if (!b) r.added++;
+        });
+        before.forEach((b, k) => { const a = after.get(k); if (b.status === 'open' && (!a || a.status !== 'open')) row(b.check).closed++; });
+        const order = (c) => { const i = CHECK_ORDER.indexOf(c); return i < 0 ? 99 : i; };
+        return [...rows.values()].sort((x, y) => order(x.check) - order(y.check));
+    }
+
     async function runNow() {
         if (S.running) return;
-        if (!confirm('تشغيل فحص التسرب الآن؟\nيبدأ الفحص خلال دقيقة ويستغرق حتى 15 دقيقة، ولا تظهر النتيجة إلا عند اكتماله. يمكنك ترك الصفحة مفتوحة، ولا داعي للضغط مرة ثانية.')) return;
-        S.running = true; S.runMsg = 'جاري إرسال الطلب…'; render();
+        if (!confirm('تشغيل فحص التسرب الآن؟\nستظهر لوحة تقدّم مباشرة. أول خطأ في أي خطوة يوقف التشغيل بالكامل ويُسجَّل في السجل.')) return;
+        const u = S.runUi = newRunUi();
+        S.running = true; S.runMsg = 'بدء…'; u.expected = expectedRunMs();
+        render(); _tick = setInterval(paintRunPanel, 1000);
         const lastId = S.runs.length ? S.runs[0].id : 0;
+        let cur = 'snap';
         try {
+            cur = 'snap'; phaseStart('snap');
+            u.before = snapshotFindings();
+            phaseDone('snap', `${u.before.size} حالة مسجّلة قبل الفحص`);
+
+            cur = 'request'; phaseStart('request');
             let reqId = null;
             try { reqId = await rpc('leakage_request_run', {}); }
-            catch (e) { if (!isMissingFn(e)) throw e; }
-            if (reqId != null) {
-                // Queued: pg_cron runs it with no API time limit, we just wait for the result.
-                S.runMsg = 'الطلب في الانتظار — يبدأ الفحص خلال دقيقة…'; render();
-                await pollForRun(lastId, reqId);
-            } else {
-                // Add-on SQL not installed: direct call. Large data will hit Supabase's ~8s API limit.
-                S.runMsg = 'تشغيل مباشر…'; render();
+            catch (e) { if (!isMissingFn(e)) throw e; runLog('warn', 'دالة leakage_request_run غير مثبتة — سيتم التشغيل المباشر'); }
+            phaseDone('request', reqId != null ? `رقم الطلب ${reqId}` : 'تشغيل مباشر');
+
+            cur = 'engine'; phaseStart('engine');
+            if (reqId != null) await pollForRun(lastId, reqId);
+            else {
                 try { await rpc('leakage_run', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS); }
                 catch (e) {
-                    if (isTimeout(e)) throw new Error('انتهت مهلة قاعدة البيانات (57014) أثناء الفحص.\nالحل: شغّل ملف leakage_ui_addons.sql وفعّل مهمة cron الخاصة بـ leakage_process_requests، ثم أعد المحاولة.');
+                    if (isTimeout(e)) throw new Error('انتهت مهلة قاعدة البيانات (57014) أثناء الفحص. فعّل مهمة cron الخاصة بـ leakage_process_requests ثم أعد المحاولة.');
                     throw e;
                 }
             }
-            // BMT / عمليات / أشعة تداخلية checks (leakage_admissions_addon.sql)
-            try { S.runMsg = 'فحص حالات الدخول…'; render(); await rpc('leakage_run_admissions', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS); }
-            catch (e) { if (!isMissingFn(e)) alert('تعذّر فحص حالات الدخول:\n' + errMsg(e)); }
+            phaseDone('engine');
+
+            cur = 'adm'; phaseStart('adm');
+            try { await rpc('leakage_run_admissions', { p_trigger: 'manual' }, RUN_FN_TIMEOUT_MS); phaseDone('adm'); }
+            catch (e) { if (!isMissingFn(e)) throw e; S.runUi.ph.adm.st = 'ok'; S.runUi.ph.adm.t1 = Date.now(); runLog('warn', 'فحص حالات الدخول غير مثبّت — تم التخطي'); }
+
+            cur = 'reload'; phaseStart('reload');
             await loadAll();
+            if (S.loadErrors.length) throw new Error('تعذّر تحميل: ' + S.loadErrors.join(' · '));
             const r = S.runs[0];
-            if (r && r.status === 'failed') alert('فشل الفحص:\n' + (r.error || 'سبب غير معروف'));
+            if (!r || r.id <= lastId) throw new Error('انتهت الخطوات لكن لا يوجد سجل فحص جديد في leakage_runs — النتائج المعروضة قديمة.');
+            if (r.status !== 'ok') throw new Error(r.status === 'failed' ? ('فشل الفحص في السيرفر: ' + (r.error || 'سبب غير معروف')) : `حالة الفحص ${r.status}`);
+            phaseDone('reload', `فحص رقم ${r.id} — ${S.findings.length} حالة`);
+
+            cur = 'diff'; phaseStart('diff');
+            u.diff = buildDiff(u.before, snapshotFindings());
+            const ch = u.diff.filter(d => d.added || d.closed || d.openA !== d.openB).length;
+            phaseDone('diff', `${ch} قسم تغيّر`);
+            u.status = 'ok';
+            runLog('ok', `اكتمل الفحص بنجاح خلال ${fmtDur(Date.now() - u.t0)}`);
         } catch (e) {
-            alert('تعذّر تشغيل الفحص:\n' + errMsg(e));
+            if (S.runUi && S.runUi.status !== 'failed') phaseFail(cur, errMsg(e));
+            try { const runs = await apiGet('leakage_runs?select=id,trigger,started_at,finished_at,status,counts,error&order=id.desc&limit=30'); if (runs) S.runs = runs; } catch (e2) { /* ignore */ }
         } finally {
+            clearInterval(_tick); _tick = null;
             S.running = false; S.runMsg = ''; render();
         }
     }
+
+    // Real step progress (optional table leakage_run_steps, see leakage_run_progress.sql). Without it the engine phase
+    // falls back to an elapsed-vs-typical-duration estimate.
+    async function fetchSteps(sinceMs) {
+        if (_stepsMissing) return [];
+        try {
+            const iso = new Date(sinceMs - 120000).toISOString();
+            return (await apiGet(`leakage_run_steps?select=seq,step_code,step_label,status,started_at,finished_at,rows_affected,error&created_at=gte.${encodeURIComponent(iso)}&order=seq.asc&limit=100`)) || [];
+        } catch (e) { if (isMissingFn(e) || (e.response && [404, 400].includes(e.response.status))) _stepsMissing = true; return []; }
+    }
+
     async function pollForRun(afterId, reqId) {
-        // The whole run is ONE database transaction: its run row, its picked_at flag and its results only become
-        // visible when it COMMITS. So "nothing visible yet" does not mean "not started". We ask the server whether
-        // the job is executing right now (leakage_run_status) and keep waiting while it is.
-        const t0 = Date.now();
-        let hasStatusFn = true, idleSince = null;
+        // The engine is ONE database transaction: its run row only becomes visible when it COMMITS, so "nothing visible
+        // yet" does not mean "not started". leakage_run_status says whether the job is executing right now.
+        const u = S.runUi, t0 = Date.now();
+        let hasStatusFn = true, idleSince = null, lastSig = '';
         while (Date.now() - t0 < POLL_MAX_MS) {
             await sleep(POLL_EVERY_MS);
+            if (u.cancel) throw new Error('أوقفتَ المتابعة يدويًا. الفحص قد يكون ما زال يعمل في السيرفر — تحقق من leakage_run_status.');
             const mins = Math.floor((Date.now() - t0) / 60000);
-            const runs = await apiGet(`leakage_runs?select=id,status&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
+
+            const steps = await fetchSteps(u.t0);
+            if (steps.length) {
+                u.steps = steps;
+                const bad = steps.find(s => s.status === 'failed');
+                if (bad) throw new Error(`فشلت الخطوة «${bad.step_label || bad.step_code}»: ${bad.error || 'سبب غير معروف'}`);
+                const sig = steps.map(s => s.step_code + s.status).join('|');
+                if (sig !== lastSig) {
+                    lastSig = sig;
+                    const run = steps.find(s => s.status === 'running');
+                    if (run) runLog('info', `الخطوة الجارية: ${run.step_label || run.step_code}`);
+                }
+            }
+
+            const runs = await apiGet(`leakage_runs?select=id,status,error&id=gt.${Number(afterId)}&order=id.desc&limit=1`);
             if (runs && runs[0]) {
+                if (runs[0].status === 'failed') throw new Error('فشل الفحص في السيرفر: ' + (runs[0].error || 'سبب غير معروف'));
                 if (runs[0].status !== 'running') return;
-                S.runMsg = 'الفحص قيد التنفيذ…'; render();
-                continue;
+                runLog('info', 'الفحص قيد التنفيذ في السيرفر…'); continue;
             }
             let st = null;
             if (hasStatusFn) {
@@ -431,22 +571,66 @@
                 catch (e) { if (isMissingFn(e)) hasStatusFn = false; else st = null; }
             }
             if (st && st.executing) {
-                idleSince = null;
-                S.runMsg = `الفحص قيد التنفيذ منذ ${mins} دقيقة — قد يستغرق حتى 15 دقيقة، لا تضغط مرة أخرى…`; render();
-                continue;
+                if (idleSince !== null) runLog('info', 'بدأ التنفيذ في السيرفر'); idleSince = null;
+                S.runMsg = `محرك الفحص يعمل منذ ${mins} دقيقة`; paintRunPanel(); continue;
             }
-            S.runMsg = 'الطلب في الانتظار — يبدأ الفحص خلال دقيقة…'; render();
-            if (idleSince === null) idleSince = Date.now();
-            // Not executing and still not started: the cron job is not picking requests up.
-            // With the status function we can say so after 3 minutes; without it, only after 20 (the run may be executing unseen).
+            S.runMsg = 'الطلب في الانتظار — بانتظار مهمة cron'; paintRunPanel();
+            if (idleSince === null) { idleSince = Date.now(); runLog('info', 'الطلب في قائمة الانتظار — بانتظار أن تلتقطه مهمة cron'); }
             const limit = hasStatusFn ? 3 * 60000 : 20 * 60000;
             if (Date.now() - idleSince > limit) {
                 const rq = await apiGet(`leakage_run_requests?select=id,picked_at&id=eq.${Number(reqId)}`);
                 if (rq && rq[0] && !rq[0].picked_at)
-                    throw new Error('لم يبدأ الفحص: مهمة الجدولة لا تلتقط الطلبات.\nراجع جدول leakage_pickup_log وسجل cron.job_run_details في Supabase.');
+                    throw new Error('لم يبدأ الفحص: مهمة الجدولة لا تلتقط الطلبات (غالبًا cron.job رقم leakage_process_requests غير مفعّل أو متوقف). راجع cron.job و cron.job_run_details.');
             }
         }
         throw new Error('لم يكتمل الفحص خلال 45 دقيقة. راجع سجل التشغيل أو خطأ المهمة في cron.job_run_details.');
+    }
+
+    // ── Run panel (progress %, time left, steps, log, errors, per-department diff) ──
+    function renderRunPanel() {
+        const u = S.runUi; if (!u) return '';
+        const pr = u.status === 'running' ? runProgress() : { pct: u.status === 'ok' ? 100 : runProgress().pct, etaMs: null, over: false };
+        const el = Date.now() - u.t0;
+        const barCls = u.status === 'failed' ? 'bg-red-500' : u.status === 'ok' ? 'bg-emerald-500' : 'bg-blue-500';
+        const head = u.status === 'running' ? '<span class="text-blue-700"><i class="ri-loader-4-line animate-spin"></i> الفحص جارٍ</span>'
+            : u.status === 'ok' ? '<span class="text-emerald-700"><i class="ri-checkbox-circle-line"></i> اكتمل بنجاح</span>'
+            : '<span class="text-red-700"><i class="ri-close-circle-line"></i> توقّف الفحص بسبب خطأ</span>';
+        const eta = u.status !== 'running' ? `المدة ${fmtDur((u.ph.diff.t1 || (u.ph[u.phase] && u.ph[u.phase].t1) || Date.now()) - u.t0)}`
+            : pr.over ? `مرّ ${fmtDur(el)} — تجاوز المعتاد (${fmtDur(u.expected)}) لكنه ما زال يعمل`
+            : pr.etaMs != null ? `منقضي ${fmtDur(el)} · متبقي تقريبًا ${fmtDur(pr.etaMs)}${u.steps.length ? '' : ' (تقدير من المدة المعتادة)'}`
+            : `منقضي ${fmtDur(el)}`;
+        const ico = { pending: '<span class="text-gray-300">○</span>', running: '<i class="ri-loader-4-line animate-spin text-blue-600"></i>', ok: '<span class="text-emerald-600">✔</span>', failed: '<span class="text-red-600">✖</span>' };
+        const phases = RUN_PHASES.map(p => { const s = u.ph[p.key];
+            return `<div class="flex items-start gap-2 text-xs ${s.st === 'pending' ? 'text-gray-400' : s.st === 'failed' ? 'text-red-700' : 'text-gray-700'}"><span class="w-4 text-center">${ico[s.st]}</span><span>${esc(p.ar)}${s.t1 ? ` <span class="text-gray-400">(${fmtDur(s.t1 - s.t0)})</span>` : ''}${s.note && s.st !== 'pending' ? `<span class="block text-[11px] ${s.st === 'failed' ? 'text-red-600' : 'text-gray-500'}">${esc(s.note)}</span>` : ''}</span></div>`; }).join('');
+        const steps = u.steps.length ? `<div class="mt-2 border-t border-gray-100 pt-2"><div class="text-[11px] font-semibold text-gray-600 mb-1">خطوات المحرك (${u.steps.filter(s => s.status === 'ok').length}/${u.steps.length})</div>${u.steps.map(s =>
+            `<div class="flex items-center gap-2 text-[11px] ${s.status === 'failed' ? 'text-red-700' : 'text-gray-600'}"><span class="w-4 text-center">${ico[s.status === 'skipped' ? 'pending' : s.status] || ico.pending}</span><span>${esc(s.step_label || s.step_code)}</span>${s.finished_at && s.started_at ? `<span class="text-gray-400">${fmtDur(new Date(s.finished_at) - new Date(s.started_at))}</span>` : ''}${s.rows_affected != null ? `<span class="text-gray-400">${esc(s.rows_affected)} صف</span>` : ''}</div>`).join('')}</div>` : '';
+        const err = u.error ? `<div class="mt-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800"><b>الخطأ في خطوة «${esc((RUN_PHASES.find(p => p.key === u.error.phase) || {}).ar || u.error.phase)}»:</b><br>${esc(u.error.msg)}<br><span class="text-red-600">لم تُكمل بقية الخطوات. الأرقام المعروضة في الصفحة هي آخر نتائج سليمة محمّلة وليست نتيجة هذا الفحص.</span></div>` : '';
+        const lc = { info: 'text-gray-600', ok: 'text-emerald-700', warn: 'text-amber-700', error: 'text-red-700 font-semibold' };
+        const log = u.log.slice(-40).map(l => `<div class="${lc[l.level] || ''}"><span class="text-gray-400">${new Date(l.t).toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo' })}</span> ${esc(l.msg)}</div>`).join('');
+        return `<div class="mb-4 border ${u.status === 'failed' ? 'border-red-200' : 'border-gray-200'} rounded-xl p-3 bg-white">
+            <div class="flex items-center justify-between gap-2 flex-wrap"><div class="text-sm font-semibold">${head}</div>
+                <div class="text-xs text-gray-500">${eta}</div>
+                <div class="flex gap-2">${u.status === 'running' ? '<button onclick="window._lk.stopWaiting()" class="text-[11px] px-2 py-1 rounded border border-gray-300 text-gray-600" title="لا يلغي الفحص في السيرفر">إيقاف المتابعة</button>' : '<button onclick="window._lk.closeRun()" class="text-[11px] px-2 py-1 rounded border border-gray-300 text-gray-600">إغلاق</button>'}</div></div>
+            <div class="mt-2 h-3 rounded-full bg-gray-100 overflow-hidden"><div class="h-3 ${barCls} transition-all" style="width:${pr.pct}%"></div></div>
+            <div class="text-[11px] text-gray-500 mt-1">${pr.pct}%</div>
+            <div class="grid md:grid-cols-2 gap-3 mt-2"><div class="space-y-1">${phases}${steps}</div>
+                <div class="text-[11px] leading-5 bg-gray-50 rounded-lg p-2 max-h-48 overflow-y-auto" dir="rtl">${log || '—'}</div></div>
+            ${err}${renderRunDiff()}</div>`;
+    }
+    function renderRunDiff() {
+        const u = S.runUi; if (!u || !u.diff) return '';
+        const d = (n) => n === 0 ? '<span class="text-gray-300">0</span>' : `<span class="${n > 0 ? 'text-red-600' : 'text-emerald-600'}">${n > 0 ? '+' : ''}${n}</span>`;
+        const dg = (n) => Math.round(n) === 0 ? '<span class="text-gray-300">0</span>' : `<span class="${n > 0 ? 'text-red-600' : 'text-emerald-600'}">${n > 0 ? '+' : ''}${egp(n)}</span>`;
+        const T = u.diff.reduce((a, r) => ({ openB: a.openB + r.openB, openA: a.openA + r.openA, gapB: a.gapB + r.gapB, gapA: a.gapA + r.gapA, added: a.added + r.added, closed: a.closed + r.closed }), { openB: 0, openA: 0, gapB: 0, gapA: 0, added: 0, closed: 0 });
+        const line = (r, label, bold) => `<tr class="border-t border-gray-100 ${bold ? 'bg-gray-50 font-semibold' : ''}"><td class="px-2 py-1.5">${label}</td><td class="px-2 py-1.5">${r.openB}</td><td class="px-2 py-1.5">${r.openA}</td><td class="px-2 py-1.5">${d(r.openA - r.openB)}</td><td class="px-2 py-1.5">${r.added ? '+' + r.added : '<span class="text-gray-300">0</span>'}</td><td class="px-2 py-1.5">${r.closed ? r.closed : '<span class="text-gray-300">0</span>'}</td><td class="px-2 py-1.5">${egp(r.gapB)}</td><td class="px-2 py-1.5">${egp(r.gapA)}</td><td class="px-2 py-1.5">${dg(r.gapA - r.gapB)}</td></tr>`;
+        return `<div class="mt-3"><div class="text-xs font-semibold text-gray-700 mb-1">ما الذي تغيّر في كل قسم (قبل ← بعد هذا الفحص)</div>
+            <div class="overflow-x-auto"><table class="w-full text-xs"><thead><tr class="text-gray-500 text-right"><th class="px-2 py-1.5">القسم</th><th class="px-2 py-1.5">مفتوح قبل</th><th class="px-2 py-1.5">مفتوح بعد</th><th class="px-2 py-1.5">الفرق</th><th class="px-2 py-1.5">حالات جديدة</th><th class="px-2 py-1.5">أُغلقت/اختفت</th><th class="px-2 py-1.5">تسرب قبل (ج.م)</th><th class="px-2 py-1.5">تسرب بعد (ج.م)</th><th class="px-2 py-1.5">الفرق (ج.م)</th></tr></thead><tbody>
+            ${u.diff.map(r => line(r, checkBadge(r.check))).join('')}${line(T, 'الإجمالي', true)}</tbody></table></div>
+            <div class="text-[11px] text-gray-400 mt-1">التسرب = مجموع الفجوة للحالات المفتوحة من النوع الصلب فقط، نفس قاعدة الرقم الرئيسي.</div></div>`;
+    }
+    function paintRunPanel() {
+        const host = $('lkRunPanel');
+        if (host) host.innerHTML = renderRunPanel(); else if (S.runUi) render();
     }
 
     // ── Dismiss / undo ───────────────────────────────────────────────────
@@ -1075,7 +1259,7 @@
                 <div class="flex items-center gap-2">
                     <button onclick="window._lk.reload()" ${S.running ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 text-sm inline-flex items-center gap-1.5 disabled:opacity-50"><i class="ri-refresh-line"></i> تحديث</button>
                     <button onclick="window._lk.run()" ${S.running ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm inline-flex items-center gap-1.5 disabled:opacity-50"><i class="ri-play-circle-line"></i> تشغيل الفحص الآن</button>
-                </div></div>${body}</div>`;
+                </div></div><div id="lkRunPanel">${renderRunPanel()}</div>${body}</div>`;
         if (hadFocus) { const q = $('lkQ'); if (q) { q.focus(); try { q.setSelectionRange(caret, caret); } catch (e) { /* ignore */ } } }
         S.expanded.forEach(id => fillEvidence(id));
         drawCharts();
@@ -1226,6 +1410,8 @@
         catToggle: (id, on) => { const s = new Set(S.f.cats); on ? s.add(String(id)) : s.delete(String(id)); S.f.cats = [...s]; S.page = 1; render(); },
         catClear: () => { S.f.cats = []; S.page = 1; render(); },
         run: () => runNow(),
+        stopWaiting: () => { if (S.runUi) { S.runUi.cancel = true; runLog('warn', 'طلب إيقاف المتابعة…'); } },
+        closeRun: () => { S.runUi = null; render(); },
         setF: (k, v) => { S.f[k] = v; S.page = 1; if (k === 'check') { S.sub = 'disc'; S.side = 'data'; } render(); if (k === 'check' && subActive()) loadMatched(S.f.check); },
         resetF: () => { S.f = { status: 'open', severity: 'hard', check: '', kind: '', q: '', from: '', to: '', minGap: '', catMode: 'include', cats: [], revDept: '' }; S.sub = 'disc'; S.side = 'data'; S.page = 1; render(); },
         filterText: (v) => { S.f.q = v; S.page = 1; clearTimeout(_qTimer); _qTimer = setTimeout(render, 250); },
