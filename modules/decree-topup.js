@@ -972,6 +972,7 @@
               <input type="checkbox" id="tpMaster" data-act="sel-master" style="width:18px;height:18px;" ${visibleIds.length ? '' : 'disabled'}>
               تحديد الكل (${visibleIds.length})</label>
             ${flaggedVisible ? `<button data-act="sel-flagged" class="${btn}">تحديد المحلولة تلقائياً (${flaggedVisible})</button>` : ''}
+            <button data-act="export-xlsx" ${visibleIds.length ? '' : 'disabled'} class="px-3 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 ${visibleIds.length ? '' : 'opacity-50'}" title="يصدّر ما يظهر أمامك الآن (التبويب + الفلاتر + الترتيب) مع التفاصيل المرتبطة، أو المحدد فقط إن وُجد تحديد">📥 تصدير Excel (${items.length || visibleIds.length})</button>
             ${items.length ? `<button data-act="sel-none" class="${btn}">إلغاء التحديد</button><b class="text-indigo-700">المحدد: ${items.length}</b>` : '<span class="text-xs text-gray-500">علّم الحالات (☑) لتنفيذ إجراء واحد عليها كلها</span>'}</div>`;
         if (items.length) {
             const acts = BULKS.map(b => [b, items.filter(b.ok).length]).filter(([, n]) => n > 0)
@@ -1169,6 +1170,142 @@
         } catch (e) { toast(`تعذر بدء الطلب: ${errText(e)}`, 'error'); }
     }
 
+    // ─── Excel export ─────────────────────────────────────────────────────
+    // Exports EXACTLY what is on screen in the current kind / tab / chip / filters / sort (same order),
+    // or only the ticked entries when some are selected. One workbook, several sheets, all linked by «رقم الإدخال».
+    const STATUS_AR = {
+        DETECTED: 'تم الرصد', NEEDS_COUNTS: 'بحاجة لعدد الدورات', READY: 'جاهز', SUBMITTED: 'تم إرسال الطلب',
+        RESOLVED: 'تم الحل', WAIT_FOR_EXPIRY: 'مؤجل — انتظار انتهاء المدة', DISMISSED: 'مستبعد'
+    };
+    const DOC_KIND_AR = { PREV_REPORT: 'تقرير القرار السابق', ID_CARD_NEW: 'ورقة بطاقة من الأرشيف' };
+    let xlsxPromise = null;
+    function loadXlsx() {
+        if (global.XLSX) return Promise.resolve(global.XLSX);
+        if (xlsxPromise) return xlsxPromise;
+        xlsxPromise = new Promise((resolve, reject) => {
+            const sc = document.createElement('script');
+            sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+            sc.onload = () => (global.XLSX ? resolve(global.XLSX) : reject(new Error('مكتبة Excel غير متاحة')));
+            sc.onerror = () => { xlsxPromise = null; reject(new Error('تعذر تحميل مكتبة Excel (تحقق من الاتصال)')); };
+            document.head.appendChild(sc);
+        });
+        return xlsxPromise;
+    }
+    const xc = v => (v === null || v === undefined) ? '' : (typeof v === 'string' && v.length > 32000 ? v.slice(0, 32000) : v);
+    const xd = v => fmtAnyDate(v) || '';
+    const xlist = a => (Array.isArray(a) ? a.filter(x => x !== null && x !== undefined && x !== '').join(' ، ') : '');
+    function workState(r) {
+        if (cancelledRetry(r)) return 'الطلب المرتبط أُلغي — أعد الطلب';
+        if (waitingReady(r)) return 'طلب جاهز للإرسال (لم يتم إرساله بعد)';
+        const why = coveredReason(r);
+        if (why) return 'سبق التعامل معها: ' + (COVER_AR[why] || why);
+        if (enoughValue(r)) return 'قيمة كافية للصرف';
+        if (isFlagged(r)) return 'يبدو أنها حُلّت (طلب لاحق بقرار نهائي)';
+        return '';
+    }
+    function matchLabel(d, r) {
+        return d.match_kind === 'PLAN' ? 'نفس الخطة' : d.match_kind === 'PROTOCOL' ? 'نفس البروتوكول' : overlapKind(r, d) ? 'قرار متداخل' : '';
+    }
+    function makeSheet(X, headers, data) {
+        const ws = X.utils.aoa_to_sheet([headers, ...data]);
+        ws['!cols'] = headers.map((h, i) => {
+            let w = String(h).length;
+            for (const row of data) w = Math.max(w, Math.min(String(row[i] ?? '').split('\n')[0].length, 60));
+            return { wch: Math.min(Math.max(w + 2, 8), 60) };
+        });
+        if (data.length) ws['!autofilter'] = { ref: X.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: data.length, c: headers.length - 1 } }) };
+        return ws;
+    }
+    async function exportExcel() {
+        const ids = selected.size ? visibleIds.filter(i => selected.has(i)) : visibleIds;
+        const list = ids.map(byId).filter(Boolean);
+        if (!list.length) return toast('لا توجد حالات لتصديرها في هذا العرض', 'error');
+        let X;
+        try { X = await loadXlsx(); } catch (e) { return toast(errText(e), 'error'); }
+        try {
+            const tab = curTabs().find(t => t.key === activeTab);
+            const tabLabel = tab ? tab.label : activeTab;
+            const kindLabel = KINDS[activeKind].label;
+
+            // 1) main sheet — one row per entry
+            const H1 = ['رقم الإدخال', 'المجموعة', 'التبويب', 'اسم المريض', 'الرقم القومي', 'رقم ملف المريض', 'رقم الطلب المرفوض', 'الخطة',
+                'البروتوكول', 'الحالة', 'موقف العمل', 'حالة الفواتير / التقرير', 'ملاحظة الاستخراج', 'وحدة العد', 'مستلمة (محفوظة)', 'متبقية (محفوظة)',
+                'مستلمة (تلقائي)', 'معتمدة (تلقائي)', 'متبقية (تلقائي)', 'نمط الصرف', 'متوسط قيمة الجرعة', 'تاريخ الطلب', 'تاريخ استلام الخطاب', 'تاريخ رصد النظام',
+                'القرار السابق في الخطاب', 'تاريخ القرار السابق', 'طلب التجديد المرتبط', 'حالة الطلب المرتبط', 'نتيجة الطلب المتابَع',
+                'آخر فحص للقرارات', 'نتيجة فحص القرارات', 'عدد الطلبات اليدوية المعلّقة', 'عدد الفواتير', 'انتظار حتى', 'ملاحظات', 'نص الخطاب الإداري'];
+            const D1 = list.map(r => {
+                const dc = doseByCand.get(r.id) || {};
+                const tracked = ['SUBMITTED', 'RESOLVED'].includes(r.status) && trackedCaseId(r) ? trackOutcome(trackedCase(r), r).label : '';
+                return [r.id, KINDS[kindOf(r)].label, tabLabel, r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.plan_text,
+                    r.protocol_label_ar || (isTopupLike(kindOf(r)) ? 'بدون بروتوكول' : ''), STATUS_AR[r.status] || r.status, workState(r),
+                    EVIDENCE_AR[r.evidence_status] || r.evidence_status, r.evidence_message, r.unit_word_ar || 'دورة', r.cycles_received, r.cycles_remaining,
+                    dc.received, dc.supposed_known ? dc.supposed : '', dc.remaining, dc.pattern === 'weekly' ? 'أسبوعي' : dc.pattern === '3-weekly' ? 'كل 3 أسابيع' : dc.pattern,
+                    dc.avg_dose_value != null ? Number(dc.avg_dose_value) : '', xd(reqDate(r)), xd(letterDate(r)), xd(r.detected_at),
+                    r.letter_prev_decree, xd(r.letter_prev_decree_date), r.topup_case_id, r.topup_case_status, tracked,
+                    xd(r.lookup_finished_at), r.lookup_status === 'ERROR' ? 'فشل: ' + (r.lookup_message || '') : r.lookup_message, manualOf(r).length,
+                    (invoicesByCand.get(r.id) || []).length, xd(r.wait_until), r.notes, r.letter_text].map(xc);
+            });
+
+            // 2) invoices / documents
+            const H2 = ['رقم الإدخال', 'اسم المريض', 'نوع الملف', 'رقم القرار', 'رقم الإيصال', 'الحالة', 'مصدر التوقيع', 'عدد الصفحات', 'ملاحظة'];
+            const D2 = [];
+            for (const r of list) for (const i of (invoicesByCand.get(r.id) || []))
+                D2.push([r.id, r.patient_name, DOC_KIND_AR[i.doc_kind] || 'فاتورة موقّعة', i.decree_number, i.receipt_id, INV_AR[i.status] || i.status,
+                    i.signed_source === 'rendered_fallback' ? 'موقّعة آلياً' : i.signed_source, i.page_count, i.message].map(xc));
+
+            // 3) the patient's decrees read from SMC
+            const H3 = ['رقم الإدخال', 'اسم المريض', 'رقم القرار', 'الإجراء', 'نوع التطابق', 'تاريخ الإصدار', 'تاريخ الانتهاء', 'عدد الأيام', 'الحالة', 'ملاحظة',
+                'القيمة', 'المتبقي بالموقع', 'معلّق للتسجيل', 'المتبقي الحقيقي'];
+            const D3 = [];
+            for (const r of list) for (const d of (lookupByCand.get(r.id) || []))
+                D3.push([r.id, r.patient_name, d.decree_number, d.description, matchLabel(d, r), xd(d.decree_date), xd(d.expiry_date), d.due_days,
+                    d.open_text || (d.is_open ? 'مفتوح' : 'مغلق'), d.flag === 'expired' ? 'تجاوز المدة' : d.flag === 'stopped' ? 'موقوف' : '',
+                    d.decree_value, d.value_left_website, d.pending_unsubmitted_value, d.real_value_left].map(v => xc(v === '' ? '' : (/^-?\d+(\.\d+)?$/.test(String(v)) && typeof v === 'string' ? Number(v) : v))));
+
+            // 4) dose chain: dispensing dates behind every dose
+            const H4 = ['رقم الإدخال', 'اسم المريض', 'رقم القرار', 'الجرعات المعتمدة', 'تواريخ الصرف المفوترة', 'صرف غير مفوتر (تاريخ — قيمة)'];
+            const D4 = [];
+            for (const r of list) {
+                const dc = doseByCand.get(r.id);
+                for (const d of (dc && Array.isArray(dc.chain) ? dc.chain : []))
+                    D4.push([r.id, r.patient_name, d.decree_number, d.authorised, (d.invoice_dates || []).map(xd).join(' ، '),
+                        (d.unbilled || []).map(x => `${xd(x.date) || 'بلا تاريخ'}${x.value != null ? ' — ' + x.value : ''}`).join(' ، ')].map(xc));
+            }
+
+            // 5) later requests of the same patient (live SMC status)
+            const H5 = ['رقم الإدخال', 'اسم المريض', 'رقم الطلب (حالة)', 'تاريخ الطلب', 'الخطة', 'الحالة على SMC', 'طلب التجديد؟', 'نص الخطاب الإداري'];
+            const D5 = [];
+            for (const r of list) for (const o of (followupsByCand.get(r.id) || []))
+                D5.push([r.id, r.patient_name, o.case_id, xd(o.created_at), o.plan_name, statusLabel(o),
+                    Number(r.topup_case_id) === o.case_id ? 'نعم' : '', isLetter(o) ? (o.response_text || '') : ''].map(xc));
+
+            // 6) manual requests filed on the SMC website
+            const H6 = ['رقم الإدخال', 'اسم المريض', 'رقم الطلب اليدوي', 'تاريخ الطلب', 'الحالة الحالية', 'الخطة المكتوبة'];
+            const D6 = [];
+            for (const r of list) for (const m of manualOf(r))
+                D6.push([r.id, r.patient_name, m.request_number, xd(m.request_date), m.status_raw, m.plan_text].map(xc));
+
+            const wb = X.utils.book_new();
+            wb.Workbook = { Views: [{ RTL: true }] };
+            X.utils.book_append_sheet(wb, makeSheet(X, H1, D1), 'الحالات');
+            if (D2.length) X.utils.book_append_sheet(wb, makeSheet(X, H2, D2), 'الفواتير والملفات');
+            if (D3.length) X.utils.book_append_sheet(wb, makeSheet(X, H3, D3), 'قرارات المريض');
+            if (D4.length) X.utils.book_append_sheet(wb, makeSheet(X, H4, D4), 'تواريخ الصرف');
+            if (D5.length) X.utils.book_append_sheet(wb, makeSheet(X, H5, D5), 'طلبات لاحقة');
+            if (D6.length) X.utils.book_append_sheet(wb, makeSheet(X, H6, D6), 'طلبات يدوية');
+            const info = [['المجموعة', kindLabel], ['التبويب', tabLabel], ['عدد الحالات', list.length],
+                ['نطاق التصدير', selected.size ? 'الحالات المحددة فقط' : 'كل المعروض (بحسب الفلاتر والترتيب)'],
+                ['بحث', F.q], ['تاريخ الطلب', [F.reqFrom, F.reqTo].filter(Boolean).join(' → ')], ['تاريخ الخطاب', [F.letFrom, F.letTo].filter(Boolean).join(' → ')],
+                ['الترتيب', SORTS[sortKey][0]], ['تاريخ التصدير', new Date().toLocaleString('en-GB')]];
+            X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(info), 'معلومات التصدير');
+            X.writeFile(wb, `decree_topup_${activeKind}_${activeTab}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+            toast(`تم تصدير ${list.length} حالة إلى Excel`, 'success');
+        } catch (e) {
+            console.error('[decree-topup] export failed', e);
+            toast(`تعذر التصدير: ${errText(e)}`, 'error');
+        }
+    }
+
     function onClick(ev) {
         const el = ev.target.closest('[data-act]');
         if (!el) return;
@@ -1193,6 +1330,7 @@
             }
             case 'refresh': return refresh(true);
             case 'fetch-now': return fetchNow();
+            case 'export-xlsx': return exportExcel();
             case 'toggle-letter': {
                 const t = document.getElementById(el.dataset.target);
                 if (t) t.style.display = t.style.display === 'none' ? 'block' : 'none';
