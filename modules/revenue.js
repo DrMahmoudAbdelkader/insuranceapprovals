@@ -19,7 +19,7 @@
 // decree_tumor_type_custom is only ever READ by this app; if the column does not exist the
 // server answers 400, and the callers retry once without it (see _revSelectRetry).
 const REV_COLS_BASE = 'id,revenue_date,decree_number,department_id,sub_department_id,economy_actual_department_id,'
-    + 'patient_id,total_value,service_type,service_type_other,contractor_name,created_by,'
+    + 'patient_id,financial_category_id,total_value,service_type,service_type_other,contractor_name,created_by,'
     + 'needs_decree_renewal,decree_renewal_name,decree_tumor_type,notes';
 let _revHasTumorCustom = true;
 // surgery_service_kind ('surgery' | 'endoscopy') is the NEW column added for the
@@ -31,7 +31,7 @@ let _revHasSurgeryKind = true;
 function revEntryCols() {
     return REV_COLS_BASE + (_revHasTumorCustom ? ',decree_tumor_type_custom' : '')
         + (_revHasSurgeryKind ? ',surgery_service_kind' : '')
-        + ',patients(name,national_id),financial_categories(category_name)';
+        + ',patients(name,national_id)';
 }
 async function _revSelectRetry(query, run) {
     try { return await run(query); }
@@ -57,6 +57,63 @@ async function _revSelectRetry(query, run) {
 }
     let patientSearchTimeout = null;
     let editingRevenueId = null;
+
+    // ═══ PERFORMANCE SETTINGS (revenue entries table) ═══════════════════════════
+    // The entries table shows ONLY the last REV_LIST_LIMIT entries. Nothing is sent to the
+    // server while the user types: a search is ONE request, fired by the search button / Enter.
+    const REV_LIST_LIMIT      = 25;     // rows shown by default
+    const REV_SEARCH_LIMIT    = 100;    // max rows a server search returns
+    const REV_RENDER_CAP      = 500;    // report: max rows drawn per table (totals/export still use ALL rows)
+    const REV_LIST_MIN_GAP_MS = 20000;  // non-forced list reloads closer than this are skipped
+    let _revListInFlight = null;
+    let _revListLastAt   = 0;
+    let _revUserNameCache = {};
+
+    // financial_categories used to be a per-row server join (~15% of every payload). The
+    // categories are already loaded in memory, so resolve the name here instead.
+    function _revAttachCategory(rows) {
+        const m = new Map((financialCategories || []).map(c => [String(c.id), c.category_name]));
+        return rows.map(r => {
+            const nm = r.financial_category_id != null ? m.get(String(r.financial_category_id)) : null;
+            return { ...r, financial_categories: nm ? { category_name: nm } : null };
+        });
+    }
+
+    // Only ask the server for user names we have not seen yet.
+    async function _revResolveUserNames(data) {
+        const need = [...new Set(data.map(r => r.created_by).filter(id => id && !(id in _revUserNameCache)))];
+        if (need.length) {
+            const names = await fetchUserNamesBatch(need);
+            Object.assign(_revUserNameCache, names || {});
+        }
+        data.forEach(r => { r.created_by_name = _revUserNameCache[r.created_by] || 'غير معروف'; });
+    }
+
+    // Report fetch WITHOUT the extra count=exact request, in small waves (3 pages at a time
+    // instead of 20+ at once) and with a stable order (see generateRevenueReport).
+    async function _revFetchRows(baseQuery, headers, pageSize = 1000, wave = 3) {
+        async function page(offset) {
+            const url = `${baseQuery}&limit=${pageSize}&offset=${offset}`;
+            for (let attempt = 0; ; attempt++) {
+                try { const r = await axios.get(url, { headers }); return r.data || []; }
+                catch (e) {
+                    const st = e && e.response && e.response.status;
+                    if ((st && st >= 400 && st < 500) || attempt >= 2) throw e;   // 4xx: caller decides (column retry)
+                    await new Promise(res => setTimeout(res, 800 * Math.pow(2, attempt)));
+                }
+            }
+        }
+        const out = [];
+        let offset = 0;
+        while (true) {
+            const results = await Promise.all(Array.from({ length: wave }, (_, i) => page(offset + i * pageSize)));
+            let done = false;
+            for (const r of results) { for (const row of r) out.push(row); if (r.length < pageSize) { done = true; break; } }
+            if (done || out.length >= 200000) break;
+            offset += wave * pageSize;
+        }
+        return out;
+    }
 
     // ── Cross-revenue dept config ─────────────────────────────────────────────
     // NOTE: this list is now used ONLY to decide whether to show the "patient
@@ -1314,8 +1371,65 @@ async function _revSelectRetry(query, run) {
         }
     }
 
-    // Load revenue entries list for editing - OPTIMIZED with batch user name fetching
-    async function loadRevenueEntriesList() {
+    // ── Search term → ONE server filter ────────────────────────────────────────
+    // mode: auto | name | nid | decree.   auto: letters only → name; 8+ digits → national id;
+    // anything else containing a digit (short numbers, 123/2026, AB-12 ...) → decree number.
+    function _revBuildSearch(term, mode) {
+        const t = String(term || '').replace(/[%*,()\\"]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!t) return null;
+        let m = mode || 'auto';
+        if (m === 'auto') {
+            if (!/\d/.test(t)) m = 'name';
+            else if (/^\d{8,}$/.test(t)) m = 'nid';
+            else m = 'decree';
+        }
+        const pat = encodeURIComponent('*' + t.replace(/ /g, '*') + '*');
+        if (m === 'name')   return { mode: m, inner: true,  filter: `&patients.name=ilike.${pat}` };
+        if (m === 'nid')    return { mode: m, inner: true,  filter: `&patients.national_id=ilike.${pat}` };
+        return                     { mode: 'decree', inner: false, filter: `&decree_number=ilike.${pat}` };
+    }
+
+    function _revEsc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+
+    // Shared search bar (list mode = server search, report mode = filter of rows already loaded).
+    function _revSearchBarHtml({ value = '', listMode = true, mode = 'auto', summary = '' }) {
+        const sel = (v, l) => `<option value="${v}" ${mode === v ? 'selected' : ''}>${l}</option>`;
+        return `
+            <div class="mb-3 flex flex-wrap gap-2 items-center">
+                <div class="flex-1 min-w-[260px] flex flex-wrap gap-2">
+                    <input type="text" id="revenueEntrySearch" value="${_revEsc(value)}"
+                           placeholder="${listMode ? 'اكتب الاسم أو الرقم القومي أو رقم القرار ثم اضغط بحث' : 'بحث داخل نتائج التقرير ثم اضغط بحث'}"
+                           class="flex-1 min-w-[180px] p-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-300"
+                           onkeydown="if(event.key==='Enter'){event.preventDefault();filterRevenueEntries();}">
+                    ${listMode ? `<select id="revenueEntrySearchMode" class="p-2 border rounded-lg text-sm">
+                        ${sel('auto', 'تلقائي')}${sel('name', 'الاسم')}${sel('nid', 'الرقم القومي')}${sel('decree', 'رقم القرار')}
+                    </select>` : ''}
+                    <button type="button" id="revenueEntrySearchBtn" onclick="filterRevenueEntries()"
+                            class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm whitespace-nowrap">🔍 بحث</button>
+                    <button type="button" onclick="clearRevenueEntrySearch()"
+                            class="bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg text-sm whitespace-nowrap">✖ مسح</button>
+                </div>
+                <div id="revenueEntriesSummary"
+                     class="text-sm bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 whitespace-nowrap">${summary}</div>
+            </div>`;
+    }
+
+    // Public entry point. Bursts are collapsed (one request in flight at a time) and a plain
+    // refresh within REV_LIST_MIN_GAP_MS is skipped unless { force: true } (after save/delete).
+    function loadRevenueEntriesList(opts) {
+        opts = opts || {};
+        if (_revListInFlight) return _revListInFlight;
+        const st = window._revenueSearchState;
+        const plainListOnScreen = !!document.getElementById('revenueEntriesTbody')
+            && !window._revenueReportMode && !(st && st.term);
+        if (!opts.force && plainListOnScreen && Date.now() - _revListLastAt < REV_LIST_MIN_GAP_MS) {
+            return Promise.resolve();
+        }
+        _revListInFlight = _loadRevenueEntriesListImpl('', 'auto').finally(() => { _revListInFlight = null; });
+        return _revListInFlight;
+    }
+
+    async function _loadRevenueEntriesListImpl(term, mode) {
         const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
@@ -1325,24 +1439,31 @@ async function _revSelectRetry(query, run) {
         // Skip if we cannot identify the user and they're not admin/manager
         if (!viewAll && !userId) return;
 
+        const container = document.getElementById('revenueReportResults');
+        if (!container) return;
+
+        const search = term ? _revBuildSearch(term, mode) : null;
+        if (term && !search) return;
+
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${revEntryCols()}&order=created_at.desc&limit=100`;
+            let select = revEntryCols();
+            if (search && search.inner) select = select.replace('patients(name,national_id)', 'patients!inner(name,national_id)');
+            // id.desc as tie-breaker keeps the order stable
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${select}&order=created_at.desc,id.desc`
+                      + `&limit=${search ? REV_SEARCH_LIMIT : REV_LIST_LIMIT}`;
+            if (search) query += search.filter;
 
             // If not admin/manager, filter by user
-            if (!viewAll) {
-                query += `&created_by=eq.${userId}`;
-            }
+            if (!viewAll) query += `&created_by=eq.${userId}`;
 
             // dept_viewer: restrict to allowed departments only
             const allowedDepts = window.currentUserAllowedDeptIds || [];
-            if (allowedDepts.length > 0) {
-                query += `&department_id=in.(${allowedDepts.join(',')})`;
-            }
+            if (allowedDepts.length > 0) query += `&department_id=in.(${allowedDepts.join(',')})`;
 
             const response = await _revSelectRetry(query, q => axios.get(q, { headers: headers }));
-            let data = response.data;
+            let data = response.data || [];
 
-            // Resolve department names client-side from already-loaded departments array
+            // Resolve department / category names client-side from already-loaded arrays
             data = data.map(r => ({
                 ...r,
                 main_department: { name_ar: departments.find(d => d.id === r.department_id)?.name_ar || '-' },
@@ -1351,106 +1472,90 @@ async function _revSelectRetry(query, run) {
                     ? (departments.find(d => d.id === r.economy_actual_department_id)?.name_ar || '-')
                     : null
             }));
+            data = _revAttachCategory(data);
 
-            // OPTIMIZED: Batch fetch ALL user names in ONE API call
-            if (viewAll && data.length > 0) {
-                const userIds = data.map(r => r.created_by).filter(id => id);
-                if (userIds.length > 0) {
-                    const userNames = await fetchUserNamesBatch(userIds);
-                    for (let i = 0; i < data.length; i++) {
-                        data[i].created_by_name = userNames[data[i].created_by] || 'غير معروف';
-                    }
-                }
-            }
+            if (viewAll && data.length > 0) await _revResolveUserNames(data);
 
-            const container = document.getElementById('revenueReportResults');
-            if (!container) return;
-
-            if (data.length === 0) {
-                return;
-            }
-
-            // Store data globally so search filter can access it
             window._revenueEntriesData    = data;
             window._revenueEntriesViewAll = viewAll;
             window._revenueEntriesUserId  = userId;
             window._revenueEntriesIsAdmin = adminUser;
+            window._revenueSearchState    = { term: term || '', mode: (search && search.mode) || mode || 'auto', rawMode: mode || 'auto' };
 
-            const tableHtml = generateRevenueTableWithSearch(data, viewAll, userId, adminUser);
-            container.innerHTML = tableHtml;
+            container.innerHTML = generateRevenueTableWithSearch(data, viewAll, userId, adminUser, window._revenueSearchState);
             window._revenueReportMode = false; // list is what's on screen now
-
+            if (!term) _revListLastAt = Date.now();
         } catch(e) {
             console.error('Error loading revenue entries:', e);
+            if (term && window.showToast) window.showToast('تعذر تنفيذ البحث — حاول مرة أخرى', 'error');
         }
     }
 
-    // Filter entries table by national ID, patient name, decree number, or department.
-    // Uses data-search / data-revenue attributes on each <tr> for show/hide — no HTML
-    // rebuild on every keystroke, so no TypeError from null total_value.
+    // Search button / Enter. NOTHING is sent while the user is typing.
+    //  • entries list  → exactly ONE server request
+    //  • report on screen → filters the rows already in memory (no request at all)
     function filterRevenueEntries() {
-        const term = (document.getElementById('revenueEntrySearch')?.value || '').trim().toLowerCase();
-        const data = window._revenueEntriesData || [];
+        const input = document.getElementById('revenueEntrySearch');
+        const term = (input?.value || '').trim();
 
-        // Collect all searchable rows from EITHER the regular list OR the report content
-        const allRows = Array.from(
-            document.querySelectorAll(
-                '#revenueEntriesTbody tr[data-search], #revenueReportContent tr[data-search]'
-            )
-        );
+        if (window._revenueReportMode) { _revApplyReportSearch(term); return Promise.resolve(); }
+        if (!term) return clearRevenueEntrySearch();
+        if (term.length < 2) { window.showToast && window.showToast('اكتب حرفين على الأقل للبحث', 'error'); return Promise.resolve(); }
+        if (_revListInFlight) return _revListInFlight;           // a request is already running
 
-        if (!allRows.length) {
-            // No rows stamped with data-search yet — table not rendered or is stale
-            if (!window._revenueReportMode) loadRevenueEntriesList();
-            return;
-        }
-
-        let visibleCount = 0, visibleRevenue = 0;
-
-        allRows.forEach(row => {
-            const haystack = row.getAttribute('data-search') || '';
-            const matches  = !term || haystack.includes(term);
-            row.style.display = matches ? '' : 'none';
-            if (matches) {
-                visibleCount++;
-                visibleRevenue += parseFloat(row.getAttribute('data-revenue') || '0') || 0;
-            }
+        const mode = document.getElementById('revenueEntrySearchMode')?.value || 'auto';
+        const btn = document.getElementById('revenueEntrySearchBtn');
+        if (btn) { btn.disabled = true; btn.textContent = '... جاري البحث'; }
+        _revListInFlight = _loadRevenueEntriesListImpl(term, mode).finally(() => {
+            _revListInFlight = null;
+            const b = document.getElementById('revenueEntrySearchBtn');
+            if (b) { b.disabled = false; b.textContent = '🔍 بحث'; }
         });
+        return _revListInFlight;
+    }
 
-        // Update summary strip
+    function clearRevenueEntrySearch() {
+        const input = document.getElementById('revenueEntrySearch');
+        if (input) input.value = '';
+        if (window._revenueReportMode) { _revApplyReportSearch(''); return Promise.resolve(); }
+        const st = window._revenueSearchState;
+        if (st && st.term) return loadRevenueEntriesList({ force: true });   // back to the last 25
+        return Promise.resolve();
+    }
+
+    // Report mode: filter the rows already downloaded (no server call) and redraw capped tables.
+    function _revReportHaystack(r) {
+        return [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar]
+            .filter(Boolean).join(' ').toLowerCase();
+    }
+    function _revApplyReportSearch(term) {
+        const t = String(term || '').trim().toLowerCase();
+        const rows = t ? currentRevenueData.filter(r => _revReportHaystack(r).includes(t)) : currentRevenueData;
+        const holder = document.getElementById('revenueReportContent');
+        if (holder) holder.innerHTML = buildReportContentHtml(rows, window._revenueReportViewAll, window._revenueReportAdmin, REV_RENDER_CAP);
         const summary = document.getElementById('revenueEntriesSummary');
         if (summary) {
-            const viewAll = window._revenueEntriesViewAll || window._revenueReportViewAll;
-            if (term) {
-                summary.innerHTML =
-                    `<strong>نتائج البحث:</strong> ${visibleCount} إدخال — إجمالي: <strong>${Math.round(visibleRevenue).toLocaleString()} ج.م</strong>`;
-            } else {
-                const total = data.reduce((s, r) => s + (r.total_value || 0), 0);
-                const label = viewAll ? 'إجمالي الإيرادات' : 'إجمالي إيراداتك';
-                summary.innerHTML =
-                    `<strong>${label}:</strong> ${total.toLocaleString()} ج.م &nbsp;|&nbsp; <strong>عدد الإدخالات:</strong> ${allRows.length}`;
-            }
+            const total = rows.reduce((s, r) => s + (r.total_value || 0), 0);
+            summary.innerHTML = t
+                ? `<strong>نتائج البحث:</strong> ${rows.length} إدخال — إجمالي: <strong>${Math.round(total).toLocaleString()} ج.م</strong>`
+                : `<strong>إجمالي الإيرادات:</strong> ${total.toLocaleString()} ج.م &nbsp;|&nbsp; <strong>عدد العمليات:</strong> ${rows.length}`;
         }
     }
+    function _revDropFromReport(ids) {
+        currentRevenueData = currentRevenueData.filter(r => !ids.includes(r.id));
+        _revRenderReport(window._revenueReportViewAll, window._revenueReportAdmin);
+    }
 
-    function generateRevenueTableWithSearch(data, viewAll, userId, adminUser) {
-        const totalRevenue = data.reduce((sum, r) => sum + r.total_value, 0);
+    function generateRevenueTableWithSearch(data, viewAll, userId, adminUser, ctx) {
+        ctx = ctx || {};
+        const totalRevenue = data.reduce((sum, r) => sum + (r.total_value || 0), 0);
+        const money = `<strong>${Math.round(totalRevenue).toLocaleString()} ج.م</strong>`;
+        const summary = ctx.term
+            ? `<strong>نتائج البحث:</strong> ${data.length} إدخال${data.length >= REV_SEARCH_LIMIT ? ` (أول ${REV_SEARCH_LIMIT} فقط — ضيّق البحث)` : ''} — إجمالي: ${money}`
+            : `<strong>${viewAll ? 'آخر' : 'آخر إدخالاتك:'} ${data.length} ${viewAll ? 'إدخال' : ''}</strong> — إجمالي: ${money}`;
 
         return `
-            <!-- Search bar -->
-            <div class="mb-3 flex flex-wrap gap-2 items-center">
-                <div class="flex-1 min-w-[200px] relative">
-                    <input type="text" id="revenueEntrySearch"
-                           placeholder="🔍  بحث بالاسم، الرقم القومي، أو رقم القرار..."
-                           class="w-full p-2 pl-8 border rounded-lg text-sm focus:ring-2 focus:ring-blue-300"
-                           oninput="filterRevenueEntries()">
-                </div>
-                <div id="revenueEntriesSummary"
-                     class="text-sm bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 whitespace-nowrap">
-                    <strong>${viewAll ? 'إجمالي الإيرادات:' : 'إجمالي إيراداتك:'}</strong> ${totalRevenue.toLocaleString()} ج.م
-                    &nbsp;|&nbsp; <strong>عدد الإدخالات:</strong> ${data.length}
-                </div>
-            </div>
+            ${_revSearchBarHtml({ value: ctx.term || '', listMode: true, mode: ctx.rawMode || 'auto', summary })}
             ${adminUser ? `<div class="mb-2 px-3 py-1.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold">
                 🔐 وضع المدير العام — صلاحية الحذف مفعّلة لحسابك فقط
             </div>` : ''}
@@ -1505,7 +1610,7 @@ async function _revSelectRetry(query, run) {
     function renderRevenueRows(data, viewAll, userId, adminUser) {
         if (data.length === 0) {
             const cols = 12 + (viewAll ? 1 : 0);
-            return `<tr><td colspan="${cols}" class="p-4 text-center text-gray-400">لا توجد نتائج تطابق البحث</td></tr>`;
+            return `<tr><td colspan="${cols}" class="p-4 text-center text-gray-400">لا توجد نتائج</td></tr>`;
         }
         return data.map(r => {
             // Edit: own entry always; admin/manager can edit any
@@ -1783,7 +1888,7 @@ async function _revSelectRetry(query, run) {
             const entry = fetchRes.data && fetchRes.data[0];
             if (!entry) {
                 window.showToast('لم يتم العثور على الإيراد (ربما تم حذفه بالفعل)', 'error');
-                loadRevenueEntriesList();
+                loadRevenueEntriesList({ force: true });
                 return;
             }
 
@@ -1870,9 +1975,9 @@ async function _revSelectRetry(query, run) {
             // always calling loadRevenueEntriesList() here would silently drop
             // any active report filters (date range / dept / user / category).
             if (window._revenueReportMode) {
-                generateRevenueReport();
+                _revDropFromReport(rowsToDelete.map(r => r.id));   // redraw from memory, no re-download
             } else {
-                loadRevenueEntriesList();
+                loadRevenueEntriesList({ force: true });
             }
             loadTodayStats();
         } catch(e) {
@@ -3370,7 +3475,7 @@ async function _revSelectRetry(query, run) {
             // EGRESS FIX: removed generateRevenueReport() here - it re-downloaded the whole
             // date range (select=*, joins, all pages) after every single save, and
             // loadRevenueEntriesList() below replaced it on screen anyway.
-            loadRevenueEntriesList();
+            loadRevenueEntriesList({ force: true });
 
         } catch(e) {
             console.error('Save error:', e);
@@ -4887,7 +4992,7 @@ async function _revSelectRetry(query, run) {
 
     // Module-level helper — renders one revenue table (direct or cross).
     // Each <tr> carries data-search (for instant show/hide) and data-revenue (for totals).
-    function buildRevenueTableModule(rows, viewAll, adminUser) {
+    function buildRevenueTableModule(rows, viewAll, adminUser, cap = Infinity) {
         if (rows.length === 0) return '<div class="text-center text-gray-400 py-4">لا توجد إدخالات</div>';
         const subTotal = rows.reduce((s, r) => s + (r.total_value || 0), 0);
         const colSpanBase = viewAll ? 11 : 10;
@@ -4912,7 +5017,7 @@ async function _revSelectRetry(query, run) {
                 </tr>
             </thead>
             <tbody>
-                ${rows.map(r => {
+                ${rows.slice(0, cap).map(r => {
                     const searchKey = [r.patients?.name, String(r.patients?.national_id || ''), r.decree_number, r.main_department?.name_ar, r.sub_department?.name_ar].filter(Boolean).join(' ').toLowerCase().replace(/"/g, '&quot;');
                     let svcType = r.service_type ? (r.service_type === 'أخرى' ? `أخرى (${r.service_type_other || '-'})` : r.service_type) : '-';
                     if (surgeryKindLabel(r)) svcType += `<div class="mt-0.5 text-violet-700 bg-violet-50 border border-violet-200 rounded px-1 inline-block text-xs">🔬 ${surgeryKindLabel(r)}<\/div>`;
@@ -4936,6 +5041,7 @@ async function _revSelectRetry(query, run) {
                         <\/td>
                     <\/tr>`;
                 }).join('')}
+                ${rows.length > cap ? `<tr><td colspan="${colSpanBase + 3}" class="p-2 text-center text-amber-700 bg-amber-50">⚠️ يتم عرض أول ${cap} من ${rows.length} عملية — استخدم البحث أو التصدير لعرض الباقي (الإجمالي أدناه يشمل الكل)</td></tr>` : ''}
             </tbody>
             <tfoot class="bg-gray-100 font-bold">
                 <tr><td colspan="${colSpanBase}" class="p-2 border text-left">الإجمالي (${rows.length} عملية)<\/td><td class="p-2 border">${subTotal.toLocaleString()} ج.م<\/td><td colspan="2" class="p-2 border"><\/td><\/tr>
@@ -4970,7 +5076,7 @@ async function _revSelectRetry(query, run) {
         }
 
         try {
-            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${revEntryCols()}&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&order=revenue_date.desc`;
+            let query = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${revEntryCols()}&revenue_date=gte.${startDate}&revenue_date=lte.${endDate}&order=revenue_date.desc,id.desc`;
 
             if (departmentId !== 'all') {
                 query += `&department_id=eq.${departmentId}`;
@@ -4998,7 +5104,7 @@ async function _revSelectRetry(query, run) {
             }
 
             // Use paginated fetch to get ALL rows beyond the default 1000-row Supabase cap
-            let data = await _revSelectRetry(query, q => fetchAllPages(q, headers));
+            let data = await _revSelectRetry(query, q => _revFetchRows(q, headers));
 
             // Resolve department names client-side from already-loaded departments array
             data = data.map(r => ({
@@ -5009,6 +5115,7 @@ async function _revSelectRetry(query, run) {
                     ? (departments.find(d => d.id === r.economy_actual_department_id)?.name_ar || '-')
                     : null
             }));
+            data = _revAttachCategory(data);
 
             // OPTIMIZED: Batch fetch ALL user names in ONE API call
             if (viewAll && data.length > 0) {
@@ -5026,10 +5133,20 @@ async function _revSelectRetry(query, run) {
                 created_by_name: r.created_by_name || 'غير معروف'
             }));
 
+            _revRenderReport(viewAll, adminUser);
+        } catch(e) {
+            console.error('Report error:', e);
+            window.showToast('خطأ في إنشاء التقرير: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
+    // Draws summary cards + tables from currentRevenueData (no server call).
+    function _revRenderReport(viewAll, adminUser) {
             // Store for client-side search filtering (persists across report re-renders)
             window._revenueEntriesData    = currentRevenueData;
             window._revenueReportMode     = true;
             window._revenueReportViewAll  = viewAll;
+            window._revenueReportAdmin    = adminUser;
 
             const totalRevenue = currentRevenueData.reduce((sum, r) => sum + r.total_value, 0);
             // Satellite Daycare entries all share ONE placeholder patient id, so unique ids
@@ -5074,53 +5191,38 @@ async function _revSelectRetry(query, run) {
             const directData = currentRevenueData.filter(r => r.department_id === r.sub_department_id);
             const crossData  = currentRevenueData.filter(r => r.department_id !== r.sub_department_id);
 
-            // Preserve any active search term so re-renders don't lose the filter
-            const existingSearch = document.getElementById('revenueEntrySearch')?.value || '';
-
-            document.getElementById('revenueReportResults').innerHTML = `
-                <!-- Persistent search bar — stays visible across all report views -->
-                <div class="mb-3 flex flex-wrap gap-2 items-center">
-                    <div class="flex-1 min-w-[200px] relative">
-                        <input type="text" id="revenueEntrySearch"
-                               value="${existingSearch.replace(/"/g, '&quot;')}"
-                               placeholder="🔍  بحث بالاسم، الرقم القومي، رقم القرار، أو القسم..."
-                               class="w-full p-2 pl-8 border rounded-lg text-sm focus:ring-2 focus:ring-blue-300"
-                               oninput="filterRevenueEntries()">
-                    </div>
-                    <div id="revenueEntriesSummary"
-                         class="text-sm bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 whitespace-nowrap">
-                        <strong>إجمالي الإيرادات:</strong> ${totalRevenue.toLocaleString()} ج.م
-                        &nbsp;|&nbsp; <strong>عدد العمليات:</strong> ${currentRevenueData.length}
-                    </div>
-                </div>
-                ${adminUser ? `<div class="mb-2 px-3 py-1.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold">
+            document.getElementById('revenueReportResults').innerHTML =
+                _revSearchBarHtml({
+                    value: '', listMode: false,
+                    summary: `<strong>إجمالي الإيرادات:</strong> ${totalRevenue.toLocaleString()} ج.م &nbsp;|&nbsp; <strong>عدد العمليات:</strong> ${currentRevenueData.length}`
+                })
+                + (adminUser ? `<div class="mb-2 px-3 py-1.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold">
                     🔐 وضع المدير العام — صلاحية الحذف مفعّلة لحسابك فقط
-                </div>` : ''}
-                <!-- Report tables — replaced by filterRevenueEntries on search -->
-                <div id="revenueReportContent">
-                    <div class="mb-6">
-                        <div class="flex items-center gap-2 mb-3">
-                            <span class="inline-block w-3 h-3 rounded-full bg-emerald-500"></span>
-                            <h3 class="font-bold text-emerald-700">الإيرادات المباشرة <span class="text-gray-500 font-normal text-sm">(القسم المقدم = القسم المحصل)</span></h3>
-                            <span class="ml-auto text-sm font-bold text-emerald-700">${directData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
-                        </div>
-                        ${buildRevenueTableModule(directData, viewAll, adminUser)}
-                    </div>
-                    <div>
-                        <div class="flex items-center gap-2 mb-3">
-                            <span class="inline-block w-3 h-3 rounded-full bg-orange-500"></span>
-                            <h3 class="font-bold text-orange-700">الخدمات المتقاطعة <span class="text-gray-500 font-normal text-sm">(قسم مقدم الخدمة يختلف عن قسم التحصيل)</span></h3>
-                            <span class="ml-auto text-sm font-bold text-orange-700">${crossData.reduce((s,r)=>s+r.total_value,0).toLocaleString()} ج.م</span>
-                        </div>
-                        ${buildRevenueTableModule(crossData, viewAll, adminUser)}
-                    </div>
-                </div>
-            `;
+                </div>` : '')
+                + `<div id="revenueReportContent">${buildReportContentHtml(currentRevenueData, viewAll, adminUser, REV_RENDER_CAP)}</div>`;
+    }
 
-        } catch(e) {
-            console.error('Report error:', e);
-            window.showToast('خطأ في إنشاء التقرير: ' + (e.response?.data?.message || e.message), 'error');
-        }
+    // The two report tables (direct / cross). cap limits DRAWN rows only; totals use all rows.
+    function buildReportContentHtml(rows, viewAll, adminUser, cap) {
+        const directData = rows.filter(r => r.department_id === r.sub_department_id);
+        const crossData  = rows.filter(r => r.department_id !== r.sub_department_id);
+        return `
+            <div class="mb-6">
+                <div class="flex items-center gap-2 mb-3">
+                    <span class="inline-block w-3 h-3 rounded-full bg-emerald-500"></span>
+                    <h3 class="font-bold text-emerald-700">الإيرادات المباشرة <span class="text-gray-500 font-normal text-sm">(القسم المقدم = القسم المحصل)</span></h3>
+                    <span class="ml-auto text-sm font-bold text-emerald-700">${directData.reduce((s,r)=>s+(r.total_value||0),0).toLocaleString()} ج.م</span>
+                </div>
+                ${buildRevenueTableModule(directData, viewAll, adminUser, cap)}
+            </div>
+            <div>
+                <div class="flex items-center gap-2 mb-3">
+                    <span class="inline-block w-3 h-3 rounded-full bg-orange-500"></span>
+                    <h3 class="font-bold text-orange-700">الخدمات المتقاطعة <span class="text-gray-500 font-normal text-sm">(قسم مقدم الخدمة يختلف عن قسم التحصيل)</span></h3>
+                    <span class="ml-auto text-sm font-bold text-orange-700">${crossData.reduce((s,r)=>s+(r.total_value||0),0).toLocaleString()} ج.م</span>
+                </div>
+                ${buildRevenueTableModule(crossData, viewAll, adminUser, cap)}
+            </div>`;
     }
 
     function buildExportRows(rows) {
@@ -5165,7 +5267,10 @@ async function _revSelectRetry(query, run) {
     }
 
     function printRevenueReport() {
-        const content = document.getElementById('revenueReportResults').innerHTML;
+        let content = document.getElementById('revenueReportResults').innerHTML;
+        if (window._revenueReportMode && currentRevenueData.length) {
+            content = buildReportContentHtml(currentRevenueData, window._revenueReportViewAll, window._revenueReportAdmin, Infinity);
+        }
         const summary = document.getElementById('revenueSummaryCards').innerHTML;
         const startDate = document.getElementById('revenueReportStartDate').value;
         const endDate = document.getElementById('revenueReportEndDate').value;
@@ -5287,6 +5392,7 @@ async function _revSelectRetry(query, run) {
             window.selectDecreeRenewalName = selectDecreeRenewalName;
             window.printRevenueReceipt = printRevenueReceipt;
             window.filterRevenueEntries = filterRevenueEntries;
+            window.clearRevenueEntrySearch = clearRevenueEntrySearch;
             // Task 3: structured decree request handlers (called from inline HTML).
             window.onRevenueTumorTypeChange = onRevenueTumorTypeChange;
             window.filterRevenuePlanSearch = filterRevenuePlanSearch;
