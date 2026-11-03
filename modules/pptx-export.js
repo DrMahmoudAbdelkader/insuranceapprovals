@@ -175,6 +175,14 @@
         if (sameMonth) return `${monthFmt(a)} ${a.getDate()}–${b.getDate()}, ${b.getFullYear()}`;
         return `${monthFmt(a)} ${a.getDate()} – ${monthFmt(b)} ${b.getDate()}, ${b.getFullYear()}`;
     }
+    // First day of the week for the weekday-aligned daily chart (JS getDay(): 0=Sun … 6=Sat).
+    // Egypt's week runs Saturday → Friday, so Friday (the weekly closure) always lands in the last column.
+    const WEEK_START_DAY = 6;
+    const WEEKDAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    // How many columns the period's first day sits from the start of its week (0 … 6).
+    function weekOffset(from) {
+        return (new Date(from + 'T00:00:00').getDay() - WEEK_START_DAY + 7) % 7;
+    }
     // daily visits keyed by ISO date -> array indexed by day-of-period (0 = first day), zero-filled.
     function dailySeries(map, from, to) {
         const start = new Date(from + 'T00:00:00'), end = new Date(to + 'T00:00:00');
@@ -204,7 +212,7 @@
             const map = {};
             (metrics.deptList || []).forEach(d => {
                 const nm = deptName ? deptName(d.id) : d.name;
-                if (!map[nm]) map[nm] = { revenue: 0, directRevenue: 0, patients: 0, visitsRaw: 0, catBreakdown: [], endoValue: 0, endoPatients: 0, daily: {} };
+                if (!map[nm]) map[nm] = { revenue: 0, directRevenue: 0, patients: 0, visitsRaw: 0, catBreakdown: [], endoValue: 0, endoPatients: 0, daily: {}, dailyRev: {} };
                 map[nm].revenue += Number(d.revenue || 0);
                 map[nm].directRevenue += Number(d.directRevenue ?? d.revenueExcludingEconomy ?? d.ownRevenue ?? d.directRev ?? d.revenue ?? 0);
                 map[nm].patients += Number(d.patients || 0);
@@ -212,6 +220,7 @@
                 map[nm].endoPatients += Number((d.endo && d.endo.patients) || 0);
                 map[nm].visitsRaw += Object.values(d.dailyPats || {}).reduce((s, v) => s + Number(v || 0), 0);
                 Object.entries(d.dailyPats || {}).forEach(([iso, v]) => { map[nm].daily[iso] = (map[nm].daily[iso] || 0) + Number(v || 0); });
+                Object.entries(d.dailyRev || {}).forEach(([iso, v]) => { map[nm].dailyRev[iso] = (map[nm].dailyRev[iso] || 0) + Number(v || 0); });
                 map[nm].catBreakdown.push(...toCategoryRows(d.catBreakdown));
             });
             return map;
@@ -224,17 +233,19 @@
             let aVisitsRaw = 0, bVisitsRaw = 0;
             let aEndoV = 0, bEndoV = 0, aEndoP = 0, bEndoP = 0;
             let aCats = [], bCats = [];
-            let aDaily = {}, bDaily = {};
+            let aDaily = {}, bDaily = {}, aDailyRev = {}, bDailyRev = {};
             let wA = null, wB = null;
             cfg.matchNames.forEach(nm => {
                 const a = aByName[nm], b = bByName[nm];
                 if (a) {
                     aRev += a.revenue; aDirectRev += a.directRevenue; aPatients += a.patients; aVisitsRaw += a.visitsRaw; aEndoV += a.endoValue; aEndoP += a.endoPatients; aCats.push(...a.catBreakdown);
                     Object.entries(a.daily).forEach(([k, v]) => { aDaily[k] = (aDaily[k] || 0) + v; });
+                    Object.entries(a.dailyRev).forEach(([k, v]) => { aDailyRev[k] = (aDailyRev[k] || 0) + v; });
                 }
                 if (b) {
                     bRev += b.revenue; bDirectRev += b.directRevenue; bPatients += b.patients; bVisitsRaw += b.visitsRaw; bEndoV += b.endoValue; bEndoP += b.endoPatients; bCats.push(...b.catBreakdown);
                     Object.entries(b.daily).forEach(([k, v]) => { bDaily[k] = (bDaily[k] || 0) + v; });
+                    Object.entries(b.dailyRev).forEach(([k, v]) => { bDailyRev[k] = (bDailyRev[k] || 0) + v; });
                 }
                 if (wA === null) wA = deptWdA(nm);
                 if (wB === null) wB = deptWdB(nm);
@@ -269,6 +280,8 @@
             };
             const oc = outInfo(mA), op = outInfo(mB);
             const dailyCur = dailySeries(aDaily, fromA, toA), dailyPrev = dailySeries(bDaily, fromB, toB);
+            const dailyRevCur = dailySeries(aDailyRev, fromA, toA), dailyRevPrev = dailySeries(bDailyRev, fromB, toB);
+            const hasDailyRev = (dailyRevCur.some(v => v > 0) || dailyRevPrev.some(v => v > 0));
             const hasDaily = (dailyCur.some(v => v > 0) || dailyPrev.some(v => v > 0));
             return {
                 name: cfg.key,
@@ -277,7 +290,7 @@
                 outliers: (!lastCompare._isEx && (oc.count || op.count)) ? { current: oc, previous: op, viaEconomy: null } : null,
                 exSummary: null,
                 admissions,
-                dailyVisits: hasDaily ? { current: dailyCur, previous: dailyPrev } : null,
+                dailyVisits: hasDaily ? { current: dailyCur, previous: dailyPrev, revenueCurrent: hasDailyRev ? dailyRevCur : null, revenuePrevious: hasDailyRev ? dailyRevPrev : null, offsetCurrent: weekOffset(fromA), offsetPrevious: weekOffset(fromB) } : null,
                 visitsPerWd: { current: aVisitsRaw / wA, previous: bVisitsRaw / wB },
                 revenuePerWd: { current: aRev / wA, previous: bRev / wB },
                 totalPeriodRevenue: { current: aRev, previous: bRev },
@@ -632,22 +645,48 @@
             T({ x: r.x, y: r.y, w: r.w, h: r.h, fontSize: 12, color: COLORS.gray, valign: 'top' }));
     }
 
+    /* Weekday-aligned daily curves. Visits (primary axis, solid line + circle markers) and revenue
+     * (secondary axis, dashed line + diamond markers), previous vs current period. Column k is the same
+     * weekday in both periods. Revenue = DIRECT daily revenue (Economy attribution has no daily split). */
     function drawDailyChartPanel(pptx, slide, payload, dept, x, y, w, h) {
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent;
-        const r = addPanel(pptx, slide, x, y, w, h, `Daily visits — ${pm} vs ${cm} (by day of period)`);
         const d = dept.dailyVisits;
-        const n = Math.max(d.current.length, d.previous.length);
-        const labels = Array.from({ length: n }, (_, i) => String(i + 1));
-        const pad = arr => labels.map((_, i) => (i < arr.length ? arr[i] : null));
-        slide.addChart(pptx.charts.LINE, [
-            { name: pm, labels, values: pad(d.previous) },
-            { name: cm, labels, values: pad(d.current) },
-        ], {
-            x: r.x - 0.05, y: r.y - 0.1, w: r.w + 0.1, h: r.h + 0.15, chartColors: [COLORS.grayLight, COLORS.teal], lineSize: 2.5, lineDataSymbol: 'none',
-            showLegend: true, legendPos: 't', legendFontFace: 'Arial', legendFontSize: 11, legendColor: COLORS.gray,
-            catAxisLabelFontFace: 'Arial', catAxisLabelFontSize: 10, catAxisLabelColor: COLORS.gray, valAxisLabelFontFace: 'Arial', valAxisLabelFontSize: 10, valAxisLabelColor: COLORS.gray,
-            valAxisLabelFormatCode: '#,##0', valGridLine: { color: 'E3EBEB', size: 0.5 }, catGridLine: { style: 'none' },
-        });
+        const hasRev = !!(d.revenueCurrent && d.revenuePrevious);
+        const r = addPanel(pptx, slide, x, y, w, h, `Daily ${hasRev ? 'visits & revenue' : 'visits'} — ${pm} vs ${cm} (aligned by weekday)`);
+        const offC = d.offsetCurrent || 0, offP = d.offsetPrevious || 0;
+        const first = Math.min(offC, offP);                        // drop empty leading columns
+        const last = Math.max(offC + d.current.length, offP + d.previous.length);
+        const labels = Array.from({ length: last - first }, (_, i) => WEEKDAY_ABBR[(WEEK_START_DAY + first + i) % 7]);
+        const place = (arr, off) => labels.map((_, i) => { const j = first + i - off; return (j >= 0 && j < arr.length) ? arr[j] : null; });
+        const box = { x: r.x - 0.05, y: r.y - 0.1, w: r.w + 0.1, h: r.h + 0.15 };
+        const font = { catAxisLabelFontFace: 'Arial', catAxisLabelFontSize: 8, catAxisLabelColor: COLORS.gray, valAxisLabelFontFace: 'Arial', valAxisLabelFontSize: 10, valAxisLabelColor: COLORS.gray };
+        const legend = { showLegend: true, legendPos: 't', legendFontFace: 'Arial', legendFontSize: 10, legendColor: COLORS.gray };
+        const visitsSeries = [
+            { name: `Visits — ${pm}`, labels, values: place(d.previous, offP) },
+            { name: `Visits — ${cm}`, labels, values: place(d.current, offC) },
+        ];
+        if (!hasRev) {
+            slide.addChart(pptx.charts.LINE, visitsSeries, Object.assign({}, box, font, legend, {
+                chartColors: [COLORS.grayLight, COLORS.teal], lineSize: 2.5, lineDataSymbol: 'circle', lineDataSymbolSize: 5,
+                valAxisLabelFormatCode: '#,##0', valGridLine: { color: 'E3EBEB', size: 0.5 }, catGridLine: { style: 'solid', color: 'EEF3F3', size: 0.5 },
+            }));
+            return;
+        }
+        const revSeries = [
+            { name: `Revenue — ${pm}`, labels, values: place(d.revenuePrevious, offP) },
+            { name: `Revenue — ${cm}`, labels, values: place(d.revenueCurrent, offC) },
+        ];
+        slide.addChart([
+            { type: pptx.charts.LINE, data: visitsSeries, options: { chartColors: [COLORS.grayLight, COLORS.teal], lineSize: 2.25, lineDash: 'solid', lineDataSymbol: 'circle', lineDataSymbolSize: 5 } },
+            { type: pptx.charts.LINE, data: revSeries, options: { chartColors: ['E8C27A', 'C2410C'], lineSize: 1.75, lineDash: 'dash', lineDataSymbol: 'diamond', lineDataSymbolSize: 6, secondaryValAxis: true, secondaryCatAxis: true } },
+        ], Object.assign({}, box, font, legend, {
+            valAxes: [
+                { showValAxisTitle: true, valAxisTitle: 'Visits', valAxisTitleFontSize: 9, valAxisTitleColor: COLORS.teal, valAxisLabelFormatCode: '#,##0', valGridLine: { color: 'E3EBEB', size: 0.5 } },
+                { showValAxisTitle: true, valAxisTitle: 'Revenue (EGP)', valAxisTitleFontSize: 9, valAxisTitleColor: 'C2410C', valAxisLabelFormatCode: '#,##0', valAxisLabelColor: 'C2410C', valGridLine: { style: 'none' } },
+            ],
+            catAxes: [{ catAxisLabelFontSize: 8 }, { catAxisHidden: true }],
+            catGridLine: { style: 'solid', color: 'EEF3F3', size: 0.5 },
+        }));
     }
 
     /* Lays out a list of panel specs side by side in the band [y, y+h]. */
