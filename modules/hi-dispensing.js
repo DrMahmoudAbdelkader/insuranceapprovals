@@ -135,9 +135,18 @@
         return (real.length ? real : Object.keys(_typeNames)).map(id => ({ id, name: _typeNames[id], label: catUI(_typeNames[id]).label, order: _typeOrder[id] == null ? 999 : _typeOrder[id] }))
             .sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label, 'ar'));
     }
-    const STAY_TYPE_NAMES = ['رسوم اقامه'];                       // service_types.type_name whose services may carry a from–to period
+    // v4.16 — EVERY residence-type service carries the from–to period, not only the ones whose category happens to be named «رسوم اقامه».
+    // The ICU / intermediate care / incubator / patient-and-companion stay / air-mattress prices (type 41) failed before: they were matched by the category NAME only.
+    // Now matched by name, by category id, by price_basis_code and, for per-day wording, by the item name.
+    const STAY_TYPE_NAMES = ['رسوم اقامه', 'الرعاية المركزة والحضانات', 'اقامه', 'إقامة داخلية', 'رسوم مرافق مريض', 'رسوم فتح غرفه القسم الداخلي', 'رسوم فتح غرفه قسم البرايفت'];
+    const STAY_TYPE_IDS = ['41'];                                 // service_types.id of the residence / ICU / incubator category
+    const STAY_BASIS_RE = /^(ICU_|NEO|STAY_)/;                    // price_basis_code of those prices: ICU_DAY, ICU_DEVICE, NEO, STAY_PATIENT, STAY_COMPANION, STAY_EXTRA
+    const STAY_DAILY_TYPE_IDS = ['41', '42', '15'];               // categories where an item worded «يوميًا / لليلة / في اليوم» is a per-day charge
+    const STAY_DAILY_RE = /يومي(?!ن)|لليلة|في اليوم/;      // «يوميًا / يومية / يوميا» — but NOT «يومين» (a 2-day tier, not a per-day price)
     const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
     let _custom = false;                                          // true while «صنف آخر» is the selected entry
+    let _lastStay = null;                                         // v4.16: last from–to period used in this dispensing → pre-filled for the next daily service
+    let _icu = { open: false, from: '', to: '', add: {} };   // v4.16: ICU quick panel state
 
     let _submitting = false;
     let _bundles = null;        // v4.7: active bundles [{id,name,note,items:[{service_item_id,quantity}]}] — null until loaded
@@ -164,13 +173,17 @@
     // ── small helpers ────────────────────────────────────────────────────────
     const clean = s => String(s == null ? '' : s).replace(/&amp;/gi, '&').replace(/\s{2,}/g, ' ').trim();
     const catUI = name => CATEGORY_UI[String(name || '').trim()] || { label: name || '', icon: '📁', hint: '' };
-    const isStayItem = it => !!it && STAY_TYPE_NAMES.includes(String(it._type || '').trim());
+    const isDailyWording = it => STAY_DAILY_RE.test(String((it && it.item_name) || '') + ' ' + String((it && it.price_group) || ''));
+    const isStayItem = it => !!it && (STAY_TYPE_NAMES.includes(String(it._type || '').trim())
+        || STAY_TYPE_IDS.includes(String(it.type_id))
+        || STAY_BASIS_RE.test(String(it.price_basis_code || ''))
+        || (STAY_DAILY_TYPE_IDS.includes(String(it.type_id)) && isDailyWording(it)));
     function isoToUtc(d) { const m = ISO_RE.test(d || '') ? d.split('-').map(Number) : null; return m ? Date.UTC(m[0], m[1] - 1, m[2]) : NaN; }
-    // days of stay: to − from (the discharge day is not a day of stay); «شامل» also counts the discharge day; a same-day stay counts as 1
-    function stayDays(from, to, inclusive) {
+    // days of stay: to − from (the discharge day is never counted); a same-day stay counts as 1
+    function stayDays(from, to) {
         const a = isoToUtc(from), b = isoToUtc(to);
         if (isNaN(a) || isNaN(b) || b < a) return 0;
-        return Math.max(1, Math.round((b - a) / 86400000) + (inclusive ? 1 : 0));
+        return Math.max(1, Math.round((b - a) / 86400000));
     }
     function storageGet(k) { try { return window.localStorage.getItem(k); } catch (_) { return null; } }
     function storageSet(k, v) { try { window.localStorage.setItem(k, v); } catch (_) { /* private mode — ignore */ } }
@@ -1195,11 +1208,13 @@
         relabelDispenseDate();
         _edit = null; _copyFrom = null; editBanner();
         window.cartItems = [];
+        _lastStay = null; _icu = { open: false, from: '', to: '', add: {} };
         _lastVariant = ''; _ddView = null;
         resetHistory('');
         renderCartTable();
         mountDateField(); resetDispenseDate();                      // v4.7: NO default of today — only the year is filled, the user must complete the date on purpose
         loadBundles().then(renderBundleBox).catch(() => {});        // v4.7: one-click bundles
+        try { renderIcuBox(); } catch (e) { console.warn('icu box', e); }   // v4.16: ICU quick panel
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
 
         // insurance number + usufruct law of this patient (health-insurance patients only) with a deliberate edit button
@@ -1663,7 +1678,7 @@
         </div>`;
         box.style.display = 'block';
     }
-    function showStayBox() {
+    function showStayBox(it) {
         const box = extraBox('hiStayBox'); if (!box) return;
         box.innerHTML = `<div class="pe-st">
             <label class="pe-st-tog"><input type="checkbox" id="hiStayOn"> 🛏️ تحديد فترة الإقامة (من – إلى) — السعر المُدخل هو سعر <b>اليوم الواحد</b></label>
@@ -1672,17 +1687,22 @@
                     <div><label for="hiStayFrom">من تاريخ</label><input type="date" id="hiStayFrom"></div>
                     <div><label for="hiStayTo">إلى تاريخ</label><input type="date" id="hiStayTo"></div>
                 </div>
-                <label class="pe-st-tog"><input type="checkbox" id="hiStayIncl"> احتساب يوم الخروج أيضًا (شامل اليومين)</label>
                 <div id="hiStaySum"></div>
             </div>
         </div>`;
         box.style.display = 'block';
+        // v4.16: a per-day service starts with the period ON (the dates are what makes the quantity) and the dates of the last stay line already filled in
+        if (it && isDailyWording(it)) {
+            const on = $('hiStayOn'); if (on) on.checked = true;
+            if (_lastStay) { $('hiStayFrom').value = _lastStay.from; $('hiStayTo').value = _lastStay.to; }
+            updateStay();
+        }
     }
     function readStay() {
         const on = !!($('hiStayOn') && $('hiStayOn').checked);
         if (!on) return null;
-        const from = $('hiStayFrom').value, to = $('hiStayTo').value, incl = !!$('hiStayIncl').checked;
-        return { from, to, incl, days: stayDays(from, to, incl) };
+        const from = $('hiStayFrom').value, to = $('hiStayTo').value;
+        return { from, to, days: stayDays(from, to) };
     }
     function updateStay() {
         const on = !!($('hiStayOn') && $('hiStayOn').checked);
@@ -1786,7 +1806,7 @@
             else { priceInput.value = ''; priceInput.dataset.auto = '1'; }
         }
         renderQuote(it);
-        if (isStayItem(it)) showStayBox();                                   // optional from–to period for accommodation-type services
+        if (isStayItem(it)) showStayBox(it);                                 // optional from–to period for accommodation-type services
         if (listPrice === null && priceInput) { priceInput.focus(); try { priceInput.select(); } catch (_) { /* ignore */ } }
         else if ($('cartQuantity')) { const q = $('cartQuantity'); q.focus(); try { q.select(); } catch (_) { /* ignore */ } }   // v4.11: typing a number replaces the default 1
     }
@@ -1825,6 +1845,7 @@
             if (!ISO_RE.test(st.from) || !ISO_RE.test(st.to)) { U.toast('حدد تاريخ بداية ونهاية فترة الإقامة', 'error'); return; }
             if (st.to < st.from)                               { U.toast('تاريخ نهاية الإقامة قبل تاريخ البداية', 'error'); return; }
         }
+        if (st) _lastStay = { from: st.from, to: st.to };
         const quantity = st ? st.days : quantity0;
         if (!(quantity > 0))                 { U.toast('الكمية يجب أن تكون أكبر من صفر', 'error'); return; }
         if (!(price > 0))                    { U.toast('السعر يجب أن يكون أكبر من صفر — أدخل السعر', 'error'); return; }
@@ -1899,7 +1920,7 @@
             const edited = item.list_price != null && round2(item.unit_price) !== round2(item.list_price);
             return `<tr class="border-b pe-line">
                 <td class="p-2"><div class="pe-ln-name">${U.escapeHtml(item.item_name)}${item.custom_type_id ? '<span class="pe-ln-tag">صنف آخر</span>' : ''}${item._bundle ? `<span class="pe-ln-bd">🧩 ${U.escapeHtml(item._bundle)}</span>` : ''}${!(pnum(item.unit_price) > 0) ? '<span class="pe-ln-np">⚠ بدون سعر — أدخله</span>' : ''}${_edit ? (item._pid != null ? '<span class="pe-ln-saved">محفوظ</span>' : '<span class="pe-ln-new">جديد</span>') : ''}</div>${item.type_name ? `<div class="pe-ln-cat">${U.escapeHtml(item.type_name)}</div>` : ''}
-                    ${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
+                    ${item._icu ? '<span class="pe-ln-bd">🏥 حزمة الرعاية المركزة</span>' : ''}${item.stay_from ? `<span class="pe-ln-stay">🛏️ فترة الإقامة: ${U.escapeHtml(item.stay_from)} ← ${U.escapeHtml(item.stay_to)} (${U.escapeHtml(item.quantity)} يوم × سعر اليوم)</span>` : ''}</td>
                 <td class="p-2 text-center">${item.stay_from ? `<b>${U.escapeHtml(item.quantity)}</b> <span class="pe-ln-cat">يوم</span>` : `<span class="pe-step">
                     <button type="button" data-act="dec" data-idx="${idx}" aria-label="إنقاص">−</button>
                     <input type="number" min="1" step="1" class="pe-line-qty" data-idx="${idx}" value="${U.escapeHtml(item.quantity)}">
@@ -1917,6 +1938,14 @@
     }
 
     function removeCartItem(idx) {
+        const it = cart()[idx];
+        // v4.16: a line of the ICU package belongs to its siblings (same period) — offer to remove the whole package
+        if (it && it._icu && cart().filter(x => x._icu === it._icu).length > 1
+            && confirm('هذا البند من حزمة الرعاية المركزة.\nموافق = حذف الحزمة كلها (الإقامة + الإشراف + التمريض + الأجهزة)\nإلغاء = حذف هذا البند فقط')) {
+            window.cartItems = cart().filter(x => x._icu !== it._icu);
+            renderCartTable();
+            return;
+        }
         cart().splice(idx, 1);
         renderCartTable();
     }
@@ -1930,6 +1959,236 @@
         if (patch.unit_price !== undefined) { const p = round2(patch.unit_price); if (p > 0) it.unit_price = p; else U.toast('السعر يجب أن يكون أكبر من صفر', 'error'); }
         it.total = round2(it.quantity * it.unit_price);
         renderCartTable();
+    }
+
+    // ══ v4.16 · ICU BILL ═════════════════════════════════════════════════════════════════════════════════════════════
+    // The ICU bill used to be typed as lump values in icu-bill.js. Here the part that is ALWAYS the same is generated from ONE period:
+    //   الإقامة + الخدمة التمريضية + رعاية الأخصائي (الإشراف الطبي)  → three catalogue lines, SAME from–to, SAME day count (to − from; same day = 1 day),
+    //   + optional daily devices (monitor, pump, ventilator …) that may use a shorter period of their own, + once-only items (CVP, defibrillator).
+    // Everything else (medications, consumables, labs, pathology, scans, blood, O.R. …) is NOT a lump value any more: it is entered item by item
+    // (search / bundles / «صنف آخر»), or saved as a separate bill.
+    // The claim (hi-claims.js) reads the saved purchases rows only — no new table and no new column.
+    const ICU_CORE = [
+        { role: 'stay',       label: 'الإقامة بالرعاية المركزة',                         id: 5623, exp: 390, re: /الرعاية المركزة[\s\S]*[اإ]قام/ },
+        { role: 'nursing',    label: 'الخدمة التمريضية بالرعاية المركزة',                id: 5624, exp: 80, re: /الرعاية المركزة[\s\S]*خدمة تمريضية/ },
+        { role: 'specialist', label: 'رعاية الأخصائي / الإشراف الطبي بالرعاية المركزة',  id: 5625, exp: 50, re: /الرعاية المركزة[\s\S]*رعاية أخصائي/ }
+    ];
+    const ICU_ADDONS = [
+        { key: 'monitor',  label: 'المونيتور',                      id: 5626, re: /المونيتور يوميا/,                                 per: 'day' },
+        { key: 'pump',     label: 'مضخة محاليل / سرنجة',            id: 5633, re: /مضخة محاليل أو سرنجة/,                           per: 'day' },
+        { key: 'vent',     label: 'جهاز التنفس الصناعي',            id: 5630, re: /^جهاز التنفس الصناعي يوميا/,                      per: 'day' },
+        { key: 'ventO2',   label: 'أكسجين التنفس الصناعي',          id: 5637, re: /الاكسجين المستخدم عن طريق جهاز التنفس/,          per: 'day' },
+        { key: 'o2',       label: 'أكسجين وحدات الرعاية',           id: 5617, exp: 80, re: /استخدام الأكسجين بوحدات الرعاية/,                per: 'day' },
+        { key: 'mattress', label: 'مرتبة هوائية',                   id: 6389, re: /مرتبة هوائية/,                                    per: 'day' },
+        { key: 'cvp',      label: 'تركيب قسطرة وريدية CVP',         id: 5629, re: /قسطرة وريدية C V P بالرعاية المركزة/,             per: 'count' },
+        { key: 'shock',    label: 'جهاز صدمات كهربائية للقلب',      id: 5631, re: /جهاز صدمات كهربائية للقلب/,                       per: 'count' }
+    ];
+    function icuResolve(sp) {
+        const cat = window.allServiceItemsForSearch || [];
+        const byId = cat.find(i => String(i.id) === String(sp.id));
+        if (byId && sp.re.test(clean(byId.item_name))) return byId;
+        return cat.find(i => String(i.type_id) === '41' && sp.re.test(clean(i.item_name))) || null;    // the catalogue was re-numbered → find it by name
+    }
+    function injectIcuStyles() {
+        if ($('hiIcuStyle')) return;
+        const st = document.createElement('style'); st.id = 'hiIcuStyle';
+        st.textContent = `
+        #hiIcuBox{grid-column:1/-1;width:100%;margin:8px 0}
+        #hiIcuBox .icu-w{border:1px solid #fecdd3;background:linear-gradient(180deg,#fff1f2,#fff);border-radius:14px;padding:10px 14px;font-size:12.5px;line-height:1.7}
+        #hiIcuBox .icu-t{font-weight:800;color:#9f1239}
+        #hiIcuBox .icu-t button,#hiIcuBox .icu-btn{border:1.5px solid #fb7185;background:#fff;color:#9f1239;border-radius:10px;padding:6px 12px;font-weight:800;cursor:pointer}
+        #hiIcuBox .icu-btn.go{background:#e11d48;color:#fff;border-color:#e11d48}
+        #hiIcuBox .icu-btn:disabled{opacity:.45;cursor:not-allowed}
+        #hiIcuBox .icu-g{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:8px 0}
+        #hiIcuBox label{display:block;font-weight:700;color:#475569}
+        #hiIcuBox input[type=date],#hiIcuBox input[type=number]{border:1.5px solid #e2e8f0;border-radius:8px;padding:5px 8px;background:#fff}
+        #hiIcuBox .icu-chk{display:inline-flex;align-items:center;gap:6px;margin:2px 0}
+        #hiIcuBox .icu-ads{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px;margin-top:6px}
+        #hiIcuBox .icu-ad{border:1px solid #e2e8f0;border-radius:10px;padding:6px 10px;background:#fff}
+        #hiIcuBox .icu-miss{opacity:.5}
+        #hiIcuBox .icu-pr{color:#64748b;font-weight:600;font-size:11.5px}
+        #hiIcuBox .icu-sub{margin-top:4px;padding-top:4px;border-top:1px dashed #e2e8f0}
+        #hiIcuBox table{width:100%;border-collapse:collapse;margin-top:8px;background:#fff}
+        #hiIcuBox th,#hiIcuBox td{border:1px solid #e2e8f0;padding:4px 8px;text-align:center}
+        #hiIcuBox th{background:#f8fafc}
+        #hiIcuBox .icu-warn{color:#b45309;font-weight:700;margin-top:6px}
+        #hiIcuBox .icu-note{color:#64748b;font-size:11.5px;margin-top:6px}`;
+        document.head.appendChild(st);
+    }
+
+    function icuBox() {
+        let box = $('hiIcuBox');
+        if (box && box.isConnected) return box;
+        const ref = $('hiTypeBar') || $('hiSearchWrap') || $('serviceItemSearchInput');
+        if (!ref || !ref.parentNode) return null;
+        injectIcuStyles();
+        box = document.createElement('div'); box.id = 'hiIcuBox'; box.dir = 'rtl';
+        ref.parentNode.insertBefore(box, ref);
+        try { if (/flex/.test(getComputedStyle(ref.parentNode).display)) ref.parentNode.style.flexWrap = 'wrap'; } catch (_) {}
+        box.addEventListener('click', ev => {
+            const a = ev.target && ev.target.closest && ev.target.closest('[data-icu]'); if (!a) return;
+            ev.stopPropagation();
+            if (a.dataset.icu === 'toggle') { _icu.open = !_icu.open; renderIcuBox(); }
+            else if (a.dataset.icu === 'add') icuAddToCart();
+        });
+        const onField = ev => {
+            const t = ev.target; if (!t || !t.dataset || !t.dataset.icuF) return;
+            const f = t.dataset.icuF, k = t.dataset.k;
+            if (f === 'from') _icu.from = t.value;
+            else if (f === 'to') _icu.to = t.value;
+            else if (k) {
+                const st = _icu.add[k] = _icu.add[k] || { on: false, own: false, from: '', to: '', qty: 1 };
+                if (f === 'on') st.on = !!t.checked;
+                else if (f === 'own') {
+                    st.own = !!t.checked;
+                    if (st.own && !st.from) {                                  // a different period starts from the stay period
+                        st.from = _icu.from; st.to = _icu.to;
+                        const a = box.querySelector(`[data-icu-f="afrom"][data-k="${k}"]`), b = box.querySelector(`[data-icu-f="ato"][data-k="${k}"]`);
+                        if (a) a.value = st.from; if (b) b.value = st.to;
+                    }
+                }
+                else if (f === 'afrom') st.from = t.value;
+                else if (f === 'ato') st.to = t.value;
+                else if (f === 'qty') st.qty = t.value;
+            }
+            icuSyncVisibility(); icuRefreshSum();
+        };
+        box.addEventListener('input', onField);
+        box.addEventListener('change', onField);
+        box.addEventListener('keydown', ev => { ev.stopPropagation(); });        // typing here must never trigger the page shortcuts
+        return box;
+    }
+    function icuSyncVisibility() {
+        const box = $('hiIcuBox'); if (!box) return;
+        ICU_ADDONS.forEach(sp => {
+            const st = _icu.add[sp.key] || {};
+            const sub = box.querySelector(`[data-sub="${sp.key}"]`), own = box.querySelector(`[data-own="${sp.key}"]`);
+            if (sub) sub.style.display = st.on ? '' : 'none';
+            if (own) own.style.display = (st.on && st.own) ? '' : 'none';
+        });
+    }
+
+    function renderIcuBox() {
+        const box = icuBox(); if (!box) return;
+        const e = U.escapeHtml;
+        if (!_icu.open) {
+            box.innerHTML = `<div class="icu-w"><div class="icu-t"><button type="button" data-icu="toggle">🏥 فاتورة عناية مركزة — إدخال سريع</button>
+                <span class="icu-pr"> الإقامة + الإشراف الطبي + الرعاية التمريضية تُضاف معًا من فترة واحدة، والباقي صنفًا صنفًا</span></div></div>`;
+            return;
+        }
+        if (!_icu.from && _lastStay) { _icu.from = _lastStay.from; _icu.to = _lastStay.to; }
+        const row = sp => {
+            const c = icuResolve(sp), st = _icu.add[sp.key] || {};
+            const pr = c ? (c._price > 0 ? money2(c._price, 2) + ' ج.م ' + (sp.per === 'day' ? '/ يوم' : '/ مرة') : 'بدون سعر') : 'غير موجود في قائمة الخدمات';
+            const sub = sp.per === 'count'
+                ? `<label>العدد <input type="number" min="1" step="1" value="${e(st.qty || 1)}" data-icu-f="qty" data-k="${sp.key}" style="width:70px"></label>`
+                : `<label class="icu-chk"><input type="checkbox" data-icu-f="own" data-k="${sp.key}" ${st.own ? 'checked' : ''}> فترة مختلفة عن الإقامة</label>
+                   <span data-own="${sp.key}" style="display:${st.on && st.own ? '' : 'none'}">من <input type="date" data-icu-f="afrom" data-k="${sp.key}" value="${e(st.from || '')}"> إلى <input type="date" data-icu-f="ato" data-k="${sp.key}" value="${e(st.to || '')}"></span>`;
+            return `<div class="icu-ad${c ? '' : ' icu-miss'}">
+                <label class="icu-chk"><input type="checkbox" data-icu-f="on" data-k="${sp.key}" ${st.on ? 'checked' : ''} ${c ? '' : 'disabled'}> ${e(sp.label)} <span class="icu-pr">${pr}</span></label>
+                <div class="icu-sub" data-sub="${sp.key}" style="display:${st.on ? '' : 'none'}">${sub}</div></div>`;
+        };
+        box.innerHTML = `<div class="icu-w">
+            <div class="icu-t"><button type="button" data-icu="toggle">🏥 فاتورة عناية مركزة — إدخال سريع ▲</button></div>
+            <div class="icu-g">
+                <div><label>تاريخ دخول الرعاية المركزة</label><input type="date" data-icu-f="from" value="${e(_icu.from)}"></div>
+                <div><label>تاريخ الخروج / نهاية الفترة</label><input type="date" data-icu-f="to" value="${e(_icu.to)}"></div>
+            </div>
+            <div class="icu-note">القاعدة نفسها لفاتورة العناية المركزة: عدد الأيام = تاريخ الخروج − تاريخ الدخول، واليوم الواحد يُحتسب يومًا. الإقامة والإشراف الطبي والتمريض تأخذ نفس الأيام دائمًا.</div>
+            <div style="margin-top:8px;font-weight:800;color:#334155">أجهزة وخدمات يومية / مرات (اختيارية)</div>
+            <div class="icu-ads">${ICU_ADDONS.map(row).join('')}</div>
+            <div id="hiIcuSum"></div>
+            <div style="margin-top:8px"><button type="button" class="icu-btn go" id="hiIcuAdd" data-icu="add">➕ إضافة الحزمة إلى السلة</button>
+                <span class="icu-note"> ثم أضف الأدوية والمستلزمات والتحاليل والأشعة والدم وغيرها صنفًا صنفًا بالبحث المعتاد.</span></div>
+        </div>`;
+        icuSyncVisibility(); icuRefreshSum();
+    }
+
+    // the lines the panel would add (or the reason it cannot)
+    function icuLines() {
+        const catalog = window.allServiceItemsForSearch || [];
+        if (!catalog.length) return { error: 'قائمة الخدمات لم تُحمَّل بعد — انتظر لحظة ثم أعد المحاولة' };
+        if (!ISO_RE.test(_icu.from) || !ISO_RE.test(_icu.to)) return { error: 'حدد تاريخ دخول الرعاية المركزة وتاريخ الخروج' };
+        if (_icu.to < _icu.from) return { error: 'تاريخ الخروج قبل تاريخ الدخول' };
+        const days = stayDays(_icu.from, _icu.to);
+        const lines = [], missing = [], priceWarn = [];
+        ICU_CORE.forEach(sp => {
+            const c = icuResolve(sp); if (!c) { missing.push(sp.label); return; }
+            if (sp.exp && c._price !== sp.exp) priceWarn.push(`${sp.label}: القائمة ${c._price} ≠ المعتمد ${sp.exp}`);
+            lines.push({ cat: c, label: sp.label, qty: days, price: c._price, from: _icu.from, to: _icu.to, core: true });
+        });
+        let err = '';
+        ICU_ADDONS.forEach(sp => {
+            const st = _icu.add[sp.key]; if (!st || !st.on) return;
+            const c = icuResolve(sp); if (!c) { missing.push(sp.label); return; }
+            if (sp.per === 'count') { lines.push({ cat: c, label: sp.label, qty: Math.max(1, parseInt(st.qty, 10) || 1), price: c._price, from: null, to: null }); return; }
+            let f = _icu.from, t = _icu.to;
+            if (st.own) {
+                f = st.from; t = st.to;
+                if (!ISO_RE.test(f) || !ISO_RE.test(t) || t < f) { err = err || `فترة «${sp.label}» غير صحيحة`; return; }
+            }
+            if (sp.exp && c._price !== sp.exp) priceWarn.push(`${sp.label}: القائمة ${c._price} ≠ المعتمد ${sp.exp}`);
+            lines.push({ cat: c, label: sp.label, qty: stayDays(f, t), price: c._price, from: f, to: t, outside: f < _icu.from || t > _icu.to });
+        });
+        if (err) return { error: err };
+        return { days, lines, missing, priceWarn };
+    }
+    function icuRefreshSum() {
+        const el = $('hiIcuSum'), btn = $('hiIcuAdd'); if (!el) return;
+        const e = U.escapeHtml, r = icuLines();
+        if (r.error) { el.innerHTML = `<div class="icu-warn">${e(r.error)}</div>`; if (btn) btn.disabled = true; return; }
+        let total = 0;
+        const body = r.lines.map(l => {
+            const t = round2(l.qty * (l.price || 0)); total += t;
+            return `<tr><td style="text-align:right">${e(l.label)}${l.outside ? ' <span class="icu-warn">⚠ خارج فترة الإقامة</span>' : ''}</td><td>${l.qty} ${l.from ? 'يوم' : 'مرة'}${l.from && (l.from !== _icu.from || l.to !== _icu.to) ? `<div class="icu-pr">${e(l.from)} ← ${e(l.to)}</div>` : ''}</td><td>${l.price > 0 ? money2(l.price, 2) : '—'}</td><td>${money2(t, 2)}</td></tr>`;
+        }).join('');
+        const noPrice = r.lines.filter(l => !(l.price > 0));
+        el.innerHTML = `<table><thead><tr><th>البند</th><th>الأيام / العدد</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead><tbody>${body}
+            <tr style="font-weight:800;background:#f8fafc"><td colspan="3" style="text-align:left">إجمالي الحزمة (${r.days} يوم)</td><td>${money2(total, 2)}</td></tr></tbody></table>`
+            + (r.missing.length ? `<div class="icu-warn">⚠ غير موجود في قائمة الخدمات: ${r.missing.map(e).join('، ')}</div>` : '')
+            + (r.priceWarn.length ? `<div class="icu-warn">⚠ سعر مختلف عن المعتمد (إشراف طبي 50 · تمريض 80 · أكسجين 80 · إقامة 390): ${r.priceWarn.map(e).join('، ')}</div>` : '')
+            + (noPrice.length ? `<div class="icu-warn">⚠ بدون سعر في القائمة: ${noPrice.map(l => e(l.label)).join('، ')}</div>` : '');
+        if (btn) btn.disabled = !!(r.missing.length || noPrice.length);
+    }
+    async function icuAddToCart() {
+        try { await ensureCatalog(); } catch (_) { /* surfaced by icuLines */ }
+        const r = icuLines();
+        if (r.error) { U.toast(r.error, 'error'); return; }
+        if (r.missing.length || r.lines.some(l => !(l.price > 0))) { U.toast('بعض بنود الحزمة بلا سعر أو غير موجودة في القائمة — راجع الجدول', 'error'); return; }
+        const items = cart();
+        // the same period twice would double-bill the whole stay
+        const dup = items.some(i => i._icu && i.stay_from && i.stay_from < _icu.to && _icu.from < i.stay_to);
+        if (dup && !confirm('في السلة حزمة عناية مركزة بفترة متداخلة مع هذه الفترة. إضافة حزمة أخرى ستكرر الإقامة. هل تريد المتابعة؟')) return;
+        const pk = 'icu' + Date.now().toString(36);
+        r.lines.forEach(l => items.push({
+            service_item_id: l.cat.id, item_name: clean(l.cat.item_name), quantity: l.qty, unit_price: l.price, total: round2(l.qty * l.price),
+            list_price: l.cat._price > 0 ? l.cat._price : null, type_name: l.cat._type ? catUI(l.cat._type).label : '',
+            custom_item_name: null, custom_type_id: null, stay_from: l.from || null, stay_to: l.to || null, _icu: pk
+        }));
+        _lastStay = { from: _icu.from, to: _icu.to };
+        _icu.add = {}; _icu.open = false;
+        renderIcuBox(); renderCartTable();
+        U.toast(`تمت إضافة حزمة الرعاية المركزة: ${r.days} يوم — أكمل الأدوية والمستلزمات والتحاليل والأشعة صنفًا صنفًا`, 'success');
+        const sid = $('serviceItemSearchInput'); if (sid) sid.focus();
+    }
+
+    // ── before the first save of a dispensing: overlapping stay periods ──
+    async function icuPreSaveChecks(approvalId, items) {
+        const stays = items.filter(i => i.service_item_id && i.stay_from && i.stay_to);
+        const overlap = (a, b) => (a.stay_from < b.stay_to && b.stay_from < a.stay_to) || (a.stay_from === b.stay_from && a.stay_to === b.stay_to);
+        if (stays.length) {
+            const clash = [];
+            for (let i = 0; i < stays.length; i++) for (let j = i + 1; j < stays.length; j++)
+                if (stays[i].service_item_id === stays[j].service_item_id && overlap(stays[i], stays[j])) clash.push(`${stays[i].item_name}: ${stays[i].stay_from} ← ${stays[i].stay_to} (مكرر داخل السلة)`);
+            try {
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id,stay_from,stay_to&approval_id=eq.${approvalId}&stay_from=not.is.null&limit=2000`, { headers: window.getHeaders() });
+                (r.data || []).forEach(o => stays.forEach(n => {
+                    if (String(o.service_item_id) === String(n.service_item_id) && o.stay_from && o.stay_to && overlap(o, n)) clash.push(`${n.item_name}: ${n.stay_from} ← ${n.stay_to} (مسجل سابقًا ${o.stay_from} ← ${o.stay_to})`);
+                }));
+            } catch (e) { console.warn('stay overlap check skipped', e); }          // column missing / network → the check is advisory, never blocks the save
+            if (clash.length && !confirm('⚠ فترات إقامة متداخلة لنفس الخدمة على هذه الموافقة — الحفظ سيكرر الفوترة:\n\n• ' + clash.slice(0, 8).join('\n• ') + '\n\nهل تريد الحفظ رغم ذلك؟')) return false;
+        }
+        return true;
     }
 
     // ══ v4.7 · BUNDLES — one click puts every item of a saved bundle into the cart; nothing is saved until «حفظ» ══
@@ -2096,6 +2355,7 @@
 
             // v4.4: recalled past dispensing → apply the differences to the saved rows and stop (no new-dispensing flow)
             if (_edit) { await saveEditedPurchases(approvalId, serviceDate, items); return; }
+            if (!(await icuPreSaveChecks(approvalId, items))) return;      // v4.16: overlapping stay periods
 
             // first dispensing for a health-insurance patient who still has no الرقم التأميني / قانون الانتفاع: mandatory dialog.
             // Fails CLOSED: without the helper module nothing is saved.
@@ -2236,7 +2496,7 @@
             if (t.classList.contains('pe-line-qty'))   updateLine(parseInt(t.dataset.idx, 10), { quantity: t.value });
             if (t.classList.contains('pe-line-price')) updateLine(parseInt(t.dataset.idx, 10), { unit_price: t.value });
             if (t.id === 'purchaseApproval' || t.id === 'purchaseDate') updateReady();
-            if (t.id === 'hiStayOn' || t.id === 'hiStayFrom' || t.id === 'hiStayTo' || t.id === 'hiStayIncl') {
+            if (t.id === 'hiStayOn' || t.id === 'hiStayFrom' || t.id === 'hiStayTo') {
                 updateStay();
             }
         });

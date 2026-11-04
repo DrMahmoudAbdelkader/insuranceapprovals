@@ -70,7 +70,11 @@
         if (!raw) return 'أخرى';
         if (CANON_ORDER.includes(raw)) return raw;
         if (!_aliasNorm) { _aliasNorm = {}; Object.keys(TYPE_ALIAS_RAW).forEach(k => { _aliasNorm[norm(k)] = TYPE_ALIAS_RAW[k]; }); CANON_ORDER.forEach(k => { _aliasNorm[norm(k)] = k; }); }
-        return _aliasNorm[norm(raw)] || raw;
+        const hit = _aliasNorm[norm(raw)];
+        if (hit) return hit;
+        // v8: a residence-type category under any other name (ICU, intermediate care, incubators, patient/companion stay) is still «رسوم اقامه»
+        if (/رعاية مركزة|الرعاية المركزة|الرعاية المتوسطة|حضان|اقام|إقام/.test(raw)) return 'رسوم اقامه';
+        return raw;
     }
     function purchaseTypeName(p) {
         if (p.custom_type_id) return canonType(p.custom_type?.type_name || 'أخرى');
@@ -1023,10 +1027,38 @@
         if (/patholog|باثولوج|عينات/.test(t)) return 'pathology';
         if (/interven|عمليات|جراح|^o\.?r$/.test(t)) return 'procedures';
         if (/scan|radiol|اشع|أشع/.test(t)) return 'radiology';
+        if (/اقام|إقام|accommod|room|رعاية مركزة|الرعاية المركزة|الرعاية المتوسطة|حضان/.test(t)) return 'accommodation';
         if (/consult|medical care|استشار|رعاي/.test(t)) return 'consult';
         if (/specialty|therapy|علاج/.test(t)) return 'specialty';
         if (/اقام|إقام|accommod|room/.test(t)) return 'accommodation';
         return 'other';
+    }
+    // v8 · ICU patients — the medical report is built from the ICU residence lines (stay periods + devices), not only from dated drug lines
+    const ICU_DEV_RULES = [
+        [/الاكسجين المستخدم عن طريق جهاز التنفس|الأكسجين المستخدم عن طريق جهاز التنفس/, 'oxygen delivered through the ventilator'],
+        [/جهاز التنفس الصناعي/, 'mechanical ventilation'],
+        [/المونيتور|مونيتور/, 'continuous cardiac / vital-signs monitoring'],
+        [/مضخة محاليل|سرنجة محاليل/, 'infusion / syringe pump therapy'],
+        [/الاكسجين|الأكسجين/, 'oxygen therapy'],
+        [/مرتبة هوائية/, 'air mattress (pressure-ulcer prevention)'],
+        [/قسطرة وريدية/, 'central venous catheter insertion'],
+        [/صدمات كهربائية/, 'cardiac defibrillation']
+    ];
+    function icuCollect(icu, typeName, it) {
+        const nm = String(it.item_name || '');
+        if (reportClassify(typeName, nm, '') !== 'accommodation') return;
+        if (/الرعاية المركزة/.test(nm) && /[اإ]قام/.test(nm) && it.stay_from && it.stay_to) { icu.core.push([it.stay_from.slice(0, 10), it.stay_to.slice(0, 10)]); return; }
+        for (const [re, label] of ICU_DEV_RULES) {
+            if (!re.test(nm)) continue;
+            const d = icu.dev[label] = icu.dev[label] || { days: 0, times: 0 };
+            if (it.stay_from) d.days += Number(it.quantity) || 0; else d.times += Number(it.quantity) || 0;
+            return;
+        }
+    }
+    function mergeIntervals(list) {
+        const a = list.slice().sort((x, y) => x[0].localeCompare(y[0])), out = [];
+        for (const [f, t] of a) { const l = out[out.length - 1]; if (l && f <= l[1]) { if (t > l[1]) l[1] = t; } else out.push([f, t]); }
+        return out;
     }
     // Egyptian national ID: d1 century (2→19xx, 3→20xx), d2-7 YYMMDD, d13 odd=male / even=female
     function parseNationalId(nid, ref) {
@@ -1048,9 +1080,11 @@
         const s = cleanName(raw);
         const parts = s.split(/\s+[-—–]\s+/).map(x => x.trim()).filter(Boolean);
         const lat = parts.filter(x => /[A-Za-z]/.test(x) && !/[\u0600-\u06FF]/.test(x));
+        if (!lat.length) { const tr = arEn(s); if (tr) return tr; }      // v10: Arabic-only catalogue name with a known English term (ECG, …)
         let out = lat.length ? lat.join(' - ') : s;
         out = out.replace(/\s*-\s*(TAB|TABS|TABLETS?|CAPS?|CAPSULES?|VIALS?|AMPS?|AMPOULES?|BOTTLE|INJ|INF|INFUS|SYRUP|SUSP|SUPP|CREAM|OINT|GEL|DROPS?|SACHETS?|SPRAY|PEN|PFS|CART)\b[\s\S]*$/i, '');
         out = out.replace(/[\s\-–—]+$/, '').replace(/^[\s\-–—]+/, '');
+        out = out.replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s{2,}/g, ' ');       // «SGPT (ALT )» → «SGPT (ALT)»
         return out || s;
     }
     // what must be right BEFORE a report is printed (shown in red on a preview, asked about before a real claim)
@@ -1062,19 +1096,358 @@
         if (dates.some(d => d > today)) out.push('يوجد تاريخ صرف مستقبلي — راجع البيانات');
         if (!parseNationalId(approval.patient_national_id).valid) out.push('الرقم القومي غير صالح — تعذر استنتاج السن والنوع');
         if (!cleanName(approval.diagnosis)) out.push('التشخيص غير مُسجَّل لهذه الموافقة');
+        // v10: stay checks — an ICU residence line saved without its period, and services dated outside the stay
+        let sMin = '', sMax = '', icuNoDates = false;
+        const dated = [];
+        for (const t of Object.values(approval.purchases_by_type || {})) for (const it of t.items) {
+            const nm = String(it.item_name || '');
+            if (it.stay_from && it.stay_to && stayKind(nm)) { const f = it.stay_from.slice(0, 10), e2 = it.stay_to.slice(0, 10); if (!sMin || f < sMin) sMin = f; if (!sMax || e2 > sMax) sMax = e2; }
+            if (stayKind(nm) === 'icu' && !(it.stay_from && it.stay_to)) icuNoDates = true;
+            if (/^\d{4}-\d{2}-\d{2}/.test(it.service_date || '') && canonType(t.type_name) !== 'O.R' && reportClassify(t.type_name, nm, '') !== 'accommodation') dated.push(it.service_date.slice(0, 10));
+        }
+        if (icuNoDates) out.push('إقامة الرعاية المركزة بدون فترة (من – إلى) — لن تظهر مدة الإقامة في التقرير');
+        if (sMin && dated.some(d => d < sMin || d > sMax)) out.push('يوجد صرف بتاريخ خارج فترة الإقامة — راجع التواريخ');
         return out;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v10 — INPATIENT / ICU / O.R. medical report
+    //   Outpatients keep the dated-encounter layout above. A patient with a stay period (ICU, intermediate care, ward, incubator) or with
+    //   O.R. service items gets a written report instead, built ONLY from the saved lines:
+    //     1. Admission     — where the patient stayed and for how many days (ICU is always «via the Emergency Department»)
+    //     2. Operation     — the O.R. items define the procedure; the fee / device / gas / anaesthesia items complete the description
+    //     3. ICU course    — respiratory support, monitoring, pumps, oxygen, air mattress, nursing + specialist care (from the ICU lines)
+    //     4. Procedures    — dated: central line, intubation, defibrillation, dialysis, chest tube, interventions
+    //     5. Daily course  — per day: investigations (grouped into panels), imaging, treatment written by purpose, blood products;
+    //                        consecutive identical days are merged into one range
+    //     6. Nursing care  — what the consumed supplies show was actually done (intubation, suction, urinary catheter, NG feeding …)
+    //     7. Summary
+    //   The day count is the same rule as the bill: discharge date − admission date, a same-day stay counts as 1 day.
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Arabic-only catalogue names → English wording for the (English) report. First match wins. Extend freely.
+    const AR_EN_TERMS = [
+        [/رسم قلب بالصدى|ايكو|إيكو/, 'Echocardiogram'],
+        [/رسم قلب 24 ساعة|الهولتر/, 'Holter monitoring'],
+        [/^\s*رسم (?:ال)?قلب(?: عادي| العادى)?\s*$/, 'ECG'],
+        [/أشعة (?:على )?(?:ال)?صدر|اشعة (?:على )?(?:ال)?صدر/, 'Chest X-Ray'],
+        [/مقطعية/, 'CT scan'],
+        [/رنين/, 'MRI'],
+        [/موجات صوتية|سونار/, 'Ultrasound'],
+        [/تركيب انبوبة صدرية|تركيب أنبوبة صدرية/, 'Chest tube insertion'],
+        [/تركيب قسطرة وريدية|قسطرة وريدية/, 'Central venous catheter insertion'],
+        [/تركيب قسطرة (?:عادية|عانة|سره)/, 'Urinary / suprapubic catheter insertion'],
+        [/جلسة غسيل بروتوني/, 'Peritoneal dialysis session'],
+        [/جلسة غسيل كلوي/, 'Hemodialysis session'],
+        [/رسم تركيب قسطرة/, 'Dialysis catheter insertion'],
+        [/فتح خراج/, 'Abscess incision and drainage'],
+        [/منظار قنوات مراري/, 'ERCP'],
+        [/منظار مرئ ومعدة/, 'Upper GI endoscopy'],
+        [/منظار قولون/, 'Colonoscopy'],
+        [/استئصال المرارة/, 'Laparoscopic cholecystectomy'],
+        [/مناظير البطن/, 'Laparoscopic surgery'],
+        [/جراحة القلب المفتوح/, 'Open-heart surgery'],
+        [/جلسة جهاز الاستنشاق/, 'Nebulizer session'],
+        [/جلسة تمارين|جلسة مساج|جلسة كهربائية|جلسة ليزر/, 'Physiotherapy session'],
+        [/الكشف بواسطة الاستشار/, 'Consultant examination'], [/الكشف بواسطة الخبير/, 'Expert examination'], [/الكشف بواسطة الأخصائي|الكشف بواسطة الاخصائي/, 'Specialist examination'], [/تشاور بين استشاريين/, 'Inter-consultant consultation'],
+        [/غسيل المعدة/, 'Gastric lavage'],
+        [/بذل (?:البلوري|البطن)/, 'Aspiration / paracentesis']
+    ];
+    const arEn = s => { const t = String(s || ''); for (const [re, en] of AR_EN_TERMS) if (re.test(t)) return en; return ''; };
+
+    const ICU_SUPPORT = [                                // residence lines of an ICU patient → what was delivered
+        ['ventO2',   /الاكسجين المستخدم عن طريق جهاز التنفس|الأكسجين المستخدم عن طريق جهاز التنفس/],
+        ['vent',     /جهاز التنفس الصناعي/],
+        ['monitor',  /المونيتور|مونيتور/],
+        ['pump',     /مضخة محاليل|سرنجة محاليل/],
+        ['o2',       /الاكسجين|الأكسجين/],
+        ['mattress', /مرتبة هوائية/],
+        ['cvp',      /قسطرة وريدية/],
+        ['shock',    /صدمات كهربائية|صدمات القلب/]
+    ];
+    // the consumed supplies → what nursing / procedures they show (several supplies map to ONE phrase; brands never appear)
+    const SUPPLY_RULES = [
+        ['intub',   'endotracheal intubation',                 /e\.?\s?t\.?\s?tube|endotracheal|انبوبة حنجرية|حنجرية/i],
+        ['trach',   'tracheostomy tube care',                  /tube trach|tracheost|شق حنجري/i],
+        ['circuit', 'mechanical ventilation (ventilator circuit)', /circuit ventilator|ventilator circuit|وصله تنفس|وصلة تنفس/i],
+        ['suction', 'airway suctioning',                       /suction catheter|catheter suction|قسطرة سكشن|شفط قسطرة|سكشن/i],
+        ['ambu',    'manual ventilation (Ambu bag)',           /ambo ?bag|ambu ?bag|امبوباج/i],
+        ['airway',  'oropharyngeal airway',                    /air ?way|ممر هوائ/i],
+        ['cvc',     'central venous access',                   /central venous|\bcvc\b|سنتر لاين/i],
+        ['foley',   'urinary catheterization',                 /foley|nelaton|فولي|نيلتون|urine bag|كيس بول/i],
+        ['ngt',     'nasogastric tube feeding',                /ryle|nasogastric|\bngt?\b|رايل|معدية/i],
+        ['gluc',    'bedside blood-glucose monitoring',        /glucose|lancet|care ?sense|strips|شريط سكر|شكاكة|جهاز سكر/i],
+        ['ecg',     'continuous ECG monitoring',               /electrode|الكترود/i],
+        ['iv',      'IV access / infusion therapy',          /i\.?v ?set|iv ?cannula|cannula|كانيولا|stop?c?ock|3 way|محبس|diflow|infusion set|وريد جهاز/i],
+        ['drain',   'surgical wound drainage',                 /portovac|drain|بورتوفاك/i],
+        ['chest',   'chest drain care',                        /انبوبة صدرية|chest tube|intercostal/i],
+        ['wound',   'aseptic wound dressing',    /gauze|cotton|surgical gauze|dressing|شاش|قطن|غيار|bandage/i],
+        ['hyg',     'bedside hygiene care', /diaper|gown|حفاض|جاون/i]
+    ];
+    const LAB_PANELS = [                                 // [label, regex, list the tests in brackets]
+        ['CBC',                  /\bcbc\b|complete blood|صورة دم/i, false],
+        ['ABG',                  /\babg\b|blood gas/i, false],
+        ['cultures',             /culture|c\/s|sensitivity/i, true],
+        ['renal function',       /urea|\bbun\b|creatinine|egfr|uric/i, true],
+        ['electrolytes',         /sodium|potassium|chloride|calcium|magnesium|phosph/i, true],
+        ['liver function',       /sgpt|sgot|\balt\b|\bast\b|bilirubin|albumin|alk(?:aline)? phos|ggt/i, true],
+        ['coagulation profile',  /\binr\b|\bpt\b|\bptt\b|aptt|prothrombin|fibrinogen|d-?dimer/i, true],
+        ['cardiac markers',      /troponin|ck-?mb|\bbnp\b|\bldh\b/i, true],
+        ['inflammatory markers', /\bcrp\b|procalcitonin|\besr\b/i, true],
+        ['glucose',              /glucose|\brbs\b|hba1c/i, true]
+    ];
+    const TREAT_LABEL = {                                // drug class → how it reads in a treatment plan
+        antibiotic: 'Antibiotic therapy', antifungal: 'Antifungal therapy', antiviral: 'Antiviral therapy',
+        gastro: 'Gastric protection / GI therapy', anticoag: 'Anticoagulation', hemostatic: 'Hemostatic agents',
+        cardio: 'Cardiovascular drugs', critical: 'Vasoactive / emergency drugs', fluids: 'IV fluids and electrolyte correction',
+        nutrition: 'Nutritional support', analgesic: 'Analgesia / antipyretic', antiemetic: 'Antiemetic',
+        corticosteroid: 'Corticosteroids', neuro: 'Neuro-psychiatric / anticonvulsant therapy', respiratory: 'Respiratory therapy',
+        antidiabetic: 'Glycemic control', renal: 'Renal / urological drugs', supportive: 'Other supportive medications',
+        anesthesia: 'Sedation / anaesthesia', hematopoietic: 'Hematopoietic growth factors', vitamin: 'Vitamins & minerals',
+        bone: 'Bone agents, calcium & vitamin D', immuno: 'Immunosuppressants', endocrine: 'Endocrine therapy', topical: 'Topical therapy'
+    };
+    const OR_GRADE = [[/بسيطة/, 'simple'], [/صغرى/, 'minor'], [/متوسطة/, 'intermediate'], [/كبرى/, 'major'], [/متقدمة/, 'advanced'], [/مهارة خاص/, 'special-skill'], [/ذات طابع خاص/, 'special']];
+    const OR_DEVICE_EN = [[/c-?arm/i, 'C-arm fluoroscopy'], [/الكي الكهربائي|الدياثرمى/, 'electrocautery'], [/ميكروسكوب/, 'operating microscope'], [/صدمات القلب/, 'defibrillator'],
+        [/مونيتور/, 'monitor'], [/تنفس صناعي/, 'mechanical ventilator'], [/ثاقب|منشار/, 'power drill / saw'], [/الفاكو|الكتاراكت|عدسه/, 'phaco / cataract equipment']];
+    const GENERAL_AN = /propofol|sevoflurane|isoflurane|desflurane|thiopental|ketam|atracurium|rocuronium|sugammadex|fentanyl|precedex|dexmedetomidin|midazolam/i;
+    const LOCAL_AN = /bupivac|sunnypivacaine|lidocaine|lignocaine|debocaine|mepecaine|articaine/i;
+
+    function orKind(name) {
+        const n = String(name || '');
+        if (/رسم فتح غرفة العمليات/.test(n)) return 'open';
+        if (/أتعاب جراح/.test(n)) return 'surgeon';
+        if (/أتعاب تخدير|إشراف طبي استشاري التخدير/.test(n)) return 'anes';
+        if (/^\s*جهاز|رسم جهاز/.test(n)) return 'device';
+        if (/غاز الأكسجين بغرفة العمليات/.test(n)) return 'gas';
+        return 'proc';
+    }
+    const orGrade = n => { for (const [re, g] of OR_GRADE) if (re.test(n)) return g; return ''; };
+    function stayKind(name) {                            // which kind of stay does a residence line define (null = not the patient's own stay)
+        const n = String(name || '');
+        if (/مرافق|ممرضة خاصة|سرير رضيع/.test(n)) return null;
+        if (/الرعاية المركزة/.test(n) && /[اإ]قام/.test(n)) return 'icu';
+        if (/الرعاية المتوسطة/.test(n) && /[اإ]قام/.test(n)) return 'imc';
+        if (/حضان/.test(n) && /[اإ]قام/.test(n)) return 'nicu';
+        if (/إقامة مريض|اقامه مريض|^\s*رسوم اقامه|فتح غرفه/.test(n)) return 'ward';
+        return null;
+    }
+    const tidy = s => String(s || '').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s{2,}/g, ' ').trim();
+    const uniq = a => [...new Set(a.filter(Boolean))];
+    const nDays = (f, t) => Math.max(1, Math.round((Date.parse(t) - Date.parse(f)) / 86400000));
+    const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+    const joinAnd = a => a.length < 2 ? (a[0] || '') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
+    const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+
+    function labText(items) {                            // [{raw, name}] → "CBC, renal function (Urea or Bun, Creatinine in Serum), …"
+        const buckets = LAB_PANELS.map(() => []), rest = [];
+        items.forEach(it => {
+            const i = LAB_PANELS.findIndex(p => p[1].test(it.raw) || p[1].test(it.name));
+            if (i < 0) rest.push(it.name); else buckets[i].push(it.name);
+        });
+        const parts = [];
+        LAB_PANELS.forEach((p, i) => { const ns = uniq(buckets[i]); if (ns.length) parts.push(p[2] ? `${p[0]} (${ns.join(', ')})` : p[0]); });
+        return parts.concat(uniq(rest)).join(', ');
+    }
+    function treatText(groups) {                         // { group → Set(names) } → "Antibiotic therapy (X); IV fluids … (Y, Z)"
+        const knownDrug = new Set(REPORT_MED_RULES.map(r => r[0]).concat(['supportive']));
+        const order = REPORT_GROUPS.map(g => g[0]).filter(k => knownDrug.has(k));
+        const inReport = new Set(REPORT_GROUPS.map(g => g[0]));
+        const extra = Object.keys(groups).filter(k => !inReport.has(k) && groups[k] && groups[k].size);   // a free-text med_class
+        return order.concat(extra).filter(k => groups[k] && groups[k].size)
+            .map(k => `${TREAT_LABEL[k] || (REPORT_GROUPS.find(g => g[0] === k) || [0, cap(k)])[1]} (${[...groups[k]].join(', ')})`).join('; ');
+    }
+
+    // ── the whole written report body for an inpatient / ICU / O.R. approval ──
+    function stayReportBody(lines, allStays, pid) {
+        const D = dmy, e = esc;
+        const sec = t => `<div class="ln hd"><b>${t}</b></div>`, ln = t => `<div class="ln">${t}</div>`;
+        // 1) stay segments (same kind merged; companion / private-nurse nights never define the patient's stay)
+        const raw = { icu: [], imc: [], ward: [], nicu: [] }, care = [];
+        lines.forEach(l => {
+            if (!(l.from && l.to)) return;
+            const k = l.group === 'accommodation' ? stayKind(l.name) : null;
+            if (k) raw[k].push([l.from, l.to]);
+            else if (l.group === 'consult' && /رعاية طبية/.test(l.name)) care.push([l.from, l.to]);
+        });
+        let segs = [];
+        Object.keys(raw).forEach(k => mergeIntervals(raw[k]).forEach(([f, t]) => segs.push({ kind: k, f, t })));
+        if (!segs.length && care.length) mergeIntervals(care).forEach(([f, t]) => segs.push({ kind: 'ward', f, t }));
+        if (!segs.length && allStays.length) mergeIntervals(allStays).forEach(([f, t]) => segs.push({ kind: 'ward', f, t }));
+        segs.sort((a, b) => a.f.localeCompare(b.f) || a.t.localeCompare(b.t));
+        const KIND = { icu: 'Intensive Care Unit (ICU)', imc: 'Intermediate Care Unit', ward: 'inpatient department', nicu: 'neonatal incubator unit' };
+        const span = s => s.f === s.t ? `on ${D(s.f)} (1 day)` : `from ${D(s.f)} to ${D(s.t)} (${plural(nDays(s.f, s.t), 'day')})`;
+        const dayOf = k => segs.filter(s => s.kind === k).reduce((n, s) => n + nDays(s.f, s.t), 0);
+        const orL = lines.filter(l => canonType(l.type) === 'O.R');
+        const out = [];
+
+        // 2) admission
+        out.push(sec('Admission:'));
+        if (!segs.length) out.push(ln('The patient was admitted for a surgical procedure (details below).'));
+        segs.forEach((s, i) => {
+            if (i === 0) out.push(ln(s.kind === 'icu'
+                ? `The patient presented to the Emergency Department and, owing to the severity of the condition, was transferred to the ${KIND.icu}, where intensive care was delivered ${span(s)}.`
+                : `The patient was admitted to the ${KIND[s.kind]} ${span(s)}.`));
+            else out.push(ln(`The patient was then transferred to the ${KIND[s.kind]} ${span(s)}.`));
+        });
+        if (segs.length > 1) out.push(ln(`Total hospital stay: from ${D(segs[0].f)} to ${D(segs[segs.length - 1].t)} (${plural(nDays(segs[0].f, segs[segs.length - 1].t), 'day')}).`));
+
+        // 3) operation(s) — the O.R. items define what was done
+        const byOr = new Map();
+        orL.forEach(l => {
+            const d = l.date || ''; if (!byOr.has(d)) byOr.set(d, { proc: [], grade: '', anes: false, dev: [], gas: false });
+            const o = byOr.get(d), k = orKind(l.name);
+            if (k === 'proc') o.proc.push(l.rname);
+            else if (k === 'open' || k === 'surgeon') o.grade = o.grade || orGrade(l.name);
+            else if (k === 'anes') o.anes = true;
+            else if (k === 'device') { const m = OR_DEVICE_EN.find(x => x[0].test(l.name)); o.dev.push(m ? m[1] : l.rname); }
+            else if (k === 'gas') o.gas = true;
+        });
+        const orDates = [...byOr.keys()].sort();
+        if (orDates.length) {
+            out.push(sec('Operation:'));
+            orDates.forEach(d => {
+                const o = byOr.get(d);
+                const agents = uniq(lines.filter(l => l.group === 'anesthesia' && l.date === d).map(l => l.rname));
+                const allProc = uniq(o.proc);
+                const local = allProc.some(x => /موضعي|local/i.test(x)) || (agents.length && agents.every(a => LOCAL_AN.test(a)) && !o.anes);
+                const kind = agents.some(a => GENERAL_AN.test(a)) ? 'general anaesthesia' : (agents.some(a => LOCAL_AN.test(a)) || local) ? 'local / regional anaesthesia' : (o.anes ? 'anaesthesia' : '');
+                const lc = x => /^[A-Z][a-z]/.test(x) ? x.charAt(0).toLowerCase() + x.slice(1) : x;     // «Chest tube insertion» → «chest tube insertion», «ERCP» stays
+                const what = allProc.length ? joinAnd(allProc.map(lc)) : `a ${o.grade ? o.grade + ' ' : ''}surgical operation`;
+                out.push(ln(`${d ? 'On ' + D(d) + ' the' : 'The'} patient underwent ${e(what)} in the operating room${allProc.length && o.grade ? ` (${o.grade} operation)` : ''}${kind ? ' under ' + kind : ''}${agents.length ? ` (${e(agents.join(', '))})` : ''}.`));
+                const sup = uniq(o.dev).concat(o.gas ? ['oxygen gas'] : []);
+                if (sup.length) out.push(ln(`Operating-room support: ${e(joinAnd(sup))}.`));
+            });
+        }
+
+        // 4) ICU course — only what the saved ICU lines show
+        const sup = {};
+        lines.filter(l => l.group === 'accommodation').forEach(l => {
+            for (const [k, re] of ICU_SUPPORT) if (re.test(l.name)) {
+                const s = sup[k] = sup[k] || { days: 0, times: 0, dates: [] };
+                if (l.from) s.days += l.qty; else s.times += l.qty;
+                if (l.date) s.dates.push(l.date);
+                return;
+            }
+        });
+        const supplyHit = key => lines.some(l => l.group === 'supplies' && SUPPLY_RULES.find(r => r[0] === key)[2].test(l.rawName));
+        const intubated = !!sup.vent || supplyHit('intub');                       // airway secured
+        const ventilated = !!sup.vent || !!sup.ventO2 || supplyHit('circuit');    // ventilator service, ventilator oxygen or ventilator circuit
+        const nursing = lines.some(l => l.group === 'accommodation' && /الرعاية (?:المركزة|المتوسطة)/.test(l.name) && /خدمة تمريضية/.test(l.name));
+        const spec = lines.some(l => l.group === 'accommodation' && /الرعاية (?:المركزة|المتوسطة)/.test(l.name) && /رعاية أخصائي/.test(l.name));
+        const dd = s => s && s.days ? ` (${plural(s.days, 'day')})` : '';
+        const critical = uniq(lines.filter(l => l.group === 'critical').map(l => l.rname));
+        const icuL = [];
+        if (nursing && spec) icuL.push('Round-the-clock specialised nursing care with daily specialist medical supervision was provided.');
+        else if (nursing) icuL.push('Round-the-clock specialised nursing care was provided.');
+        else if (spec) icuL.push('Daily specialist medical supervision was provided.');
+        const vtxt = `${sup.vent && sup.vent.days ? ` (${plural(sup.vent.days, 'day')})` : ''}${sup.ventO2 ? ', with oxygen delivered through the ventilator' + dd(sup.ventO2) : ''}`;
+        if (intubated && ventilated) icuL.push(`The patient was intubated and mechanically ventilated${vtxt}.`);
+        else if (ventilated) icuL.push(`The patient received mechanical ventilatory support${vtxt}.`);
+        else if (intubated) icuL.push('The airway was secured with an endotracheal tube.');
+        if (sup.o2) icuL.push(`Supplemental oxygen therapy was given${dd(sup.o2)}.`);
+        if (sup.monitor) icuL.push(`Continuous cardiac and vital-signs monitoring was maintained${dd(sup.monitor)}.`);
+        if (sup.pump) icuL.push(`Fluids and medications were delivered through infusion / syringe pumps${dd(sup.pump)}.`);
+        if (critical.length) icuL.push(`Hemodynamic support with vasoactive / emergency drugs: ${e(critical.join(', '))}.`);
+        if (sup.mattress) icuL.push(`An air mattress was used for pressure-ulcer prevention${dd(sup.mattress)}.`);
+        if (segs.some(s => s.kind === 'icu') || icuL.length) { out.push(sec('ICU course:')); icuL.forEach(t => out.push(ln(t))); }
+
+        // 5) dated procedures
+        const ev = [], add = (d, t) => ev.push({ d: d || '', t });
+        if (sup.cvp) (sup.cvp.dates.length ? uniq(sup.cvp.dates) : ['']).forEach(d => add(d, 'central venous catheter inserted' + (sup.cvp.times > 1 ? ` (x${sup.cvp.times})` : '')));
+        if (sup.shock) (sup.shock.dates.length ? uniq(sup.shock.dates) : ['']).forEach(d => add(d, 'cardiac defibrillation (resuscitation)' + (sup.shock.times > 1 ? ` (x${sup.shock.times})` : '')));
+        lines.filter(l => l.group === 'specialty' && /تركيب|قسطرة|انبوبة صدرية|غسيل|البذل|جلسة غسيل/.test(l.name)).forEach(l => add(l.date, l.rname));
+        lines.filter(l => l.group === 'procedures' && canonType(l.type) !== 'O.R').forEach(l => add(l.date, l.rname));
+        const evBy = new Map();
+        ev.forEach(x => { if (!evBy.has(x.d)) evBy.set(x.d, new Set()); evBy.get(x.d).add(x.t); });
+        if (evBy.size) {
+            out.push(sec('Procedures:'));
+            [...evBy.keys()].sort().forEach(d => out.push(ln(`${d ? 'On ' + D(d) + ': ' : ''}${e(cap([...evBy.get(d)].join('; ')))}.`)));
+        }
+
+        // 6) daily course
+        const days = new Map();
+        const get = d => { if (!days.has(d)) days.set(d, { labs: [], path: [], img: [], drugs: {}, blood: [], other: [], supplies: false }); return days.get(d); };
+        lines.forEach(l => {
+            if (!l.date) return;
+            const g = l.group;
+            if (g === 'accommodation' || g === 'procedures') return;
+            if (g === 'consult' && /رعاية طبية|إشراف طبي استشاري/.test(l.name)) return;                 // daily-care / anaesthesia-supervision fee lines are billing, not clinical events
+            if (g === 'specialty' && /تركيب|قسطرة|انبوبة صدرية|غسيل|البذل|جلسة غسيل/.test(l.name)) return;  // already under «Procedures»
+            const x = get(l.date);
+            if (g === 'labs') x.labs.push({ raw: l.rawName, name: tidy(l.rname) });
+            else if (g === 'pathology') x.path.push(l.rname);
+            else if (g === 'radiology') x.img.push(l.rname);
+            else if (g === 'blood') { if (!/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)) x.blood.push(l.rname); }
+            else if (g === 'supplies') x.supplies = true;
+            else if (g === 'consult' || g === 'specialty' || g === 'other') x.other.push(l.rname);
+            else if (g === 'anesthesia' && byOr.size) return;                                           // shown under «Operation»
+            else (x.drugs[g] = x.drugs[g] || new Set()).add(l.rname);
+        });
+        const dayHtml = x => {
+            const p = [];
+            if (x.labs.length) p.push(ln(`<b>Investigations:</b> ${e(labText(x.labs))}.`));
+            if (x.path.length) p.push(ln(`<b>Pathology:</b> ${e(uniq(x.path).join(', '))}.`));
+            if (x.img.length) p.push(ln(`<b>Imaging / diagnostics:</b> ${e(uniq(x.img).join(', '))}.`));
+            const tt = treatText(x.drugs); if (tt) p.push(ln(`<b>Treatment:</b> ${e(tt)}.`));
+            if (x.blood.length) p.push(ln(`<b>Blood products:</b> ${e(uniq(x.blood).join(', '))}.`));
+            if (x.other.length) p.push(ln(`<b>Consultations / therapies:</b> ${e(uniq(x.other).join(', '))}.`));
+            if (x.supplies) p.push(ln('<b>Medical supplies:</b> consumed.'));
+            return p.join('');
+        };
+        const dates = [...days.keys()].sort(), blocks = [];
+        dates.forEach(d => {
+            const h = dayHtml(days.get(d)), last = blocks[blocks.length - 1];
+            if (!h) return;                                   // e.g. the day of surgery that only had anaesthetics (already under «Operation»)
+            if (last && last.h === h && Date.parse(d) - Date.parse(last.to) === 86400000) last.to = d; else blocks.push({ from: d, to: d, h });
+        });
+        if (blocks.length) {
+            out.push(sec('Plan of treatment and daily course:'));
+            blocks.forEach(b => out.push(`<div class="enc"><div class="dt">${b.from === b.to ? 'On ' + D(b.from) : 'From ' + D(b.from) + ' to ' + D(b.to)}</div>${b.h}</div>`));
+        }
+
+        // 7) nursing care & procedures shown by the supplies
+        const done = SUPPLY_RULES.filter(r => lines.some(l => l.group === 'supplies' && r[2].test(l.rawName))).map(r => r[1]);
+        const anySupplies = lines.some(l => l.group === 'supplies');
+        if (anySupplies) {
+            out.push(sec('Nursing care and procedures:'));
+            out.push(ln(done.length ? `The supplies consumed reflect: ${e(joinAnd(done))}. The patient consumed the required medical supplies during hospitalization.`
+                : 'The patient consumed the required medical supplies during hospitalization.'));
+        }
+
+        // 8) summary
+        const nLab = lines.filter(l => l.group === 'labs').length, nImg = lines.filter(l => l.group === 'radiology').length;
+        const nDrug = uniq(lines.filter(l => !['labs', 'radiology', 'pathology', 'blood', 'procedures', 'consult', 'specialty', 'accommodation', 'supplies', 'other', 'contrast'].includes(l.group)).map(l => l.rname)).length;
+        const nBlood = lines.filter(l => l.group === 'blood' && !/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)).length;
+        const bits = [];
+        if (dayOf('icu')) bits.push(`${plural(dayOf('icu'), 'day')} of intensive care`);
+        if (dayOf('imc')) bits.push(`${plural(dayOf('imc'), 'day')} of intermediate care`);
+        if (dayOf('ward')) bits.push(`${plural(dayOf('ward'), 'day')} of inpatient care`);
+        if (dayOf('nicu')) bits.push(`${plural(dayOf('nicu'), 'day')} of incubator care`);
+        if (orDates.length) bits.push(orDates.length === 1 ? 'a surgical operation' : `${orDates.length} operative sessions`);
+        if (ventilated) bits.push('mechanical ventilatory support'); else if (intubated) bits.push('airway management');
+        if (sup.monitor) bits.push('continuous monitoring');
+        if (nDrug) bits.push(`${plural(nDrug, 'medication')}`);
+        if (nLab) bits.push(`${plural(nLab, 'laboratory investigation')}`);
+        if (nImg) bits.push(`${plural(nImg, 'imaging / diagnostic study')}`.replace('studys', 'studies'));
+        if (nBlood) bits.push(`${plural(nBlood, 'blood-product unit')}`);
+        if (bits.length) { out.push(sec('Summary:')); out.push(ln(`During the hospital stay the patient received ${e(joinAnd(bits))}.`)); }
+        return out.join('');
     }
 
     function buildApprovalReportHtml(approval, logoUrl, preview) {
         const enc = new Map();                                // service_date → { group → Set(names), supplies }
         const stays = [];
+        const lines = [];                                     // v10: every dispensed line with its report group (drives the inpatient / ICU / O.R. report)
+        const icu = { core: [], dev: {} };
         const today = U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
         for (const t of Object.values(approval.purchases_by_type || {})) {
             for (const it of t.items) {
+                icuCollect(icu, t.type_name, it);
                 const date = /^\d{4}-\d{2}-\d{2}/.test(it.service_date) ? it.service_date.slice(0, 10) : '';
                 if (it.stay_from && it.stay_to) stays.push([it.stay_from.slice(0, 10), it.stay_to.slice(0, 10)]);
-                if (!date) continue;
                 const g = reportClassify(t.type_name, it.item_name, it.med_class);
+                lines.push({ group: g, name: String(it.item_name || ''), rawName: String(it.item_name || ''), rname: reportName(it.item_name), type: t.type_name, date,
+                    from: it.stay_from ? it.stay_from.slice(0, 10) : '', to: it.stay_to ? it.stay_to.slice(0, 10) : '', qty: Number(it.quantity) || 0 });
+                if (!date) continue;
                 if (!enc.has(date)) enc.set(date, { supplies: false, groups: {} });
                 const e = enc.get(date);
                 if (g === 'supplies') { e.supplies = true; continue; }
@@ -1090,6 +1463,8 @@
             if (last && f <= last[1]) { if (t > last[1]) last[1] = t; } else adm.push([f, t]);
         }
         const inpatient = adm.length > 0;
+        const hasOR = lines.some(l => canonType(l.type) === 'O.R');
+        const stayCase = inpatient || hasOR;                  // v10: inpatient / ICU / O.R. → written report
         const dates = [...enc.keys()].sort();
         if (!inpatient) dates.reverse();                      // outpatient: newest first · inpatient: oldest first
         const pid = parseNationalId(approval.patient_national_id);
@@ -1121,6 +1496,11 @@
             </div>`;
         }
         const admission = adm.map(([f, t]) => `<div class="ln">Pt admitted on ${dmy(f)} then discharged on ${dmy(t)}</div>`).join('');
+        // ICU: the intensive-care period(s) and the support given, taken from the saved ICU residence lines
+        const dayCount = (f, t) => Math.max(1, Math.round((Date.parse(t) - Date.parse(f)) / 86400000));
+        const icuPeriods = mergeIntervals(icu.core).map(([f, t]) => { const n = dayCount(f, t); return `<div class="ln"><b>ICU:</b> Pt was managed in the Intensive Care Unit from ${dmy(f)} to ${dmy(t)} (${n} day${n === 1 ? '' : 's'}) with 24-hour nursing care and daily specialist medical supervision.</div>`; }).join('');
+        const icuSupport = Object.keys(icu.dev).length
+            ? `<div class="ln"><b>ICU support:</b> ${Object.entries(icu.dev).map(([k, v]) => esc(k) + (v.days ? ` (${v.days} day${v.days === 1 ? '' : 's'})` : v.times > 1 ? ` (x${v.times})` : '')).join(', ')}</div>` : '';
         return `<div class="page-break mr">
             <table class="mrwrap"><thead><tr><td class="mrhead">Medical report — ${esc(approval.patient_name)} — ID ${esc(approval.patient_national_id)} — Approval ${esc(approval.approval_number)}</td></tr></thead><tbody><tr><td class="mrbody">
                 <div class="mrlogo"><img src="${logoUrl}" alt="Logo"></div>
@@ -1129,10 +1509,10 @@
                     <tr>${idRow('Age', pid.ageText)}${idRow('Sex', pid.sex)}</tr>
                     <tr>${idRow('Nationality', 'Egyptian')}${idRow('Approval no.', approval.approval_number)}</tr></table>
                 <div class="ln"><b>Diagnosis:</b> ${dx ? esc(dx) : '<span class="dxblank">&nbsp;</span>'}</div>
-                ${admission}
+                ${stayCase ? stayReportBody(lines, adm, pid) : `${admission}${icuPeriods}${icuSupport}
                 <div class="ln hd"><b>Pt came to hospital at:</b></div>
                 ${encounters}
-                ${closing}
+                ${closing}`}
                 ${warn.length ? `<div class="mrwarn">${warn.map(esc).join(' · ')}</div>` : ''}
                 <div class="mrsign"><div class="sg">DOCTOR signature</div><div class="stamp">GRI-E stamp</div></div>
             </td></tr></tbody></table></div>`;
@@ -1156,7 +1536,7 @@
         .pv-mark { position: fixed; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 9999; }
         .pv-mark span { font-size: 80px; font-weight: bold; color: rgba(200,0,0,.12); transform: rotate(-25deg); white-space: nowrap; }
         html, body { height: auto; } body > *:last-child { page-break-after: avoid; break-after: avoid; }`;
-    window.HIMedicalReport = { buildApprovalReportHtml, classify: reportClassify, classifyMedication, parseNationalId, reportName, reportIssues, canonType };
+    window.HIMedicalReport = { buildApprovalReportHtml, stayReportBody, classify: reportClassify, classifyMedication, parseNationalId, reportName, reportIssues, canonType };
 
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
         opts = opts || {};
