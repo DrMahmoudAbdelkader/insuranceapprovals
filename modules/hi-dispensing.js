@@ -1,6 +1,8 @@
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
+ * v4.18 — MOVE A SAVED BILL: «⇄ نقل إلى موافقة أخرى» button in the history panel of an approval (beside «صرف جديد من هذا الصرف» / «تعديل هذا الصرف نفسه») moves all its lines to another approval of the SAME patient (logged in the edit trail).
+ * v4.17 — REPEAT BILL FOR A PERIOD: «🔁 تكرار نفس الصرف يوميًا حتى» under the dispensing date saves the same cart once for every day from the start date to the end date, in one request.
  * v4.16 — RESTORED: Tab on the approval box jumps straight to the item search (window-level capture listener, auto-picks a single approval, retries focus; isShown no longer fails for position:fixed parents).
  * v4.15 — (1) APPROVAL PICKER: option text now starts with the EXPIRY DATE (+ days left) and a shortened description; the full description + expiry badge show in the panel under the select.
  *        (2) PRICE RANGE FILTER «من / إلى» + sort next to the item search (price used = hi_price, else public_price; items without a price are hidden while a price limit is set).
@@ -379,7 +381,7 @@
 
     function relabelDispenseDate() {
         const inp = $('purchaseDate'); if (!inp) return;
-        mountDateField();
+        mountDateField(); mountRangeBox();
         let lb = document.querySelector('label[for="purchaseDate"]');
         if (!lb && inp.parentNode) lb = inp.parentNode.querySelector('label');
         if (lb && !lb.dataset.hiRelabeled) {
@@ -477,6 +479,7 @@
         _histGroups.forEach(g => {
             const first = g.rows.reduce((a, r) => (a == null || pnum(r.id) < pnum(a.id)) ? r : a, null);
             if (first) { g.by = first.by; g.byId = first.byId; }
+            { const me = window.currentUser?.user?.id || null; g.mine = !!(me && g.byId && String(g.byId) === String(me)); }
             const ed = g.rows.filter(r => r.editedAt).sort((a, b) => String(b.editedAt).localeCompare(String(a.editedAt)))[0];
             g.edit = ed ? { by: ed.editedBy, at: ed.editedAt } : null;
         });
@@ -495,6 +498,7 @@
                 ${g.edit ? `<span class="m pe-edited">✏️ آخر تعديل: <b>${e(g.edit.by)}</b> · ${e(AUD.cairoTime(g.edit.at))}</span>` : ''}
                 <button type="button" class="pe-recall pe-recall-new" data-act="recall" data-mode="copy" data-gi="${gi}">📋 صرف جديد من هذا الصرف</button>
                 <button type="button" class="pe-recall" data-act="recall" data-mode="edit" data-gi="${gi}">✏️ تعديل هذا الصرف نفسه</button>
+                ${g.mine || isAdminUser() ? `<button type="button" class="pe-recall pe-recall-move" data-act="movebill" data-gi="${gi}" title="نقل هذا الصرف إلى موافقة أخرى لنفس المريض">⇄ نقل إلى موافقة أخرى</button>` : ''}
               </div>
               <div class="pe-bill-body" id="hiBill${gi}" style="display:none">${detail(g)}</div>
             </div>`;
@@ -825,6 +829,8 @@
         .pe-recall:hover{background:#fde68a}
         .pe-recall-new{border-color:#6ee7b7;background:#d1fae5;color:#065f46}
         .pe-recall-new:hover{background:#a7f3d0}
+        .pe-recall-move{border-color:#a5b4fc;background:#e0e7ff;color:#3730a3}
+        .pe-recall-move:hover{background:#c7d2fe}
         #hiEditBanner{margin:10px 0;padding:10px 14px;border:2px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:12px;font-size:13px;font-weight:700;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
         #hiEditBanner button{border:1px solid #d97706;background:#fff;color:#92400e;border-radius:8px;padding:4px 12px;font-weight:800;cursor:pointer}
         .pe-ln-saved{display:inline-block;margin-inline-start:6px;font-size:10.5px;font-weight:800;background:#e0e7ff;color:#3730a3;border-radius:6px;padding:1px 6px}
@@ -1212,7 +1218,7 @@
         _lastVariant = ''; _ddView = null;
         resetHistory('');
         renderCartTable();
-        mountDateField(); resetDispenseDate();                      // v4.7: NO default of today — only the year is filled, the user must complete the date on purpose
+        mountDateField(); mountRangeBox(); resetDispenseDate();                      // v4.7: NO default of today — only the year is filled, the user must complete the date on purpose
         loadBundles().then(renderBundleBox).catch(() => {});        // v4.7: one-click bundles
         try { renderIcuBox(); } catch (e) { console.warn('icu box', e); }   // v4.16: ICU quick panel
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
@@ -1888,6 +1894,7 @@
 
     // «what is still missing before saving» next to the save button
     function updateReady() {
+        try { rangeSync(); } catch (_) { /* box not mounted yet */ }
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]'); if (!btn || !btn.parentNode) return;
         let el = $('hiReady');
         if (!el) { el = document.createElement('div'); el.id = 'hiReady'; el.dir = 'rtl'; btn.parentNode.insertBefore(el, btn); }
@@ -2309,6 +2316,66 @@
     }
 
     // ── Submit ───────────────────────────────────────────────────────────────
+    // ══ v4.17 · REPEAT THE SAME BILL FOR EVERY DAY OF A PERIOD ══
+    // Tick «تكرار نفس الصرف يوميًا حتى», type the END month/day (year = year of the start date) → on save the cart is written once for
+    // EVERY date from the dispensing date to the end date (inclusive), all in ONE request (all days saved or none).
+    const RANGE_MAX_DAYS = 92;
+    function addDaysISO(iso, n) { const [y, m, d] = iso.split('-').map(Number); const dt = new Date(Date.UTC(y, m - 1, d + n)); return dt.toISOString().slice(0, 10); }
+    function datesBetween(a, b) { const out = []; for (let d = a; d <= b && out.length <= RANGE_MAX_DAYS + 1; d = addDaysISO(d, 1)) out.push(d); return out; }
+    function rangeEnd() {                                            // → { on, end } ; end = '' until a real date is typed
+        const on = !!($('hiRepOn') && $('hiRepOn').checked && !_edit);
+        const start = ($('purchaseDate') && $('purchaseDate').value) || '';
+        const m = (($('hiRepM') || {}).value || '').replace(/\D/g, ''), d = (($('hiRepD') || {}).value || '').replace(/\D/g, '');
+        const y = /^\d{4}/.test(start) ? start.slice(0, 4) : String(new Date().getFullYear());
+        const end = (m.length === 2 && d.length === 2) ? `${y}-${m}-${d}` : '';
+        return { on, end: isRealISO(end) ? end : '' };
+    }
+    function rangeSync() {
+        const box = $('hiRepBox'); if (!box) return;
+        const on = $('hiRepOn').checked && !_edit;
+        $('hiRepOn').disabled = !!_edit;
+        $('hiRepFields').style.display = on ? 'inline-flex' : 'none';
+        const info = $('hiRepInfo'), r = rangeEnd(), start = ($('purchaseDate') || {}).value || '', n = cart().length;
+        let t = '', bad = false;
+        if (_edit) t = 'غير متاح أثناء تعديل صرف سابق';
+        else if (on) {
+            if (!r.end) { t = 'اكتب الشهر واليوم الأخيرين'; bad = true; }
+            else if (!isRealISO(start)) { t = 'أكمل تاريخ بداية الصرف أولاً'; bad = true; }
+            else if (r.end < start) { t = 'تاريخ النهاية قبل تاريخ البداية'; bad = true; }
+            else {
+                const days = datesBetween(start, r.end).length;
+                if (days > RANGE_MAX_DAYS) { t = `الحد الأقصى ${RANGE_MAX_DAYS} يومًا`; bad = true; }
+                else t = `سيُحفظ ${days} يومًا (${fmtDMY(start)} ← ${fmtDMY(r.end)}) × ${n} بند = ${days * n} سطر`;
+            }
+        }
+        info.textContent = t; info.style.color = bad ? '#dc2626' : '#047857';
+    }
+    function mountRangeBox() {
+        if ($('hiRepBox')) return;
+        const anchor = $('hiDateHint') || $('hiDateWrap'); if (!anchor || !anchor.parentNode) return;
+        const box = document.createElement('div'); box.id = 'hiRepBox'; box.dir = 'rtl';
+        box.style.cssText = 'margin:6px 0;padding:8px 10px;border:1px dashed #94a3b8;border-radius:8px;background:#f8fafc;font-size:13px';
+        box.innerHTML = '<label style="font-weight:700;cursor:pointer"><input type="checkbox" id="hiRepOn" style="margin-left:6px">🔁 تكرار نفس الصرف يوميًا حتى تاريخ</label> ' +
+            '<span id="hiRepFields" dir="ltr" style="display:none;gap:4px;align-items:center;margin-right:8px">' +
+            '<input id="hiRepM" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="MM" autocomplete="off" aria-label="شهر النهاية" style="width:44px;text-align:center">' +
+            '<span>-</span><input id="hiRepD" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="DD" autocomplete="off" aria-label="يوم النهاية" style="width:44px;text-align:center"></span>' +
+            '<div id="hiRepInfo" style="margin-top:4px;font-weight:700"></div>';
+        anchor.parentNode.insertBefore(box, anchor.nextSibling);
+        const M = $('hiRepM'), D = $('hiRepD');
+        const norm2 = (el, max, next) => {
+            let v = el.value.replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/\D/g, '');
+            if (v.length === 1 && +v > (max === 12 ? 1 : 3)) v = '0' + v;
+            if (v.length >= 2) { v = v.slice(0, 2); if (+v > max) v = String(max); if (v === '00') v = '01'; if (next) next.focus(); }
+            el.value = v; rangeSync();
+        };
+        M.addEventListener('input', () => norm2(M, 12, D)); D.addEventListener('input', () => norm2(D, 31, null));
+        [M, D].forEach(el => el.addEventListener('focus', () => setTimeout(() => { try { el.select(); } catch (_) { /* ignore */ } }, 0)));
+        $('hiRepOn').addEventListener('change', () => { rangeSync(); if ($('hiRepOn').checked) M.focus(); updateReady(); });
+        document.addEventListener('input', ev => { if (ev.target && ev.target.id === 'purchaseDate') rangeSync(); });
+        rangeSync();
+    }
+    function resetRangeBox() { if (!$('hiRepBox')) return; $('hiRepOn').checked = false; $('hiRepM').value = ''; $('hiRepD').value = ''; rangeSync(); }
+
     async function submitMultiPurchase() {
         if (_submitting) return;
         const approvalId  = U.intId($('purchaseApproval').value);
@@ -2332,6 +2399,19 @@
         const edited = items.filter(i => i.list_price != null && round2(i.unit_price) !== round2(i.list_price)).length;
         if (edited && !confirm(`${edited} بند بسعر مختلف عن السعر المقترح من القائمة. هل راجعتها وتريد المتابعة؟`)) return;
 
+        // v4.17: repeat for every day of the period
+        const RG = rangeEnd();
+        let dates = [serviceDate];
+        if (RG.on) {
+            if (!RG.end)                 { U.toast('أدخل شهر ويوم نهاية الفترة (أو ألغِ خيار التكرار اليومي)', 'error'); if ($('hiRepM')) $('hiRepM').focus(); return; }
+            if (RG.end < serviceDate)    { U.toast('تاريخ نهاية الفترة قبل تاريخ البداية', 'error'); return; }
+            dates = datesBetween(serviceDate, RG.end);
+            if (dates.length > RANGE_MAX_DAYS) { U.toast(`الفترة أطول من ${RANGE_MAX_DAYS} يومًا — قسّمها على دفعتين`, 'error'); return; }
+            if (items.some(i => i.stay_from || i.stay_to)) { U.toast('لا يمكن تكرار بند فترة إقامة يوميًا (سيتداخل). أزل بند الإقامة أو ألغِ التكرار', 'error'); return; }
+            if (RG.end > U.localISODate() && !confirm('تاريخ نهاية الفترة في المستقبل. هل تريد المتابعة؟')) return;
+            if (!confirm(`سيتم حفظ نفس ${items.length} بند لكل يوم من ${serviceDate} إلى ${RG.end}\n= ${dates.length} فاتورة منفصلة (${dates.length * items.length} سطر).\n\nهل تريد المتابعة؟`)) return;
+        }
+
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]');
         const btnHtml = btn ? btn.innerHTML : '';
         _submitting = true;
@@ -2342,7 +2422,7 @@
             // the approval may have expired / been cancelled since it was selected
             const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,expiry_date&id=eq.${approvalId}`, { headers: window.getHeaders() });
             const ap = chk.data && chk.data[0];
-            const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < serviceDate);
+            const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < dates[dates.length - 1]);
             if (lapsed) {
                 // only admins may record purchases on an expired approval (a cancelled one is never allowed)
                 const cancelled = !ap || /^(cancel+ed|rejected|deleted)$/i.test(String(ap.status || ''));
@@ -2368,13 +2448,13 @@
             // every row of one bulk insert must carry the same keys; the v4.2 columns are sent only when a line needs them
             // (so ordinary dispensing keeps working even before the SQL migration has been applied)
             const needsExt = items.some(i => i.custom_type_id || i.stay_from);
-            const purchases = items.map(item => {
+            const purchases = dates.flatMap(dt => items.map(item => {
                 const row = {
                     approval_id:     approvalId,
                     service_item_id: item.service_item_id || null,
                     quantity:        item.quantity,
                     unit_price:      item.unit_price,
-                    service_date:    serviceDate,
+                    service_date:    dt,
                     created_by:      uid
                 };
                 if (needsExt) {
@@ -2384,7 +2464,7 @@
                     row.stay_to          = item.stay_to || null;
                 }
                 return row;
-            });
+            }));
 
             // one request = one transaction: all lines are saved or none are
             await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, purchases,
@@ -2392,7 +2472,8 @@
             saved = true;
             logDispensing(items);                                      // v4.11: today's counters + recent patients
 
-            U.toast(`تم تسجيل ${items.length} صنف بنجاح`, 'success');
+            U.toast(dates.length > 1 ? `تم تسجيل ${items.length} صنف × ${dates.length} يومًا (${purchases.length} سطر) بنجاح` : `تم تسجيل ${items.length} صنف بنجاح`, 'success');
+            resetRangeBox();
             _copyFrom = null; editBanner();
             window.cartItems = [];
             _lastVariant = '';
@@ -2465,6 +2546,7 @@
                 if (a === 'reload')    { refreshServiceCatalog(); return; }
                 if (a === 'back')      { backOneStep(); return; }
                 if (a === 'togglehist') { toggleHistory(act); return; }
+                if (a === 'movebill')  { ev.stopPropagation(); moveHistBill(parseInt(act.dataset.gi, 10)); return; }
                 if (a === 'recall')    { ev.stopPropagation(); recallPurchases(parseInt(act.dataset.gi, 10), act.dataset.mode); return; }
                 if (a === 'togglebill') { const bill = act.closest('.pe-bill'), body = $('hiBill' + act.dataset.gi); if (bill && body) { const open = body.style.display === 'none'; body.style.display = open ? 'block' : 'none'; bill.classList.toggle('open', open); } return; }
                 if (a === 'canceledit') { exitEdit(true); return; }
@@ -2790,6 +2872,7 @@
     function describeEdit(c) {
         const e = U.escapeHtml, out = [];
         if (!c) return '';
+        if (c.moved) out.push(`⇄ نُقلت الفاتورة من الموافقة <b>${e(c.moved[0] || '—')}</b> ← <b>${e(c.moved[1] || '—')}</b>`);
         if (c.date) out.push(`تاريخ الصرف: ${e(c.date[0] || '—')} ← <b>${e(c.date[1])}</b>`);
         (c.added || []).forEach(a => out.push(`➕ إضافة: ${e(a.name)} × ${e(a.qty)} بسعر ${e(money2(a.price))}`));
         (c.removed || []).forEach(a => out.push(`🗑 حذف: ${e(a.name)} × ${e(a.qty)} بسعر ${e(money2(a.price))}`));
@@ -2815,6 +2898,91 @@
             b.log = '<div class="hb-m">سجل التعديلات التفصيلي غير مفعّل بعد (نفّذ hi_purchase_edit_log.sql) — المعروض أعلاه هو آخر تعديل فقط.</div>';
         }
         box.innerHTML = b.log;
+    }
+
+    // ══ v4.18 · MOVE A SAVED BILL TO ANOTHER APPROVAL OF THE SAME PATIENT ══
+    // Only the approval_id of the bill's lines changes (date, items, quantities, prices, creator, created_at stay) → the bill keeps its identity.
+    // Allowed targets: other approvals of the SAME patient, never a cancelled one; non-admins: only approvals still valid on the bill's dispensing date.
+    function closeMoveBill() { const o = $('hiMvOverlay'); if (o) o.remove(); }
+    async function openMoveDialog(b, after) {
+        if (!b) return;
+        if (!canEditBill(b)) { U.toast('يمكنك نقل فواتيرك فقط', 'warning'); return; }
+        if (!b.patientId) { U.toast('تعذر تحديد مريض هذه الفاتورة', 'error'); return; }
+        closeMoveBill();
+        const e = U.escapeHtml, today = U.localISODate(), admin = isAdminUser();
+        const ov = document.createElement('div'); ov.id = 'hiMvOverlay'; ov.dir = 'rtl';
+        ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px';
+        ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:560px;width:100%;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,.3);font-size:14px">
+            <div style="font-weight:900;font-size:16px;margin-bottom:6px">⇄ نقل الفاتورة إلى موافقة أخرى</div>
+            <div style="color:#475569;margin-bottom:10px">المريض: <b>${e(b.patientName || '—')}</b><br>الفاتورة: صرف <b>${e(b.date || '—')}</b> · ${b.lines.length} بند · <b>${e(money2(b.total))}</b><br>الموافقة الحالية: <b>${e(b.approvalNo || ('#' + b.approvalId))}</b></div>
+            <div id="hiMvBody" class="pe-hint">جارٍ تحميل موافقات المريض…</div>
+            <div style="display:flex;gap:8px;justify-content:flex-start;margin-top:14px">
+              <button type="button" id="hiMvOk" class="hb-act" style="background:#16a34a;color:#fff" disabled>✔ نقل الفاتورة</button>
+              <button type="button" id="hiMvCancel" class="hb-act">إلغاء</button></div></div>`;
+        document.body.appendChild(ov);
+        $('hiMvCancel').onclick = closeMoveBill;
+        ov.addEventListener('mousedown', ev => { if (ev.target === ov) closeMoveBill(); });
+        let targets = [];
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,expiry_date,status&patient_id=eq.${U.intId(b.patientId)}&order=issue_date.desc,id.desc&limit=200`, { headers: window.getHeaders() });
+            targets = (r.data || []).filter(a => String(a.id) !== String(b.approvalId) && !/^(cancel+ed|rejected|deleted)$/i.test(String(a.status || '')));
+            if (!admin) targets = targets.filter(a => a.status === 'active' && (!a.expiry_date || a.expiry_date >= (b.date || today)));
+        } catch (er) { $('hiMvBody').innerHTML = '<span style="color:#dc2626">تعذر تحميل الموافقات: ' + e(U.errMsg(er)) + '</span>'; return; }
+        if (!targets.length) { $('hiMvBody').innerHTML = '<span style="color:#b45309">لا توجد موافقة أخرى مناسبة لنفس المريض' + (admin ? '' : ' (سارية في تاريخ هذا الصرف)') + '.</span>'; return; }
+        $('hiMvBody').className = '';
+        $('hiMvBody').innerHTML = '<label style="font-weight:700">انقل إلى الموافقة:</label><select id="hiMvSel" style="width:100%;margin-top:4px;padding:8px;border:1px solid #cbd5e1;border-radius:8px"><option value="">— اختر الموافقة —</option>' +
+            targets.map(a => `<option value="${e(a.id)}" data-no="${e(a.approval_number || '')}" data-exp="${e(a.expiry_date || '')}">${e(approvalLabel(a, today).full)}${a.status !== 'active' ? ' [' + e(a.status || '') + ']' : ''}</option>`).join('') +
+            '</select><div style="margin-top:8px;color:#b45309;font-size:12.5px">⚠ إذا كانت الفاتورة قد أُدرجت في مطالبة أو تقرير مُرسل، فالنقل لا يحدّثه تلقائيًا. يُسجَّل النقل في سجل تعديلات الفاتورة.</div>';
+        const sel = $('hiMvSel'), ok = $('hiMvOk');
+        sel.onchange = () => { ok.disabled = !sel.value; };
+        ok.onclick = async () => {
+            const opt = sel.options[sel.selectedIndex]; if (!sel.value) return;
+            const newId = U.intId(sel.value), newNo = opt.dataset.no || ('#' + newId), exp = opt.dataset.exp || '';
+            if (exp && b.date && exp < b.date && !confirm(`⚠ الموافقة ${newNo} تنتهي ${exp} قبل تاريخ هذا الصرف (${b.date}). هل تريد النقل رغم ذلك؟`)) return;
+            if (!confirm(`نقل فاتورة صرف ${b.date} (${b.lines.length} بند، ${money2(b.total)})\nمن الموافقة ${b.approvalNo || ('#' + b.approvalId)}\nإلى الموافقة ${newNo}؟`)) return;
+            ok.disabled = true; ok.textContent = '⏳ جارٍ النقل...';
+            try {
+                const ids = b.rows.map(r => U.intId(r.id));
+                // advisory: overlapping stay periods of the same service on the target approval
+                try {
+                    const own = (await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id,stay_from,stay_to&id=in.(${ids.join(',')})&stay_from=not.is.null`, { headers: window.getHeaders() })).data || [];
+                    if (own.length) {
+                        const ex = (await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id,stay_from,stay_to&approval_id=eq.${newId}&stay_from=not.is.null&limit=2000`, { headers: window.getHeaders() })).data || [];
+                        const ov2 = (x, y) => (x.stay_from < y.stay_to && y.stay_from < x.stay_to) || (x.stay_from === y.stay_from && x.stay_to === y.stay_to);
+                        const clash = own.filter(n => ex.some(o => String(o.service_item_id) === String(n.service_item_id) && ov2(o, n)));
+                        if (clash.length && !confirm(`⚠ ${clash.length} بند إقامة يتداخل مع فترات مسجلة سابقًا على الموافقة ${newNo} — النقل سيكرر الفوترة. هل تريد المتابعة؟`)) { ok.disabled = false; ok.textContent = '✔ نقل الفاتورة'; return; }
+                    }
+                } catch (_) { /* column missing / network → advisory only */ }
+                const uid = window.currentUser?.user?.id || null;
+                const stamp = _histHasAudit() ? { last_edited_by: uid, last_edited_at: new Date().toISOString() } : {};
+                const r = await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?id=in.(${ids.join(',')})&approval_id=eq.${U.intId(b.approvalId)}`,
+                    { approval_id: newId, ...stamp }, { headers: { ...window.getHeaders(), Prefer: 'return=representation' } });
+                const n = (r.data || []).length;
+                if (n !== ids.length) throw new Error(`تم نقل ${n} من ${ids.length} سطر فقط (صلاحيات) — راجع الفاتورة`);
+                await logBillEdit(newId, b.at || null, b.date || null, { moved: [b.approvalNo || ('#' + b.approvalId), newNo] });
+                closeMoveBill();
+                U.toast(`تم نقل الفاتورة (${n} سطر) إلى الموافقة ${newNo}`, 'success');
+                _billsAt = 0;
+                if (after) { try { await after(); } catch (e2) { console.warn('after-move refresh failed', e2); } }
+                if (_bills.length) loadBills(true).catch(() => {});
+            } catch (er) {
+                console.error('move bill error', er);
+                U.toast('تعذر نقل الفاتورة: ' + U.errMsg(er), 'error');
+                ok.disabled = false; ok.textContent = '✔ نقل الفاتورة';
+            }
+        };
+    }
+
+    // «⇄ نقل الصرف» inside the history panel of the chosen approval (next to «صرف جديد من هذا الصرف» / «تعديل هذا الصرف نفسه»)
+    function moveHistBill(gi) {
+        const g = _histGroups[gi]; if (!g) return;
+        if (_edit) { U.toast('أنت في وضع تعديل صرف — احفظه أو ألغِه (✖ إلغاء التعديل) قبل النقل', 'warning'); return; }
+        const sel = $('purchaseApproval'), aid = sel && sel.value; if (!aid) return;
+        const opt = sel.options[sel.selectedIndex];
+        const b = { patientId: _curPatient ? _curPatient.id : window.selectedPatientForPurchase, patientName: _curPatient ? _curPatient.name : '',
+            approvalId: aid, approvalNo: (opt && opt.dataset.no) || '', date: g.date, at: g.at, rows: g.rows, lines: g.rows, mine: !!g.mine,
+            total: g.rows.reduce((a, r) => a + pnum(r.qty) * pnum(r.price), 0) };
+        openMoveDialog(b, async () => { _copyFrom = null; editBanner(); await loadHistoryPanel(String(aid)); });
     }
 
     function canEditBill(b) { return !!(b && (b.mine || isAdminUser())); }
@@ -2862,7 +3030,7 @@
             <td class="c hb-nw"><b>${e(money2(b.total))}</b></td>
             <td class="c">${b.mine ? '<span class="hb-me">أنا</span>' : e(b.by)}</td>
             <td class="c">${b.edit ? `<span class="hb-pill">عُدّلت</span><div class="hb-s">${e(b.edit.by || '—')} · ${e(AUD.cairoTime(b.edit.at))}</div>` : '<span class="hb-s">—</span>'}</td>
-            <td class="c">${canEditBill(b) ? `<button type="button" class="hb-act" data-hb="edit" data-bi="${i}">تعديل</button>` : '<span class="hb-s">عرض فقط</span>'}</td>
+            <td class="c hb-nw">${canEditBill(b) ? `<button type="button" class="hb-act" data-hb="edit" data-bi="${i}">تعديل</button>` : '<span class="hb-s">عرض فقط</span>'}</td>
           </tr>
           <tr class="hb-dr" id="hiBillDR${i}" style="display:none"><td colspan="10"><div id="hiBillBody${i}">${billDetail(b, i)}</div></td></tr>`;
     }

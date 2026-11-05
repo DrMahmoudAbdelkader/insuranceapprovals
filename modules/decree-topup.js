@@ -108,7 +108,7 @@
                 { key: 'incl_nodec', label: '🔎 بلا قرار سابق لنفس الخطة — قرارك', test: r => EV_OPEN(r) && needsWork(r) && isInclNoPrev(r) },
                 ...TOPUP_TABS.filter(t => t.key !== 'needs_counts')
                     .map(t => t.key === 'ev_err' ? { ...t, test: r => t.test(r) && !isInclNoPrev(r) } : t)] },
-        ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. يفحص النظام أرشيف DMS كل 24 ساعة: إن وُجدت ورقة مؤرخة في يوم استلام الخطاب أو بعده يستخرجها لك ويحوّل الطلب إلى «تم التصحيح — جاهز للطلب» لتراجعها (إن لم تكن بطاقة سارية اضغط «البطاقة غير سارية» فيعود إلى الانتظار)، وإلا يبقى في «بانتظار بطاقة سارية جديدة». عند إنشاء الطلب تُدرج ورقة الأرشيف الجديدة تلقائياً في ملف المريض.',
+        ID_CARD: { label: 'بطاقة الرقم القومي', short: 'بطاقة', intro: 'خطابات تطلب صورة بطاقة الرقم القومي واضحة وسارية على الوجهين. امسح البطاقة الجديدة وأضفها من شاشة «ملف المريض» (زر 🗂 في كل بطاقة): عند حفظ صفحة مصنّفة «National ID» بعد تاريخ الخطاب ينتقل الطلب تلقائياً إلى «تم التصحيح — جاهز للطلب» (يُفحص كل 24 ساعة أو فوراً بزر «فحص الآن»)، وإلا يبقى في «بانتظار بطاقة سارية جديدة». عند إنشاء الطلب تُستخدم البطاقة الجديدة تلقائياً لأنها في ملف المريض نفسه.',
             tabs: [
                 { key: 'id_open', label: 'بانتظار بطاقة سارية جديدة', test: r => r.status === 'DETECTED' && needsWork(r) },
                 { key: 'id_ready', label: 'تم التصحيح — جاهز للطلب', test: r => isReady(r) && needsWork(r) }, ...COMMON_TABS] }
@@ -124,6 +124,12 @@
     const isInclNoPrev = r => kindOf(r) === 'PREV_INCLUSIVE' && isNoPrevious(r);
     const isContinuous = r => CONTINUOUS_PROTOCOLS.includes(String((r && r.protocol_key) || '').toLowerCase());
     const NO_PREVIOUS_PREFIX = 'لا يوجد قرار سابق';
+    // ID-card letters: the new card should be added through «ملف المريض», but that is a WARNING, never a wall. Same wording as
+    // ID_CARD_WARNING in topup_gate.py / smc-submissions.js. «إنشاء الطلب رغم التنبيه» below creates the request after an OK.
+    const ID_CARD_WARNING = 'بطاقة الرقم القومي الجديدة يجب أن تُضاف عبر «ملف المريض». فحص بطاقة الخطابات الإدارية يقرأ سجل الإضافات، '
+        + 'والبطاقة التي تُعتمد عبر «إرسال طلبات SMC» فقط لا تُسجَّل فيه فيبقى الخطاب بانتظار البطاقة. '
+        + 'إن أنشأت الطلب الآن فسيُرسل بملف المريض كما هو دون ضمان وجود البطاقة الجديدة فيه.';
+    const idCardWaiting = r => kindOf(r) === 'ID_CARD' && isOpenStatus(r) && !r.topup_case_id && !r.id_fixed_at && !!r.plan_id;
     const hasManualInput = r => ((r.manual_decree_numbers || []).length > 0) || ((r.manual_receipt_ids || []).length > 0);
     // no earlier decree of the same plan, the patient lookup finished, nobody typed decrees by hand -> the request goes out NORMALLY
     const isNoPrevious = r => r.evidence_status === 'NO_PREVIOUS_DECREE' && r.lookup_status === 'DONE' && !hasManualInput(r)
@@ -191,10 +197,11 @@
     const F = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' };
     let lookupByCand = new Map();      // candidate id -> decrees read from SMC (decree_topup_lookup_view)
     let manualByCand = new Map();      // candidate id -> requests filed BY HAND on the SMC website, still pending (migration 15, topup_live_checks.py)
-    let liveByCand = new Map();        // candidate id -> decree_topup_live_state row (last manual-request / DMS-archive check)
+    let liveByCand = new Map();        // candidate id -> decree_topup_live_state row (last manual-request / ID-card check)
     const manualOf = r => manualByCand.get(r.id) || [];
     const liveOf = r => liveByCand.get(r.id) || {};
     let pollTimer = null, pollUntil = 0, filterTimer = null;
+    let lastFullAt = 0, loadChain = null, touched = null;   // LOAD FIX: when the last FULL load happened, serialise loads, ids touched by the last click
     const reqDate = r => r.request_submitted_at || r.request_created_at;
     const letterDate = r => letterDateByCase.get(Number(r.source_case_id)) || r.detected_at;
     const inRange = (v, from, to) => {
@@ -271,91 +278,110 @@
     const chunks = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
 
     // ─── data ────────────────────────────────────────────────────────────
-    async function loadData() {
-        const headers = getHeaders();
-        const [ov, pr, inc] = await Promise.all([
-            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=*&order=id.desc&limit=1000`, { headers }),
-            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar&is_active=eq.true&order=priority.asc`, { headers }),
-            // «القرار السابق شامل» has its own view (migration 08, no plan filter); missing view => tab simply empty
-            axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&order=id.desc&limit=1000`, { headers }).catch(() => ({ data: [] }))
-        ]);
-        const inclusiveRows = inc.data || [];
-        rows = (ov.data || []).filter(r => kindOf(r) !== 'PREV_INCLUSIVE').concat(inclusiveRows);
-        protocols = pr.data || [];
-        invoicesByCand = new Map();
-        const ids = rows.map(r => r.id);
-        for (let i = 0; i < ids.length; i += 150) {
-            const chunk = ids.slice(i, i + 150);
-            const res = await axios.get(
-                `${SUPABASE_URL}/rest/v1/decree_topup_invoices?select=id,candidate_id,decree_number,receipt_id,status,signed_source,message,page_count,r2_key,doc_kind&candidate_id=in.(${chunk.join(',')})&order=decree_number.asc,receipt_id.asc`,
-                { headers });
-            for (const inv of res.data || []) {
-                if (!invoicesByCand.has(inv.candidate_id)) invoicesByCand.set(inv.candidate_id, []);
-                invoicesByCand.get(inv.candidate_id).push(inv);
+    // LOAD FIX (v8): this used to re-download EVERYTHING (~120 requests, ~7 MB) after every single click.
+    //   loadData()          -> full load, only when the page opens cold / the user presses «تحديث» / every 3+ min
+    //   loadData([ids])     -> reloads ONLY those candidates (~12 tiny requests) and merges them into memory
+    // loads are serialised: two loads never run at the same time.
+    async function loadData(onlyIds) {
+        if (loadChain) { try { await loadChain; } catch (e) { /* previous load failed; ours still runs */ } }
+        const p = loadDataInner(onlyIds);
+        loadChain = p;
+        try { return await p; } finally { if (loadChain === p) loadChain = null; }
+    }
+    function dropCand(ids) {
+        for (const raw of ids) {
+            for (const id of [raw, Number(raw), String(raw)]) {
+                invoicesByCand.delete(id); doseByCand.delete(id); triageByCand.delete(id);
+                lookupByCand.delete(id); manualByCand.delete(id); liveByCand.delete(id); followupsByCand.delete(id);
             }
         }
+    }
+    async function loadDataInner(onlyIds) {
+        const headers = getHeaders();
+        const partial = Array.isArray(onlyIds) && onlyIds.length > 0 && rows.length > 0;
+        const pull = async (table, select, col, ids, order, size) => {
+            const out = [];
+            for (const ch of chunks(ids, size || 150)) {
+                const res = await axios.get(
+                    `${SUPABASE_URL}/rest/v1/${table}?select=${select}&${col}=in.(${ch.join(',')})${order ? '&order=' + order : ''}`, { headers });
+                out.push(...(res.data || []));
+            }
+            return out;
+        };
+
+        let scope;                                            // the row objects this load is responsible for
+        if (partial) {
+            const want = [...new Set(onlyIds.map(Number))];
+            const list = want.join(',');
+            const [ov, inc] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=*&id=in.(${list})`, { headers }),
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&id=in.(${list})`, { headers }).catch(() => ({ data: [] }))
+            ]);
+            const fresh = (ov.data || []).filter(r => kindOf(r) !== 'PREV_INCLUSIVE').concat(inc.data || []);
+            const gone = new Set(want);
+            rows = rows.filter(r => !gone.has(Number(r.id))).concat(fresh).sort((x, y) => Number(y.id) - Number(x.id));
+            dropCand(want);
+            scope = fresh;
+        } else {
+            const [ov, pr, inc] = await Promise.all([
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=*&order=id.desc&limit=1000`, { headers }),
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar&is_active=eq.true&order=priority.asc`, { headers }),
+                // «القرار السابق شامل» has its own view (migration 08, no plan filter); missing view => tab simply empty
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&order=id.desc&limit=1000`, { headers }).catch(() => ({ data: [] }))
+            ]);
+            rows = (ov.data || []).filter(r => kindOf(r) !== 'PREV_INCLUSIVE').concat(inc.data || []);
+            protocols = pr.data || [];
+            invoicesByCand = new Map(); doseByCand = new Map(); triageByCand = new Map();
+            lookupByCand = new Map(); manualByCand = new Map(); liveByCand = new Map();
+            scope = rows;
+        }
+        const ids = scope.map(r => r.id);
+        if (!ids.length) { if (!partial) lastFullAt = Date.now(); return; }
+
+        for (const inv of await pull('decree_topup_invoices',
+            'id,candidate_id,decree_number,receipt_id,status,signed_source,message,page_count,r2_key,doc_kind',
+            'candidate_id', ids, 'decree_number.asc,receipt_id.asc')) {
+            if (!invoicesByCand.has(inv.candidate_id)) invoicesByCand.set(inv.candidate_id, []);
+            invoicesByCand.get(inv.candidate_id).push(inv);
+        }
         // automatic dose count (migration 12); a missing table just means the feature is not deployed yet
-        doseByCand = new Map();
+        try { for (const d of await pull('decree_topup_dose_calc', '*', 'candidate_id', ids)) doseByCand.set(d.candidate_id, d); }
+        catch (e) { console.warn('[decree-topup] dose calc not loaded (migration 12?)', e); }
+        // why a letter may NOT need a new request (migration 14)
+        try { for (const d of await pull('decree_topup_triage', '*', 'candidate_id', ids)) triageByCand.set(d.candidate_id, d); }
+        catch (e) { console.warn('[decree-topup] triage view not loaded (migration 14?)', e); }
+        // what the "فحص قرارات المريض" job read from SMC (migration 06 view)
         try {
-            for (let i = 0; i < ids.length; i += 150) {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_topup_dose_calc?select=*&candidate_id=in.(${ids.slice(i, i + 150).join(',')})`,
-                    { headers });
-                for (const d of res.data || []) doseByCand.set(d.candidate_id, d);
-            }
-        } catch (e) { console.warn('[decree-topup] dose calc not loaded (migration 12?)', e); }
-        // why a letter may NOT need a new request (migration 14); a missing view just means every open letter is shown as work
-        triageByCand = new Map();
-        try {
-            for (let i = 0; i < ids.length; i += 150) {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_topup_triage?select=*&candidate_id=in.(${ids.slice(i, i + 150).join(',')})`,
-                    { headers });
-                for (const d of res.data || []) triageByCand.set(d.candidate_id, d);
-            }
-        } catch (e) { console.warn('[decree-topup] triage view not loaded (migration 14?)', e); }
-        // what the "فحص قرارات المريض" job read from SMC (migration 06 view; matching is computed live in the DB)
-        lookupByCand = new Map();
-        try {
-            const lids = rows.filter(r => r.lookup_finished_at || r.lookup_status).map(r => r.id);
-            for (let i = 0; i < lids.length; i += 150) {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_topup_lookup_view?select=*&candidate_id=in.(${lids.slice(i, i + 150).join(',')})&order=decree_date.desc.nullslast`,
-                    { headers });
-                for (const d of res.data || []) {
-                    if (!lookupByCand.has(d.candidate_id)) lookupByCand.set(d.candidate_id, []);
-                    lookupByCand.get(d.candidate_id).push(d);
-                }
+            const lids = scope.filter(r => r.lookup_finished_at || r.lookup_status).map(r => r.id);
+            for (const d of await pull('decree_topup_lookup_view', '*', 'candidate_id', lids, 'decree_date.desc.nullslast')) {
+                if (!lookupByCand.has(d.candidate_id)) lookupByCand.set(d.candidate_id, []);
+                lookupByCand.get(d.candidate_id).push(d);
             }
         } catch (e) { console.warn('[decree-topup] lookup view not loaded (migration 06?)', e); }
-        // manual requests filed on the SMC website outside the app + last live-check state (migration 15); missing = feature simply off
-        manualByCand = new Map(); liveByCand = new Map();
+        // manual requests filed on SMC outside the app + last live-check state (migration 15)
         try {
-            for (let i = 0; i < ids.length; i += 150) {
-                const chunk = ids.slice(i, i + 150).join(',');
-                const [mr, lv] = await Promise.all([
-                    axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_manual_requests?select=*&candidate_id=in.(${chunk})&order=request_date.desc.nullslast`, { headers }),
-                    axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_live_state?select=*&candidate_id=in.(${chunk})`, { headers })
-                ]);
-                for (const d of mr.data || []) { if (!manualByCand.has(d.candidate_id)) manualByCand.set(d.candidate_id, []); manualByCand.get(d.candidate_id).push(d); }
-                for (const d of lv.data || []) liveByCand.set(d.candidate_id, d);
+            for (const d of await pull('decree_topup_manual_requests', '*', 'candidate_id', ids, 'request_date.desc.nullslast')) {
+                if (!manualByCand.has(d.candidate_id)) manualByCand.set(d.candidate_id, []);
+                manualByCand.get(d.candidate_id).push(d);
             }
+            for (const d of await pull('decree_topup_live_state', '*', 'candidate_id', ids)) liveByCand.set(d.candidate_id, d);
         } catch (e) { console.warn('[decree-topup] live-check data not loaded (migration 15?)', e); }
-        try { await loadHistory(); }
-        catch (e) { followupsByCand = new Map(); console.warn('[decree-topup] request history not loaded', e); }
+        try { await loadHistory(scope); }
+        catch (e) { if (!partial) followupsByCand = new Map(); console.warn('[decree-topup] request history not loaded', e); }
+        if (!partial) lastFullAt = Date.now();
     }
 
     // Later requests for the same patient (everything created AFTER the declined request), each with its live
     // SMC status and, for admin letters, the letter text. Built like the entry module: the cases table is the
     // complete list, decree_request_case_export adds status/letter detail, and decree_smc_status_tracking is a
     // best-effort source for plan wording and the letter's committee date. Never blocks the page if one fails.
-    async function loadHistory() {
-        followupsByCand = new Map();
-        letterDateByCase = new Map();
+    async function loadHistory(scope) {
+        scope = scope || rows;
+        if (scope === rows) { followupsByCand = new Map(); letterDateByCase = new Map(); }
         const headers = getHeaders();
-        const pids = [...new Set(rows.map(r => r.patient_id).filter(v => v != null))];
+        const pids = [...new Set(scope.map(r => r.patient_id).filter(v => v != null))];
         if (!pids.length) return;
-        const dates = rows.map(r => r.request_created_at || r.request_submitted_at || r.detected_at).filter(Boolean).sort();
+        const dates = scope.map(r => r.request_created_at || r.request_submitted_at || r.detected_at).filter(Boolean).sort();
         const since = dates.length ? `&created_at=gte.${encodeURIComponent(dates[0])}` : '';
 
         const cases = new Map();     // case_id -> merged row
@@ -377,7 +403,7 @@
         } catch (e) { console.warn('[decree-topup] decree_request_case_export not available - status detail limited', e); }
 
         // best effort: plan wording for requests without a saved plan + the admin letter's committee date
-        const wantTracking = new Set(rows.map(r => Number(r.source_case_id)));
+        const wantTracking = new Set(scope.map(r => Number(r.source_case_id)));
         for (const c of cases.values()) if (!(c.reception_display_name || '').trim()) wantTracking.add(c.case_id);
         const rawPlan = new Map();
         try {
@@ -391,7 +417,7 @@
         } catch (e) { console.warn('[decree-topup] decree_smc_status_tracking not available - plan/letter dates limited', e); }
 
         const all = [...cases.values()];
-        for (const r of rows) {
+        for (const r of scope) {
             const from = new Date(r.request_created_at || r.request_submitted_at || r.detected_at || 0).getTime();
             const later = all
                 .filter(o => Number(o.patient_id) === Number(r.patient_id)
@@ -403,9 +429,9 @@
         }
     }
 
-    async function refresh(manual) {
+    async function refresh(manual, onlyIds) {
         try {
-            await loadData();
+            await loadData(manual ? undefined : onlyIds);
             render();
             if (anyLookupActive() && Date.now() > pollUntil) pollUntil = Date.now() + 12 * 60 * 1000;
             schedulePoll();
@@ -667,23 +693,24 @@
               <button data-act="save-mdec" data-id="${r.id}" class="mt-1 px-3 py-1 rounded bg-gray-800 text-white">حفظ وإعادة طلب التقرير</button></label></div></details>` : '';
         const lvv = liveOf(r);
         const idDocs = invs.filter(i => i.doc_kind === 'ID_CARD_NEW' && i.r2_key && i.status !== 'REJECTED');
-        const idCheckLine = lvv.idcard_check_at ? `<div class="text-xs text-gray-600">آخر فحص للأرشيف: ${esc(fmtDate(lvv.idcard_check_at))}${lvv.idcard_message ? ' — ' + esc(lvv.idcard_message) : ''}</div>` : '';
+        const idCheckLine = lvv.idcard_check_at ? `<div class="text-xs text-gray-600">آخر فحص: ${esc(fmtDate(lvv.idcard_check_at))}${lvv.idcard_message ? ' — ' + esc(lvv.idcard_message) : ''}</div>` : '';
         const idBox = kind !== 'ID_CARD' ? '' : r.id_fixed_at ? `
           <div class="p-3 rounded-lg border border-emerald-300 bg-emerald-50 text-sm space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span>${lvv.idcard_state === 'FOUND' ? '🔎 وُجدت في أرشيف DMS أوراق جديدة بعد تاريخ الخطاب' : '✔ تم تصحيح البطاقة'} بتاريخ <b>${esc(fmtDate(r.id_fixed_at))}</b>${r.id_fixed_note ? ` — ${esc(r.id_fixed_note)}` : ''}</span>
+              <span>${lvv.idcard_state === 'FOUND' ? '🔎 وُجدت في ملف المريض بطاقة محفوظة بعد تاريخ الخطاب' : '✔ تم تصحيح البطاقة'} بتاريخ <b>${esc(fmtDate(r.id_fixed_at))}</b>${r.id_fixed_note ? ` — ${esc(r.id_fixed_note)}` : ''}</span>
               ${done ? '' : `<span class="flex gap-2">
                 ${lvv.idcard_state === 'FOUND' ? `<button data-act="id-reject" data-id="${r.id}" class="px-3 py-1 rounded bg-rose-600 text-white" title="الورقة المستخرجة ليست بطاقة سارية: يعود الطلب إلى «بانتظار بطاقة سارية جديدة» ولا تُقترح هذه الورقة مرة أخرى">✖ البطاقة غير سارية</button>` : ''}
                 <button data-act="id-unfix" data-id="${r.id}" class="px-3 py-1 rounded bg-white border">تراجع عن التصحيح</button></span>`}</div>
             ${idDocs.length ? `<div class="flex flex-wrap items-center gap-2">${idDocs.map(i => `<button data-act="open-inv" data-inv="${i.id}" class="px-3 py-1 rounded bg-white border hover:bg-gray-50">عرض الورقة المستخرجة من الأرشيف${i.page_count ? ` (${esc(i.page_count)} ص)` : ''}</button>`).join('')}<span class="text-xs text-gray-600">تأكد أنها تحمل البطاقة السارية على الوجهين قبل إنشاء الطلب.</span></div>` : ''}
           </div>` : `
           <div class="p-3 rounded-lg border border-amber-300 bg-amber-50 text-sm space-y-2">
-            <div>⏳ لا توجد حتى الآن ورقة جديدة في أرشيف DMS بتاريخ الخطاب أو بعده. يُعاد الفحص تلقائياً كل 24 ساعة، فإذا ظهرت ورقة تُستخرج لك وينتقل الطلب إلى «تم التصحيح — جاهز للطلب». أو استبدل صورة البطاقة بنفسك (منتهية / غير واضحة / وجه واحد فقط) بصورة <b>واضحة وسارية على الوجهين</b> ثم اضغط الزر.</div>
+            <div>⏳ لم تُحفظ بعد بطاقة جديدة في ملف المريض بعد تاريخ الخطاب. اضغط «🗂 ملف المريض» وأضف صورة <b>واضحة وسارية على الوجهين</b> — ينتقل الطلب تلقائياً عند الحفظ (أو اضغط «تم تصحيح البطاقة» إن عالجتها بطريقة أخرى).</div>
             ${idCheckLine}
             <div class="flex flex-wrap items-end gap-2">
               <input data-f="idnote" data-id="${r.id}" placeholder="ملاحظة (اختياري)" class="border rounded px-2 py-1 bg-white w-64">
               <button data-act="id-fix" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">✔ تم تصحيح البطاقة</button>
-              <button data-act="live-check" data-id="${r.id}" class="px-3 py-1.5 rounded bg-sky-100 text-sky-900 hover:bg-sky-200">🔍 فحص الأرشيف الآن</button></div></div>`;
+              <button data-act="live-check" data-id="${r.id}" class="px-3 py-1.5 rounded bg-sky-100 text-sky-900 hover:bg-sky-200">🔍 فحص الآن</button>
+              <button data-act="open-pf" data-nid="${esc(r.national_id || '')}" class="px-3 py-1.5 rounded bg-indigo-600 text-white hover:bg-indigo-700">🗂 ملف المريض</button></div></div>`;
         const manualReqBox = manualRequestsBox(r);
         const letterPrev = (r.letter_prev_decree && kind !== 'ID_CARD') ? `<div class="text-xs p-2 rounded bg-sky-50 text-sky-900">القرار السابق المذكور في الخطاب: <b class="font-mono">${esc(r.letter_prev_decree)}</b>${r.letter_prev_decree_date ? ` · تاريخ إصداره ${esc(fmtAnyDate(r.letter_prev_decree_date))}` : ''}</div>` : '';
         const manualBox = (isTopupLike(kind) && !done && ['NO_PREVIOUS_DECREE', 'FAILED', 'NEEDS_REVIEW'].includes(r.evidence_status)) ? `
@@ -712,6 +739,7 @@
         if (!done && !parked) {
             if (kind !== 'ID_CARD' && r.evidence_status !== 'FETCHING') actions.push(`<button data-act="retry-ev" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">${kind === 'PREV_REPORT' ? 'إعادة طلب التقرير' : 'إعادة طلب الفواتير (استبدال القديمة)'}</button>`);
             if (isInclNoPrev(r) && !r.topup_case_id) actions.push(`<button data-act="create-plain" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white" title="لا يوجد قرار سابق لنفس الخطة: يُنشأ طلب عادي بلا فواتير مرفقة">إعادة الطلب كطلب عادي</button>`);
+            if (idCardWaiting(r) && !isReady(r)) actions.push(`<button data-act="create-anyway" data-id="${r.id}" class="px-3 py-1.5 rounded bg-amber-500 text-white hover:bg-amber-600" title="تنبيه فقط: سيُرسل الطلب بملف المريض الحالي">إنشاء الطلب رغم التنبيه</button>`);
             if (isReady(r) && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
             if (replacesInvoices(r) && invs.some(i => i.doc_kind !== 'PREV_REPORT')) actions.push(`<button data-act="clear-inv" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-50 text-rose-800 hover:bg-rose-100" title="يحذف الفواتير المخزنة (ملفات + سجلات) لهذه الحالة">حذف الفواتير</button>`);
             if (r.topup_case_id) actions.push(`<button data-act="unlink" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">فك الربط</button>`);
@@ -882,7 +910,8 @@
         const now = new Map((res.data || []).map(x => [Number(x.id), x.lookup_status]));
         // an entry the view does not return (e.g. it lives only in the inclusive view) -> be safe, reload fully
         if (active.some(id => !now.has(Number(id)))) return true;
-        return active.some(id => { const st = now.get(Number(id)); return st !== 'PENDING' && st !== 'RUNNING'; });
+        const changed = active.filter(id => { const st = now.get(Number(id)); return st !== 'PENDING' && st !== 'RUNNING'; });
+        return changed.length ? changed.map(Number) : false;      // only the finished entries are reloaded
     }
     function schedulePoll() {
         clearTimeout(pollTimer);
@@ -894,10 +923,11 @@
             const a = document.activeElement;
             const typing = a && s.contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName);
             try {
-                if (await lookupsChanged()) { await loadData(); if (!typing) renderList(); }
+                const ch = await lookupsChanged();
+                if (ch) { await loadData(ch === true ? undefined : ch); if (!typing) renderList(); }
             } catch (e) { console.warn('[decree-topup] poll', e); }
             schedulePoll();
-        }, 20000);
+        }, 30000);
     }
     // starts the workflow for exactly these entries (no ids = the whole queue)
     async function startWorkflow(ids, mode) {
@@ -947,7 +977,7 @@
     const isClosedish = r => ['WAIT_FOR_EXPIRY', 'DISMISSED', 'RESOLVED'].includes(r.status);
     const BULKS = [
         { k: 'id-fixed', label: '✔ تم تصحيح البطاقة', ok: r => kindOf(r) === 'ID_CARD' && isOpen(r) && !r.id_fixed_at },
-        { k: 'live-check', label: '🔍 فحص الطلبات اليدوية / أرشيف البطاقة', ok: r => isOpen(r) },
+        { k: 'live-check', label: '🔍 فحص الطلبات اليدوية / بطاقة الملف', ok: r => isOpen(r) },
         { k: 'lookup', label: '🔎 فحص قرارات المريض', ok: r => kindOf(r) !== 'ID_CARD' && r.lookup_status !== 'RUNNING' },   // PENDING ones are already queued: pressing just starts the run
         { k: 'retry-ev', label: 'إعادة طلب الفواتير / التقرير', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && r.evidence_status !== 'FETCHING' },
         { k: 'save-counts', label: 'حفظ الدورات المُدخلة', ok: r => isTopupLike(kindOf(r)) && isOpen(r) },
@@ -1002,6 +1032,24 @@
         return { ok, skip, errs };
     }
 
+    // BULK FIX: one server call for the whole selection. Falls back to the old one-by-one calls only if the
+    // SQL function topup_request_lookup_many has not been created yet.
+    async function lookupMany(items) {
+        const todo = items.filter(r => r.lookup_status !== 'PENDING').map(r => Number(r.id));
+        const already = items.length - todo.length;                 // already queued -> no new request needed
+        if (!todo.length) return { ok: already, skip: 0, errs: [] };
+        try {
+            await rpc('topup_request_lookup_many', { p_ids: todo });
+            return { ok: items.length, skip: 0, errs: [] };
+        } catch (e) {
+            if (e && e.response && e.response.status === 404) {
+                const r = await bulkEach(items, x => (x.lookup_status === 'PENDING' ? 'ok' : rpc('topup_request_lookup', { p_id: Number(x.id) })));
+                return r;
+            }
+            return { ok: 0, skip: 0, errs: [errText(e)] };
+        }
+    }
+
     async function doBulk(k) {
         if (busy) return;
         const def = BULKS.find(b => b.k === k) || { label: 'تعيين البروتوكول', ok: r => isOpen(r) && isTopupLike(kindOf(r)) };
@@ -1038,7 +1086,7 @@
                 const n = await rpc('topup_resolve_many', { p_ids: items.map(r => Number(r.id)), p_note: arg || null });
                 res = { ok: typeof n === 'number' ? n : items.length, skip: 0, errs: [] };
             } else if (k === 'lookup') {
-                res = await bulkEach(items, r => (r.lookup_status === 'PENDING' ? 'ok' : rpc('topup_request_lookup', { p_id: Number(r.id) })));   // already queued -> no new request needed
+                res = await lookupMany(items);   // ONE request for the whole selection (was one request per patient)
                 if (res.ok) {
                     try { await startWorkflow(items.map(r => Number(r.id))); pollUntil = Date.now() + 12 * 60 * 1000; }
                     catch (e) { toast(`سُجّلت الطلبات لكن تعذر بدء التشغيل الآن (${errText(e)}) — سيُنفَّذ في التشغيل الليلي`, 'error'); }
@@ -1091,7 +1139,7 @@
         } finally {
             busy = false;
         }
-        await refresh(false);
+        await refresh(false, items.map(r => Number(r.id)));
     }
 
     // ─── actions ─────────────────────────────────────────────────────────
@@ -1100,10 +1148,11 @@
     async function run(label, fn, okMsg) {
         if (busy) return;
         busy = true;
+        const ids = touched;                                   // only the clicked entry is reloaded, not the whole page
         try {
             await fn();
             if (okMsg) toast(okMsg, 'success');
-            await refresh(false);
+            await refresh(false, ids);
         } catch (e) {
             toast(`${label}: ${errText(e)}`, 'error');
         } finally {
@@ -1119,11 +1168,13 @@
         } catch (e) { toast(`تعذر فتح الفاتورة: ${errText(e)}`, 'error'); }
     }
 
-    async function createRetry(id, bulk, plain) {
+    async function createRetry(id, bulk, plain, force) {
         const r = byId(id);
-        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)))) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        const forced = !!force && idCardWaiting(r || {});
+        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)) || forced)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (forced && !global.confirm(`⚠ تنبيه (لن يمنع إنشاء الطلب):\n${ID_CARD_WARNING}\n\nإنشاء طلب جديد للمريض ${r.patient_name} رغم ذلك؟`)) return;
         if (!r.plan_id) return bulk ? 'skip' : toast('الطلب الأصلي بخطة مخصصة — أنشئ طلب التجديد يدوياً من وحدة تسجيل الطلبات ثم اربطه', 'error');
-        if (!bulk && !global.confirm(plain ? `لا يوجد قرار سابق لنفس الخطة. سيتم إنشاء طلب عادي للمريض ${r.patient_name} بدون فواتير مرفقة. متابعة؟`
+        if (!bulk && !forced && !global.confirm(plain ? `لا يوجد قرار سابق لنفس الخطة. سيتم إنشاء طلب عادي للمريض ${r.patient_name} بدون فواتير مرفقة. متابعة؟`
             : `سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
 
         const src = (await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=eq.${r.source_case_id}&limit=1`,
@@ -1160,7 +1211,7 @@
         if (!res?.case_id || res?.duplicate) throw new Error('لم يتم إنشاء طلب التجديد (مكرر)');
         await rpc('topup_link_case', { p_id: Number(id), p_case_id: Number(res.case_id) });
         if (bulk) return 'created';
-        toast(`تم إنشاء الطلب #${res.case_id} وربطه. أرسله من وحدة إرسال طلبات SMC.`, 'success');
+        toast(`تم إنشاء الطلب #${res.case_id} وربطه. أرسله من وحدة إرسال طلبات SMC${forced ? ' — سيظهر لك التنبيه هناك ويكفي أن توافق عليه' : ''}.`, 'success');
     }
 
     async function fetchNow() {
@@ -1310,6 +1361,7 @@
         const el = ev.target.closest('[data-act]');
         if (!el) return;
         const act = el.dataset.act, id = el.dataset.id;
+        touched = id ? [Number(id)] : null;
         switch (act) {
             case 'kind': activeKind = el.dataset.kind; selected.clear(); activeTab = curTabs()[0].key; trackFilter = 'all'; coverFilter = 'all'; return render();
             case 'tab': activeTab = el.dataset.tab; return renderList();
@@ -1337,6 +1389,7 @@
                 return;
             }
             case 'open-inv': return openInvoice(el.dataset.inv);
+            case 'open-pf': return window.PatientFiles ? window.PatientFiles.go(el.dataset.nid, 'ID_CARD') : toast('وحدة ملف المريض غير محمّلة.', 'error');
             case 'approve-inv':
                 if (!global.confirm('اعتماد هذه الفاتورة بعد مراجعتها؟')) return;
                 return run('الاعتماد', () => rpc('topup_approve_invoice', { p_invoice_id: Number(el.dataset.inv) }), 'تم اعتماد الفاتورة');
@@ -1362,6 +1415,7 @@
                 return run('إعادة الطلب', () => retryEvidenceNow(id));
             case 'create-retry': return run('إنشاء الطلب', () => createRetry(id));
             case 'create-plain': return run('إنشاء الطلب', () => createRetry(id, false, true));
+            case 'create-anyway': return run('إنشاء الطلب', () => createRetry(id, false, false, true));
             case 'unlink':
                 if (!global.confirm('فك ربط طلب التجديد بهذه الحالة؟')) return;
                 return run('فك الربط', () => rpc('topup_unlink_case', { p_id: Number(id) }), 'تم فك الربط');
@@ -1400,7 +1454,7 @@
                 if (!global.confirm('سيُفك الربط بالطلب الملغي ويُنشأ طلب جديد بنفس الخطة. متابعة؟')) return;
                 return run('إعادة الطلب', async () => {
                     await rpc('topup_release_cancelled', { p_id: Number(id) });
-                    await loadData();
+                    await loadData([Number(id)]);
                     const out = await createRetry(id, true);     // bulk mode = no second confirmation
                     if (out === 'created') toast('أُنشئ طلب جديد وربط بالخطاب — أرسله من وحدة إرسال طلبات SMC', 'success');
                     else if (out === 'duplicate') toast('أُلغي الربط، لكن يوجد طلب مكرر لنفس الخطة — أنشئ الطلب يدوياً بعد مراجعته', 'info');
@@ -1445,7 +1499,8 @@
         s.innerHTML = '<div class="p-6 text-gray-500" dir="rtl">جارٍ التحميل…</div>';
         activeKind = 'TOPUP';
         activeTab = KINDS.TOPUP.tabs[0].key;
-        await refresh(false);
+        // re-opening the page within 3 minutes reuses what is already in memory (no requests at all)
+        if (rows.length && Date.now() - lastFullAt < 180000) render(); else await refresh(false);
         // open on the first kind / tab that actually has work (tabs 1-3 of each kind are the work queues)
         const hasWork = k => KINDS[k].tabs.slice(0, isTopupLike(k) ? 3 : 2).some(t => rows.some(r => kindOf(r) === k && t.test(r)));
         const kind0 = ['TOPUP', 'PREV_INCLUSIVE', 'ID_CARD'].find(hasWork);
@@ -1457,5 +1512,5 @@
         }
     };
 
-    console.log('✅ Decree administrative-letters module loaded (v7 — live checks: manual SMC requests block new requests, new ID card from DMS archive)');
+    console.log('✅ Decree administrative-letters module loaded (v8 — light loading: partial reloads, single-call bulk lookup; v7 — live checks: manual SMC requests block new requests, new ID card saved in the patient file)');
 })(window);

@@ -3105,14 +3105,20 @@
     // (adding a p_* parameter to that RPC breaks every call until the SQL is
     // deployed — see the IMPORTANT note at the top of this file).
     let revenueCaseLinks = new Map(); // Number(case_id) -> { entryId, revenueDate }
-    async function loadRevenueCaseLinks() {
+    // LOAD FIX: used to download EVERY revenue entry with a linked case on each call (and it is called twice per
+    // load). Now only the links for the case ids passed in are read, in chunks of 200.
+    async function loadRevenueCaseLinks(caseIds) {
         try {
-            const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/${TRACKER_TABLE}?select=id,revenue_date,decree_request_case_id&decree_request_case_id=not.is.null`);
-            revenueCaseLinks = new Map(rows.map(r => [Number(r.decree_request_case_id), { entryId: r.id, revenueDate: r.revenue_date }]));
+            const ids = [...new Set((caseIds || []).filter(v => v != null).map(Number))];
+            const next = new Map();
+            for (let i = 0; i < ids.length; i += 200) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/${TRACKER_TABLE}?select=id,revenue_date,decree_request_case_id&decree_request_case_id=in.(${ids.slice(i, i + 200).join(',')})`, { headers: getHeaders() });
+                for (const r of res.data || []) next.set(Number(r.decree_request_case_id), { entryId: r.id, revenueDate: r.revenue_date });
+            }
+            revenueCaseLinks = next;
         } catch (error) {
-            // Column not created yet (decree_revenue_link_migration.sql not run)
-            // or no read access: everything simply shows as a direct request.
-            console.warn('[DRE] could not load revenue->case links (has decree_revenue_link_migration.sql been run?)', error.response?.data?.message || error.message);
+            // Column not created yet (decree_revenue_link_migration.sql not run) or no read access.
+            console.warn('[DRE] could not load revenue->case links', error.response?.data?.message || error.message);
             revenueCaseLinks = new Map();
         }
     }
@@ -3605,7 +3611,7 @@
                 caseRows = await fetchUpTo(base, CASE_LIMIT);
                 _casesFetchedAt = Date.now();
             }
-            await loadRevenueCaseLinks();
+            await loadRevenueCaseLinks(caseRows.map(r => r.case_id));
             tagRevenueSourcedCases();
             populateSubmittedByFilter();
             renderCancerTypeOptions(); // re-rank cancer types by real case volume
@@ -3705,7 +3711,7 @@
             // dropped above (it has a linked case). Matched on r.case_id only:
             // source_id's meaning for DECREE_REQUEST rows isn't guaranteed to
             // be the case id, and a wrong match would mislabel unrelated rows.
-            await loadRevenueCaseLinks();
+            await loadRevenueCaseLinks(rows.filter(r => r.source === 'DECREE_REQUEST' && r.case_id != null).map(r => r.case_id));
             uniRows.forEach(r => {
                 if (r.source === 'DECREE_REQUEST' && r.case_id != null && revenueCaseLinks.has(Number(r.case_id))) r.source = 'REVENUE';
             });

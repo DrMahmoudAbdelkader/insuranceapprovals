@@ -183,7 +183,24 @@
     // parts — patient id, MDT number, pre_request_id — which differ per
     // row), so it keeps matching even as those numbers change.
     // Order matters: the first matching entry wins, checked top to bottom.
+    // «تنبيه قبل الإرسال»: topup_gate.py (python) holds a top-up retry back the FIRST time when something is missing (invoices, cycle
+    // counts, a manual SMC request, an uncorrected ID card ...) and writes an open requirement that starts with this text. It is a
+    // WARNING, not a failure: pressing «إرسال» again shows it, and when the user confirms with OK the page writes a row into
+    // topup_gate_acks and the request is sent anyway (see submitToSmc / collectGateWarnings).
+    const GATE_WARN_RE = /^\s*تنبيه قبل الإرسال:/;
+    const GATE_WARN_HELP_CUT = ' — إن رأيت أنه لا يمنع الإرسال';   // the python text appends a how-to sentence after this: the page shows its own
+    // Same wording as ID_CARD_WARNING in topup_gate.py / decree-topup.js. Shown BEFORE the first send for an ID-card letter whose
+    // card has not been corrected, so one OK is enough.
+    const ID_CARD_WARNING = 'بطاقة الرقم القومي الجديدة يجب أن تُضاف عبر «ملف المريض». فحص بطاقة الخطابات الإدارية يقرأ سجل الإضافات، '
+        + 'والبطاقة التي تُعتمد عبر «إرسال طلبات SMC» فقط لا تُسجَّل فيه فيبقى الخطاب بانتظار البطاقة. '
+        + 'إن أرسلت الآن فسيُرسل الطلب بملف المريض كما هو دون ضمان وجود البطاقة الجديدة فيه.';
     const SMC_ERROR_TABS = [
+        {
+            key: 'gate_warning',
+            label: 'تنبيهات قبل الإرسال (يمكن الإرسال بعد الموافقة)',
+            icon: 'ri-alert-line',
+            match: (text) => GATE_WARN_RE.test(text),
+        },
         {
             key: 'max_open_requests',
             label: 'وصل الحد الأقصى للطلبات المفتوحة',
@@ -282,6 +299,10 @@
     }
 
     const SMC_REQUIREMENT_RULES = [
+        // a pre-send WARNING from topup_gate.py (not a failure): shown as-is without the "previous attempt failed" wording
+        { re: GATE_WARN_RE, level: 'warn',
+          build: (m, t) => { const body = t.replace(GATE_WARN_RE, '').trim(); const i = body.indexOf(GATE_WARN_HELP_CUT);
+              return (i > 0 ? body.slice(0, i) : body) + ' — إن رأيت أنه لا يمنع الإرسال فاضغط «إرسال» ووافق على رسالة التنبيه وسيُرسل الطلب.'; } },
         // ── limits / duplicates on the SMC site ───────────────────────────
         { re: /max-open-requests limit|MaxNumberOfRequestsReached/i,
           build: (m, t) => `وصل المريض للحد الأقصى للطلبات المفتوحة على موقع SMC${smcMdtTag(t)}. تم إنشاء MDT بنجاح ولم يتأثر. أعد إرسال هذا الطلب لاحقاً بعد إغلاق أحد طلبات المريض المفتوحة الأخرى.` },
@@ -421,9 +442,10 @@
     function renderSmcRequirementChip(raw) {
         const r = translateSmcRequirement(raw);
         const info = r.level === 'info';
-        const cls = info ? 'text-sky-800 bg-sky-100' : 'text-rose-800 bg-rose-100';
-        const icon = info ? 'ri-information-line' : 'ri-close-circle-line';
-        const prefix = info ? '' : 'محاولة سابقة فشلت: ';
+        const warn = r.level === 'warn';
+        const cls = info ? 'text-sky-800 bg-sky-100' : warn ? 'text-amber-900 bg-amber-100 border border-amber-300' : 'text-rose-800 bg-rose-100';
+        const icon = info ? 'ri-information-line' : warn ? 'ri-alert-line' : 'ri-close-circle-line';
+        const prefix = info ? '' : warn ? 'تنبيه: ' : 'محاولة سابقة فشلت: ';
         const details = r.changed
             ? `<details class="mt-1 opacity-70"><summary class="cursor-pointer">التفاصيل الفنية</summary><div dir="ltr" class="mt-1 font-mono text-left whitespace-pre-wrap break-words">${escapeHtml(String(raw))}</div></details>`
             : '';
@@ -1717,9 +1739,20 @@
     // Loads revenue->case links and the same patients' other cases. Both are
     // best-effort: a failure (e.g. decree_revenue_link_migration.sql not run
     // yet) only means no revenue badge / fewer duplicate hints, never a blank list.
-    async function loadSmcSourceAndDuplicateContext(patientIds) {
+    // LOAD FIX: this used to download EVERY revenue entry that has a linked case (tens of thousands of rows) on every load.
+    // Now only the links of the cases actually on screen are read (chunks of 200 ids).
+    async function fetchRevenueLinksFor(caseIds) {
+        const ids = [...new Set((caseIds || []).filter(Boolean).map(Number))];
+        const out = [];
+        for (let i = 0; i < ids.length; i += 200) {
+            const res = await axios.get(`${SUPABASE_URL}/rest/v1/revenue_entries?select=id,revenue_date,decree_request_case_id&decree_request_case_id=in.(${ids.slice(i, i + 200).join(',')})`, { headers: getHeaders() });
+            out.push(...(res.data || []));
+        }
+        return out;
+    }
+    async function loadSmcSourceAndDuplicateContext(patientIds, caseIds) {
         try {
-            const links = await fetchAllRows(`${SUPABASE_URL}/rest/v1/revenue_entries?select=id,revenue_date,decree_request_case_id&decree_request_case_id=not.is.null`);
+            const links = await fetchRevenueLinksFor(caseIds);
             smcRevenueLinks = new Map(links.map(l => [Number(l.decree_request_case_id), { entryId: l.id, revenueDate: l.revenue_date }]));
             smcRevenueLinksError = '';
         } catch (error) {
@@ -1929,7 +1962,10 @@
                 // reviewCaseById), since write_submission_result() never
                 // touches document_review_status, so a long-finalized
                 // attempt would otherwise show up here forever too.
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,document_review_status,pipeline_state&document_review_status=in.(pending_review,awaiting_linked_review,approved)&order=created_at.desc`, { headers: getHeaders() }),
+                // LOAD FIX: was decree_request_attempts?...&document_review_status=in.(...approved) - EVERY attempt ever approved, each with its whole
+                // pipeline_state JSON, filtered down in the browser. smc_review_queue (patient_file_hardening.sql) does the same filtering in the
+                // database (live cases only, newest attempt per case) and returns just the 5 fields this screen reads.
+                axios.get(`${SUPABASE_URL}/rest/v1/smc_review_queue?select=id,case_id,document_review_status,pipeline_state&order=id.desc&limit=500`, { headers: getHeaders() }),
             ]);
             const rawCases = casesRes.data || [];
             const reviewAttempts = reviewAttemptsRes.data || [];
@@ -1957,7 +1993,7 @@
             // fetch them separately so review rows can show a name/plan too.
             const reviewCaseIds = [...new Set(reviewAttempts.map(a => a.case_id).filter(Boolean))];
             const reviewCasesRes = reviewCaseIds.length
-                ? await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=in.(${reviewCaseIds.join(',')})`, { headers: getHeaders() })
+                ? await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,case_status,tumor_type,tumor_type_custom&id=in.(${reviewCaseIds.join(',')})`, { headers: getHeaders() })
                 : { data: [] };
             const reviewCaseById = Object.fromEntries((reviewCasesRes.data || []).map(c => [c.id, c]));
 
@@ -1968,15 +2004,8 @@
             // value forever, so it kept rendering as a dead row. Look up
             // each case's newest attempt (id + number only — tiny payload)
             // and treat every older attempt as superseded.
+            // smc_review_queue already returns only each case's NEWEST attempt, so the extra attempts query that used to run here is gone.
             const latestAttemptByCase = {};
-            if (reviewCaseIds.length) {
-                const latestRes = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/decree_request_attempts?select=id,case_id,attempt_number&case_id=in.(${reviewCaseIds.join(',')})&order=attempt_number.desc`,
-                    { headers: getHeaders() });
-                (latestRes.data || []).forEach(x => {
-                    if (!(x.case_id in latestAttemptByCase)) latestAttemptByCase[x.case_id] = x.id;
-                });
-            }
             // FIX (ghost rows #2): only SUBMITTED was treated as "finished".
             // Cases that ended CLOSED / CANCELLED / ADMIN_LETTER /
             // FINAL_DECLINED (or were sent back to READY_TO_SUBMIT) kept
@@ -2134,7 +2163,7 @@
             // resolvePlanForCase() was only ever wired into the search-
             // expansion fallback, so this main view never benefited from
             // the "tie custom plan to official plan" resolution at all).
-            await loadSmcSourceAndDuplicateContext(rawCases.map(c => c.patient_id));
+            await loadSmcSourceAndDuplicateContext(rawCases.map(c => c.patient_id), rawCases.map(c => c.id));
             smcCaseRows = rawCases.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
             computeSmcDuplicates();
             // Prune selections pointing at ids that no longer exist in the
@@ -2752,8 +2781,7 @@
             toast(failed ? `اكتمل ${succeeded} واحتاج ${failed} إلى إعادة المحاولة` : 'تم بدء كل طلبات التوقيع والتقديم', failed ? 'partial' : 'success');
         } finally {
             smcFinalizing = false;
-            setTimeout(loadSmcSubmissionData, 8000);
-            setTimeout(loadSmcSubmissionData, 30000);
+            setTimeout(() => { if (!document.hidden) loadSmcSubmissionData(); }, 20000);   // LOAD FIX: one reload (was two), only if the tab is visible
         }
     }
 
@@ -2985,6 +3013,45 @@
         `).join('');
     }
 
+    // Warnings that apply to the chosen cases. [{ caseId, name, text, scope }]
+    //   * server: the newest OPEN requirement of the case starts with «تنبيه قبل الإرسال:» (topup_gate.py held it back)  -> scope ALL
+    //   * ID card: the case is the retry request of an ID-card letter (decree_topup_overview.kind = ID_CARD) whose card was not
+    //     marked corrected -> the ID-card note, shown before the first send                                               -> scope ID_CARD
+    // The ID-card lookup is best-effort: any problem there just means no up-front note (the python gate still warns on the first run).
+    async function collectGateWarnings(targetIds) {
+        const out = new Map();
+        const nameOf = (id) => (smcCaseRows.find(r => Number(r.id) === Number(id))?.patientName) || `طلب #${id}`;
+        for (const id of targetIds) {
+            const latest = (smcRequirementsByCase.get(Number(id)) || [])[0];
+            if (latest && GATE_WARN_RE.test(latest)) {
+                let t = latest.replace(GATE_WARN_RE, '').trim();
+                const cut = t.indexOf(GATE_WARN_HELP_CUT);
+                if (cut > 0) t = t.slice(0, cut);
+                out.set(Number(id), { caseId: Number(id), name: nameOf(id), text: t, scope: 'ALL' });
+            }
+        }
+        try {
+            for (let i = 0; i < targetIds.length; i += 100) {
+                const chunk = targetIds.slice(i, i + 100).map(Number).filter(Number.isFinite);
+                if (!chunk.length) continue;
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=id,kind,status,id_fixed_at,topup_case_id&topup_case_id=in.(${chunk.join(',')})`, { headers: getHeaders() });
+                for (const c of res.data || []) {
+                    if (c.kind !== 'ID_CARD' || c.id_fixed_at) continue;
+                    if (['SUBMITTED', 'RESOLVED', 'DISMISSED'].includes(c.status)) continue;
+                    const cid = Number(c.topup_case_id);
+                    if (!out.has(cid)) out.set(cid, { caseId: cid, name: nameOf(cid), text: ID_CARD_WARNING, scope: 'ID_CARD' });
+                }
+            }
+        } catch (err) { console.warn('[smc-submissions] ID-card warning lookup skipped', err?.message || err); }
+        return [...out.values()];
+    }
+
+    async function recordGateAcks(warnings) {
+        const rows = warnings.map(w => ({ case_id: w.caseId, scope: w.scope, warning_text: String(w.text || '').slice(0, 1000), acked_at: new Date().toISOString() }));
+        await axios.post(`${SUPABASE_URL}/rest/v1/topup_gate_acks?on_conflict=case_id`, rows,
+            { headers: { ...getHeaders(), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' } });
+    }
+
     async function submitToSmc(caseIds) {
         if (smcSending) return;
         // IMPORTANT: an explicitly-passed array (even an empty one, e.g.
@@ -3012,13 +3079,31 @@
         const dupWarning = dupTargets.length
             ? `⚠ تنبيه: ${dupTargets.length} من الطلبات المحددة عليها علامة "تكرار محتمل" (نفس المريض ونفس الخطة). تأكد أنها ليست مكررة قبل المتابعة.\n\n`
             : '';
+        // PRE-SEND WARNINGS (never a block): what topup_gate.py held back last time + the ID-card note. Confirmed with the same OK.
+        const gateWarnings = await collectGateWarnings(targetIds);
+        const gateWarning = gateWarnings.length
+            ? `⚠ تنبيه (لن يمنع الإرسال إن وافقت):\n${gateWarnings.slice(0, 6).map(w => `• ${w.name}: ${w.text}`).join('\n')}`
+                + `${gateWarnings.length > 6 ? `\n• و${gateWarnings.length - 6} حالات أخرى بتنبيهات مشابهة` : ''}\n` +
+                `بالضغط على «موافق» تؤكد أنك اطلعت على التنبيه وسيُرسل الطلب كما هو.\n\n`
+            : '';
         const confirmed = global.confirm(
-            queueWarning + dupWarning +
+            queueWarning + dupWarning + gateWarning +
             `سيتم إرسال ${targetIds.length} طلب${targetIds.length > 1 ? '(ات)' : ''} فعلياً إلى موقع المجالس الطبيه الآن.\n` +
             `هذا إجراء حقيقي على موقع المجالس الطبيه ولا يمكن التراجع عنه بعد الإرسال.\n` +
             `تأكد أنك راجعت بيانات كل طلب أعلاه قبل المتابعة.\n\nهل تريد المتابعة؟`
         );
         if (!confirmed) return;
+
+        // the user pressed OK on the warning(s): remember it per case so the python gate lets the request through
+        if (gateWarnings.length) {
+            try {
+                await recordGateAcks(gateWarnings);
+            } catch (err) {
+                showSmcMessage(`<strong>تعذر تسجيل موافقتك على التنبيه</strong> فلم يُرسل شيء: ${escapeHtml(err?.response?.data?.message || err?.message || '')}. `
+                    + 'شغّل ملف topup_gate_acks.sql في Supabase (مرة واحدة) ثم أعد المحاولة.', 'error');
+                return;
+            }
+        }
 
         smcSending = true;
         const submitBtn = getSection()?.querySelector('#smcSubmitReadyBtn');
@@ -3035,8 +3120,7 @@
                 toast('تم إرسال أمر البدء ', 'success');
             }
             if (typeof global.decreeNotificationsRefresh === 'function') global.decreeNotificationsRefresh();
-            setTimeout(loadSmcSubmissionData, 8000);
-            setTimeout(loadSmcSubmissionData, 30000);
+            setTimeout(() => { if (!document.hidden) loadSmcSubmissionData(); }, 20000);   // LOAD FIX: one reload (was two), only if the tab is visible
         } catch (error) {
             if (error.response?.data?.code === 'PREPARE_LIMIT') {
                 showSmcMessage(`<strong>تم رفض الطلب.</strong> ${escapeHtml(error.response.data.error)}`, 'error');
@@ -3230,10 +3314,13 @@
     // Cheap count for the banner: direct, unprocessed revenue entries that carry
     // a catalog plan but have no request yet. Best-effort — a failure (e.g.
     // decree_revenue_link_migration.sql not run) just hides the notice.
-    async function refreshRevenueImportCount() {
+    let _revImportCountAt = 0;
+    async function refreshRevenueImportCount(force) {
+        if (!force && _revImportCountAt && Date.now() - _revImportCountAt < 60000) { renderSmcSourceBar(); return; }   // LOAD FIX: at most once a minute unless an action asks for it
         try {
             const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/revenue_entries?select=id,department_id,sub_department_id,decree_renewal_processed&needs_decree_renewal=eq.true&decree_request_case_id=is.null&decree_treatment_plan_id=not.is.null&order=id.asc`);
             smcPendingImportCount = rows.filter(r => Number(r.department_id) === Number(r.sub_department_id) && r.decree_renewal_processed !== true).length;
+            _revImportCountAt = Date.now();
             if (smcRevenueLinksError && smcRevenueLinks.size === 0) smcRevenueLinksError = '';
         } catch (error) {
             smcPendingImportCount = null;
@@ -3711,7 +3798,7 @@
         toast(`تم ربط القيد بالطلب #${caseId}`, 'success');
         renderRevenueImportModal();
         global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { linked: 1 } }));
-        refreshRevenueImportCount();
+        refreshRevenueImportCount(true);
         if (initialized) await loadSmcSubmissionData();
     }
 
@@ -3752,7 +3839,7 @@
         toast('تمت إزالة القيد من القائمة', 'success');
         renderRevenueImportModal();
         global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { cleared: 1 } }));
-        refreshRevenueImportCount();
+        refreshRevenueImportCount(true);
     }
 
     // One RPC call for one revenue row. Never throws.
@@ -3819,7 +3906,7 @@
         renderRevenueImportModal();
         if (outcome.status === 'created') {
             global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { created: 1 } }));
-            refreshRevenueImportCount();
+            refreshRevenueImportCount(true);
             if (initialized) await loadSmcSubmissionData();
         }
     }
@@ -3854,7 +3941,7 @@
         const created = st.results.filter(r => r.status === 'created').length;
         toast(`تم إنشاء ${created} طلب قرار من ${targets.length}`, created === targets.length ? 'success' : 'info');
         global.dispatchEvent(new CustomEvent('smc:revenue-import-done', { detail: { created } }));
-        refreshRevenueImportCount();
+        refreshRevenueImportCount(true);
         if (initialized) {
             if (created) { smcSource = 'revenue'; smcSelectedIds.clear(); }   // jump to where the new requests are
             await loadSmcSubmissionData();
@@ -3936,7 +4023,7 @@
     function scheduleNotifPoll() {
         clearTimeout(notifState.timer);
         const fast = notifState.prepareActive > 0 || notifState.finalizeActive > 0 || Date.now() < notifState.fastUntil;
-        notifState.timer = setTimeout(pollNotifications, fast ? 15000 : 60000);
+        notifState.timer = setTimeout(pollNotifications, fast ? 30000 : 120000);   // LOAD FIX: was 15 s / 60 s
     }
 
     async function pollNotifications() {
