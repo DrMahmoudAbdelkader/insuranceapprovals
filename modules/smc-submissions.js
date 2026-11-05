@@ -194,12 +194,20 @@
     const ID_CARD_WARNING = 'بطاقة الرقم القومي الجديدة يجب أن تُضاف عبر «ملف المريض». فحص بطاقة الخطابات الإدارية يقرأ سجل الإضافات، '
         + 'والبطاقة التي تُعتمد عبر «إرسال طلبات SMC» فقط لا تُسجَّل فيه فيبقى الخطاب بانتظار البطاقة. '
         + 'إن أرسلت الآن فسيُرسل الطلب بملف المريض كما هو دون ضمان وجود البطاقة الجديدة فيه.';
+    const NO_PATIENT_FILE_RE = /لا يوجد ملف لهذا المريض في الأرشيف الدائم|لم يتم العثور على مستند المريض لا في الأرشيف الدائم|لم يُعثر على مستند المريض/;
     const SMC_ERROR_TABS = [
         {
             key: 'gate_warning',
             label: 'تنبيهات قبل الإرسال (يمكن الإرسال بعد الموافقة)',
             icon: 'ri-alert-line',
             match: (text) => GATE_WARN_RE.test(text),
+        },
+        {
+            // the MDT was already created but the patient has no file anywhere: start the file from «ملف المريض» (scanned papers), then resend
+            key: 'no_patient_file',
+            label: 'لا يوجد ملف للمريض (ابدأ الملف ثم أعد الإرسال)',
+            icon: 'ri-folder-warning-line',
+            match: (text) => NO_PATIENT_FILE_RE.test(text),
         },
         {
             key: 'max_open_requests',
@@ -226,6 +234,12 @@
     // the "no prior error" ready list (which is the exact thing this
     // whole change is meant to prevent).
     const SMC_OTHER_ERRORS_TAB = { key: 'other_errors', label: 'أخطاء أخرى', icon: 'ri-error-warning-line' };
+    // «يحتاج معالجة في وحدة الخطابات الإدارية»: the patient has an OPEN administrative letter for the SAME plan that nobody has worked
+    // yet in decree-topup.js (not linked to any request, not covered/superseded). topup_gate.py / the edge gate refuse to send such a
+    // request, so it is moved out of the plain ready list BEFORE the first send (it used to move only after a failed attempt, and
+    // only when the gate wrote a requirement). Cleared automatically once the letter is linked to the request (or closed) in the top-up module.
+    const SMC_ALL_TAB = { key: 'all', label: 'الكل (كل التبويبات)', icon: 'ri-stack-line' };
+    const SMC_TOPUP_TAB = { key: 'needs_topup', label: 'يحتاج معالجة في وحدة الخطابات الإدارية', icon: 'ri-mail-forbid-line' };
 
     // Returns the tab key a case row belongs in based on its
     // openRequirements text, or null if it has no prior error at all
@@ -405,6 +419,8 @@
           build: (m) => `بيانات المريض غير موجودة في النظام (id=${m[1]}) — لا يمكن تحديد الرقم القومي.` },
         { re: /^\s*فئة الطلب "([^"]*)" غير معروفة/,
           build: (m) => `فئة الطلب «${m[1]}» غير صالحة. المسموح: scan أو surgery أو فارغ (عادي).` },
+        { re: /لا يوجد ملف لهذا المريض في الأرشيف الدائم/,
+          build: (m, t) => `لا يوجد ملف لهذا المريض لا في الأرشيف الدائم ولا على موقع SMC. تم إنشاء MDT${smcMdtNo(t)} بالفعل — افتح «ملف المريض» وابدأ الملف من الأوراق الممسوحة ثم أعد الإرسال (سيُستخدم نفس الـ MDT).` },
         { re: /لم يتم العثور على مستند المريض لا في الأرشيف الدائم/,
           build: (m, t) => `لم يُعثر على مستند المريض (لا في الأرشيف الدائم ولا موقع SMC ولا أرشيف CMIS). تم إنشاء MDT${smcMdtNo(t)} بالفعل — أضف مستند المريض ثم أعد المحاولة.` },
         { re: /حالة مراجعة المستند الحالية هي/,
@@ -476,17 +492,113 @@
         return `خطأ غير متوقع من الخادم (${status}). أعد المحاولة، وإن تكرر بلّغ المسؤول.`;
     }
 
+
+    // ─── pending top-up letters (decree-topup.js) ───────────────────────────
+    // Same readiness rules as isReady()/isNoPrevious() in decree-topup.js — keep the two in step.
+    const SMC_TOPUP_OPEN_EXCL = ['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'];
+    const SMC_TOPUP_CONTINUOUS = ['hormonal', 'zoladex', 'hormonal_zoladex', 'tamoxifen', 'aromasin', 'tamoxifen_zoladex'];
+    function smcTopupKind(c) { const k = (c && c.kind) || 'TOPUP'; return k === 'PREV_REPORT' ? 'PREV_INCLUSIVE' : k; }
+    function smcTopupIsReady(c) {
+        if (c.status === 'READY') return true;
+        const kind = smcTopupKind(c);
+        if (kind !== 'TOPUP' && kind !== 'PREV_INCLUSIVE') return false;
+        const manual = ((c.manual_decree_numbers || []).length > 0) || ((c.manual_receipt_ids || []).length > 0);
+        const noPrev = c.evidence_status === 'NO_PREVIOUS_DECREE' && c.lookup_status === 'DONE' && !manual
+            && String(c.evidence_message || '').trim().startsWith('لا يوجد قرار سابق');
+        if (noPrev) return kind !== 'PREV_INCLUSIVE';
+        return (SMC_TOPUP_CONTINUOUS.includes(String(c.protocol_key || '').toLowerCase()) || kind === 'PREV_INCLUSIVE') && c.evidence_status === 'READY';
+    }
+    const SMC_TOPUP_KIND_AR = { TOPUP: 'تجديد في نهاية المدة', PREV_INCLUSIVE: 'القرار السابق شامل', ID_CARD: 'بطاقة الرقم القومي' };
+
+    // A letter that is ALREADY linked to a request but not complete yet (invoices not extracted / cycle counts missing): the edge gate
+    // skips such a request with «تم تخطي N طلب ينتظر استكمال التجديد/الخطابات الإدارية». ID-card letters only warn, never block.
+    function smcTopupLinkedIncomplete(k) {
+        if (smcTopupKind(k) === 'ID_CARD') return false;
+        if (smcTopupIsReady(k)) return false;
+        const manual = ((k.manual_decree_numbers || []).length > 0) || ((k.manual_receipt_ids || []).length > 0);
+        const noPrev = k.evidence_status === 'NO_PREVIOUS_DECREE' && k.lookup_status === 'DONE' && !manual
+            && String(k.evidence_message || '').trim().startsWith('لا يوجد قرار سابق');
+        if (noPrev) return false;            // no earlier decree: the request goes out normally
+        return true;
+    }
+    const SMC_TOPUP_SELECT = 'id,kind,status,patient_id,plan_id,topup_case_id,request_number,resolved_by_case_id,evidence_status,evidence_message,lookup_status,protocol_key,manual_decree_numbers,manual_receipt_ids';
+    let smcTopupSkippedIds = new Set();   // ids the edge function itself reported as skipped on the last send (when it reports them)
+
+    // Best effort: any failure just leaves the map empty (nothing is hidden, the python gate still protects the send).
+    async function loadSmcTopupBlocks(cases) {
+        const map = new Map();
+        const add = (caseId, k) => { const key = Number(caseId); if (!map.has(key)) map.set(key, []); map.get(key).push(k); };
+        // 1) letters of the same patient + plan that nobody linked yet (still to be worked in the top-up module)
+        try {
+            const official = (cases || []).filter(c => c.plan_source === 'OFFICIAL' && c.treatment_plan_id && c.patient_id);
+            const patientIds = [...new Set(official.map(c => Number(c.patient_id)))];
+            const cands = [];
+            for (let i = 0; i < patientIds.length; i += 100) {
+                const chunk = patientIds.slice(i, i + 100);
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=${SMC_TOPUP_SELECT}`
+                    + `&patient_id=in.(${chunk.join(',')})&topup_case_id=is.null&status=not.in.(${SMC_TOPUP_OPEN_EXCL.join(',')})`, { headers: getHeaders() });
+                cands.push(...(res.data || []));
+            }
+            if (cands.length) {
+                // letters already covered (a newer letter / a later final decree / a later request under review) need no request
+                const covered = new Set();
+                try {
+                    const ids = cands.map(c => Number(c.id));
+                    for (let i = 0; i < ids.length; i += 100) {
+                        const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_triage?select=candidate_id,triage&candidate_id=in.(${ids.slice(i, i + 100).join(',')})`, { headers: getHeaders() });
+                        (res.data || []).forEach(t => { if (['SUPERSEDED', 'RESOLVED_FINAL', 'UNDER_REVIEW'].includes(t.triage)) covered.add(Number(t.candidate_id)); });
+                    }
+                } catch (e) { console.warn('[smc-submissions] triage not loaded', e?.message || e); }
+                for (const c of official) {
+                    cands.filter(k => Number(k.patient_id) === Number(c.patient_id) && Number(k.plan_id) === Number(c.treatment_plan_id)
+                        && !k.resolved_by_case_id && !covered.has(Number(k.id)))
+                        .forEach(k => add(c.id, { ...k, linked: false, ready: smcTopupIsReady(k) }));
+                }
+            }
+        } catch (err) { console.warn('[smc-submissions] top-up lookup (unlinked) skipped', err?.message || err); }
+        // 2) letters already LINKED to one of these requests whose top-up work is not complete
+        try {
+            const caseIds = [...new Set((cases || []).map(c => Number(c.id)).filter(Number.isFinite))];
+            for (let i = 0; i < caseIds.length; i += 100) {
+                const chunk = caseIds.slice(i, i + 100);
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=${SMC_TOPUP_SELECT}`
+                    + `&topup_case_id=in.(${chunk.join(',')})&status=not.in.(${SMC_TOPUP_OPEN_EXCL.join(',')})`, { headers: getHeaders() });
+                (res.data || []).forEach(k => { if (smcTopupLinkedIncomplete(k)) add(k.topup_case_id, { ...k, linked: true, ready: false }); });
+            }
+        } catch (err) { console.warn('[smc-submissions] top-up lookup (linked) skipped', err?.message || err); }
+        // 3) anything the edge function reported as skipped on the last send, even if the lookups above did not catch it
+        smcTopupSkippedIds.forEach(id => { if (!map.has(Number(id)) && (cases || []).some(c => Number(c.id) === Number(id))) add(id, { id: 0, kind: 'TOPUP', linked: true, ready: false, reported: true }); });
+        return map;
+    }
+
+    // Links the request to the letter that is already READY in the top-up module (same RPC decree-topup.js uses), so the
+    // request is sent through the normal top-up logic without creating a second request there.
+    async function linkSmcCaseToTopup(caseId, candId) {
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/topup_link_case`, { p_id: Number(candId), p_case_id: Number(caseId) }, { headers: { ...getHeaders(), 'Content-Type': 'application/json' } });
+            toast('تم ربط الطلب بالخطاب الإداري — أصبح جاهزاً للإرسال', 'success');
+            await loadSmcSubmissionData();
+        } catch (err) {
+            toast(`تعذر الربط: ${err?.response?.data?.message || err?.message || ''}`, 'error');
+        }
+    }
+
     function getSmcTabMeta() {
         return [
             { key: 'ready', label: 'جاهز للإرسال (بلا خطأ سابق)', icon: 'ri-checkbox-circle-line' },
+            SMC_TOPUP_TAB,
             ...SMC_ERROR_TABS.map(t => ({ key: t.key, label: t.label, icon: t.icon })),
             SMC_OTHER_ERRORS_TAB,
+            // every request of every tab at once (tabs above stay as they are): select across issue types and send together
+            SMC_ALL_TAB,
         ];
     }
 
     // ─── state ──────────────────────────────────────────────────────────
     let smcCaseRows = [];
     let smcRequirementsByCase = new Map();
+    // case id -> open top-up letters (decree_topup_overview rows) of the same patient + plan that still need work in the top-up module
+    let smcTopupBlockByCase = new Map();
     let smcCancerAliases = new Set();
     let smcSending = false;
     let initialized = false;
@@ -1032,6 +1144,7 @@
     }
     function getRowsForTab(tabKey) {
         const scoped = smcCaseRows.filter(rowInScope);
+        if (tabKey === 'all') return scoped;
         if (tabKey === 'ready') return scoped.filter(r => !r.errorTab);
         return scoped.filter(r => r.errorTab === tabKey);
     }
@@ -1188,6 +1301,8 @@
             const patientById = Object.fromEntries((patientsRes.data || []).map(p => [p.id, p]));
             const officialPlanById = Object.fromEntries((officialRes.data || []).map(p => [p.id, p]));
             const customPlanById = Object.fromEntries((customRes.data || []).map(p => [p.id, p]));
+            const extraTopup = await loadSmcTopupBlocks(found);
+            extraTopup.forEach((v, k) => smcTopupBlockByCase.set(k, v));
             const newRows = found.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
             smcCaseRows = [...smcCaseRows, ...newRows];
             computeSmcDuplicates();
@@ -1218,6 +1333,14 @@
         }
         if (action === 'smc-open-import') {
             openRevenueImport();
+        }
+        if (action === 'smc-open-topup') {
+            if (typeof global.navigateTo === 'function') global.navigateTo('decreetopup');
+            else toast('افتح «متابعة الخطابات الإداريه» من القائمة الجانبية', 'partial');
+        }
+        if (action === 'smc-link-topup') {
+            const btn = event.target.closest('[data-case-id]');
+            linkSmcCaseToTopup(Number(btn?.dataset.caseId), Number(btn?.dataset.candId));
         }
         if (action === 'smc-send-one') {
             const btn = event.target.closest('[data-case-id]');
@@ -1886,6 +2009,15 @@
         else if (!mdtText.trim()) issues.push('الخطة العلاجية المرتبطة بهذا الطلب لا تحتوي على "نص خطة MDT" — يوجد فقط الاسم الرسمي للموقع، وهذا غير كافٍ لأن السكربت يرسل نص خطة MDT تحديداً. أكمل نص خطة MDT من كتالوج الخطط قبل الإرسال.');
 
         const openRequirements = smcRequirementsByCase.get(c.id) || [];
+        // an open administrative letter of the same patient + plan that still has to be worked in the top-up module
+        const topupBlock = smcTopupBlockByCase.get(Number(c.id)) || null;
+        if (topupBlock) {
+            const names = topupBlock.map(k => k.reported ? 'خطاب إداري' : `${SMC_TOPUP_KIND_AR[smcTopupKind(k)] || 'خطاب'}${k.request_number ? ` — طلب #${k.request_number}` : ''}`).join('، ');
+            issues.push(topupBlock.every(k => k.linked)
+                ? `هذا الطلب مرتبط بخطاب إداري (${names}) لم يكتمل بعد (الفواتير أو عدد الدورات أو التقرير) فلن يُرسل. أكمله من «متابعة الخطابات الإداريه».`
+                : `للمريض خطاب إداري مفتوح لنفس الخطة (${names}) لم يُعالج بعد. عالجه من «متابعة الخطابات الإداريه» ثم يعود هذا الطلب جاهزاً للإرسال.`);
+        }
+        const baseErrorTab = classifySmcErrorTab(openRequirements);
         return {
             ...c,
             patientName: patient?.name || `مريض #${c.patient_id}`,
@@ -1920,7 +2052,9 @@
             // Which tab this row belongs in — null means "no prior error",
             // i.e. it stays in the plain ready-to-submit tab. See
             // classifySmcErrorTab() / SMC_ERROR_TABS above.
-            errorTab: classifySmcErrorTab(openRequirements),
+            // the top-up tab wins over «no error» / the gate warning / «other errors»; real SMC-side errors keep their own tab
+            errorTab: (topupBlock && (!baseErrorTab || ['gate_warning', 'other_errors'].includes(baseErrorTab))) ? SMC_TOPUP_TAB.key : baseErrorTab,
+            topupBlock,
             ready: issues.length === 0,
         };
     }
@@ -2164,6 +2298,7 @@
             // expansion fallback, so this main view never benefited from
             // the "tie custom plan to official plan" resolution at all).
             await loadSmcSourceAndDuplicateContext(rawCases.map(c => c.patient_id), rawCases.map(c => c.id));
+            smcTopupBlockByCase = await loadSmcTopupBlocks(rawCases);
             smcCaseRows = rawCases.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
             computeSmcDuplicates();
             // Prune selections pointing at ids that no longer exist in the
@@ -2997,6 +3132,7 @@
                             ${r.nationalId ? `<button type="button" data-action="smc-copy-national-id" data-value="${escapeHtml(r.nationalId)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${escapeHtml(r.nationalId)}</button>` : ''}
                         </div>
                         <div class="text-sm text-slate-600 mt-0.5">${escapeHtml(r.planName)}</div>
+                        ${smcActiveTab === 'all' ? `<div class="mt-1"><span class="smc-tab-count" style="padding:.1rem .5rem;">${escapeHtml(getSmcTabMeta().find(t => t.key === (r.errorTab || 'ready'))?.label || '')}</span></div>` : ''}
                         <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(smcCancerTypeText(r.tumor_type, r.tumor_type_custom) || 'بلا نوع ورم محدد')}${r.categoryLabel ? ` · الفئة: ${escapeHtml(r.categoryLabel)} (${escapeHtml(r.categoryValue || 'فارغ')})` : ''} · MDT: ${r.mdtText ? '✓' : '<span class="text-amber-700">✗</span>'} · التقرير الطبي: ${r.reportText ? '✓' : '<span class="text-amber-700">✗</span>'}</div>
                         ${r.possibleDuplicate ? renderSmcDuplicateBox(r) : ''}
                         ${renderSmcRecentRequestsStrip(r)}
@@ -3006,6 +3142,8 @@
                 </div>
                 <div class="flex flex-col items-end gap-2">
                     ${r.ready ? `<span class="dre-status dre-status-ready">جاهز للإرسال</span>` : `<span class="dre-status dre-status-open">يحتاج مراجعة</span>`}
+                    ${r.topupBlock ? `<button data-action="smc-open-topup" class="px-3 py-1.5 rounded-lg text-sm bg-amber-600 text-white hover:bg-amber-700"><i class="ri-mail-forbid-line"></i> فتح متابعة الخطابات الإدارية</button>` : ''}
+                    ${r.topupBlock && r.topupBlock.some(k => k.ready) ? `<button data-action="smc-link-topup" data-case-id="${Number(r.id)}" data-cand-id="${Number(r.topupBlock.find(k => k.ready).id)}" title="الخطاب جاهز للتجديد في وحدة الخطابات — اربط هذا الطلب به بدل إنشاء طلب ثانٍ" class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-links-line"></i> ربط بالخطاب الجاهز</button>` : ''}
                     <button data-action="smc-send-one" data-case-id="${Number(r.id)}" ${r.ready ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg text-sm bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-40 disabled:cursor-not-allowed"><i class="ri-send-plane-line"></i> إرسال هذا الطلب</button>
                     <button data-action="smc-close-one" data-case-id="${Number(r.id)}" title="اجعل هذا الطلب غير مطلوب — يختفي من القائمة ولا يُحتسب تكراراً بعد الآن" class="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300"><i class="ri-close-circle-line"></i> إغلاق الطلب</button>
                 </div>
@@ -3112,6 +3250,9 @@
 
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
+            // the edge function may list the requests it skipped (field name unknown): remember them so they land in the top-up tab
+            const skippedRaw = res.data?.skipped_case_ids || res.data?.skipped_ids || res.data?.skipped || [];
+            smcTopupSkippedIds = new Set((Array.isArray(skippedRaw) ? skippedRaw : []).map(x => Number(x?.case_id ?? x?.id ?? x)).filter(Number.isFinite));
             if (res.data?.queued) {
                 showSmcMessage(`<strong>وُضعت الجلسة في قائمة الانتظار.</strong> ${escapeHtml(res.data.message || '')}`, 'partial');
                 toast('الجلسة في قائمة الانتظار حتى تنتهي الجلسة الجارية', 'partial');

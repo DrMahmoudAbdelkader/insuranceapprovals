@@ -4349,7 +4349,7 @@
 
     function buildAdminLetterWarning(letters) {
         const lines = letters.map(l => `• خطاب إداري${l.request_number ? ` (طلب #${l.request_number})` : ''} — بتاريخ ${formatDDMMYYYY(l.detected_at)}`).join('\n');
-        return `⚠️ تنبيه: استلم هذا المريض خلال آخر ${DUPLICATE_LOOKBACK_DAYS} يوماً خطاباً إدارياً لم يُغلق بعد:\n${lines}\n\nراجع صفحة «متابعة الخطابات الإدارية» للتأكد من الخطة قبل إنشاء الطلب (قد يلزم إرفاق فواتير القرار السابق).`;
+        return `⚠️ تنبيه: استلم هذا المريض خلال آخر ${DUPLICATE_LOOKBACK_DAYS} يوماً خطاباً إدارياً لم يُغلق بعد:\n${lines}\n\nإن كان الخطاب جاهزاً للتجديد في «متابعة الخطابات الإدارية» فسيُربط هذا الطلب به تلقائياً بعد إنشائه، وإلا فعالج الخطاب هناك أولاً (قد يلزم إرفاق فواتير القرار السابق).`;
     }
 
     function formatDDMMYYYY(dateStr) {
@@ -4397,6 +4397,43 @@
         } catch (error) {
             // KPI-tracking only — never surfaced to the user, never retried.
             console.error('recordDuplicateWarningAck failed', error);
+        }
+    }
+
+
+    // ─── auto-link to an administrative letter that is already READY in the top-up module ──────────────────────────
+    // Used to be: create the request here, then go to «متابعة الخطابات الإداريه», press «إنشاء الطلب» (which created a SECOND request),
+    // and only then send. Now, when the patient has an open letter for the SAME plan that the top-up module already shows as ready
+    // to re-request, the request just created here is linked to it (same RPC decree-topup.js uses: topup_link_case) and can be sent
+    // from «إرسال طلبات SMC» straight away. Letters that are NOT ready yet are never linked: they must still be worked in the top-up module.
+    // Readiness = isReady()/isNoPrevious() of decree-topup.js (keep in step).
+    const TOPUP_CONTINUOUS_PROTOCOLS = ['hormonal', 'zoladex', 'hormonal_zoladex', 'tamoxifen', 'aromasin', 'tamoxifen_zoladex'];
+    function topupCandidateIsReady(c) {
+        if (c.status === 'READY') return true;
+        const kind = c.kind === 'PREV_REPORT' ? 'PREV_INCLUSIVE' : (c.kind || 'TOPUP');
+        if (kind !== 'TOPUP' && kind !== 'PREV_INCLUSIVE') return false;       // ID_CARD becomes READY only through the DB (card corrected)
+        const manual = ((c.manual_decree_numbers || []).length > 0) || ((c.manual_receipt_ids || []).length > 0);
+        const noPrev = c.evidence_status === 'NO_PREVIOUS_DECREE' && c.lookup_status === 'DONE' && !manual
+            && String(c.evidence_message || '').trim().startsWith('لا يوجد قرار سابق');
+        if (noPrev) return kind !== 'PREV_INCLUSIVE';
+        return (TOPUP_CONTINUOUS_PROTOCOLS.includes(String(c.protocol_key || '').toLowerCase()) || kind === 'PREV_INCLUSIVE') && c.evidence_status === 'READY';
+    }
+    // Returns the linked letter's request number (or '') — never throws: a failure here must not affect the created request.
+    async function autoLinkReadyTopup(patientId, planId, caseId) {
+        try {
+            if (!patientId || !planId || !caseId) return null;
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/decree_topup_overview?select=id,kind,status,request_number,resolved_by_case_id,evidence_status,evidence_message,lookup_status,protocol_key,manual_decree_numbers,manual_receipt_ids`
+                + `&patient_id=eq.${Number(patientId)}&plan_id=eq.${Number(planId)}&topup_case_id=is.null&status=not.in.(SUBMITTED,RESOLVED,WAIT_FOR_EXPIRY,DISMISSED)&order=id.desc`,
+                { headers: getHeaders() });
+            const ready = (res.data || []).find(c => !c.resolved_by_case_id && topupCandidateIsReady(c));
+            if (!ready) return null;
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/topup_link_case`, { p_id: Number(ready.id), p_case_id: Number(caseId) },
+                { headers: { ...getHeaders(), 'Content-Type': 'application/json' } });
+            return { id: ready.id, requestNumber: ready.request_number || '' };
+        } catch (error) {
+            console.warn('autoLinkReadyTopup failed', error);
+            return null;
         }
     }
 
@@ -4474,7 +4511,9 @@
                 if (result?.duplicate) {
                     outcomes.push({ item, ok: false, text: `مكرر — يوجد طلب مفتوح بالفعل لنفس المريض والخطة (رقم الحالة الحالي: ${result.case_id})` });
                 } else {
-                    outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}` });
+                    const linked = await autoLinkReadyTopup(selectedPatient.id, rpcBody.p_treatment_plan_id, result?.case_id);
+                    outcomes.push({ item, ok: true, text: `تم — رقم الحالة: ${result?.case_id || '-'}، رقم محاولة التقديم: ${result?.attempt_id || '-'}`
+                        + (linked ? ` — رُبط تلقائياً بالخطاب الإداري الجاهز${linked.requestNumber ? ` (طلب #${linked.requestNumber})` : ''}؛ أرسله من «إرسال طلبات SMC» دون إعادة طلبه من وحدة الخطابات` : '') });
                     if (duplicateMatches.length && result?.attempt_id) {
                         await recordDuplicateWarningAck(result.attempt_id, duplicateMatches);
                     }
