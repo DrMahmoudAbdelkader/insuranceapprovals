@@ -1715,8 +1715,8 @@
 </script>
 <!-- SHARED UTILITIES - Must be loaded before all other module scripts -->
 <!-- ACTIVITY LOG: first, so every request of the session is counted -->
-<script src="modules/activity-tracker.js?v=20261022"></script>
-<script>try { ActivityTracker.init({ supabaseUrl: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY }); } catch (e) { console.warn('activity tracker not started', e); }</script>
+<!-- activity tracker DISABLED (no script, no init): all window.ActivityTracker hooks are guarded and do nothing -->
+
 <script src="modules/shared-utils.js?v=20261022" onerror="alert('CRITICAL: modules/shared-utils.js failed to load — window.isAppOwner and other shared helpers are unavailable. Check that the file exists on the server at this exact path/case.'); console.error('shared-utils.js failed to load');"></script>
 <script src="modules/session_manager.js?v=20261022"></script>
 <script src="modules/app_cache.js?v=20261022"></script>
