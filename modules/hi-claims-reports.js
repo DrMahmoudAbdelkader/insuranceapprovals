@@ -329,6 +329,45 @@
         let role = window.currentUserRole; try { role = role || localStorage.getItem('_cachedUserRole'); } catch (_) {}
         return role === 'admin';
     }
+    // v7: a Postgres statement timeout (57014) / gateway timeout means the atomic RPC was rolled back — safe to retry step by step
+    function isTimeoutErr(e) {
+        const st = e?.response?.status;
+        const code = e?.response?.data?.code;
+        const msg = String(e?.response?.data?.message || e?.message || '');
+        return code === '57014' || st === 504 || st === 408 || /statement timeout|timeout/i.test(msg);
+    }
+    // v7: release the claim's purchases in small batches (by id) instead of ONE big PATCH on claim_id, so no single statement can time out.
+    // Idempotent: a retry just picks up whatever is still attached to the claim.
+    async function releasePurchasesInChunks(id, chunkSize = 50) {
+        let released = 0;
+        for (let guard = 0; guard < 500; guard++) {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id&claim_id=eq.${id}&limit=${chunkSize}`, { headers: getHeaders() });
+            const ids = (r.data || []).map(x => x.id).filter(x => x != null);
+            if (!ids.length) return released;
+            await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?id=in.(${ids.map(encodeURIComponent).join(',')})`,
+                { claim_id: null, claim_status: 'not_claimed' },
+                { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+            released += ids.length;
+        }
+        throw new Error('تعذر إرجاع كل الفواتير (عدد كبير) — أعد المحاولة');
+    }
+    // v7: delete child rows of a claim in batches (by id) — falls back to a single delete if the table has no id column
+    async function deleteChildrenInChunks(table, id, chunkSize = 100) {
+        for (let guard = 0; guard < 500; guard++) {
+            let r;
+            try { r = await axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=id&claim_id=eq.${id}&limit=${chunkSize}`, { headers: getHeaders() }); }
+            catch (e) {
+                if (e?.response?.status === 400) { // no "id" column — one plain delete
+                    await axios.delete(`${SUPABASE_URL}/rest/v1/${table}?claim_id=eq.${id}`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+                    return;
+                }
+                throw e;
+            }
+            const ids = (r.data || []).map(x => x.id).filter(x => x != null);
+            if (!ids.length) return;
+            await axios.delete(`${SUPABASE_URL}/rest/v1/${table}?id=in.(${ids.map(encodeURIComponent).join(',')})`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+        }
+    }
     async function voidClaim(claimId, claimNumber) {
         if (!canVoidClaims()) { window.showToast('إلغاء المطالبة متاح للمالك / المدير فقط', 'error'); return; }
         const typed = prompt(`سيتم إلغاء المطالبة ${claimNumber} وإرجاع كل فواتيرها إلى «غير مطالب بها» وحذف الفواتير النهائية الخاصة بها.\nللتأكيد اكتب رقم المطالبة كما هو:`);
@@ -347,16 +386,17 @@
                     return;
                 }
             } catch (re) {
-                if (re?.response?.status !== 404) throw re;               // a real refusal (not owner/admin, not 'claimed' …) — show it
-                console.warn('hi_void_claim not installed — using the step-by-step fallback');
+                if (re?.response?.status !== 404 && !isTimeoutErr(re)) throw re;   // a real refusal (not owner/admin, not 'claimed' …) — show it
+                console.warn(isTimeoutErr(re) ? 'hi_void_claim timed out (rolled back) — using the batched fallback' : 'hi_void_claim not installed — using the step-by-step fallback');
+                window.showToast('العملية تستغرق وقتاً أطول — جارٍ الإلغاء على دفعات…', 'info');
             }
             const cur = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,status&id=eq.${id}`, { headers: getHeaders() });
             if (!cur.data || cur.data[0]?.status !== 'claimed') throw new Error('المطالبة لم تعد في حالة «قيد الانتظار» — لا يمكن إلغاؤها');
             const ca = await axios.get(`${SUPABASE_URL}/rest/v1/claim_approvals?select=approval_id&claim_id=eq.${id}`, { headers: getHeaders() });
             const approvalIds = (ca.data || []).map(r => r.approval_id).filter(x => x != null);
-            await axios.delete(`${SUPABASE_URL}/rest/v1/final_invoices?claim_id=eq.${id}`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
-            await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?claim_id=eq.${id}`, { claim_id: null, claim_status: 'not_claimed' }, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
-            await axios.delete(`${SUPABASE_URL}/rest/v1/claim_approvals?claim_id=eq.${id}`, { headers: { ...getHeaders(), Prefer: 'return=minimal' } });
+            await deleteChildrenInChunks('final_invoices', id);
+            await releasePurchasesInChunks(id);
+            await deleteChildrenInChunks('claim_approvals', id);
             const del = await axios.delete(`${SUPABASE_URL}/rest/v1/financial_claims?id=eq.${id}&status=eq.claimed`, { headers: h });
             if ((del.data || []).length !== 1) throw new Error('تعذر حذف سجل المطالبة (قد تمنع صلاحيات قاعدة البيانات ذلك) — الفواتير أُعيدت لكن السجل باقٍ');
             // approvals the claim had marked as sent_to_insurance go back to expired / active by their expiry date

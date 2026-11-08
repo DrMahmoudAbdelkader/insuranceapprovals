@@ -1,3 +1,8 @@
+/* v19 (Nov 2026) — CLAIM PRINTING OPTIONS
+ *  • «طباعة الأغطية فقط» (checkbox claimCoversOnly): prints only the covers (law + branch) — no invoices, no medical reports. Works for the trial, a real claim and «إعادة طباعة».
+ *  • «غطاء رئيسي للمطالبة» (checkbox claimMainCover): adds ONE portrait main cover as the first page — logo, claim name (the one typed / chosen while printing) + Index,
+ *    total BEFORE discount, discount, total AFTER discount, approvals / covers count, printing date and the organization stamp. Totals are always those of the WHOLE claim, even when it is printed in parts (the main cover is in part 1).
+ */
 /* v18.1 (Nov 2026) — OUTPATIENT VISIT FEE = SEPARATE LINES: oral visit = «كشف طبي» 40 · IV / injectable visit = «كشف طبي» 40 + «إشراف طبي» 75 (= 115).
  *    Old entries (one «إشراف طبي» 75 line per IV visit) are fixed by «احتساب ومراجعة»: the 75 line is kept and the missing 40 «كشف طبي» line is added. A wrong 75 on an oral-only visit is removed.
 /* v16-v17 (Nov 2026) — CHANGES IN THIS FILE
@@ -325,6 +330,16 @@
                     <input type="checkbox" id="claimSign" checked>
                     <span class="text-sm"><b>توقيع وختم المطالبة</b> — الفواتير والأغطية (توقيع 1/2/3 + الختم) والتقارير الطبية (توقيع 4 + الختم) بحبر أزرق</span>
                 </label>
+                <div class="p-3 rounded-xl border border-teal-300 bg-teal-50 mb-2 space-y-2">
+                    <label class="flex items-start gap-2 cursor-pointer">
+                        <input type="checkbox" id="claimCoversOnly" class="mt-1">
+                        <span class="text-sm"><b>طباعة الأغطية فقط</b> — تُطبع أغطية المطالبة (قانون الانتفاع + الفرع) بدون الفواتير ولا التقارير الطبية. تنطبق على المعاينة وإنشاء المطالبة وإعادة الطباعة.</span>
+                    </label>
+                    <label class="flex items-start gap-2 cursor-pointer">
+                        <input type="checkbox" id="claimMainCover" class="mt-1">
+                        <span class="text-sm"><b>إضافة غطاء رئيسي للمطالبة</b> — صفحة أولى بالشعار واسم المطالبة (المُدخَل عند الطباعة) وإجمالي القيمة قبل وبعد الخصم وتاريخ الطباعة وختم المؤسسة.</span>
+                    </label>
+                </div>
                 <label class="flex items-start gap-2 p-3 rounded-xl border border-amber-300 bg-amber-50 cursor-pointer mb-2">
                     <input type="checkbox" id="claimIncludeActive" class="mt-1">
                     <span class="text-sm"><b>إدراج الموافقات السارية (استثناء)</b> — مشتريات موافقات لم تنتهِ بعد في تاريخ الاحتساب. لا تُفعّله إلا لمطالبة استثنائية.</span>
@@ -979,6 +994,7 @@
     // A part = WHOLE covers only: the claim is first cut into covers (law + branch, ≤ COVER_MAX_ROWS patients), then covers are packed into parts
     // up to the batch size (a single cover is never split, so a part can exceed the batch size by at most one cover).
     function planParts(ctx, size) {
+        if (ctx.coversOnly) size = Math.max(size, 600);                 // v19: covers only → few, light pages per part
         const parts = []; let cur = null, n = 0;
         makeCoverGroups(ctx.approvals).forEach(g => {
             if (!cur || (cur.rows.length && cur.rows.length + g.rows.length > size)) { cur = { groups: [], rows: [], from: n + 1 }; parts.push(cur); }
@@ -987,15 +1003,18 @@
         return parts;
     }
     function partHtml(ctx, part) {
+        // v19: the main cover (whole-claim totals) goes in the first part only; «covers only» drops the invoices / reports of the part
+        const withMain = !!ctx.mainCover && part.from === 1;
         return buildClaimHtml(part.rows, ctx.claimNumber, ctx.dateFrom, ctx.dateTo, ctx.totalValue, ctx.claimType,
-            { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: part.groups, coverTotal: ctx.approvals.length, sign: ctx.sign });
+            { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: part.groups, coverTotal: ctx.approvals.length, sign: ctx.sign,
+              onlyCovers: !!ctx.coversOnly, mainCover: withMain, mainTotals: withMain ? claimTotals(ctx.approvals) : null });
     }
     function partFileName(ctx, part, idx) { return `${String(ctx.claimNumber).replace(/[^\w\-]+/g, '_')}_part-${String(idx + 1).padStart(3, '0')}.html`; }
     function renderPrintCenter() {
         const ctx = _pc, box = $('printCenterList'); if (!ctx || !box) return;
         box.innerHTML = ctx.parts.map((p, i) => {
             const brs = [...new Set(p.groups.map(g => g.branch))].filter(b => b !== BRANCH_NAME);
-            const label = `الجزء ${i + 1} من ${ctx.parts.length} — الموافقات ${p.from} إلى ${p.to} (${p.rows.length} موافقة · ${p.groups.length} غطاء)${brs.length ? ' — فروع: ' + brs.join('، ') : ''}`;
+            const label = `الجزء ${i + 1} من ${ctx.parts.length} — الموافقات ${p.from} إلى ${p.to} (${p.rows.length} موافقة · ${p.groups.length} غطاء)${ctx.mainCover && i === 0 ? ' + الغطاء الرئيسي' : ''}${brs.length ? ' — فروع: ' + brs.join('، ') : ''}`;
             const done = ctx.done.has(i), busy = ctx.busy === i;
             return `<div class="flex flex-wrap items-center justify-between gap-2 p-2 border-b ${done ? 'bg-green-50' : ''}">
                 <span class="text-sm">${done ? '✔ ' : ''}${esc(label)}</span>
@@ -1167,7 +1186,7 @@
         ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9998;display:flex;align-items:center;justify-content:center;padding:16px';
         ov.innerHTML = `<div dir="rtl" class="bg-white rounded-2xl shadow-xl w-full max-w-2xl max-h-full flex flex-col">
             <div class="p-4 border-b"><div class="flex items-start justify-between gap-3"><div><h3 class="text-lg font-extrabold">أجزاء الطباعة — المطالبة <span dir="ltr">${esc(ctx.claimNumber)}</span>${ctx.claimIndex != null ? ` <small dir="ltr" style="color:#64748b">(Index #${esc(ctx.claimIndex)})</small>` : ' <small style="color:#b45309">(تجربة — بلا رقم تسلسلي)</small>'}</h3>
-                <p class="text-xs text-gray-600 mt-1">${ctx.approvals.length} موافقة في ${parts.length} جزء. كل جزء يحتوي فواتير وتقارير موافقاته <b>وأغطيتها</b>، والغطاء (قانون انتفاع + فرع، حتى ${COVER_MAX_ROWS} مريض) لا يُقسَّم بين جزئين.${sign ? ' التوقيعات والختم مُضافة.' : ' <b style="color:#b45309">بدون توقيع وختم.</b>'}</p>
+                <p class="text-xs text-gray-600 mt-1">${ctx.approvals.length} موافقة في ${parts.length} جزء. ${ctx.coversOnly ? '<b>طباعة الأغطية فقط</b> (بدون فواتير أو تقارير).' : 'كل جزء يحتوي فواتير وتقارير موافقاته <b>وأغطيتها</b>،'}${ctx.mainCover ? ' الغطاء الرئيسي في أول جزء.' : ''} والغطاء (قانون انتفاع + فرع، حتى ${COVER_MAX_ROWS} مريض) لا يُقسَّم بين جزئين.${sign ? ' التوقيعات والختم مُضافة.' : ' <b style="color:#b45309">بدون توقيع وختم.</b>'}</p>
                 <p class="text-xs text-gray-600 mt-1"><b>PDF واحد للمطالبة كلها:</b> اضغط «حفظ كل الأجزاء» ثم شغّل الأداة <span dir="ltr">claim_to_pdf.py</span> على مجلد التنزيلات فتدمجها في ملف PDF واحد باسم المطالبة. أو اختر «حفظ بصيغة PDF» في نافذة الطباعة لكل جزء.</p></div>
                 <button type="button" data-pc="close" class="px-3 py-1 rounded-lg border">إغلاق</button></div>
                 <div class="flex flex-wrap gap-2 mt-3"><button type="button" data-pc="printall" class="px-3 py-1 rounded-lg bg-emerald-700 text-white text-sm">🖨 طباعة / PDF لكل الأجزاء تباعًا</button>
@@ -1293,7 +1312,7 @@
             if (sorted.some(a => a.final_serial == null)) window.showToast('تعذر قراءة أرقام الفواتير النهائية لبعض الموافقات — ستظهر "-" في الفاتورة والغطاء', 'error');
             const claimType = $('claimType')?.value || 'both';
             await openPrintCenter({ sign: wantSignFlag(), approvals: sorted, claimNumber, claimIndex: claimId, dateFrom: $('claimDateFrom')?.value || '', dateTo: $('claimDateTo')?.value || '', totalValue: U.round2(sorted.reduce((s, a) => s + a.total_value, 0)),
-                claimType, withReport: claimType === 'report' || $('claimAttachReport')?.checked !== false, asOf });
+                claimType, withReport: !wantCoversOnly() && (claimType === 'report' || $('claimAttachReport')?.checked !== false), asOf, coversOnly: wantCoversOnly(), mainCover: wantMainCover() });
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
     }
     window.reprintExistingClaim = reprintExistingClaim;
@@ -1402,14 +1421,15 @@
         const dateFrom = document.getElementById('claimDateFrom').value;
         const dateTo = document.getElementById('claimDateTo').value;
         const claimType = document.getElementById('claimType').value;
-        const withReport = claimType === 'report' || $('claimAttachReport')?.checked !== false;
+        const coversOnly = wantCoversOnly(), mainCover = wantMainCover();       // v19 print options
+        const withReport = !coversOnly && (claimType === 'report' || $('claimAttachReport')?.checked !== false);
         const customName = String($('claimName')?.value || '').replace(/\s+/g, ' ').trim();
         const label = customName || monthClaimLabel();
         
         // open the print window NOW (inside the click) — after an await the popup blocker refuses it
         // v11: a big claim is NOT printed as one document (thousands of pages freeze / crash the browser) — it goes to the batched «print center»
         const batchSize = getBatchSize();
-        const isBig = selectedApprovals.length > batchSize;
+        const isBig = selectedApprovals.length > (coversOnly ? Math.max(batchSize, 600) : batchSize);      // covers alone are light: one document up to ~600 approvals
         const printWindow = isBig ? null : U.openPrintWindow(preview ? 'معاينة المطالبة' : 'المطالبة المالية');
         if (!printWindow && !isBig) window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error');
         
@@ -1425,9 +1445,9 @@
                 const total = U.round2(all.reduce((s, a) => s + a.total_value, 0));
                 const bad = withReport ? all.map(a => ({ a, list: reportIssues(a) })).filter(x => x.list.length) : [];
                 if (bad.length) window.showToast(`ملاحظات على ${bad.length} تقرير طبي (لا تظهر في الطباعة): ` + bad.slice(0, 3).map(x => `${x.a.patient_name}: ${x.list.join(' · ')}`).join(' | '), 'info');
-                if (isBig) await openPrintCenter({ approvals: all, claimNumber: label, dateFrom, dateTo, totalValue: total, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag() });
+                if (isBig) await openPrintCenter({ approvals: all, claimNumber: label, dateFrom, dateTo, totalValue: total, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover });
                 else {
-                    const html = buildClaimHtml(all, label, dateFrom, dateTo, total, claimType, { preview: false, withReport, asOf: claimUpper(), sign: await signFlag() });
+                    const html = buildClaimHtml(all, label, dateFrom, dateTo, total, claimType, { preview: false, withReport, asOf: claimUpper(), sign: await signFlag(), onlyCovers: coversOnly, mainCover });
                     if (printWindow) U.writeAndPrint(printWindow, html);
                 }
                 window.showToast('تجربة فقط — لم تُسجَّل أي مطالبة ولم يتغير شيء في قاعدة البيانات', 'info');
@@ -1517,8 +1537,8 @@
                     if (frozen && Math.abs(U.num(frozen.net) - a.net_total) > 0.01) drift.push(a.approval_number);
                 }
                 if (drift.length) window.showToast('تنبيه: اختلاف في حساب الخصم بين الطباعة وما سُجّل في المطالبة للموافقات: ' + drift.slice(0, 5).join('، ') + ' — راجع قاعدة الخصم (is_discountable)', 'error');
-                if (isBig) bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag() };
-                else html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: await signFlag() });
+                if (isBig) bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover };
+                else html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: await signFlag(), onlyCovers: coversOnly, mainCover });
             } catch (pe) {
                 console.error('claim print preparation failed', pe);
                 window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} لكن تعذر تجهيز الطباعة: ${U.errMsg(pe)}`, 'error');
@@ -2482,6 +2502,8 @@
         }
     }
     const wantSignFlag = () => $('claimSign')?.checked !== false;
+    const wantCoversOnly = () => $('claimCoversOnly')?.checked === true;     // v19
+    const wantMainCover = () => $('claimMainCover')?.checked === true;       // v19
     async function signFlag() { return wantSignFlag() ? await ensureSigAssets() : false; }
     function signCss() {
         if (!_signOn || !_SIGS) return '';
@@ -2528,6 +2550,66 @@
     function mrSignHtml(a) {
         const seed = Number(a.id) || 0, TS = 154, CH = 190, R = stampReach(TS, CH, -10);
         return `<div class="mrsign" style="height:${CH + R.above + R.below}px;padding:${R.above}px 0 ${R.below}px;box-sizing:border-box;margin-top:34px"><div class="sg" style="position:relative;margin-bottom:6px;margin-left:30px">${inkEl('s4', 230, 100, seed, 11, { bottom: 14 })}DOCTOR signature</div><div style="position:relative;width:110px;height:100px;margin-right:70px">${inkEl('st', TS, TS, seed, 5, { bottom: -10, rot: 8 })}</div></div>`;
+    }
+
+    // ═══ v19 — MAIN COVER OF THE CLAIM (غطاء رئيسي) ═══
+    //   One portrait page: logo · claim name (+ Index of a real claim) · total BEFORE discount · discount · total AFTER discount · printing date · organization stamp.
+    //   Totals are those of the WHOLE claim (claimTotals over every approval), never of one printing part.
+    function claimTotals(list) {
+        const gross = U.round2(list.reduce((t, a) => t + U.num(a.total_value), 0)), net = U.round2(list.reduce((t, a) => t + U.num(a.net_total), 0));
+        return { gross, net, disc: U.round2(gross - net), count: list.length, covers: makeCoverGroups(list).length };
+    }
+    const MAIN_COVER_CSS = `
+            .main-cover { page-break-after: always; break-after: page; height: 258mm; box-sizing: border-box; padding: 4mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .main-cover .mc-in { height: 100%; box-sizing: border-box; border: 3px double #2c3e50; border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; background: #fff; }
+            .main-cover .mc-band { background: #2c3e50; color: #fff; text-align: center; padding: 10px 6px; font-size: 15px; font-weight: bold; letter-spacing: .5px; }
+            .main-cover .mc-logo { background: #f8f9fa; text-align: center; padding: 10px 0; border-bottom: 3px solid #b8860b; }
+            .main-cover .mc-logo img { height: 80px; width: auto; object-fit: contain; }
+            .main-cover .mc-title { text-align: center; margin: 16px 0 6px; }
+            .main-cover .mc-title .ar { font-size: 28px; font-weight: bold; color: #2c3e50; }
+            .main-cover .mc-title .en { font-size: 13px; color: #6b7280; letter-spacing: 1px; margin-top: 2px; }
+            .main-cover .mc-name { margin: 10px 40px; border: 2px solid #2c3e50; border-radius: 10px; background: #eef3f8; text-align: center; padding: 10px 8px; }
+            .main-cover .mc-name .lb { font-size: 12px; color: #475569; }
+            .main-cover .mc-name .v { font-size: 38px; font-weight: bold; color: #1f2d3d; direction: ltr; letter-spacing: 1px; line-height: 1.25; word-break: break-all; }
+            .main-cover .mc-name .ix { font-size: 12px; color: #64748b; direction: ltr; }
+            .main-cover table.mc-vals { width: calc(100% - 80px); margin: 10px 40px; border-collapse: collapse; }
+            .main-cover table.mc-vals td { border: 1px solid #cbd5e1; padding: 12px 14px; font-size: 16px; text-align: right; }
+            .main-cover table.mc-vals td.n { text-align: left; font-weight: bold; direction: ltr; white-space: nowrap; }
+            .main-cover table.mc-vals td small { display: block; font-size: 10px; color: #64748b; font-weight: normal; }
+            .main-cover table.mc-vals tr.mc-net td { background: #d4edda; font-size: 22px; font-weight: bold; border-color: #86b999; padding: 16px 14px; }
+            .main-cover .mc-meta { display: flex; gap: 10px; margin: 8px 40px; }
+            .main-cover .mc-meta div { flex: 1 1 0; border: 1px solid #cbd5e1; border-radius: 8px; text-align: center; padding: 7px 4px; background: #f8fafc; }
+            .main-cover .mc-meta small { display: block; font-size: 10px; color: #64748b; }
+            .main-cover .mc-meta b { font-size: 14px; color: #1f2d3d; direction: ltr; unicode-bidi: plaintext; }
+            .main-cover .mc-foot { margin-top: auto; padding-bottom: 14px; display: flex; justify-content: center; }`;
+    function buildMainCoverHtml(claimNumber, logoUrl, t, o) {
+        o = o || {};
+        const d = new Date(), pd = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+        const seed = Number(_claimIndex) || 0, TS = 170, H = 180;
+        const R = _signOn ? stampReach(TS, H, -12) : { above: 0, below: 0 };
+        const stamp = _signOn
+            ? `<div style="position:relative;width:260px;height:${H}px;margin:0 auto">${inkEl('st', TS, TS, seed, 9, { bottom: -12, rot: 8 })}<div style="position:absolute;left:8%;right:8%;bottom:0;border-top:1px solid #000;padding-top:3px;font-size:11px;text-align:center">ختم المؤسسة</div></div>`
+            : `<div style="width:220px;height:110px;margin:0 auto;border:1px dashed #888;border-radius:8px;display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;box-sizing:border-box;font-size:11px">ختم المؤسسة</div>`;
+        const period = (o.dateFrom || o.dateTo) ? `${o.dateFrom ? dmy(o.dateFrom) || o.dateFrom : '…'} → ${o.dateTo ? dmy(o.dateTo) || o.dateTo : '…'}` : '';
+        return `<div class="main-cover"><div class="mc-in">
+            <div class="mc-band">Goustave Roussy International Egypt</div>
+            <div class="mc-logo"><img src="${logoUrl}" alt="Logo"></div>
+            <div class="mc-title"><div class="ar">الغطاء الرئيسي للمطالبة المالية</div><div class="en">INSURANCE CLAIM — MAIN COVER</div></div>
+            <div class="mc-name"><div class="lb">اسم المطالبة · Claim Name</div><div class="v">${esc(claimNumber)}</div>${_claimIndex != null ? `<div class="ix">Index #${esc(_claimIndex)}</div>` : ''}</div>
+            <table class="mc-vals">
+                <tr><td>إجمالي القيمة قبل الخصم<small>Total before discount</small></td><td class="n">${fmt(t.gross)} ج.م</td></tr>
+                <tr><td>قيمة الخصم<small>Discount (${DISCOUNT_PERCENT}% على الفئات الخاضعة للخصم)</small></td><td class="n">${fmt(t.disc)} ج.م</td></tr>
+                <tr class="mc-net"><td>إجمالي القيمة بعد الخصم<small>Total after discount</small></td><td class="n">${fmt(t.net)} ج.م</td></tr>
+            </table>
+            <div class="mc-meta">
+                <div><small>تاريخ الطباعة</small><b>${pd}</b></div>
+                <div><small>تاريخ الاحتساب</small><b>${esc(dmy(o.asOf) || o.asOf || '-')}</b></div>
+                <div><small>عدد الموافقات</small><b>${t.count}</b></div>
+                <div><small>عدد الأغطية</small><b>${t.covers}</b></div>
+            </div>
+            ${period ? `<div style="text-align:center;font-size:11px;color:#475569;margin-top:4px">فترة انتهاء الموافقات: <span dir="ltr">${esc(period)}</span></div>` : ''}
+            <div class="mc-foot" style="padding-top:${R.above}px;padding-bottom:${Math.max(14, R.below)}px">${stamp}</div>
+        </div></div>`;
     }
 
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
@@ -2591,6 +2673,7 @@
                 object-fit: contain;
             }
             ${REPORT_CSS}
+            ${MAIN_COVER_CSS}
             ${signCss()}
         </style></head><body>`;
         
@@ -2602,6 +2685,7 @@
         const docList = opts.onlyCovers ? [] : approvals;
         const coverList = opts.skipCovers ? [] : (opts.coverApprovals || approvals);
         const coverAsOf = opts.asOf || V.asOf;
+        if (opts.mainCover) printContent += buildMainCoverHtml(claimNumber, logoUrl, opts.mainTotals || claimTotals(approvals), { dateFrom, dateTo, asOf: coverAsOf });     // v19: first page
         for (const approval of docList) {
             if (wantDetailed) printContent += generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber);
             if (wantFinal) printContent += generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber);

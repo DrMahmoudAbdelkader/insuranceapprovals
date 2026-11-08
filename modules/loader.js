@@ -181,6 +181,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="patients_care"] .rcm-group-header { border-right-color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-header { border-right-color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-header { border-right-color: #d97706; }
+.rcm-group[data-g="uhia_group"]    .rcm-group-header { border-right-color: #059669; }
 .rcm-group[data-g="decrees_group"] .rcm-group-header { border-right-color: #7c3aed; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-header { border-right-color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-header { border-right-color: #475569; }
@@ -200,6 +201,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="patients_care"] .rcm-group-icon { color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-icon { color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-icon { color: #d97706; }
+.rcm-group[data-g="uhia_group"]    .rcm-group-icon { color: #059669; }
 .rcm-group[data-g="decrees_group"] .rcm-group-icon { color: #7c3aed; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-icon { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-icon { color: #475569; }
@@ -221,6 +223,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="patients_care"] .rcm-group-label { color: #4f46e5; }
 .rcm-group[data-g="revenue_group"] .rcm-group-label { color: #059669; }
 .rcm-group[data-g="claims_group"]  .rcm-group-label { color: #d97706; }
+.rcm-group[data-g="uhia_group"]    .rcm-group-label { color: #059669; }
 .rcm-group[data-g="decrees_group"] .rcm-group-label { color: #7c3aed; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-label { color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-label { color: #475569; }
@@ -272,6 +275,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="patients_care"] .rcm-item.active { background:#ede9fe; color:#4f46e5; border-right-color:#4f46e5; font-weight:600; }
 .rcm-group[data-g="revenue_group"] .rcm-item.active  { background:#d1fae5; color:#065f46; border-right-color:#059669; font-weight:600; }
 .rcm-group[data-g="claims_group"]  .rcm-item.active  { background:#fef3c7; color:#92400e; border-right-color:#d97706; font-weight:600; }
+.rcm-group[data-g="uhia_group"]    .rcm-item.active  { background:#d1fae5; color:#065f46; border-right-color:#059669; font-weight:600; }
 .rcm-group[data-g="decrees_group"] .rcm-item.active  { background:#ede9fe; color:#6d28d9; border-right-color:#7c3aed; font-weight:600; }
 .rcm-group[data-g="pharmacy_group"] .rcm-item.active  { background:#ccfbf1; color:#0f766e; border-right-color:#0d9488; font-weight:600; }
 .rcm-group[data-g="archive_group"] .rcm-item.active  { background:#f1f5f9; color:#1e293b; border-right-color:#475569; font-weight:600; }
@@ -406,6 +410,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'refunds',          title: 'مرتجع صرف',                        icon: 'ri-refund-line',              allowedRoles: ['admin','manager','staff','user','rcm_authorizer'] },
         { id: 'claims',           title: 'المطالبات المالية',                icon: 'ri-file-copy-line',           allowedRoles: ['admin','manager'] },
         { id: 'claimsreports',    title: 'تقارير المطالبات',                 icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager'] },
+        // UHIA «التأمين الصحي الشامل» — separate tables (uhia_*), see uhia_schema.sql. Same roles as the matching HI screens; per-user grants still apply.
+        { id: 'uhiaapprovals',    title: 'موافقات التأمين الشامل',           icon: 'ri-file-list-3-line',         allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        { id: 'uhiadispensing',   title: 'صرف جديد — التأمين الشامل',        icon: 'ri-shopping-cart-2-line',     allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        { id: 'uhiareports',      title: 'التقارير الطبية — التأمين الشامل', icon: 'ri-file-text-line',           allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'histats',          title: 'إحصائيات التأمين الصحي',           icon: 'ri-pie-chart-2-line',         allowedRoles: ['admin','manager'] },
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
@@ -517,6 +525,12 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ids: ['approvals','purchases','submittedbills','hibundles','refunds','claims','claimsreports'],
         },
         {
+            id: 'uhia_group',
+            label: 'التأمين الصحي الشامل',
+            icon: 'ri-shield-cross-line',
+            ids: ['uhiaapprovals','uhiadispensing','uhiareports'],
+        },
+        {
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
@@ -584,6 +598,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
             revenuestats:     'revenueStatsSection',
             treasurypayslips: 'treasuryPayslipsSection',
             claimsreports:    'claimsreportsSection',
+            uhiaapprovals:    'uhiaApprovalsSection',
+            uhiadispensing:   'uhiaDispensingSection',
+            uhiareports:      'uhiaReportsSection',
             submittedbills:   'submittedBillsSection',
             hibundles:        'hiBundleBuilderSection',
             rcmauthorization: 'rcmAuthSection',
@@ -723,6 +740,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'economyadmissions' && !document.getElementById('economyAdmissionsSection')) {
             ensureSection('economyAdmissionsSection', 'القسم الاقتصادي - تسجيل اليوم');
         }
+        // UHIA screens build their own markup on first open: make sure their section exists before it is un-hidden below
+        if (id === 'uhiaapprovals')  ensureSection('uhiaApprovalsSection',  'موافقات التأمين الشامل');
+        if (id === 'uhiadispensing') ensureSection('uhiaDispensingSection', 'صرف جديد — التأمين الشامل');
+        if (id === 'uhiareports')    ensureSection('uhiaReportsSection',    'التقارير الطبية — التأمين الشامل');
         document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
         const sec = document.getElementById(getSectionId(id));
         if (sec) sec.classList.remove('hidden');
@@ -731,6 +752,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'dashboard'         && window.loadDashboard)  window.loadDashboard();
         if (id === 'approvals'         && window.loadApprovals)  window.loadApprovals();
         if (id === 'histats'           && window.loadHiStats)    window.loadHiStats();
+        if (id === 'uhiaapprovals'     && window.loadUhiaApprovals)  window.loadUhiaApprovals();
+        if (id === 'uhiadispensing'    && window.loadUhiaDispensing) window.loadUhiaDispensing();
+        if (id === 'uhiareports'       && window.loadUhiaReports)    window.loadUhiaReports();
         if (id === 'submittedbills'    && window.loadSubmittedBills) window.loadSubmittedBills();
         if (id === 'hibundles'         && window.loadHiBundleBuilder) window.loadHiBundleBuilder();
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
@@ -1067,6 +1091,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['purchasesEnhanced',     'modules/hi-dispensing.js'],
             ['insuranceApprovals',    'modules/hi-approvals-entry.js'],
             ['financialClaims',       'modules/hi-claims.js'],
+            ['uhiaApprovals',         'modules/uhia-approvals-entry.js?v=20261108'],
+            ['uhiaDispensing',        'modules/uhia-dispensing.js?v=20261108'],
+            ['uhiaReports',           'modules/uhia-reports.js?v=20261108'],
             ['refunds',               'modules/hi-dispensing-refunds.js'],
             ['submittedBills',        'modules/hi-submitted-bills.js?v=20261028'],
             ['hiBundleBuilder',       'modules/hi-bundle-builder.js'],
@@ -1160,6 +1187,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
             if (window.submittedBillsReady)        ensureSection('submittedBillsSection',    'سجل الفواتير المُسجَّلة');
             if (window.hiBundleBuilderReady)       ensureSection('hiBundleBuilderSection',   'تكوين الحِزم');
+            if (window.uhiaApprovalsReady)         ensureSection('uhiaApprovalsSection',     'موافقات التأمين الشامل');
+            if (window.uhiaDispensingReady)        ensureSection('uhiaDispensingSection',    'صرف جديد — التأمين الشامل');
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');
             if (window.hiStatisticsReady)          ensureSection('histatsSection',           'إحصائيات التأمين الصحي');
             if (window.revenueModuleReady)         ensureSection('revenueSection',           'الإيرادات اليومية');
