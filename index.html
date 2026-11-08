@@ -320,6 +320,7 @@
 
 <!-- Modals -->
 <div id="addPatientModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white p-6 w-[500px] rounded-xl"><h3 class="font-bold mb-4">إضافة مريض</h3><input type="text" id="patientFileNumber" placeholder="رقم الملف" class="w-full p-2 border rounded mb-2"><input type="text" id="patientNationalId" placeholder="الرقم القومي (يبدأ بـ 2 أو 3 - 14/15 رقم) أو رقم جواز السفر" class="w-full p-2 border rounded mb-2"><div class="text-xs text-gray-500 mb-2" id="patientIdHint">الرقم القومي: يبدأ بـ 2 أو 3 ويتكون من 14 أو 15 رقمًا. للأجانب: يمكن إدخال رقم جواز السفر بدلًا من ذلك.</div><input type="text" id="patientName" placeholder="الاسم" class="w-full p-2 border rounded mb-2"><select id="patientFinancialState" class="w-full p-2 border rounded mb-2"></select><div class="flex gap-2"><button onclick="addPatient()" class="bg-indigo-600 text-white px-4 py-2 rounded flex-1">حفظ</button><button onclick="closeModal('addPatientModal')" class="bg-gray-300 px-4 py-2 rounded flex-1">إلغاء</button></div></div></div>
+<div id="editPatientModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white p-6 w-[500px] max-w-[95vw] rounded-xl"><h3 class="font-bold mb-4">تعديل بيانات مريض</h3><input type="hidden" id="editPatientId"><label class="text-xs text-gray-500">رقم الملف</label><input type="text" id="editPatientFileNumber" placeholder="رقم الملف" class="w-full p-2 border rounded mb-2"><label class="text-xs text-gray-500">الرقم القومي / رقم الباسبور</label><input type="text" id="editPatientNationalId" placeholder="الرقم القومي أو رقم جواز السفر" class="w-full p-2 border rounded mb-2"><label class="text-xs text-gray-500">الاسم</label><input type="text" id="editPatientName" placeholder="الاسم" class="w-full p-2 border rounded mb-2"><label class="text-xs text-gray-500">الحالة المالية</label><select id="editPatientFinancialState" class="w-full p-2 border rounded mb-2"></select><div class="flex gap-2"><button onclick="saveEditedPatient()" class="bg-indigo-600 text-white px-4 py-2 rounded flex-1">حفظ التعديلات</button><button onclick="closeModal('editPatientModal')" class="bg-gray-300 px-4 py-2 rounded flex-1">إلغاء</button></div></div></div>
 
 <div id="addApprovalModal" class="fixed inset-0 bg-black bg-opacity-50 hidden items-center justify-center z-50"><div class="bg-white p-6 w-[600px] rounded-xl"><h3 class="font-bold mb-4">موافقة جديدة</h3>
     <div class="relative mb-2">
@@ -857,13 +858,15 @@
     }
     
     function displayPatientsWithPagination(patients, currentPage, totalPages) {
+        window._displayedPatients = {};
+        (patients || []).forEach(p => { window._displayedPatients[p.id] = p; });
         const patientsHtml = `
             <table class="w-full">
                 <thead class="bg-gray-50">
-                    <tr><th class="p-3 text-right">ID</th><th class="p-3 text-right">الاسم</th><th class="p-3 text-right">الرقم القومي</th><th class="p-3 text-right">رقم الملف</th><th class="p-3 text-right">الحالة المالية</th></tr>
+                    <tr><th class="p-3 text-right">ID</th><th class="p-3 text-right">الاسم</th><th class="p-3 text-right">الرقم القومي</th><th class="p-3 text-right">رقم الملف</th><th class="p-3 text-right">الحالة المالية</th>${isAdminUser() ? '<th class="p-3 text-right">إجراءات</th>' : ''}</tr>
                 </thead>
                 <tbody>
-                    ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.id ?? '-'}</td><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td></tr>`).join('')}
+                    ${patients.map(p => `<tr class="border-b"><td class="p-3">${p.id ?? '-'}</td><td class="p-3">${p.name}</td><td class="p-3">${p.national_id}</td><td class="p-3">${p.patient_file_number || '-'}</td><td class="p-3">${p.financial_state || '-'}</td>${isAdminUser() ? `<td class="p-3"><button onclick="showEditPatientModal(${p.id})" class="bg-amber-500 hover:bg-amber-600 text-white px-3 py-1 rounded text-sm flex items-center gap-1"><i class="ri-edit-line"></i><span>تعديل</span></button></td>` : ''}</tr>`).join('')}
                 </tbody>
               </table>
             <div class="flex justify-between items-center mt-4 p-3">
@@ -994,6 +997,83 @@
         }
     }
     
+    // ===== Edit patient (ADMIN ONLY) =====
+    // NOTE: this is a UI-level guard. Real enforcement must also exist in the database (RLS on public.patients).
+    function isAdminUser() {
+        return window.currentUserRole === 'admin' && currentUserProfile && currentUserProfile.role === 'admin';
+    }
+
+    function showEditPatientModal(id) {
+        if (!isAdminUser()) { showToast('التعديل مسموح للمدير فقط', 'error'); return; }
+        const p = (window._displayedPatients || {})[id];
+        if (!p) { showToast('تعذر العثور على بيانات المريض', 'error'); return; }
+
+        // Copy the financial-state options from the add form, make sure the current value is selectable
+        const sel = document.getElementById('editPatientFinancialState');
+        const src = document.getElementById('patientFinancialState');
+        sel.innerHTML = src ? src.innerHTML : '<option value="">الحالة المالية</option>';
+        if (p.financial_state && ![...sel.options].some(o => o.value === p.financial_state)) {
+            const opt = document.createElement('option');
+            opt.value = p.financial_state; opt.textContent = p.financial_state;
+            sel.appendChild(opt);
+        }
+        sel.value = p.financial_state || '';
+
+        document.getElementById('editPatientId').value = p.id;
+        document.getElementById('editPatientName').value = p.name || '';
+        document.getElementById('editPatientNationalId').value = p.national_id || '';
+        document.getElementById('editPatientFileNumber').value = p.patient_file_number || '';
+
+        const m = document.getElementById('editPatientModal');
+        m.classList.remove('hidden');
+        m.classList.add('flex');
+    }
+
+    async function saveEditedPatient() {
+        if (!isAdminUser()) { showToast('التعديل مسموح للمدير فقط', 'error'); return; }
+
+        const id = parseInt(document.getElementById('editPatientId').value, 10);
+        const name = document.getElementById('editPatientName').value.trim();
+        const nationalIdRaw = document.getElementById('editPatientNationalId').value.trim();
+        const fileNumber = document.getElementById('editPatientFileNumber').value.trim();
+        const financialState = document.getElementById('editPatientFinancialState').value;
+
+        if (!id || !name || !nationalIdRaw) {
+            showToast('الاسم والرقم القومي مطلوبان', 'error');
+            return;
+        }
+
+        const check = validatePatientIdentifier(nationalIdRaw);
+        if (!check.valid) { showToast(check.reason, 'error'); return; }
+        const nationalId = check.value;
+
+        try {
+            // Duplicate check: another patient (different id) must not already have this identifier
+            const dupRes = await axios.get(
+                `${SUPABASE_URL}/rest/v1/patients?select=id,name&national_id=eq.${encodeURIComponent(nationalId)}&id=neq.${id}&limit=1`,
+                { headers: getHeaders() }
+            );
+            if (dupRes.data && dupRes.data.length > 0) {
+                showToast(`هذا الرقم مسجل بالفعل لمريض آخر: ${dupRes.data[0].name}`, 'error');
+                return;
+            }
+
+            await axios.patch(`${SUPABASE_URL}/rest/v1/patients?id=eq.${id}`, {
+                name: name,
+                national_id: nationalId,
+                patient_file_number: fileNumber || null,
+                financial_state: financialState || null
+            }, { headers: { ...getHeaders(), Prefer: 'return=representation' } });
+
+            closeModal('editPatientModal');
+            const term = document.getElementById('patientSearch').value.trim();
+            if (term) { await doPatientSearch(); } else { await loadPatients(currentPatientPage); }
+            showToast('تم تعديل بيانات المريض', 'success');
+        } catch (e) {
+            showToast('خطأ في التعديل: ' + (e.response?.data?.message || e.message), 'error');
+        }
+    }
+
     function showAddPatientModal() { 
         const hint = document.getElementById('patientIdHint');
         if (hint) {
