@@ -1,3 +1,5 @@
+/* v4.22 (Nov 2026) — BILL KIND TABS (عيادة خارجية / إقامة داخلية / رعاية مركزة / عمليات) + mandatory outpatient visit fee choice (40 / 75 / none-when-no-meds),
+ *  IV warning (insisting locks the line: notes = visit_fee:manual), one fee per visit, residence-period checks (discharge day inside the stay). Needs hi_med_standard_names.sql for the route columns (works without it using drug names). */
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
 /**
  * Purchases Enhanced Module — Multi-item dispensing
@@ -149,6 +151,7 @@
     let _custom = false;                                          // true while «صنف آخر» is the selected entry
     let _lastStay = null;                                         // v4.16: last from–to period used in this dispensing → pre-filled for the next daily service
     let _icu = { open: false, from: '', to: '', add: {} };   // v4.16: ICU quick panel state
+    let _ward = { open: false, from: '', to: '', prices: [80, 50, 80], xName: '', xPrice: '' }; // inpatient ward quick panel
 
     let _submitting = false;
     let _bundles = null;        // v4.7: active bundles [{id,name,note,items:[{service_item_id,quantity}]}] — null until loaded
@@ -910,6 +913,7 @@
 
     // ── catalogue loading (PAGED — the API caps every request at 1000 rows) ───
     const BASE_COLS = 'id,type_id,item_name,public_price,is_active';
+    const ROUTE_COLS = ',standard_name,administration_route,route_detail';      // v4.22 (sql/hi_med_standard_names.sql) — optional
     const FULL_COLS = BASE_COLS + ',price_group,variant_label,price_basis_code,price_source,price_year,price_review,price_review_note';
 
     function fetchPage(select, offset, withCount) {
@@ -947,7 +951,7 @@
 
     // richest column set first; a 400 (column does not exist yet) falls through to the next one
     async function loadItemsWithFallback() {
-        const tries = [FULL_COLS + ',hi_price', FULL_COLS, BASE_COLS];
+        const tries = [FULL_COLS + ',hi_price' + ROUTE_COLS, FULL_COLS + ',hi_price', FULL_COLS, BASE_COLS];
         let lastErr;
         for (const cols of tries) {
             try { return await loadAllItems(cols); }
@@ -1214,13 +1218,14 @@
         relabelDispenseDate();
         _edit = null; _copyFrom = null; editBanner();
         window.cartItems = [];
-        _lastStay = null; _icu = { open: false, from: '', to: '', add: {} };
+        _lastStay = null; _icu = { open: false, from: '', to: '', add: {} }; _ward = { open: false, from: '', to: '', prices: [80, 50, 80], xName: '', xPrice: '' };
         _lastVariant = ''; _ddView = null;
         resetHistory('');
         renderCartTable();
         mountDateField(); mountRangeBox(); resetDispenseDate();                      // v4.7: NO default of today — only the year is filled, the user must complete the date on purpose
         loadBundles().then(renderBundleBox).catch(() => {});        // v4.7: one-click bundles
-        try { renderIcuBox(); } catch (e) { console.warn('icu box', e); }   // v4.16: ICU quick panel
+        try { renderIcuBox(); renderWardBox(); } catch (e) { console.warn('residence boxes', e); }   // ICU + inpatient residence
+        _kind = 'out'; _fee = null; try { renderKindBox(); } catch (e) { console.warn('kind box', e); }          // v4.22: bill-kind tabs
         ensureCatalog().catch(() => { /* surfaced when the dropdown is opened */ });  // warm the item list while the user picks an approval
 
         // insurance number + usufruct law of this patient (health-insurance patients only) with a deliberate edit button
@@ -1908,6 +1913,7 @@
 
     function renderCartTable() {
         injectStyles();
+        try { renderKindBox(); } catch (e) { console.warn('kind box', e); }
         const tbody = $('cartItemsBody');
         if (!tbody) return;
         const items = cart();
@@ -2179,18 +2185,69 @@
         const sid = $('serviceItemSearchInput'); if (sid) sid.focus();
     }
 
+    // ── Inpatient / ward residence quick entry (editable daily rates) ──
+    function wardTypeId() {
+        const hit = Object.keys(_typeNames).find(id => /رسوم\s*اقامه|إقامة داخلية|الرعاية المركزة والحضانات/i.test(_typeNames[id] || ''));
+        return hit || '41';
+    }
+    function wardBox() {
+        let box = $('hiWardBox'); if (box && box.isConnected) return box;
+        const ref = $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
+        box = document.createElement('div'); box.id = 'hiWardBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:8px 0';
+        ref.parentNode.insertBefore(box, ref.nextSibling);
+        box.addEventListener('click', ev => { const b=ev.target.closest('[data-ward]'); if(!b)return; ev.stopPropagation(); if(b.dataset.ward==='toggle'){_ward.open=!_ward.open;renderWardBox();} else if(b.dataset.ward==='add') wardAddToCart(); else if(b.dataset.ward==='extra') wardAddExtra(); });
+        const update=ev=>{const t=ev.target;if(!t.dataset.wardf)return;if(t.dataset.wardf==='from')_ward.from=t.value;else if(t.dataset.wardf==='to')_ward.to=t.value;else if(t.dataset.wardf==='xname'||t.dataset.wardf==='xprice')return;else _ward.prices[Number(t.dataset.i)]=t.value;};   // v4.21: NO re-render here — rebuilding the box on every date change replaced the input while typing (day «24» became «02»)
+        box.addEventListener('change',update); box.addEventListener('input',ev=>{{const w=ev.target.dataset.wardf; if(w==='price')_ward.prices[Number(ev.target.dataset.i)]=ev.target.value; else if(w==='xname')_ward.xName=ev.target.value; else if(w==='xprice')_ward.xPrice=ev.target.value;}});
+        return box;
+    }
+    function renderWardBox() {
+        const box=wardBox(); if(!box)return;
+        const e=U.escapeHtml;
+        if(!_ward.open){box.innerHTML='<div style="border:1px solid #93c5fd;background:#eff6ff;border-radius:12px;padding:8px 12px;font-size:12px"><button type="button" data-ward="toggle" style="font-weight:800;color:#1d4ed8">🛏️ إقامة داخلية — إدخال سريع</button><span style="margin-right:8px;color:#475569">الإقامة والإشراف والتمريض تُسجل لكل يوم مع إمكانية تعديل كل سعر</span></div>';return;}
+        const labs=['إقامة مريض - القسم الداخلي','إشراف طبي - إقامة داخلية','خدمة تمريضية - إقامة داخلية'], defs=[80,50,80];
+        box.innerHTML=`<div style="border:1px solid #93c5fd;background:#eff6ff;border-radius:12px;padding:10px 14px;font-size:12px;line-height:1.7"><div style="font-weight:800;color:#1d4ed8"><button type="button" data-ward="toggle">🛏️ إقامة داخلية — إدخال سريع ▲</button></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0"><label>تاريخ الدخول <input type="date" data-wardf="from" value="${e(_ward.from)}"></label><label>تاريخ الخروج / نهاية الإقامة <input type="date" data-wardf="to" value="${e(_ward.to)}"></label></div>
+        <div style="color:#475569">الأيام = تاريخ الخروج − تاريخ الدخول، واليوم الواحد يُحتسب يومًا. الأسعار بالجنيه لكل يوم.</div>
+        ${labs.map((x,i)=>`<label style="display:inline-flex;align-items:center;gap:6px;margin:6px 14px 6px 0">${x} <input type="number" min="0.01" step="0.01" data-wardf="price" data-i="${i}" value="${e(_ward.prices[i] ?? defs[i])}" style="width:95px"> ج.م/يوم</label>`).join('')}
+        <div><button type="button" data-ward="add" style="background:#2563eb;color:white;border:0;border-radius:8px;padding:7px 12px;font-weight:700">➕ إضافة بنود الإقامة إلى السلة</button></div>
+        <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #93c5fd"><b>خدمة أخرى تُحسب على مدة الإقامة</b> (الكمية = عدد الأيام، والسعر تُدخله أنت لكل بند):<br>
+        <input type="text" data-wardf="xname" value="${e(_ward.xName||'')}" placeholder="اسم الخدمة" style="width:220px;margin:4px 0 0 6px"> <input type="number" min="0.01" step="0.01" data-wardf="xprice" value="${e(_ward.xPrice||'')}" placeholder="السعر/يوم" style="width:95px"> ج.م/يوم
+        <button type="button" data-ward="extra" style="background:#0f766e;color:white;border:0;border-radius:8px;padding:5px 10px;font-weight:700;margin-right:6px">➕ إضافة الخدمة</button></div>
+        <div style="color:#475569;margin-top:6px">الأدوية والتحاليل والأشعة والمستلزمات داخل فترة الإقامة تُدخل كصرف عادي بتاريخ يقع ضمن فترة الإقامة — تُعتبر تلقائيًا «داخلي» في المطالبة والتقرير الطبي، وما قبلها أو بعدها يُعامل كعيادة خارجية.</div></div>`;
+    }
+    function wardAddExtra() {
+        const name=String(_ward.xName||'').trim(), price=round2(_ward.xPrice);
+        if(!ISO_RE.test(_ward.from)||!ISO_RE.test(_ward.to)||_ward.to<_ward.from){U.toast('حدد فترة إقامة صحيحة', 'error');return;}
+        if(!name){U.toast('اكتب اسم الخدمة','error');return;} if(!(price>0)){U.toast('أدخل سعرًا أكبر من صفر','error');return;}
+        const typeId=wardTypeId(), typeName=_typeNames[typeId]||'رسوم اقامه', days=stayDays(_ward.from,_ward.to);
+        if(!days){U.toast('فترة الإقامة غير صحيحة','error');return;}
+        cart().push({service_item_id:null,item_name:name,custom_item_name:name,custom_type_id:Number(typeId),quantity:days,unit_price:price,total:round2(days*price),list_price:null,type_name:catUI(typeName).label,stay_from:_ward.from,stay_to:_ward.to,_ward:true});
+        _ward.xName='';_ward.xPrice='';_lastStay={from:_ward.from,to:_ward.to};renderWardBox();renderCartTable();U.toast(`تمت إضافة «${name}» لمدة ${days} يوم`,'success');
+    }
+    async function wardAddToCart() {
+        if(!ISO_RE.test(_ward.from)||!ISO_RE.test(_ward.to)||_ward.to<_ward.from){U.toast('حدد فترة إقامة صحيحة', 'error');return;}
+        const typeId=wardTypeId(), typeName=_typeNames[typeId]||'رسوم اقامه', days=stayDays(_ward.from,_ward.to);
+        if(!days){U.toast('فترة الإقامة غير صحيحة','error');return;}
+        const labels=['إقامة مريض - القسم الداخلي','إشراف طبي - إقامة داخلية','خدمة تمريضية - إقامة داخلية'];
+        const items=cart();
+        if(_ward.prices.some(v=>!(round2(v)>0))){U.toast('أدخل سعرًا أكبر من صفر لكل خدمة إقامة', 'error');return;}
+        labels.forEach((name,i)=>{const price=round2(_ward.prices[i]); items.push({service_item_id:null,item_name:name,custom_item_name:name,custom_type_id:Number(typeId),quantity:days,unit_price:price,total:round2(days*price),list_price:null,type_name:catUI(typeName).label,stay_from:_ward.from,stay_to:_ward.to,_ward:true});});
+        _lastStay={from:_ward.from,to:_ward.to};renderCartTable();U.toast(`تمت إضافة بنود الإقامة الداخلية: ${days} يوم`, 'success');
+    }
+
     // ── before the first save of a dispensing: overlapping stay periods ──
     async function icuPreSaveChecks(approvalId, items) {
-        const stays = items.filter(i => i.service_item_id && i.stay_from && i.stay_to);
+        const sk = i => i.service_item_id ? String(i.service_item_id) : 'n:' + String(i.custom_item_name || i.item_name || '');
+        const stays = items.filter(i => (i.service_item_id || i.custom_item_name) && i.stay_from && i.stay_to);
         const overlap = (a, b) => (a.stay_from < b.stay_to && b.stay_from < a.stay_to) || (a.stay_from === b.stay_from && a.stay_to === b.stay_to);
         if (stays.length) {
             const clash = [];
             for (let i = 0; i < stays.length; i++) for (let j = i + 1; j < stays.length; j++)
-                if (stays[i].service_item_id === stays[j].service_item_id && overlap(stays[i], stays[j])) clash.push(`${stays[i].item_name}: ${stays[i].stay_from} ← ${stays[i].stay_to} (مكرر داخل السلة)`);
+                if (sk(stays[i]) === sk(stays[j]) && overlap(stays[i], stays[j])) clash.push(`${stays[i].item_name}: ${stays[i].stay_from} ← ${stays[i].stay_to} (مكرر داخل السلة)`);
             try {
-                const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id,stay_from,stay_to&approval_id=eq.${approvalId}&stay_from=not.is.null&limit=2000`, { headers: window.getHeaders() });
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=service_item_id,custom_item_name,stay_from,stay_to&approval_id=eq.${approvalId}&stay_from=not.is.null&limit=2000`, { headers: window.getHeaders() });
                 (r.data || []).forEach(o => stays.forEach(n => {
-                    if (String(o.service_item_id) === String(n.service_item_id) && o.stay_from && o.stay_to && overlap(o, n)) clash.push(`${n.item_name}: ${n.stay_from} ← ${n.stay_to} (مسجل سابقًا ${o.stay_from} ← ${o.stay_to})`);
+                    if ((o.service_item_id ? String(o.service_item_id) : 'n:' + String(o.custom_item_name || '')) === sk(n) && o.stay_from && o.stay_to && overlap(o, n)) clash.push(`${n.item_name}: ${n.stay_from} ← ${n.stay_to} (مسجل سابقًا ${o.stay_from} ← ${o.stay_to})`);
                 }));
             } catch (e) { console.warn('stay overlap check skipped', e); }          // column missing / network → the check is advisory, never blocks the save
             if (clash.length && !confirm('⚠ فترات إقامة متداخلة لنفس الخدمة على هذه الموافقة — الحفظ سيكرر الفوترة:\n\n• ' + clash.slice(0, 8).join('\n• ') + '\n\nهل تريد الحفظ رغم ذلك؟')) return false;
@@ -2376,6 +2433,145 @@
     }
     function resetRangeBox() { if (!$('hiRepBox')) return; $('hiRepOn').checked = false; $('hiRepM').value = ''; $('hiRepD').value = ''; rangeSync(); }
 
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v4.22 — BILL KIND (tabs) + OUTPATIENT VISIT-FEE CHOICE
+    //   The user says WHAT the bill is before saving it, so claims never has to guess:
+    //     🩺 عيادة خارجية  → must choose the visit fee: «كشف طبي 40» (oral only) · «إشراف طبي 75» (any IV / injectable drug) · «بدون رسم» (only when the bill has no medication)
+    //                       an IV drug in a bill chosen as 40 → warning (insisting is allowed and the line is LOCKED so claims never changes it)
+    //                       one fee per VISIT: a second bill on the same approval + date never adds a second fee (40 is upgraded to 75 when this bill needs 75)
+    //     🛏️ إقامة داخلية / 🏥 رعاية مركزة / 🔪 عمليات → no fee; the bill must carry (or fall inside) a residence period; O.R. also needs an O.R. line
+    //   A date inside any residence period of the patient (any of his approvals, discharge day included) is inpatient → no fee.
+    //   Claims (hi-claims.js) re-checks every visit with the same rules, so a missed / wrong choice is corrected there.
+    // ═══════════════════════════════════════════════════════════════════════════
+    let _kind = 'out', _fee = null;                          // _fee: 40 | 75 | 0 (explicit «no fee»: no medication in the bill) | null (not chosen yet)
+    const KIND_UI = {
+        out:  { l: '🩺 عيادة خارجية',   h: 'صرف عيادة خارجية: اختر رسم الكشف الطبي (40) أو الإشراف الطبي (75) — إلزامي.' },
+        ward: { l: '🛏️ إقامة داخلية',   h: 'فاتورة مريض داخلي: أضف فترة الإقامة (من – إلى) من «إقامة داخلية — إدخال سريع». لا يُضاف كشف طبي.' },
+        icu:  { l: '🏥 رعاية مركزة',    h: 'فاتورة رعاية مركزة: أضف حزمة الرعاية المركزة بفترتها. لا يُضاف كشف طبي.' },
+        or:   { l: '🔪 عمليات (O.R)',   h: 'مريض عمليات: بنود العمليات (رسم فتح الغرفة / أتعاب الجراح والتخدير) + فترة إقامة المريض. لا يُضاف كشف طبي.' }
+    };
+    const COMPANION_RE = /مرافق|ممرضة خاصة|سرير رضيع/;
+    function stayKindOf(name) {
+        const n = String(name || '');
+        if (COMPANION_RE.test(n)) return null;
+        if (/الرعاية المركزة/.test(n) && /[اإ]قام/.test(n)) return 'icu';
+        if (/الرعاية المتوسطة/.test(n) && /[اإ]قام/.test(n)) return 'imc';
+        if (/حضان/.test(n) && /[اإ]قام/.test(n)) return 'nicu';
+        return 'ward';
+    }
+    const catOf = i => i.service_item_id ? (window.allServiceItemsForSearch || []).find(x => x.id === i.service_item_id) : null;
+    const typeNameOf = i => { const c = catOf(i); return c ? String(c._type || '') : (i.custom_type_id ? String(_typeNames[String(i.custom_type_id)] || '') : ''); };
+    const isMedLine = i => { const c = catOf(i); return c ? Number(c.type_id) === 1 : /medic|دواء|ادوية|أدوية|صيدل/i.test(typeNameOf(i)); };
+    const isOrLine = i => /^o\.?r$/i.test(typeNameOf(i).trim()) || /رسم فتح غرفة العمليات|أتعاب جراح|أتعاب تخدير/.test(String(i.item_name || ''));
+    const PAR_NAME_RE = /\b(inj(?:ection)?|amp(?:oule)?s?|vials?|iv|infus(?:ion)?|infu|parenteral|syringe)\b|حقن|وريد|تسريب|امبول|أمبول|فيال|سرنج|محاليل/i;
+    // 'par' (IV / injectable) | 'oral' | 'unknown' — the completed catalogue first (administration_route / route_detail), the drug name only when the item has no catalogue route
+    function lineRoute(i) {
+        const c = catOf(i);
+        if (c && (c.administration_route || c.route_detail)) {
+            const ar = String(c.administration_route || '').toLowerCase(), rd = String(c.route_detail || '').toLowerCase();
+            return (ar === 'parenteral' || /(^|[^a-z])(iv|im|sc)([^a-z]|$)|injectable|infiltration|service fee/.test(rd)) ? 'par' : (ar === 'not applicable' ? 'unknown' : 'oral');
+        }
+        return PAR_NAME_RE.test(String(i.item_name || '')) ? 'par' : 'unknown';
+    }
+    const cartStayLines = items => items.filter(i => i.stay_from && i.stay_to && !COMPANION_RE.test(String(i.item_name || '')));
+    function kindBox() {
+        let box = $('hiKindBox'); if (box && box.isConnected) return box;
+        const ref = $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
+        box = document.createElement('div'); box.id = 'hiKindBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:8px 0';
+        ref.parentNode.insertBefore(box, ref);
+        box.addEventListener('click', ev => {
+            const b = ev.target.closest && ev.target.closest('[data-kind],[data-fee]'); if (!b || b.disabled) return;
+            ev.stopPropagation();
+            if (b.dataset.kind) { if (_kind !== b.dataset.kind) { _kind = b.dataset.kind; if (_kind !== 'out') _fee = null; } }
+            else _fee = Number(b.dataset.fee);
+            renderKindBox();
+        });
+        return box;
+    }
+    function applyKindVisibility(edit) {
+        const icu = $('hiIcuBox'), ward = $('hiWardBox');
+        if (icu) icu.style.display = (edit || _kind === 'icu') ? '' : 'none';
+        if (ward) ward.style.display = (edit || _kind === 'ward' || _kind === 'or') ? '' : 'none';
+    }
+    function renderKindBox() {
+        const box = kindBox(); if (!box) return;
+        if (_edit) { box.style.display = 'none'; applyKindVisibility(true); return; }       // a saved bill keeps its lines; claims re-checks its fee
+        box.style.display = '';
+        const e = U.escapeHtml, items = cart(), meds = items.filter(isMedLine), iv = meds.filter(i => lineRoute(i) === 'par');
+        const tab = k => `<button type="button" data-kind="${k}" style="border:2px solid ${_kind === k ? '#2563eb' : '#cbd5e1'};background:${_kind === k ? '#2563eb' : '#fff'};color:${_kind === k ? '#fff' : '#334155'};border-radius:10px;padding:6px 14px;font-weight:800;cursor:pointer">${KIND_UI[k].l}</button>`;
+        const fee = (v, t, dis) => `<button type="button" data-fee="${v}" ${dis ? 'disabled' : ''} style="border:2px solid ${_fee === v ? '#059669' : '#cbd5e1'};background:${_fee === v ? '#059669' : '#fff'};color:${_fee === v ? '#fff' : '#334155'};border-radius:10px;padding:6px 12px;font-weight:800;cursor:${dis ? 'not-allowed' : 'pointer'};opacity:${dis ? .45 : 1}">${t}</button>`;
+        let feeHtml = '';
+        if (_kind === 'out') {
+            const sug = !meds.length ? 'لا توجد أدوية في السلة' : (iv.length ? `⚠ يوجد دواء وريدي / حقن (${e(iv.slice(0, 3).map(i => i.item_name).join('، '))}) ← المقترح <b>إشراف طبي 75</b>` : 'الأدوية فموية ← المقترح <b>كشف طبي 40</b>');
+            feeHtml = `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-weight:800;color:#334155">رسم الزيارة (إلزامي):</span>${fee(40, 'كشف طبي — 40 ج.م (فموي)')}${fee(75, 'إشراف طبي — 75 ج.م (وريدي / حقن)')}${fee(0, 'بدون رسم (لا أدوية)', meds.length > 0)}</div>
+                <div style="margin-top:4px;font-size:12px;color:${_fee === null ? '#b45309' : '#475569'}">${_fee === null ? '○ لم تختر الرسم بعد — لن يُحفظ الصرف قبل الاختيار. ' : ''}${sug}. زيارة واحدة = رسم واحد مهما تعددت الفواتير في نفس اليوم؛ فموي + وريدي في نفس الزيارة = 75.</div>`;
+        }
+        box.innerHTML = `<div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:14px;padding:10px 14px;font-size:12.5px;line-height:1.7"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-weight:800;color:#1e3a8a">نوع الفاتورة:</span>${['out', 'ward', 'icu', 'or'].map(tab).join('')}</div><div style="margin-top:4px;color:#475569">${KIND_UI[_kind].h}</div>${feeHtml}</div>`;
+        applyKindVisibility();
+    }
+    // everything that must be true BEFORE the lines are written; returns { ok, outFee }
+    async function kindPreSave(approvalId, items, dates) {
+        const err = m => { U.toast(m, 'error'); const b = $('hiKindBox'); if (b && b.scrollIntoView) b.scrollIntoView({ behavior: 'smooth', block: 'center' }); return { ok: false }; };
+        const cartStays = cartStayLines(items), hasOR = items.some(isOrLine);
+        let stays = [];
+        try {
+            const ids = [...document.querySelectorAll('#purchaseApproval option')].map(o => o.value).filter(v => /^\d+$/.test(v)); if (!ids.includes(String(approvalId))) ids.push(String(approvalId));
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=approval_id,stay_from,stay_to,custom_item_name,service_items_backup(item_name)&approval_id=in.(${ids.join(',')})&stay_from=not.is.null&stay_to=not.is.null&is_refunded=not.is.true&limit=3000`, { headers: window.getHeaders() });
+            (r.data || []).forEach(x => { const nm = String(x.custom_item_name || x.service_items_backup?.item_name || ''); if (!COMPANION_RE.test(nm)) stays.push({ f: String(x.stay_from).slice(0, 10), t: String(x.stay_to).slice(0, 10), k: stayKindOf(nm) }); });
+        } catch (e) { console.warn('residence periods could not be read', e?.message); }
+        cartStays.forEach(i => stays.push({ f: i.stay_from, t: i.stay_to, k: stayKindOf(i.item_name) }));
+        const inStay = (d, kind) => stays.some(s => d >= s.f && d <= s.t && (!kind || s.k === kind));
+        if (_kind === 'out') {
+            if (cartStays.length || hasOR) return err('هذه فاتورة «عيادة خارجية» لكنها تحتوي بند إقامة / عمليات — اختر تبويب «إقامة داخلية» أو «رعاية مركزة» أو «عمليات» المناسب');
+            if (_fee === null) return err('اختر رسم الزيارة (كشف طبي 40 / إشراف طبي 75 / بدون رسم) قبل الحفظ');
+            const meds = items.filter(isMedLine), iv = meds.filter(i => lineRoute(i) === 'par'), unk = meds.filter(i => lineRoute(i) === 'unknown');
+            if (_fee === 0 && meds.length) return err('الفاتورة تحتوي أدوية — اختر 40 أو 75');
+            let manual = false;
+            if (_fee === 40 && iv.length) {
+                if (!confirm(`⚠ اخترت «كشف طبي 40» لكن الفاتورة تحتوي دواء وريدي / حقن:\n• ${iv.slice(0, 6).map(i => i.item_name).join('\n• ')}\n\nالزيارة التي فيها دواء وريدي تُحتسب «إشراف طبي 75».\nموافق = أصرّ على 40 (يُقفل ولا يغيره النظام) · إلغاء = ارجع وغيّر الاختيار`)) return { ok: false };
+                manual = true;
+            } else if (_fee === 75 && meds.length && !iv.length && !unk.length) {
+                if (!confirm('اخترت «إشراف طبي 75» لكن كل الأدوية في الفاتورة فموية حسب الكتالوج. هل تريد 75 فعلًا؟')) return { ok: false };
+                manual = true;
+            }
+            const skip = new Set(dates.filter(d => inStay(d)));
+            if (skip.size && !confirm(`⚠ التواريخ التالية تقع داخل فترة إقامة مسجلة لهذا المريض (يوم الخروج يُحتسب منها):\n${[...skip].join('، ')}\n\nستُعتبر داخلية ولن يُضاف لها كشف طبي. المتابعة؟`)) return { ok: false };
+            return { ok: true, outFee: _fee > 0 ? { amount: _fee, manual, skip } : null };
+        }
+        if (_kind === 'or' && !hasOR) return err('تبويب «عمليات»: أضف بند عمليات واحدًا على الأقل (رسم فتح غرفة العمليات / أتعاب جراح / تخدير)');
+        if (_kind === 'icu') { if (!(cartStays.some(i => stayKindOf(i.item_name) === 'icu') || dates.every(d => inStay(d, 'icu')))) return err('تبويب «رعاية مركزة»: أضف إقامة الرعاية المركزة بفترتها (من – إلى) أو اختر تاريخًا داخل فترة رعاية مسجلة'); }
+        else if (!(cartStays.length || dates.every(d => inStay(d)))) return err('فاتورة داخلية: أضف فترة الإقامة (من – إلى) أو اختر تاريخًا داخل فترة إقامة مسجلة للمريض');
+        return { ok: true, outFee: null };
+    }
+    // one fee per visit: nothing is added when the visit already has a fee; a 40 is upgraded to 75 when this bill needs 75; a locked / claimed / hand-typed fee is never touched
+    async function applyVisitFees(approvalId, dates, fee) {
+        const typeId = Object.keys(_typeNames).find(id => /Medical Care & Consultations|الرعاية الطبية والاستشارات|العيادة الخارجية والكشوفات/i.test(_typeNames[id] || ''));
+        if (!typeId) { U.toast('تم حفظ الصرف لكن لا يوجد تصنيف «الرعاية الطبية» لتسجيل الكشف — سيُضاف تلقائيًا من المطالبات', 'error'); return; }
+        const todo = dates.filter(d => !fee.skip.has(d)); if (!todo.length) return;
+        const H = { headers: window.getHeaders() }, uid = window.currentUser?.user?.id || null;
+        const nameList = encodeURIComponent(['كشف طبي', 'إشراف طبي', 'اشراف طبي'].map(n => `"${n}"`).join(','));
+        const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,unit_price,notes,claim_id&approval_id=eq.${approvalId}&service_date=in.(${todo.join(',')})&custom_item_name=in.(${nameList})&is_refunded=not.is.true&limit=2000`, H);
+        const byDate = {}; (r.data || []).forEach(x => (byDate[String(x.service_date).slice(0, 10)] = byDate[String(x.service_date).slice(0, 10)] || []).push(x));
+        const tag = fee.manual ? 'visit_fee:manual' : 'visit_fee:auto', nm = fee.amount === 75 ? 'إشراف طبي' : 'كشف طبي', ins = [];
+        for (const d of todo) {
+            const ex = byDate[d] || [];
+            if (!ex.length) { ins.push({ approval_id: approvalId, service_item_id: null, quantity: 1, unit_price: fee.amount, service_date: d, custom_item_name: nm, custom_type_id: Number(typeId), created_by: uid, notes: tag }); continue; }
+            const open = ex.find(x => x.claim_id == null && x.notes !== 'visit_fee:manual' && (Number(x.unit_price) === 40 || Number(x.unit_price) === 75));
+            if (open && fee.amount === 75 && Number(open.unit_price) === 40) await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?id=eq.${open.id}`, { unit_price: 75, custom_item_name: 'إشراف طبي', notes: tag }, { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
+        }
+        if (ins.length) await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, ins, { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
+    }
+
+    function outpatientVisitFee(items) {
+        // Residence and O.R.-stay lines make this an inpatient bill; never add outpatient visit fees.
+        if (items.some(i => i.stay_from && i.stay_to) || items.some(i => /إقامة|اقامه|رعاية مركزة|الرعاية المتوسطة|حضان|فتح غرفه/i.test(i.item_name||''))) return null;
+        const med=items.filter(i=>/Medication|دواء|أدوية|ادوية|صيدل/i.test(String(i.type_name||'')));
+        if(!med.length)return null;
+        const parenteral=/\b(inj(?:ection)?|amp(?:oule)?s?|vials?|iv|infusion|parenteral|chemo(?:therapy)?)\b|capecitabine|temozolomide|imatinib|hydroxyurea|mercaptopurine|methotrexate|cyclophosphamide|doxorubicin|epirubicin|paclitaxel|docetaxel|cisplatin|carboplatin|oxaliplatin|gemcitabine|etoposide|vincristine|vinblastine|cytarabine|fluorouracil|5-fu|حقن|وريد|تسريب|محلول وريدي/i;
+        const amount=med.some(i=>parenteral.test(String(i.item_name||'')))?75:40;
+        const names=Object.keys(_typeNames), typeId=names.find(id=>/Medical Care & Consultations|العيادة الخارجية|الرعاية الطبية والاستشارات/i.test(_typeNames[id]||''));
+        return typeId?{service_item_id:null,custom_item_name:amount===75?'إشراف طبي':'كشف طبي',custom_type_id:Number(typeId),quantity:1,unit_price:amount,stay_from:null,stay_to:null}:null;
+    }
     async function submitMultiPurchase() {
         if (_submitting) return;
         const approvalId  = U.intId($('purchaseApproval').value);
@@ -2436,6 +2632,8 @@
             // v4.4: recalled past dispensing → apply the differences to the saved rows and stop (no new-dispensing flow)
             if (_edit) { await saveEditedPurchases(approvalId, serviceDate, items); return; }
             if (!(await icuPreSaveChecks(approvalId, items))) return;      // v4.16: overlapping stay periods
+            const kchk = await kindPreSave(approvalId, items, dates);      // v4.22: bill kind / visit fee / residence checks
+            if (!kchk.ok) return;
 
             // first dispensing for a health-insurance patient who still has no الرقم التأميني / قانون الانتفاع: mandatory dialog.
             // Fails CLOSED: without the helper module nothing is saved.
@@ -2447,22 +2645,13 @@
             const uid = window.currentUser?.user?.id || null;
             // every row of one bulk insert must carry the same keys; the v4.2 columns are sent only when a line needs them
             // (so ordinary dispensing keeps working even before the SQL migration has been applied)
-            const needsExt = items.some(i => i.custom_type_id || i.stay_from);
-            const purchases = dates.flatMap(dt => items.map(item => {
-                const row = {
-                    approval_id:     approvalId,
-                    service_item_id: item.service_item_id || null,
-                    quantity:        item.quantity,
-                    unit_price:      item.unit_price,
-                    service_date:    dt,
-                    created_by:      uid
-                };
-                if (needsExt) {
-                    row.custom_item_name = item.custom_item_name || null;
-                    row.custom_type_id   = item.custom_type_id || null;
-                    row.stay_from        = item.stay_from || null;
-                    row.stay_to          = item.stay_to || null;
-                }
+            const visitFee = null;   // v4.20: «كشف طبي 40 / إشراف طبي 75» are no longer saved with the dispensing — the claims module adds them per outpatient visit (so a visit inside a residence period is never charged)
+            const saveItems = visitFee ? [...items, visitFee] : items;
+            const needsExt = saveItems.some(i => i.custom_type_id || i.stay_from);
+            const purchases = dates.flatMap(dt => saveItems.map(item => {
+                const row = { approval_id: approvalId, service_item_id: item.service_item_id || null, quantity: item.quantity,
+                    unit_price: item.unit_price, service_date: dt, created_by: uid };
+                if (needsExt) { row.custom_item_name=item.custom_item_name||null; row.custom_type_id=item.custom_type_id||null; row.stay_from=item.stay_from||null; row.stay_to=item.stay_to||null; }
                 return row;
             }));
 
@@ -2470,6 +2659,7 @@
             await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, purchases,
                 { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
             saved = true;
+            if (kchk.outFee) { try { await applyVisitFees(approvalId, dates, kchk.outFee); } catch (fe) { console.warn('visit fee', fe); U.toast('تم حفظ الصرف لكن تعذر تسجيل الكشف الطبي — سيُضاف تلقائيًا من وحدة المطالبات', 'error'); } }
             logDispensing(items);                                      // v4.11: today's counters + recent patients
 
             U.toast(dates.length > 1 ? `تم تسجيل ${items.length} صنف × ${dates.length} يومًا (${purchases.length} سطر) بنجاح` : `تم تسجيل ${items.length} صنف بنجاح`, 'success');
@@ -2477,6 +2667,7 @@
             _copyFrom = null; editBanner();
             window.cartItems = [];
             _lastVariant = '';
+            _kind = 'out'; _fee = null;
             renderCartTable();
             $('purchaseForm').classList.add('hidden');
             $('purchasePatientSearch').value = '';
