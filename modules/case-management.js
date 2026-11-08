@@ -111,7 +111,8 @@
   const toast = (m, t = "success") => { const x = trMsg(m); return window.showToast ? window.showToast(x, t) : alert(x); };
   const confirm = (m) => window.confirm(trMsg(m));
   const get = (p, params = {}) => axios.get(url(p), { headers: headers(), params });
-  const post = (p, b) => { v4Cache = null; return axios.post(url(p), b, { headers: { ...headers(), Prefer: "return=representation" } }); }; // any write drops the cached Action Log data
+  let listTotals = {}; // cached exact row counts per filter set: page flips no longer re-count the whole view
+  const post = (p, b) => { v4Cache = null; listTotals = {}; return axios.post(url(p), b, { headers: { ...headers(), Prefer: "return=representation" } }); }; // any write drops the cached Action Log data
   const val = (id) => document.getElementById(id)?.value?.trim() || null;
   const $ = (id) => document.getElementById(id);
   const fmt = (d) => (d ? new Date(d).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "—");
@@ -583,14 +584,18 @@
     return p;
   }
   async function fetchList(f, o, offset, limit) {
-    const run = () => axios.get(url("cm_cases_list_v"), { headers: { ...headers(), Prefer: "count=exact" }, params: { ...listParams(f, o), offset, limit } });
+    const params = listParams(f, o), tkey = JSON.stringify(params), cached = listTotals[tkey];
+    // the exact count makes PostgREST run the view a second time: ask for it only the first time a filter set is shown
+    const run = () => axios.get(url("cm_cases_list_v"), { headers: { ...headers(), ...(cached == null ? { Prefer: "count=exact" } : {}) }, params: { ...params, offset, limit } });
     let r;
     try { r = await run(); }
     catch (e) { if (e.response?.status === 400 && !listLite) { listLite = true; r = await run(); } else throw e; } // view without the newer columns: retry with the basic ones
     const m = /\/(\d+)$/.exec(r.headers?.["content-range"] || "");
     const rows = r.data || [];
+    const total = m ? Number(m[1]) : (cached != null ? cached : rows.length);
+    if (m) listTotals[tkey] = total;
     await loadPatientFin(rows); // row colours: no request needed, the view already carries the patient's category
-    return { rows, total: m ? Number(m[1]) : rows.length };
+    return { rows, total };
   }
 
   async function casesList(b) {
@@ -1074,7 +1079,7 @@
   }
 
   async function loadAllV4() {
-    if (v4Cache && Date.now() - v4Cache.t < 45000) return v4Cache.d; // reused while switching tabs; any save clears it
+    if (v4Cache && Date.now() - v4Cache.t < 180000) return v4Cache.d; // reused while switching tabs; any save clears it
     try {
       const [a, c, ca, s, sa] = await Promise.all([
         get("cm_action_log", { select: "*", order: "recorded_at.desc", limit: 5000 }),
@@ -1445,7 +1450,10 @@
   const OUT_DAYS = 30;
   const cxMap = (x) => { if (x.cx_state != null) { x.state = x.cx_state; x.days_since = x.cx_days_since; x.last_contact_at = x.cx_last_activity_at; if (x.cx_last_activity_at) x.due_at = new Date(new Date(x.cx_last_activity_at).getTime() + OUT_DAYS * 864e5).toISOString(); } return x; };
   let misCount = 0;
+  let misAt = 0;
   async function refreshMisCount() {
+    if (Date.now() - misAt < 180000) return; // was a full count of the view on every single screen change
+    misAt = Date.now();
     try { const r = await axios.get(url("cm_misallocated_v"), { headers: { ...headers(), Prefer: "count=exact", Range: "0-0" }, params: { select: "case_id", ...(isSupervisor() ? {} : { current_manager_id: `eq.${uid()}` }) } }); const n = Number(/\/(\d+)$/.exec(r.headers?.["content-range"] || "")?.[1] || 0); if (n !== misCount) { misCount = n; renderTabs(); } } catch (_) { /* reallocation objects not installed yet */ }
   }
   let outreachAt = 0;

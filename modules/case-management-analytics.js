@@ -291,7 +291,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     else if (t.dataset.act === "print") printArea(t.dataset.title || "Case Management Report");
     else if (t.dataset.act === "pptx-exec") exportExecPptx(t);
     else if (t.dataset.act === "pptx") exportPptx(t);
-    else if (t.dataset.act === "refresh") { render(); }
+    else if (t.dataset.act === "refresh") { ovCache = {}; actorCache = null; render(); }
     else if (t.dataset.act === "prev") { dailyDate = addDays(dailyDate, -1); render(); }
     else if (t.dataset.act === "next") { if (dailyDate < todayStr()) { dailyDate = addDays(dailyDate, 1); render(); } }
     else if (t.dataset.act === "today") { dailyDate = todayStr(); render(); }
@@ -310,7 +310,7 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (ap) ap.onclick = () => {
       const f = $("cmaFrom").value, t = $("cmaTo").value;
       if (!f || !t || f > t) return toast("Choose a valid period", "error");
-      period.from = f; period.to = t;
+      period.from = f; period.to = t; ovCache = {}; actorCache = null;
       if (!PERIODS.some(([k]) => k !== "custom" && k === period.key && presetRange(k)[0] === f && presetRange(k)[1] === t)) period.key = "custom";
       render();
     };
@@ -396,8 +396,17 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     ], arr || []);
   }
 
+  // the statistics function reads many large views (5 s on average): reuse the answer for 5 minutes; Apply / Refresh force a new one
+  let ovCache = {}, actorCache = null;
+  async function cachedOverview(from, to) {
+    const k = from + "|" + to, c = ovCache[k];
+    if (c && Date.now() - c.t < 300000) return c.r;
+    const r = await rpc("cm_overview_stats", { p_from: from, p_to: to });
+    ovCache[k] = { t: Date.now(), r };
+    return r;
+  }
   async function overview() {
-    const r = await rpc("cm_overview_stats", { p_from: period.from, p_to: period.to });
+    const r = await cachedOverview(period.from, period.to);
     const s = r.data, k = s.kpi, cl = s.clinical || {}, dq = s.data_quality || {};
     const respPct = pc(k.resp_met, k.resp_due), resPct = pc(k.res_met, k.res_due);
     const tx = cf("t_dx_to_tx_days", 30), txMax = cf("t_dx_to_tx_max_days", 60);
@@ -813,14 +822,18 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   }
   const ZERO = () => ({ sa_logged: 0, sa_met: 0, sa_due: 0, sa_open: 0, cl_total: 0, cl_meets: 0, cl_partial: 0, cl_evaluated: 0, cl_overdue: 0, ir_total: 0, ir_met: 0, ir_due: 0, is_total: 0, is_met: 0, is_due: 0, is_open: 0, cr_reviewed: 0, cr_resolved: 0 });
   async function actorStats() {
-    const [acts, claims, cacts, incs, iacts, tg] = await Promise.all([
-      getAllRows("cm_action_log", { select: "*", order: "id.asc" }),
-      getAllRows("cm_patient_claims", { select: "*", order: "id.asc" }),
-      getAllRows("cm_claim_actions", { select: "*", order: "id.asc" }),
-      getAllRows("cm_sup_incidents", { select: "*", order: "id.asc" }),
-      getAllRows("cm_sup_incident_actions", { select: "*", order: "id.asc" }),
-      rpc("cm_v4_targets", {}).then((r) => r.data).catch(() => null),
-    ]);
+    // these five tables are read in full (every page, every column): keep them for 3 minutes instead of re-reading on each tab change
+    if (!actorCache || Date.now() - actorCache.t > 180000) {
+      actorCache = { t: Date.now(), d: await Promise.all([
+        getAllRows("cm_action_log", { select: "*", order: "id.asc" }),
+        getAllRows("cm_patient_claims", { select: "*", order: "id.asc" }),
+        getAllRows("cm_claim_actions", { select: "*", order: "id.asc" }),
+        getAllRows("cm_sup_incidents", { select: "*", order: "id.asc" }),
+        getAllRows("cm_sup_incident_actions", { select: "*", order: "id.asc" }),
+        rpc("cm_v4_targets", {}).then((r) => r.data).catch(() => null),
+      ]) };
+    }
+    const [acts, claims, cacts, incs, iacts, tg] = actorCache.d;
     const med = slaRows.find((x) => x.priority === "medium") || { response_hours: 24, resolution_hours: 72 };
     const T = { claimFirst: tg?.claim_first ?? med.response_hours, claimRes: tg?.claim_resolve ?? med.resolution_hours, svcClose: tg?.svc_close ?? cf("t_action_close_hours", 48) };
     const sla = (p) => slaRows.find((x) => x.priority === p) || med;
