@@ -1,3 +1,4 @@
+/* v4.23 (Nov 2026) — IV / injectable OUTPATIENT visit = TWO separate lines: «كشف طبي» 40 + «إشراف طبي» 75 (= 115). Oral outpatient visit = «كشف طبي» 40 only (unchanged).
 /* v4.22 (Nov 2026) — BILL KIND TABS (عيادة خارجية / إقامة داخلية / رعاية مركزة / عمليات) + mandatory outpatient visit fee choice (40 / 75 / none-when-no-meds),
  *  IV warning (insisting locks the line: notes = visit_fee:manual), one fee per visit, residence-period checks (discharge day inside the stay). Needs hi_med_standard_names.sql for the route columns (works without it using drug names). */
 /* ══ HEALTH-INSURANCE WORKFLOW (hi-*) ══ page: «صرف جديد» · formerly purchases-enhanced.js ══ */
@@ -2436,9 +2437,9 @@
     // ═══════════════════════════════════════════════════════════════════════════
     // v4.22 — BILL KIND (tabs) + OUTPATIENT VISIT-FEE CHOICE
     //   The user says WHAT the bill is before saving it, so claims never has to guess:
-    //     🩺 عيادة خارجية  → must choose the visit fee: «كشف طبي 40» (oral only) · «إشراف طبي 75» (any IV / injectable drug) · «بدون رسم» (only when the bill has no medication)
+    //     🩺 عيادة خارجية  → must choose the visit fee: «كشف طبي 40» (oral only) · «كشف طبي 40 + إشراف طبي 75 = 115» (any IV / injectable drug) · «بدون رسم» (only when the bill has no medication)
     //                       an IV drug in a bill chosen as 40 → warning (insisting is allowed and the line is LOCKED so claims never changes it)
-    //                       one fee per VISIT: a second bill on the same approval + date never adds a second fee (40 is upgraded to 75 when this bill needs 75)
+    //                       one fee per VISIT: a second bill on the same approval + date never adds a second fee (a missing «إشراف طبي 75» is added when this bill is IV; a second «كشف طبي» is never added)
     //     🛏️ إقامة داخلية / 🏥 رعاية مركزة / 🔪 عمليات → no fee; the bill must carry (or fall inside) a residence period; O.R. also needs an O.R. line
     //   A date inside any residence period of the patient (any of his approvals, discharge day included) is inpatient → no fee.
     //   Claims (hi-claims.js) re-checks every visit with the same rules, so a missed / wrong choice is corrected there.
@@ -2502,9 +2503,9 @@
         const fee = (v, t, dis) => `<button type="button" data-fee="${v}" ${dis ? 'disabled' : ''} style="border:2px solid ${_fee === v ? '#059669' : '#cbd5e1'};background:${_fee === v ? '#059669' : '#fff'};color:${_fee === v ? '#fff' : '#334155'};border-radius:10px;padding:6px 12px;font-weight:800;cursor:${dis ? 'not-allowed' : 'pointer'};opacity:${dis ? .45 : 1}">${t}</button>`;
         let feeHtml = '';
         if (_kind === 'out') {
-            const sug = !meds.length ? 'لا توجد أدوية في السلة' : (iv.length ? `⚠ يوجد دواء وريدي / حقن (${e(iv.slice(0, 3).map(i => i.item_name).join('، '))}) ← المقترح <b>إشراف طبي 75</b>` : 'الأدوية فموية ← المقترح <b>كشف طبي 40</b>');
-            feeHtml = `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-weight:800;color:#334155">رسم الزيارة (إلزامي):</span>${fee(40, 'كشف طبي — 40 ج.م (فموي)')}${fee(75, 'إشراف طبي — 75 ج.م (وريدي / حقن)')}${fee(0, 'بدون رسم (لا أدوية)', meds.length > 0)}</div>
-                <div style="margin-top:4px;font-size:12px;color:${_fee === null ? '#b45309' : '#475569'}">${_fee === null ? '○ لم تختر الرسم بعد — لن يُحفظ الصرف قبل الاختيار. ' : ''}${sug}. زيارة واحدة = رسم واحد مهما تعددت الفواتير في نفس اليوم؛ فموي + وريدي في نفس الزيارة = 75.</div>`;
+            const sug = !meds.length ? 'لا توجد أدوية في السلة' : (iv.length ? `⚠ يوجد دواء وريدي / حقن (${e(iv.slice(0, 3).map(i => i.item_name).join('، '))}) ← المقترح <b>كشف طبي 40 + إشراف طبي 75 = 115</b>` : 'الأدوية فموية ← المقترح <b>كشف طبي 40</b>');
+            feeHtml = `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-weight:800;color:#334155">رسم الزيارة (إلزامي):</span>${fee(40, 'كشف طبي — 40 ج.م (فموي)')}${fee(75, 'وريدي / حقن — كشف طبي 40 + إشراف طبي 75 = 115 ج.م')}${fee(0, 'بدون رسم (لا أدوية)', meds.length > 0)}</div>
+                <div style="margin-top:4px;font-size:12px;color:${_fee === null ? '#b45309' : '#475569'}">${_fee === null ? '○ لم تختر الرسم بعد — لن يُحفظ الصرف قبل الاختيار. ' : ''}${sug}. زيارة واحدة = رسم واحد مهما تعددت الفواتير في نفس اليوم؛ فموي + وريدي في نفس الزيارة = 115 (كشف 40 + إشراف 75).</div>`;
         }
         box.innerHTML = `<div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:14px;padding:10px 14px;font-size:12.5px;line-height:1.7"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-weight:800;color:#1e3a8a">نوع الفاتورة:</span>${['out', 'ward', 'icu', 'or'].map(tab).join('')}</div><div style="margin-top:4px;color:#475569">${KIND_UI[_kind].h}</div>${feeHtml}</div>`;
         applyKindVisibility();
@@ -2523,15 +2524,15 @@
         const inStay = (d, kind) => stays.some(s => d >= s.f && d <= s.t && (!kind || s.k === kind));
         if (_kind === 'out') {
             if (cartStays.length || hasOR) return err('هذه فاتورة «عيادة خارجية» لكنها تحتوي بند إقامة / عمليات — اختر تبويب «إقامة داخلية» أو «رعاية مركزة» أو «عمليات» المناسب');
-            if (_fee === null) return err('اختر رسم الزيارة (كشف طبي 40 / إشراف طبي 75 / بدون رسم) قبل الحفظ');
+            if (_fee === null) return err('اختر رسم الزيارة (كشف طبي 40 / وريدي 115 / بدون رسم) قبل الحفظ');
             const meds = items.filter(isMedLine), iv = meds.filter(i => lineRoute(i) === 'par'), unk = meds.filter(i => lineRoute(i) === 'unknown');
-            if (_fee === 0 && meds.length) return err('الفاتورة تحتوي أدوية — اختر 40 أو 75');
+            if (_fee === 0 && meds.length) return err('الفاتورة تحتوي أدوية — اختر 40 أو 115');
             let manual = false;
             if (_fee === 40 && iv.length) {
-                if (!confirm(`⚠ اخترت «كشف طبي 40» لكن الفاتورة تحتوي دواء وريدي / حقن:\n• ${iv.slice(0, 6).map(i => i.item_name).join('\n• ')}\n\nالزيارة التي فيها دواء وريدي تُحتسب «إشراف طبي 75».\nموافق = أصرّ على 40 (يُقفل ولا يغيره النظام) · إلغاء = ارجع وغيّر الاختيار`)) return { ok: false };
+                if (!confirm(`⚠ اخترت «كشف طبي 40» لكن الفاتورة تحتوي دواء وريدي / حقن:\n• ${iv.slice(0, 6).map(i => i.item_name).join('\n• ')}\n\nالزيارة التي فيها دواء وريدي تُحتسب «كشف طبي 40» + «إشراف طبي 75» = 115.\nموافق = أصرّ على 40 (يُقفل ولا يغيره النظام) · إلغاء = ارجع وغيّر الاختيار`)) return { ok: false };
                 manual = true;
             } else if (_fee === 75 && meds.length && !iv.length && !unk.length) {
-                if (!confirm('اخترت «إشراف طبي 75» لكن كل الأدوية في الفاتورة فموية حسب الكتالوج. هل تريد 75 فعلًا؟')) return { ok: false };
+                if (!confirm('اخترت زيارة وريدي (115) لكن كل الأدوية في الفاتورة فموية حسب الكتالوج. هل تريد 115 فعلًا؟')) return { ok: false };
                 manual = true;
             }
             const skip = new Set(dates.filter(d => inStay(d)));
@@ -2543,21 +2544,26 @@
         else if (!(cartStays.length || dates.every(d => inStay(d)))) return err('فاتورة داخلية: أضف فترة الإقامة (من – إلى) أو اختر تاريخًا داخل فترة إقامة مسجلة للمريض');
         return { ok: true, outFee: null };
     }
-    // one fee per visit: nothing is added when the visit already has a fee; a 40 is upgraded to 75 when this bill needs 75; a locked / claimed / hand-typed fee is never touched
+    // v4.23 — outpatient visit fees are SEPARATE lines:  oral = «كشف طبي» 40 ·  IV / injectable = «كشف طبي» 40 + «إشراف طبي» 75 (115).
+    //   Per visit (approval + date) each line exists at most once: a missing line is added, an existing one is never duplicated or repriced.
+    //   A visit that has a locked (visit_fee:manual) or already-claimed fee line is never touched.
     async function applyVisitFees(approvalId, dates, fee) {
         const typeId = Object.keys(_typeNames).find(id => /Medical Care & Consultations|الرعاية الطبية والاستشارات|العيادة الخارجية والكشوفات/i.test(_typeNames[id] || ''));
         if (!typeId) { U.toast('تم حفظ الصرف لكن لا يوجد تصنيف «الرعاية الطبية» لتسجيل الكشف — سيُضاف تلقائيًا من المطالبات', 'error'); return; }
         const todo = dates.filter(d => !fee.skip.has(d)); if (!todo.length) return;
-        const H = { headers: window.getHeaders() }, uid = window.currentUser?.user?.id || null;
+        const uid = window.currentUser?.user?.id || null;
         const nameList = encodeURIComponent(['كشف طبي', 'إشراف طبي', 'اشراف طبي'].map(n => `"${n}"`).join(','));
-        const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,unit_price,notes,claim_id&approval_id=eq.${approvalId}&service_date=in.(${todo.join(',')})&custom_item_name=in.(${nameList})&is_refunded=not.is.true&limit=2000`, H);
+        const r = await axios.get(`${SUPABASE_URL}/rest/v1/purchases?select=id,service_date,unit_price,notes,claim_id,custom_item_name&approval_id=eq.${approvalId}&service_date=in.(${todo.join(',')})&custom_item_name=in.(${nameList})&is_refunded=not.is.true&limit=2000`, { headers: window.getHeaders() });
         const byDate = {}; (r.data || []).forEach(x => (byDate[String(x.service_date).slice(0, 10)] = byDate[String(x.service_date).slice(0, 10)] || []).push(x));
-        const tag = fee.manual ? 'visit_fee:manual' : 'visit_fee:auto', nm = fee.amount === 75 ? 'إشراف طبي' : 'كشف طبي', ins = [];
+        const tag = fee.manual ? 'visit_fee:manual' : 'visit_fee:auto', ins = [];
+        const row = (d, name, price) => ({ approval_id: approvalId, service_item_id: null, quantity: 1, unit_price: price, service_date: d, custom_item_name: name, custom_type_id: Number(typeId), created_by: uid, notes: tag });
         for (const d of todo) {
             const ex = byDate[d] || [];
-            if (!ex.length) { ins.push({ approval_id: approvalId, service_item_id: null, quantity: 1, unit_price: fee.amount, service_date: d, custom_item_name: nm, custom_type_id: Number(typeId), created_by: uid, notes: tag }); continue; }
-            const open = ex.find(x => x.claim_id == null && x.notes !== 'visit_fee:manual' && (Number(x.unit_price) === 40 || Number(x.unit_price) === 75));
-            if (open && fee.amount === 75 && Number(open.unit_price) === 40) await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?id=eq.${open.id}`, { unit_price: 75, custom_item_name: 'إشراف طبي', notes: tag }, { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
+            if (ex.some(x => x.claim_id != null || x.notes === 'visit_fee:manual')) continue;      // locked / claimed visit
+            const hasExam = ex.some(x => /كشف/.test(String(x.custom_item_name || '')));
+            const hasSup  = ex.some(x => /[اإ]شراف/.test(String(x.custom_item_name || '')));
+            if (!hasExam) ins.push(row(d, 'كشف طبي', 40));
+            if (fee.amount === 75 && !hasSup) ins.push(row(d, 'إشراف طبي', 75));
         }
         if (ins.length) await axios.post(`${SUPABASE_URL}/rest/v1/purchases`, ins, { headers: { ...window.getHeaders(), Prefer: 'return=minimal' } });
     }

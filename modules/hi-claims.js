@@ -1,3 +1,5 @@
+/* v18.1 (Nov 2026) — OUTPATIENT VISIT FEE = SEPARATE LINES: oral visit = «كشف طبي» 40 · IV / injectable visit = «كشف طبي» 40 + «إشراف طبي» 75 (= 115).
+ *    Old entries (one «إشراف طبي» 75 line per IV visit) are fixed by «احتساب ومراجعة»: the 75 line is kept and the missing 40 «كشف طبي» line is added. A wrong 75 on an oral-only visit is removed.
 /* v16-v17 (Nov 2026) — CHANGES IN THIS FILE
  *  • Visit fee: route comes from the COMPLETED catalogue (service_items_backup.administration_route / route_detail; run hi_med_standard_names.sql) → hi_med_route table → drug-name rules.
  *    One fee per visit (approval + date): oral only = كشف طبي 40, any IV/injectable = إشراف طبي 75 (FEE_75_IV_ONLY switches to IV-only). Discharge day counts as inside the stay;
@@ -339,7 +341,7 @@
                     <button type="button" onclick="reprintExistingClaim()" class="bg-slate-700 text-white px-4 py-2 rounded-lg hover:bg-slate-800 font-bold"><i class="ri-printer-line"></i> تجهيز الأجزاء</button>
                 </div>
                 <div class="flex flex-wrap items-center gap-3 p-3 rounded-xl border border-amber-300 bg-amber-50 mt-2">
-                    <span class="text-sm font-bold">🧾 الكشف الطبي (40) / الإشراف الطبي (75) للصرف المسجَّل سابقًا</span>
+                    <span class="text-sm font-bold">🧾 الكشف الطبي (40) + الإشراف الطبي (75 للوريدي = 115) للصرف المسجَّل سابقًا</span>
                     <button type="button" onclick="backfillVisitFees()" class="bg-amber-600 text-white px-4 py-2 rounded-lg hover:bg-amber-700 font-bold">احتساب ومراجعة قبل التطبيق</button>
                     <span class="text-xs text-gray-600">يفحص كل الصرف غير المُطالَب به، ويعرض النتيجة والأدوية غير المصنفة (فموي/حقن) قبل أن يكتب أي شيء.</span>
                     <label class="flex items-center gap-2 text-xs w-full"><input type="checkbox" id="claimFeeNonMed"> <span>احتساب «كشف طبي 40» أيضًا لأيام العيادة الخارجية <b>بدون أدوية</b> (تحاليل / أشعة / مستلزمات فقط). الافتراضي: الكشف / الإشراف لأيام الصرف الدوائي فقط. يُقرأ عند «بحث» وعند «احتساب ومراجعة».</span></label>
@@ -770,7 +772,7 @@
     
     // ── v14 · outpatient visit fees ─────────────────────────────────────────────
     // Every outpatient visit (a distinct dispensing date that is NOT inside a residence period and has no O.R. line) where medications were dispensed is billed
-    // «كشف طبي» 40 ج.م (oral only) or «إشراف طبي» 75 ج.م (chemotherapy / any parenteral medication in that visit) — never both for one visit.
+    // «كشف طبي» 40 ج.م on every medication visit, PLUS «إشراف طبي» 75 ج.م as a second line when the visit has chemotherapy / any parenteral medication (IV visit = 115).
     // Residence = any stay line (ICU, inpatient ward, intermediate care, incubator …), an O.R. line, or an accommodation line of that date.
     const PARENTERAL_RE = /\b(inj(?:ection)?|amp(?:oule)?s?|vials?|iv|infus(?:ion)?|infu|parenteral|syringe|p\.?s)\b|حقن|وريد|تسريب|امبول|أمبول|فيال|سرنج|محاليل/i;
     // parenteral-only drugs whose catalogue name carries no form word (brand / Arabic names) — extend freely; the table hi_med_route always wins
@@ -837,8 +839,10 @@
     //  • the fee is ONE per visit however many bills were saved that day: oral only → «كشف طبي» 40 · any IV / injectable medication → «إشراف طبي» 75
     //  • a day with only labs / scans / supplies gets NO new fee unless opts.includeNonMed (then 40); a fee that already exists there is respected
     //  • a fee line the user chose against the IV warning (notes = visit_fee:manual) or typed by hand (any other amount) is never changed — only reported
-    const VISIT_FEE = { oral: ['كشف طبي', 40], par: ['إشراف طبي', 75] };
+    // v18.1 — TWO separate lines: «كشف طبي» 40 on every medication visit; «إشراف طبي» 75 as an EXTRA line when the visit has any IV / injectable drug (= 115).
+    const FEE_EXAM = ['كشف طبي', 40], FEE_SUP = ['إشراف طبي', 75];
     const FEE_NAME_RE = /^\s*(كشف طبي|[إا]شراف طبي)\s*$/;
+    const isSupName = n => /[إا]شراف/.test(String(n || ''));
     function visitFeePlan(purchases, opts) {
         opts = opts || {};
         const iso = v => /^\d{4}-\d{2}-\d{2}/.test(String(v || '')) ? String(v).slice(0, 10) : '';
@@ -863,32 +867,43 @@
         });
         const nonMedDays = [...other].filter(d => !visits.has(d));
         const feeDay = d => visits.has(d) || (opts.includeNonMed && other.has(d));
-        const wantOf = d => (visits.has(d) && visits.get(d).par) ? VISIT_FEE.par : VISIT_FEE.oral;
-        const have = new Set(), removeIds = [], add = [], conflicts = [];
+        const wantSup = d => !!(visits.has(d) && visits.get(d).par);
+        const haveE = new Set(), haveS = new Set(), lockedDays = new Map(), removeIds = [], add = [], conflicts = [];
         const isFeeRow = r => FEE_NAME_RE.test(r.name) && !r.from;
-        // pass 1 — fee lines that must stay: hand-typed amounts, user-locked ones (they claim the visit first, so an automatic line never doubles them)
+        const setOf = r => isSupName(r.name) ? haveS : haveE;
+        // pass 1 — fee lines that must stay: hand-typed amounts and user-locked ones (they claim their own line first, so an automatic line never doubles them)
         rows.forEach(r => {
             if (!isFeeRow(r) || !r.date) return;
             const price = Number(r.p.unit_price), auto = price === 40 || price === 75;
-            if (inInp(r.date)) { if (auto || r.locked) { if (r.p.id != null) removeIds.push(r.p.id); } else have.add(r.date); return; }   // residence day: an automatic fee is wrong
-            if (!auto || r.locked) {
-                have.add(r.date);
-                if (r.locked && visits.has(r.date) && price !== wantOf(r.date)[1]) conflicts.push({ date: r.date, price, want: wantOf(r.date)[1], names: visits.get(r.date).names.filter(n => n.route === 'parenteral').map(n => n.name) });
-            }
+            if (inInp(r.date)) { if (auto || r.locked) { if (r.p.id != null) removeIds.push(r.p.id); } else setOf(r).add(r.date); return; }   // residence day: an automatic fee is wrong
+            if (r.locked) lockedDays.set(r.date, (lockedDays.get(r.date) || 0) + price);
+            if (!auto || r.locked) setOf(r).add(r.date);
         });
-        // pass 2 — automatic lines (40 / 75): kept when right, replaced when the amount is wrong, removed when duplicated
+        // pass 2 — automatic lines: «كشف» kept when it is 40, «إشراف» kept when it is 75 AND the visit is IV; anything else (wrong amount, duplicate, 75 on an oral visit) is removed
         rows.forEach(r => {
             if (!isFeeRow(r) || !r.date || inInp(r.date)) return;
             const price = Number(r.p.unit_price), auto = price === 40 || price === 75;
             if (!auto || r.locked) return;
+            const sup = isSupName(r.name), set = sup ? haveS : haveE;
+            if (lockedDays.has(r.date)) { if (!set.has(r.date)) set.add(r.date); else if (r.p.id != null) removeIds.push(r.p.id); return; }   // a locked visit is never re-computed
             if (feeDay(r.date)) {
-                if (!have.has(r.date) && price === wantOf(r.date)[1]) have.add(r.date);
+                if (!set.has(r.date) && price === (sup ? FEE_SUP[1] : FEE_EXAM[1]) && (!sup || wantSup(r.date))) set.add(r.date);
                 else if (r.p.id != null) removeIds.push(r.p.id);
-            } else if (!have.has(r.date)) have.add(r.date);                    // a fee on a day without medication: respected, never deleted
-            else if (r.p.id != null) removeIds.push(r.p.id);                   // …but a second one on the same day is a duplicate
+            } else if (!set.has(r.date)) set.add(r.date);                      // a fee on a day without medication: respected, never deleted
+            else if (r.p.id != null) removeIds.push(r.p.id);                   // …but a second one of the same kind is a duplicate
+        });
+        // locked visits whose saved lines differ from what the drugs need: reported, never changed
+        lockedDays.forEach((price, d) => {
+            if (!visits.has(d)) return;
+            const needSup = wantSup(d);
+            if (needSup !== haveS.has(d) || !haveE.has(d)) conflicts.push({ date: d, price, want: needSup ? FEE_EXAM[1] + FEE_SUP[1] : FEE_EXAM[1], names: visits.get(d).names.filter(n => n.route === 'parenteral').map(n => n.name) });
         });
         const feeDays = new Set([...visits.keys()].concat(opts.includeNonMed ? [...other] : []));
-        feeDays.forEach(d => { if (!have.has(d)) { const f = wantOf(d); add.push({ date: d, name: f[0], amount: f[1] }); } });
+        feeDays.forEach(d => {
+            if (lockedDays.has(d)) return;
+            if (!haveE.has(d)) add.push({ date: d, name: FEE_EXAM[0], amount: FEE_EXAM[1] });
+            if (wantSup(d) && !haveS.has(d)) add.push({ date: d, name: FEE_SUP[0], amount: FEE_SUP[1] });
+        });
         const names = []; visits.forEach(v => v.names.forEach(n => names.push(n)));
         kinds.outMed = visits.size; kinds.out = visits.size + nonMedDays.length;
         return { add, removeIds, names, conflicts, nonMedDays: nonMedDays.length, kinds };
@@ -1319,7 +1334,7 @@
               <div style="line-height:2">موافقات ستتأثر: <b>${plans.length}</b> · كشف طبي (40): <b>${n40}</b> · إشراف طبي (75): <b>${n75}</b> · إجمالي المضاف: <b>${U.round2(total)} ج.م</b> · أسطر قديمة ستُستبدل/تُحذف: <b>${del}</b></div>
               <div style="line-height:1.9;font-size:13px;color:#334155">أيام عيادة خارجية بدون أدوية: <b>${compute.nonMed}</b> ${feeNonMed() ? '(محتسبة 40 — الخيار مفعَّل)' : '(لا تُضاف لها رسوم — فعّل الخيار في الصفحة لإضافتها)'} · أسطر أدخلها المستخدم يدويًا ضد التحذير: <b>${compute.conflicts.length}</b>${compute.conflicts.length ? ' — محفوظة كما هي، راجعها:<div dir="ltr" style="max-height:90px;overflow:auto;font-size:12px;color:#7c2d12">' + compute.conflicts.slice(0, 40).map(c => `approval ${esc(c.approval_id)} · ${esc(c.date)} · saved ${c.price} but visit needs ${c.want}${c.names.length ? ' (' + esc(c.names.slice(0, 3).join(', ')) + ')' : ''}`).join('<br>') + '</div>' : ''}</div>
               <div style="margin:10px 0;padding:10px;border-radius:10px;background:${unclassified.size ? '#fffbeb' : '#f0fdf4'};border:1px solid ${unclassified.size ? '#f59e0b' : '#10b981'}">
-                ${unclassified.size ? `⚠ <b>${unclassified.size}</b> اسم دواء ليس في كتالوج الأسماء القياسية ولم تُعرف طريقته (احتُسب «فموي» افتراضيًا). راجعها: ما كان حقنًا يرفع الزيارة إلى 75.` : '✔ كل الأدوية معروفة الطريقة (كتالوج / قاعدة).'}
+                ${unclassified.size ? `⚠ <b>${unclassified.size}</b> اسم دواء ليس في كتالوج الأسماء القياسية ولم تُعرف طريقته (احتُسب «فموي» افتراضيًا). راجعها: ما كان حقنًا يرفع الزيارة إلى 115 (كشف 40 + إشراف 75).` : '✔ كل الأدوية معروفة الطريقة (كتالوج / قاعدة).'}
                 ${unclassified.size ? '<div style="margin-top:6px"><button type="button" id="fbReview" style="background:#d97706;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-weight:700">مراجعة الأدوية غير المصنفة</button></div>' : ''}</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" id="fbApply" ${plans.length ? '' : 'disabled'} style="background:#059669;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-weight:800">تطبيق الآن (يُسجَّل في الصرف)</button>
                 <button type="button" id="fbClose" style="background:#e2e8f0;border:0;border-radius:8px;padding:8px 16px">إغلاق</button></div>
