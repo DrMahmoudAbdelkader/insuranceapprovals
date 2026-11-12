@@ -28,6 +28,8 @@
     let allDepts = [];
     let draft = null;          // { userId, userName, grants, original }
     let draftSearch = '';
+    let usersSearch = '';      // search box text (kept across reloads)
+    let usersSort = 'newest';  // newest | name_asc | name_desc | admin_first | user_first
 
     function isOwner() {
         try {
@@ -143,6 +145,18 @@
                 <span><strong>إجمالي المستخدمين:</strong> ${allUsers.length} &nbsp;|&nbsp; <strong>مُرحَّل للصلاحيات الجديدة:</strong> ${migratedCount}</span>
                 <span class="text-xs text-gray-500">المستخدم غير المُرحَّل يعمل بقواعد الدور القديمة. بعد الترحيل/الحفظ يصبح الوصول <b>حصرياً</b> لما تعلّمه له فقط، وأي وحدة جديدة لا تظهر له إلا إذا أضفتها.</span>
             </div>
+            <div class="mb-4 flex flex-wrap items-center gap-3">
+                <div class="relative flex-1 min-w-[220px]">
+                    <i class="ri-search-line absolute top-1/2 -translate-y-1/2 right-3 text-gray-400"></i>
+                    <input id="usersSearchInput" type="text" value="${esc(usersSearch)}" oninput="window.setUsersSearch(this.value)"
+                        placeholder="ابحث باسم المستخدم..." class="w-full p-2 pr-9 border rounded-lg text-sm" autocomplete="off">
+                </div>
+                <select id="usersSortSelect" onchange="window.setUsersSort(this.value)" class="p-2 border rounded-lg text-sm">
+                    ${[['newest','الأحدث تسجيلاً'],['name_asc','الاسم: من أ إلى ي (A → Z)'],['name_desc','الاسم: من ي إلى أ (Z → A)'],['admin_first','المدراء (Admin) أولاً'],['user_first','المستخدمون العاديون أولاً']]
+                        .map(([v, l]) => `<option value="${v}" ${usersSort === v ? 'selected' : ''}>${l}</option>`).join('')}
+                </select>
+                <span id="usersResultCount" class="text-xs text-gray-500"></span>
+            </div>
             <div class="overflow-x-auto">
             <table class="w-full text-sm border">
                 <thead class="bg-gray-100"><tr>
@@ -155,44 +169,83 @@
                     <th class="p-3 border text-right">تاريخ التسجيل</th>
                     <th class="p-3 border text-right">إجراءات</th>
                 </tr></thead>
-                <tbody>
-                ${allUsers.map((user, i) => {
-                    const owner = user.id === OWNER_USER_ID;
-                    const s = grantSummary(user);
-                    const permCell = owner
-                        ? '<span class="text-xs px-2 py-1 rounded-full bg-emerald-100 text-emerald-700 font-semibold">👑 المالك — وصول كامل</span>'
-                        : `<div class="space-y-1">
-                              ${s ? `<span class="text-xs px-2 py-1 rounded-full bg-indigo-100 text-indigo-700 font-semibold">${s.on} من ${s.total} وحدة</span>${s.fresh ? ` <span class="text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-700 font-semibold" title="وحدات أُضيفت للتطبيق ولم تُراجَع لهذا المستخدم">${s.fresh} جديدة</span>` : ''}`
-                                  : '<span class="text-xs px-2 py-1 rounded-full bg-gray-100 text-gray-600">قديم — حسب الدور</span>'}
-                              <div><button onclick="window.openPermissionsPanel('${esc(user.id)}')" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded"><i class="ri-shield-keyhole-line"></i> إدارة الصلاحيات</button></div>
-                           </div>`;
-                    return `
-                    <tr class="border-b hover:bg-gray-50 ${owner ? 'bg-emerald-50' : ''}">
-                        <td class="p-3 border">${i + 1}</td>
-                        <td class="p-3 border font-semibold">${esc(user.full_name || user.username || '-')}</td>
-                        <td class="p-3 border text-xs">${esc(user.email || '-')}</td>
-                        <td class="p-3 border">
-                            <select onchange="window.updateUserRoleField('${esc(user.id)}', this.value)" class="p-1 border rounded text-sm w-full" ${owner ? 'disabled' : ''}>
-                                ${[['admin','مدير (Admin)'],['manager','مشرف (Manager)'],['supervisor','مراقب (Supervisor)'],['staff','موظف (Staff)'],['user','مستخدم (User)'],['viewer','👁 مشاهد (Viewer)'],['rcm_authorizer','💳 مُفوِّض RCM']]
-                                    .map(([v, l]) => `<option value="${v}" ${user.role === v ? 'selected' : ''}>${l}</option>`).join('')}
-                            </select>
-                        </td>
-                        <td class="p-3 border">${permCell}</td>
-                        <td class="p-3 border">
-                            <button onclick="window.toggleUserStatusField('${esc(user.id)}', ${!user.is_active})" class="${user.is_active ? 'text-green-600' : 'text-red-600'} px-2 py-1 rounded text-sm" ${owner ? 'disabled' : ''}>
-                                ${user.is_active ? '🟢 نشط' : '🔴 غير نشط'}
-                            </button>
-                        </td>
-                        <td class="p-3 border text-xs">${user.created_at ? new Date(user.created_at).toLocaleDateString('ar-EG') : '-'}</td>
-                        <td class="p-3 border">
-                            ${owner ? '' : `<button onclick="window.deleteUserField('${esc(user.id)}')" class="text-red-500 hover:text-red-700 text-sm"><i class="ri-delete-bin-line"></i> حذف</button>`}
-                        </td>
-                    </tr>`;
-                }).join('')}
-                </tbody>
+                <tbody id="usersTableBody"></tbody>
             </table>
             </div>
             <div id="permModalRoot"></div>`;
+        renderUsersRows();
+    }
+
+    /* ───────────────────────── search + sort ───────────────────────── */
+    const SORT_COLLATOR = new Intl.Collator(['ar', 'en'], { sensitivity: 'base', numeric: true });
+    const userName = u => u.full_name || u.username || u.email || '';
+    const isAdminUser = u => u.id === OWNER_USER_ID || u.role === 'admin';
+    // lowercase + unify Arabic letter variants + drop diacritics so "احمد" finds "أحمد"
+    const norm = s => String(s ?? '').toLowerCase()
+        .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+        .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
+
+    function getVisibleUsers() {
+        const q = norm(usersSearch);
+        let list = allUsers.filter(u => !q || norm(userName(u)).includes(q) || norm(u.username).includes(q) || norm(u.email).includes(q));
+        const byName = (a, b) => SORT_COLLATOR.compare(userName(a), userName(b));
+        switch (usersSort) {
+            case 'name_asc':   list = [...list].sort(byName); break;
+            case 'name_desc':  list = [...list].sort((a, b) => byName(b, a)); break;
+            case 'admin_first': list = [...list].sort((a, b) => (isAdminUser(b) - isAdminUser(a)) || byName(a, b)); break;
+            case 'user_first':  list = [...list].sort((a, b) => (isAdminUser(a) - isAdminUser(b)) || byName(a, b)); break;
+            default: break; // 'newest' = order returned by the query (created_at desc)
+        }
+        return list;
+    }
+
+    window.setUsersSearch = v => { usersSearch = v || ''; renderUsersRows(); };
+    window.setUsersSort = v => { usersSort = v || 'newest'; renderUsersRows(); };
+
+    function renderUsersRows() {
+        const tbody = document.getElementById('usersTableBody');
+        if (!tbody) return;
+        const list = getVisibleUsers();
+        const count = document.getElementById('usersResultCount');
+        if (count) count.textContent = (usersSearch.trim() ? `${list.length} من ${allUsers.length}` : '');
+        if (!list.length) {
+            tbody.innerHTML = '<tr><td colspan="8" class="p-6 text-center text-gray-400">لا توجد نتائج مطابقة للبحث</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = list.map((user, i) => {
+            const owner = user.id === OWNER_USER_ID;
+            const s = grantSummary(user);
+            const permCell = owner
+                ? '<span class="text-xs px-2 py-1 rounded-full bg-emerald-100 text-emerald-700 font-semibold">👑 المالك — وصول كامل</span>'
+                : `<div class="space-y-1">
+                      ${s ? `<span class="text-xs px-2 py-1 rounded-full bg-indigo-100 text-indigo-700 font-semibold">${s.on} من ${s.total} وحدة</span>${s.fresh ? ` <span class="text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-700 font-semibold" title="وحدات أُضيفت للتطبيق ولم تُراجَع لهذا المستخدم">${s.fresh} جديدة</span>` : ''}`
+                          : '<span class="text-xs px-2 py-1 rounded-full bg-gray-100 text-gray-600">قديم — حسب الدور</span>'}
+                      <div><button onclick="window.openPermissionsPanel('${esc(user.id)}')" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded"><i class="ri-shield-keyhole-line"></i> إدارة الصلاحيات</button></div>
+                   </div>`;
+            return `
+            <tr class="border-b hover:bg-gray-50 ${owner ? 'bg-emerald-50' : ''}">
+                <td class="p-3 border">${i + 1}</td>
+                <td class="p-3 border font-semibold">${esc(user.full_name || user.username || '-')}</td>
+                <td class="p-3 border text-xs">${esc(user.email || '-')}</td>
+                <td class="p-3 border">
+                    <select onchange="window.updateUserRoleField('${esc(user.id)}', this.value)" class="p-1 border rounded text-sm w-full" ${owner ? 'disabled' : ''}>
+                        ${[['admin','مدير (Admin)'],['manager','مشرف (Manager)'],['supervisor','مراقب (Supervisor)'],['staff','موظف (Staff)'],['user','مستخدم (User)'],['viewer','👁 مشاهد (Viewer)'],['rcm_authorizer','💳 مُفوِّض RCM']]
+                            .map(([v, l]) => `<option value="${v}" ${user.role === v ? 'selected' : ''}>${l}</option>`).join('')}
+                    </select>
+                </td>
+                <td class="p-3 border">${permCell}</td>
+                <td class="p-3 border">
+                    <button onclick="window.toggleUserStatusField('${esc(user.id)}', ${!user.is_active})" class="${user.is_active ? 'text-green-600' : 'text-red-600'} px-2 py-1 rounded text-sm" ${owner ? 'disabled' : ''}>
+                        ${user.is_active ? '🟢 نشط' : '🔴 غير نشط'}
+                    </button>
+                </td>
+                <td class="p-3 border text-xs">${user.created_at ? new Date(user.created_at).toLocaleDateString('ar-EG') : '-'}</td>
+                <td class="p-3 border">
+                    ${owner ? '' : `<button onclick="window.deleteUserField('${esc(user.id)}')" class="text-red-500 hover:text-red-700 text-sm"><i class="ri-delete-bin-line"></i> حذف</button>`}
+                </td>
+            </tr>`;
+        }).join('');
     }
 
     /* ───────────────────────── permissions panel ───────────────────────── */
