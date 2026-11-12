@@ -39,6 +39,8 @@
     }
 
     // ============ TABS / SORT / FILTER / SELECTION STATE (Pending vs Registered) ============
+    let emLastLoadKey = '';          // filters of the last successful load (lets tab re-entry reuse the data)
+    let emLastLoadAt = 0;
     let emAllOrders = [];            // full fetched dataset (both pending + registered/completed)
     let emCurrentTab = 'pending';    // 'pending' | 'registered'
     let emSortField = 'created_at';
@@ -67,13 +69,20 @@
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
-            // Single API call for ALL users
+            // LOG/EGRESS FIX: only ask the server for names that are not cached yet
+            const nameMap = {};
+            const missingIds = [];
+            uniqueIds.forEach(id => {
+                if (userNameCache.has(id)) nameMap[id] = userNameCache.get(id);
+                else missingIds.push(id);
+            });
+            if (!missingIds.length) return nameMap;   // everything cached: no request at all
+
             const response = await axios.get(
-                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${uniqueIds.join(',')})`,
+                `${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=in.(${missingIds.join(',')})`,
                 { headers: headers }
             );
 
-            const nameMap = {};
             response.data.forEach(profile => {
                 nameMap[profile.id] = profile.full_name || 'غير معروف';
                 // Also update cache
@@ -393,7 +402,7 @@
             if (section) {
                 section.classList.remove('hidden');
                 cancelEdit();
-                loadPendingDecreesEnhanced();
+                loadPendingDecreesEnhanced(false, { reuseMs: 120000 });
             }
             document.querySelectorAll('.sidebar-btn').forEach(btn => btn.classList.remove('bg-gray-100'));
             button.classList.add('bg-gray-100');
@@ -1162,7 +1171,7 @@
         if (window.showToast) window.showToast(`تم تصدير ${dataToExport.length} قرار (${rows.length} سطر) بنجاح`, 'success');
     }
 
-    async function loadPendingDecreesEnhanced(clearFilters = false) {
+    async function loadPendingDecreesEnhanced(clearFilters = false, opts = {}) {
         if (clearFilters) {
             const fromEl = document.getElementById('enhancedDecreeFilterFrom');
             const toEl   = document.getElementById('enhancedDecreeFilterTo');
@@ -1180,6 +1189,15 @@
         // Search term: strip characters that would break the PostgREST or=() / ilike syntax
         const searchTerm = (document.getElementById('enhancedDecreeSearch')?.value || '').replace(/[,()*%\\]/g, ' ').trim();
 
+        // LOG/EGRESS FIX: re-opening the tab with the same filters within reuseMs re-renders
+        // the data already in memory instead of re-downloading every order and item.
+        const emLoadKey = [fromDate, toDate, pageSizeValue, searchTerm].join('|');
+        if (opts && opts.reuseMs && emAllOrders.length && emLoadKey === emLastLoadKey
+            && (Date.now() - emLastLoadAt) < opts.reuseMs) {
+            renderEnhancedDecreesTable();
+            return;
+        }
+
         const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
@@ -1191,7 +1209,7 @@
             // If a from/to period filter is active and the user hits "بحث",
             // that takes priority and returns every entry in the period,
             // regardless of the page-size dropdown.
-            const PAGE = 1000;
+            const PAGE = 500;   // orders per request (their items come embedded, so one request = orders + items)
             let orders = [];
             let ordersOffset = 0;
 
@@ -1215,12 +1233,12 @@
 
             if (!hasPeriodFilter && !searchTerm && pageSizeValue !== 'all') {
                 // Simple "last N" view — single request, no need to paginate.
-                const q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${parseInt(pageSizeValue, 10)}`;
+                const q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id),items:pending_decree_items(*)&order=created_at.desc&limit=${parseInt(pageSizeValue, 10)}`;
                 const chunk = await axios.get(q, { headers });
                 orders = chunk.data || [];
             } else {
                 while (true) {
-                    let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
+                    let q = `${SUPABASE_URL}/rest/v1/pending_decree_orders?select=*,patients(name,national_id),items:pending_decree_items(*)&order=created_at.desc&limit=${PAGE}&offset=${ordersOffset}`;
                     q += searchFilter;
                     if (fromDate) q += `&dispensing_date=gte.${fromDate}`;
                     if (toDate)   q += `&dispensing_date=lte.${toDate}`;
@@ -1240,37 +1258,13 @@
                 return;
             }
 
-            // ── Paginated items fetch — split order IDs into safe batches then page ──
-            // Supabase caps un-limited queries at 1000 rows, which silently drops items
-            // for non-Medication service types that happen to be stored later.
-            const orderIds = orders.map(o => o.id);
-            let itemsMap = {};
-
-            if (orderIds.length > 0) {
-                const BATCH = 200;   // keep URL length safe
-                const ITEM_PAGE = 1000;
-                for (let b = 0; b < orderIds.length; b += BATCH) {
-                    const batchIds = orderIds.slice(b, b + BATCH).join(',');
-                    let itemOffset = 0;
-                    while (true) {
-                        const chunk = await axios.get(
-                            `${SUPABASE_URL}/rest/v1/pending_decree_items?select=*&order_id=in.(${batchIds})&limit=${ITEM_PAGE}&offset=${itemOffset}`,
-                            { headers }
-                        );
-                        const rows = chunk.data || [];
-                        rows.forEach(item => {
-                            if (!itemsMap[item.order_id]) itemsMap[item.order_id] = [];
-                            itemsMap[item.order_id].push(item);
-                        });
-                        if (rows.length < ITEM_PAGE) break;
-                        itemOffset += ITEM_PAGE;
-                    }
-                }
-            }
+            // LOG/EGRESS FIX: items now arrive embedded in the orders query above.
+            // The old code made one extra request per 200 orders (plus extra pages), each with a
+            // different URL, so every one also triggered its own CORS preflight (2 log lines each).
 
             // Calculate totals and attach items
             for (let i = 0; i < orders.length; i++) {
-                const items = itemsMap[orders[i].id] || [];
+                const items = Array.isArray(orders[i].items) ? orders[i].items : [];
                 orders[i].items = items;
                 orders[i].total_value = items.reduce((sum, item) => sum + item.total_value, 0);
                 orders[i].item_count = items.length;
@@ -1287,6 +1281,8 @@
 
             // Store full dataset (both pending + registered) for client-side tabs/sort/filter/export
             emAllOrders = orders;
+            emLastLoadKey = emLoadKey;
+            emLastLoadAt = Date.now();
             _lastEnhancedDecreeData = orders; // kept for backward compatibility
             emViewAllCached = viewAll;
             emCurrentUserIdCached = userId;
@@ -1312,7 +1308,9 @@
     let emSearchTimer = null;
     function emOnSearchInput() {
         clearTimeout(emSearchTimer);
-        emSearchTimer = setTimeout(() => loadPendingDecreesEnhanced(), 450);
+        const v = (document.getElementById('enhancedDecreeSearch')?.value || '').trim();
+        if (v.length > 0 && v.length < 3) return;   // wait for 3+ characters (Enter still searches immediately)
+        emSearchTimer = setTimeout(() => loadPendingDecreesEnhanced(), 700);
     }
     function emRunSearchNow() {
         clearTimeout(emSearchTimer);
