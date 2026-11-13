@@ -41,6 +41,17 @@
  *     (migration 06 + topup_decree_lookup.py) and shows the patient's decrees: dates, expiry, open/closed, real value left.
  *     Needs migration 06.
  *
+ * v10: ONE LETTER PER PATIENT + TREATMENT PLAN («عائلة الخطة»), consistent with the nightly job (topup_family.py, migration 17):
+ *       - letters of the same patient whose plan text differs only by the dose count / «(شامل ...)» are ONE family (planFamily());
+ *       - only the NEWEST letter is worked; older open ones are «خطاب مكرر» (tab «سبق التعامل معها»), never in a work queue,
+ *         never counted in the kind counters, and no new request can be created for them;
+ *       - a family already served (a later request of the plan got «قرار نهائي», or another letter of the plan was closed by a decree
+ *         issued after this request) shows as served in ALL its letters; a request of the plan still pending blocks a second one;
+ *       - decrees read by «فحص قرارات المريض» match the plan by FAMILY too (a 6-dose decree serves a 4-dose letter), so a decree filed
+ *         directly on the SMC website closes the entry with the same «قيمة كافية للصرف» rule;
+ *       - closed duplicates / family-resolved entries re-open through topup_dedupe_unlock (the nightly job never re-closes them);
+ *       - LIGHT LOADING: heavy per-entry data (invoices, dose calc, decrees, history) is loaded only for open / tracked entries,
+ *         and for closed / parked ones only when their tab is opened, 100 cards at a time.
  * Wiring: see loader.js notes delivered with this file (module id: decreetopup,
  *         section id: decreeTopupSection, loader fn: loadDecreeTopup).
  */
@@ -55,6 +66,33 @@
     const FN_URL = `${SUPABASE_URL}/functions/v1`;
 
     const isFlagged = r => !!r.resolved_by_case_id && !['SUBMITTED', 'DISMISSED', 'RESOLVED'].includes(r.status);
+    // ── v10: one letter per patient + treatment plan ─────────────────────────────────────────────────────────────────
+    //  MIRROR of topup_family.py. Closed by the nightly job: DISMISSED + DUP_PREFIX (older duplicate) or RESOLVED + FAMILY_OK_PREFIX
+    //  (plan already served). Until that job runs the same rules are applied here (computeFamilies) so the page is right immediately.
+    const DUP_PREFIX = 'مكرر — خطاب أحدث لنفس المريض والخطة';
+    const FAMILY_OK_PREFIX = 'مُغلق تلقائياً — حُلّ بقرار/طلب آخر لنفس الخطة';
+    const FAMILY_IGNORE_DOSE_COUNT = true;       // false: 4 and 6 doses are different plans (same switch as TOPUP_FAMILY_IGNORE_DOSE_COUNT)
+    const dupClosed = r => r.status === 'DISMISSED' && String(r.evidence_message || '').startsWith(DUP_PREFIX);
+    const familyClosed = r => r.status === 'RESOLVED' && String(r.evidence_message || '').startsWith(FAMILY_OK_PREFIX);
+    function planFamily(text) {
+        let t = String(text || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+        t = t.replace(/\([^)]*شامل[^)]*\)/g, ' ');                                     // «(شامل المتابعه والتحاليل)»
+        t = normAr(t);
+        if (FAMILY_IGNORE_DOSE_COUNT) {
+            t = t.replace(/(?:^|\s)\d+\s*(?:جرع|دور|كورس)[\u0621-\u064A]*/g, ' ');       // «4 جرعات» / «6 دورات»
+            t = t.replace(/(?:^|\s)\d+(?=\s|$)/g, ' ');
+        }
+        t = t.replace(/(?:^|\s)شامل(?:\s.*)?$/, ' ');
+        return t.replace(/\s+/g, ' ').trim();
+    }
+    const famSame = (a, b) => { const x = planFamily(a); return !!x && x === planFamily(b); };
+    let famInfo = new Map();           // candidate id -> { role: LEAD | SUPERSEDED | SERVED | INFLIGHT | OLDER, leadId, text, caseId }
+    let lockedIds = new Set();         // entries re-opened by hand (decree_topup_dedupe_lock): never grouped
+    const famOf = r => famInfo.get(r.id) || null;
+    const heavyDone = new Set();       // candidate ids whose invoices / dose calc / decrees / history are in memory
+    const isActiveRow = r => ['DETECTED', 'NEEDS_COUNTS', 'READY', 'SUBMITTED'].includes(r.status);
+    const PAGE = 100;
+    let listLimit = PAGE, heavyBusy = false;
     // ── triage (migration 14, view decree_topup_triage): which letters still NEED a new request ──────────────────────
     //  covered  = no new request needed:  a NEWER letter exists for the same plan (only the newest letter is worked) /
     //             a later request of the same plan got «قرار نهائي» / a later request was already requested and is under review
@@ -64,29 +102,113 @@
     let triageByCand = new Map();      // candidate id -> row of decree_topup_triage
     const tri = r => triageByCand.get(r.id) || {};
     const isOpenStatus = r => !['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'].includes(r.status);
-    const COVER_AR = { MANUAL_PENDING: 'طلب يدوي معلّق على موقع SMC', SUPERSEDED: 'خطاب أحدث لنفس الخطة', RESOLVED_FINAL: 'قرار لاحق نهائي', UNDER_REVIEW: 'طلب لاحق قيد المراجعة' };
+    const COVER_AR = { MANUAL_PENDING: 'طلب يدوي معلّق على موقع SMC', SUPERSEDED: 'خطاب أحدث لنفس الخطة', RESOLVED_FINAL: 'قرار لاحق نهائي', UNDER_REVIEW: 'طلب لاحق قيد المراجعة',
+        DUPLICATE: 'خطاب مكرر (يوجد أحدث لنفس الخطة)', FAMILY_SERVED: 'الخطة حُلّت بقرار / طلب آخر', FAMILY_INFLIGHT: 'طلب آخر لنفس الخطة قيد المراجعة' };
     const coveredReason = r => {
+        if (dupClosed(r)) return 'DUPLICATE';                                    // closed by the nightly job (DISMISSED + marker text)
+        if (familyClosed(r)) return 'FAMILY_SERVED';                             // closed by the nightly job (RESOLVED + marker text)
         if (!isOpenStatus(r) || r.topup_case_id) return null;
+        const fm = famOf(r);                                                     // v10: one letter per patient + plan family
+        if (fm && fm.role === 'SUPERSEDED') return 'DUPLICATE';
+        if (fm && fm.role === 'SERVED') return 'FAMILY_SERVED';
+        if (fm && fm.role === 'INFLIGHT') return 'FAMILY_INFLIGHT';
         if ((manualByCand.get(r.id) || []).length) return 'MANUAL_PENDING';      // somebody already filed a request by hand: no new request (all kinds)
         const t = tri(r).triage;
         if (t === 'SUPERSEDED' || t === 'RESOLVED_FINAL' || t === 'UNDER_REVIEW') return t;
         return r.resolved_by_case_id ? 'RESOLVED_FINAL' : null;           // the old ⚑ flag keeps working when migration 14 is missing
     };
-    const enoughValue = r => isOpenStatus(r) && !r.topup_case_id && !coveredReason(r) && tri(r).triage === 'SUFFICIENT_VALUE';
+    // ── v9: «قيمة كافية للصرف» as a GENERAL rule ─────────────────────────────────────────────────────────────────────
+    //  Applies to EVERY status (open, linked / waiting to be sent, SUBMITTED = tracking) of BOTH «التجديد في نهاية المدة» and
+    //  «القرار السابق شامل». A letter lands in the «قيمة كافية للصرف» tab when the patient has — on the SMC patient page
+    //  (read by topup_decree_lookup.py, so decrees filed outside the app count too) — a decree of the SAME plan, issued AFTER the
+    //  request that got the letter, still usable (not expired / stopped), whose real value left covers at least ONE dose:
+    //      supportive decrees → 500 EGP (SUPPORTIVE_DOSE_VALUE, same constant as topup_resolution.py)
+    //      protocol with a fixed limit → decree_topup_protocols.value_cutoff
+    //      everything else → the average price of one dose dispensed so far (dose calc / stored invoice average)
+    //  Same 1 % tolerance as topup_resolution.py. The DB triage view (migration 14) is kept as an additional source.
+    const SUPPORTIVE_DOSE_VALUE = 500;
+    const SUFFICIENT_TOL = 0.01;
+    const SUPPORTIVE_PLAN_RE = /وقايه العظام|معالجه العظام|زيلودرونيك|زوليدرونيك|zoledron|دينوزوماب|دينوسوماب|denosumab|العلاج المساعد/;
+    const AUTO_RESOLVED_PREFIX = 'تم الحل تلقائياً';
+    const BASIS_AR = { supportive: 'حد الجرعة للقرارات التدعيمية', fixed: 'حد الصرف الواحد للبروتوكول', avg: 'متوسط سعر الجرعة من الصرف السابق' };
+    let priceByCand = new Map();       // candidate id -> row of decree_topup_dose_price (migration 16)
+    let protoCutoff = new Map();       // protocol_key -> fixed one-dose limit (decree_topup_protocols.value_cutoff)
+    let retriesByCand = new Map();     // candidate id -> rows of decree_topup_retry_cases (migration 16): every request filed for the letter
+    const sufCache = new Map();        // cleared after every data load
+    const autoResolved = r => r.status === 'RESOLVED' && String(r.evidence_message || '').startsWith(AUTO_RESOLVED_PREFIX);
+    const isSupportive = r => SUPPORTIVE_PLAN_RE.test(normAr(r.plan_text)) || /support/i.test(String(r.protocol_key || '')) || /تدعيمي|مساعد/.test(normAr(r.protocol_label_ar));
+    function doseCutoff(r) {
+        if (isSupportive(r)) return { value: SUPPORTIVE_DOSE_VALUE, basis: 'supportive' };
+        const pc = Number(protoCutoff.get(r.protocol_key));
+        if (pc > 0) return { value: pc, basis: 'fixed' };
+        const t = tri(r);
+        const cand = [[(doseByCand.get(r.id) || {}).avg_dose_value, 'avg'], [(priceByCand.get(r.id) || {}).avg_dose_value, 'avg'],
+            [t.dose_cutoff, t.cutoff_is_fixed ? 'fixed' : 'avg'], [t.avg_dose_value, 'avg']];
+        for (const [v, basis] of cand) if (Number(v) > 0) return { value: Number(v), basis };
+        return { value: 0, basis: 'unknown' };
+    }
+    // a decree counts as «same plan» when the view says so, OR its description is the same plan FAMILY (4 vs 6 doses ...), OR (TOPUP only) it overlaps
+    const planMatch = (r, d, incl) => !!(d.match_kind || famSame(r.plan_text, d.description) || (!incl && overlapKind(r, d)));
+    function computeSufficiency(r) {
+        if (!isTopupLike(kindOf(r))) return null;
+        const cut = doseCutoff(r);
+        const ds = lookupByCand.get(r.id) || [];
+        if (cut.value > 0 && ds.length) {
+            const day0 = reqDate(r) ? String(reqDate(r)).slice(0, 10) : '';
+            const today = new Date().toISOString().slice(0, 10);
+            const incl = kindOf(r) === 'PREV_INCLUSIVE';
+            const need = cut.value * (1 - SUFFICIENT_TOL);
+            const hits = [];
+            for (const d of ds) {
+                if (!planMatch(r, d, incl)) continue;      // same plan / plan FAMILY (+ hormonal/Zoladex overlap for TOPUP)
+                if (d.flag === 'expired' || d.flag === 'stopped') continue;
+                if (d.expiry_date && String(d.expiry_date).slice(0, 10) < today) continue;
+                const dd = d.decree_date ? String(d.decree_date).slice(0, 10) : '';
+                if (day0 && (!dd || dd <= day0)) continue;                                           // must be issued AFTER the request that got the letter
+                const raw = d.real_value_left ?? d.value_left_website;
+                if (raw === null || raw === undefined || raw === '') continue;
+                const left = Number(raw);
+                if (isFinite(left) && left >= need) hits.push({ decree_number: d.decree_number, left, doses: Math.max(1, Math.floor(left / need)), expiry_date: d.expiry_date, decree_date: d.decree_date });
+            }
+            if (hits.length) return { source: 'LOOKUP', basis: cut.basis, cutoff: cut.value, decrees: hits, doses: hits.reduce((a, h) => a + h.doses, 0) };
+        }
+        const t = tri(r);
+        if (t.triage === 'SUFFICIENT_VALUE') {
+            const dec = (Array.isArray(t.sufficient_decrees) ? t.sufficient_decrees : []).map(d => ({ decree_number: d.decree_number, left: d.real_value_left, doses: d.doses, expiry_date: d.expiry_date }));
+            return { source: 'VIEW', basis: t.cutoff_is_fixed ? 'fixed' : 'avg', cutoff: t.dose_cutoff ?? t.avg_dose_value, decrees: dec, doses: t.sufficient_doses };
+        }
+        return null;
+    }
+    function sufficiency(r) {
+        if (sufCache.has(r.id)) return sufCache.get(r.id);
+        let out = null;
+        try { out = computeSufficiency(r); } catch (e) { console.warn('[decree-topup] sufficiency', e); }
+        sufCache.set(r.id, out);
+        return out;
+    }
+    // everything except parked / dismissed / manually closed; an AUTO-closed entry (topup_resolution.py) belongs here too
+    const enoughValue = r => {
+        if (!isTopupLike(kindOf(r))) return false;
+        if (autoResolved(r)) return true;
+        if (['DISMISSED', 'WAIT_FOR_EXPIRY', 'RESOLVED'].includes(r.status)) return false;
+        if (coveredReason(r)) return false;
+        return !!sufficiency(r);
+    };
     const waitingReady = r => isOpenStatus(r) && !!r.topup_case_id && r.topup_case_status === 'READY_TO_SUBMIT';
     // the retry request linked to the letter was CANCELLED / CLOSED (a fault was found after sending it): no active request is tracked
     const cancelledRetry = r => !!r.topup_case_id && ['CANCELLED', 'CLOSED'].includes(r.topup_case_status) && !['RESOLVED', 'DISMISSED'].includes(r.status);
     const needsWork = r => isOpenStatus(r) && !cancelledRetry(r) && !coveredReason(r) && !enoughValue(r) && !waitingReady(r);
+    const retryAction = r => cancelledRetry(r) && !enoughValue(r);
     const COMMON_TABS = [
-        { key: 'recancel', label: '↻ الطلب المرتبط أُلغي — أعد الطلب', test: cancelledRetry },
-        { key: 'waiting', label: 'طلب جاهز للإرسال (لم يتم ارساله بعد)', test: waitingReady },
-        { key: 'submitted', label: 'تم إرسال الطلب — متابعة', test: r => r.status === 'SUBMITTED' && !cancelledRetry(r) },
-        { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' },
+        { key: 'recancel', label: '↻ الطلب المرتبط أُلغي — أعد الطلب', test: r => retryAction(r) },
+        { key: 'waiting', label: 'طلب جاهز للإرسال (لم يتم ارساله بعد)', test: r => waitingReady(r) && !enoughValue(r) },
+        { key: 'submitted', label: 'تم إرسال الطلب — متابعة', test: r => r.status === 'SUBMITTED' && !cancelledRetry(r) && !enoughValue(r) },
+        { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' && !autoResolved(r) && !familyClosed(r) },
         { key: 'covered', label: 'سبق التعامل معها (لا تحتاج طلباً)', test: r => !!coveredReason(r) },
-        { key: 'parked', label: 'مؤجل / مستبعد', test: r => r.status === 'WAIT_FOR_EXPIRY' || r.status === 'DISMISSED' },
+        { key: 'parked', label: 'مؤجل / مستبعد', test: r => (r.status === 'WAIT_FOR_EXPIRY' || r.status === 'DISMISSED') && !dupClosed(r) },
         { key: 'all', label: 'الكل', test: () => true }
     ];
-    const ENOUGH_TAB = { key: 'enough', label: 'قيمة كافية للصرف', test: enoughValue };
+    const ENOUGH_TAB = { key: 'enough', label: 'قيمة كافية للصرف بعد القرار', test: enoughValue };
     // Invoice-run outcome tabs: after an invoice run an entry moves to "extracted OK" or "problem" (with a one-line hint on the card)
     const EV_OPEN = r => !['SUBMITTED', 'RESOLVED', 'WAIT_FOR_EXPIRY', 'DISMISSED'].includes(r.status);
     const EV_QUEUED = ['PENDING', 'FETCHING', 'REPORT_PENDING'];
@@ -286,30 +408,31 @@
         if (loadChain) { try { await loadChain; } catch (e) { /* previous load failed; ours still runs */ } }
         const p = loadDataInner(onlyIds);
         loadChain = p;
-        try { return await p; } finally { if (loadChain === p) loadChain = null; }
+        try { return await p; } finally { sufCache.clear(); try { computeFamilies(); } catch (e) { console.warn('[decree-topup] families', e); } if (loadChain === p) loadChain = null; }
     }
     function dropCand(ids) {
         for (const raw of ids) {
             for (const id of [raw, Number(raw), String(raw)]) {
-                invoicesByCand.delete(id); doseByCand.delete(id); triageByCand.delete(id);
-                lookupByCand.delete(id); manualByCand.delete(id); liveByCand.delete(id); followupsByCand.delete(id);
+                invoicesByCand.delete(id); doseByCand.delete(id); triageByCand.delete(id); priceByCand.delete(id); retriesByCand.delete(id);
+                lookupByCand.delete(id); manualByCand.delete(id); liveByCand.delete(id); followupsByCand.delete(id); heavyDone.delete(id);
             }
         }
     }
+    async function pullIn(table, select, col, ids, order, size) {
+        const out = [];
+        for (const ch of chunks(ids, size || 150)) {
+            const res = await axios.get(
+                `${SUPABASE_URL}/rest/v1/${table}?select=${select}&${col}=in.(${ch.join(',')})${order ? '&order=' + order : ''}`, { headers: getHeaders() });
+            out.push(...(res.data || []));
+        }
+        return out;
+    }
+    // LIGHT LOADING (v10): the two overview views are read in full (one request each), but the HEAVY per-entry data is read only for
+    // open / tracked entries. Closed, dismissed and parked entries get it when their tab is opened (ensureHeavy).
     async function loadDataInner(onlyIds) {
         const headers = getHeaders();
         const partial = Array.isArray(onlyIds) && onlyIds.length > 0 && rows.length > 0;
-        const pull = async (table, select, col, ids, order, size) => {
-            const out = [];
-            for (const ch of chunks(ids, size || 150)) {
-                const res = await axios.get(
-                    `${SUPABASE_URL}/rest/v1/${table}?select=${select}&${col}=in.(${ch.join(',')})${order ? '&order=' + order : ''}`, { headers });
-                out.push(...(res.data || []));
-            }
-            return out;
-        };
-
-        let scope;                                            // the row objects this load is responsible for
+        let scope;
         if (partial) {
             const want = [...new Set(onlyIds.map(Number))];
             const list = want.join(',');
@@ -323,34 +446,48 @@
             dropCand(want);
             scope = fresh;
         } else {
-            const [ov, pr, inc] = await Promise.all([
+            const [ov, pr, inc, lk] = await Promise.all([
                 axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview?select=*&order=id.desc&limit=1000`, { headers }),
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar&is_active=eq.true&order=priority.asc`, { headers }),
-                // «القرار السابق شامل» has its own view (migration 08, no plan filter); missing view => tab simply empty
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&order=id.desc&limit=1000`, { headers }).catch(() => ({ data: [] }))
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar,value_cutoff&is_active=eq.true&order=priority.asc`, { headers })
+                    .catch(() => axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_protocols?select=protocol_key,label_ar&is_active=eq.true&order=priority.asc`, { headers })),
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_overview_inclusive?select=*&order=id.desc&limit=1000`, { headers }).catch(() => ({ data: [] })),
+                // entries re-opened by hand are never grouped as duplicates (migration 17); a missing table just means no locks
+                axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_dedupe_lock?select=candidate_id&limit=2000`, { headers }).catch(() => ({ data: [] }))
             ]);
             rows = (ov.data || []).filter(r => kindOf(r) !== 'PREV_INCLUSIVE').concat(inc.data || []);
             protocols = pr.data || [];
-            invoicesByCand = new Map(); doseByCand = new Map(); triageByCand = new Map();
-            lookupByCand = new Map(); manualByCand = new Map(); liveByCand = new Map();
-            scope = rows;
+            protoCutoff = new Map(protocols.filter(p => Number(p.value_cutoff) > 0).map(p => [p.protocol_key, Number(p.value_cutoff)]));
+            lockedIds = new Set((lk.data || []).map(x => Number(x.candidate_id)));
+            invoicesByCand = new Map(); doseByCand = new Map(); triageByCand = new Map(); priceByCand = new Map(); retriesByCand = new Map();
+            lookupByCand = new Map(); manualByCand = new Map(); liveByCand = new Map(); followupsByCand = new Map(); letterDateByCase = new Map();
+            heavyDone.clear();
+            scope = rows.filter(isActiveRow);
         }
+        await loadHeavy(scope);
+        if (!partial) lastFullAt = Date.now();
+    }
+    async function loadHeavy(scope) {
         const ids = scope.map(r => r.id);
-        if (!ids.length) { if (!partial) lastFullAt = Date.now(); return; }
-
+        if (!ids.length) return;
+        const pull = pullIn;
         for (const inv of await pull('decree_topup_invoices',
             'id,candidate_id,decree_number,receipt_id,status,signed_source,message,page_count,r2_key,doc_kind',
             'candidate_id', ids, 'decree_number.asc,receipt_id.asc')) {
             if (!invoicesByCand.has(inv.candidate_id)) invoicesByCand.set(inv.candidate_id, []);
             invoicesByCand.get(inv.candidate_id).push(inv);
         }
-        // automatic dose count (migration 12); a missing table just means the feature is not deployed yet
         try { for (const d of await pull('decree_topup_dose_calc', '*', 'candidate_id', ids)) doseByCand.set(d.candidate_id, d); }
         catch (e) { console.warn('[decree-topup] dose calc not loaded (migration 12?)', e); }
-        // why a letter may NOT need a new request (migration 14)
+        try { for (const d of await pull('decree_topup_dose_price', '*', 'candidate_id', ids)) priceByCand.set(d.candidate_id, d); }
+        catch (e) { console.warn('[decree-topup] dose price not loaded (migration 16?)', e); }
+        try {
+            for (const d of await pull('decree_topup_retry_cases', '*', 'candidate_id', ids, 'attempt_no.asc')) {
+                if (!retriesByCand.has(d.candidate_id)) retriesByCand.set(d.candidate_id, []);
+                retriesByCand.get(d.candidate_id).push(d);
+            }
+        } catch (e) { console.warn('[decree-topup] retry history not loaded (migration 16?)', e); }
         try { for (const d of await pull('decree_topup_triage', '*', 'candidate_id', ids)) triageByCand.set(d.candidate_id, d); }
         catch (e) { console.warn('[decree-topup] triage view not loaded (migration 14?)', e); }
-        // what the "فحص قرارات المريض" job read from SMC (migration 06 view)
         try {
             const lids = scope.filter(r => r.lookup_finished_at || r.lookup_status).map(r => r.id);
             for (const d of await pull('decree_topup_lookup_view', '*', 'candidate_id', lids, 'decree_date.desc.nullslast')) {
@@ -358,7 +495,6 @@
                 lookupByCand.get(d.candidate_id).push(d);
             }
         } catch (e) { console.warn('[decree-topup] lookup view not loaded (migration 06?)', e); }
-        // manual requests filed on SMC outside the app + last live-check state (migration 15)
         try {
             for (const d of await pull('decree_topup_manual_requests', '*', 'candidate_id', ids, 'request_date.desc.nullslast')) {
                 if (!manualByCand.has(d.candidate_id)) manualByCand.set(d.candidate_id, []);
@@ -367,9 +503,92 @@
             for (const d of await pull('decree_topup_live_state', '*', 'candidate_id', ids)) liveByCand.set(d.candidate_id, d);
         } catch (e) { console.warn('[decree-topup] live-check data not loaded (migration 15?)', e); }
         try { await loadHistory(scope); }
-        catch (e) { if (!partial) followupsByCand = new Map(); console.warn('[decree-topup] request history not loaded', e); }
-        if (!partial) lastFullAt = Date.now();
+        catch (e) { console.warn('[decree-topup] request history not loaded', e); }
+        ids.forEach(i => heavyDone.add(i));
     }
+    // heavy data of the entries about to be drawn (closed / parked tabs, long lists); true when something was loaded
+    async function ensureHeavy(list) {
+        const missing = list.filter(r => !heavyDone.has(r.id)).slice(0, PAGE);
+        if (!missing.length) return false;
+        if (loadChain) { try { await loadChain; } catch (e) { /* ignore */ } }
+        const p = (async () => {
+            try { await loadHeavy(missing); }
+            catch (e) { console.warn('[decree-topup] heavy load failed', e); missing.forEach(r => heavyDone.add(r.id)); }   // never loop on a failing read
+        })();
+        loadChain = p;
+        try { await p; } finally { sufCache.clear(); try { computeFamilies(); } catch (e) { console.warn('[decree-topup] families', e); } if (loadChain === p) loadChain = null; }
+        return true;
+    }
+
+    // ── v10: families, computed from what is in memory (no request) ─────────────────────────────────────────────────
+    const autoDecreeDate = msg => { const m = String(msg || '').match(/بتاريخ\s+(\d{2})\/(\d{2})\/(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+    const isApprovedCase = o => !!o && (o.case_status === 'FINAL_APPROVED' || o.smc_status_normalized === 'Approved');
+    function computeFamilies() {
+        const next = new Map();
+        const groups = new Map();
+        for (const r of rows) {
+            if (!isTopupLike(kindOf(r)) || lockedIds.has(Number(r.id)) || r.patient_id == null) continue;
+            const f = planFamily(r.plan_text);
+            if (!f) continue;
+            const k = r.patient_id + '|' + f;
+            if (!groups.has(k)) groups.set(k, []);
+            groups.get(k).push(r);
+        }
+        for (const g of groups.values()) {
+            if (!g.some(isOpenStatus)) continue;                                   // nothing left to decide in this family
+            const sorted = [...g].sort((a, b) => toMs(letterDate(b)) - toMs(letterDate(a)) || Number(b.id) - Number(a.id));
+            const lead = sorted[0], sibs = sorted.slice(1);
+            const fam = planFamily(lead.plan_text);
+            const own = new Set(g.map(m => Number(m.source_case_id)));
+            let success = null, inflight = null;
+            if (heavyDone.has(lead.id)) {                                          // later requests of the lead are in memory
+                for (const o of followupsByCand.get(lead.id) || []) {
+                    if (own.has(o.case_id) || o.case_id <= Number(lead.source_case_id)) continue;
+                    if (planFamily(o.plan_name) !== fam) continue;
+                    if (isApprovedCase(o)) { success = success || { text: `الطلب #${o.case_id} لنفس الخطة وصل إلى «قرار نهائي» بعد هذا الطلب` }; continue; }
+                    if (isLetter(o) || o.case_status === 'CANCELLED' || o.case_status === 'CLOSED') continue;
+                    inflight = inflight || { text: `طلب #${o.case_id} لنفس الخطة ما زال قيد الإرسال/المراجعة`, caseId: o.case_id };
+                }
+            }
+            const leadReq = String(reqDate(lead) || '').slice(0, 10);
+            for (const m of sibs) {                                                // what the other letters of the family already went through
+                if (familyClosed(m)) { success = success || { text: `الإدخال #${m.id} لنفس الخطة حُلّ بالفعل` }; continue; }
+                if (autoResolved(m)) {
+                    const dd = autoDecreeDate(m.evidence_message);
+                    if (dd && leadReq && dd > leadReq) success = success || { text: `الإدخال #${m.id} لنفس الخطة حُلّ بقرار صدر بتاريخ ${fmtAnyDate(dd)} بعد تاريخ هذا الطلب` };
+                    continue;
+                }
+                if (m.status === 'SUBMITTED' && trackedCaseId(m) && heavyDone.has(m.id)) {
+                    const kk = trackOutcome(trackedCase(m), m).k;
+                    if (kk === 'accepted') success = success || { text: `الطلب المرتبط بالإدخال #${m.id} قُبل (قرار نهائي)` };
+                    else if (kk === 'pending') inflight = inflight || { text: `الطلب #${trackedCaseId(m)} المرتبط بالإدخال #${m.id} قيد المتابعة`, caseId: trackedCaseId(m) };
+                } else if (waitingReady(m)) {
+                    inflight = inflight || { text: `الطلب #${m.topup_case_id} المرتبط بالإدخال #${m.id} جاهز للإرسال`, caseId: m.topup_case_id };
+                }
+            }
+            for (const m of g) {
+                if (!isOpenStatus(m)) {
+                    if (m.id !== lead.id && isOpenStatus(lead)) next.set(m.id, { role: 'OLDER', leadId: lead.id });    // history / tracked: only blocks a duplicate resubmission
+                    continue;
+                }
+                if (success) next.set(m.id, { role: 'SERVED', leadId: lead.id, text: success.text });
+                else if (m.id !== lead.id) next.set(m.id, { role: 'SUPERSEDED', leadId: lead.id, text: '' });
+                else next.set(m.id, inflight ? { role: 'INFLIGHT', leadId: lead.id, text: inflight.text, caseId: inflight.caseId } : { role: 'LEAD', leadId: lead.id, text: '' });
+            }
+        }
+        famInfo = next;
+        sufCache.clear();
+    }
+    // why a NEW request must not be created for this entry (null = free to go)
+    function familyBlock(r) {
+        const f = famOf(r);
+        if (!f) return null;
+        if (f.role === 'SUPERSEDED') return `هذا الخطاب مكرر: يوجد خطاب أحدث لنفس الخطة (إدخال #${f.leadId}) هو الذي يُعمل عليه.`;
+        if (f.role === 'SERVED') return `الخطة تمت خدمتها بالفعل: ${f.text}.`;
+        if (f.role === 'INFLIGHT' && Number(f.caseId) !== Number(r.topup_case_id)) return `${f.text} — لا يُنشأ طلب مكرر.`;
+        return null;
+    }
+    const olderTracked = r => { const f = famOf(r); return !!f && f.role === 'OLDER'; };
 
     // Later requests for the same patient (everything created AFTER the declined request), each with its live
     // SMC status and, for admin letters, the letter text. Built like the entry module: the cases table is the
@@ -499,7 +718,7 @@
         const inTab = applyFilters(kRows.filter(tab.test));
 
         s.querySelector('#tpKinds').innerHTML = Object.entries(KINDS).map(([k, m]) => {
-            const open = rows.filter(r => kindOf(r) === k && (needsWork(r) || cancelledRetry(r))).length;
+            const open = rows.filter(r => kindOf(r) === k && (needsWork(r) || retryAction(r))).length;
             return `<button data-act="kind" data-kind="${k}" class="px-4 py-2 rounded-xl border-2 font-semibold ${k === activeKind ? 'bg-slate-800 text-white border-slate-800' : 'bg-white hover:bg-gray-50 border-gray-200'}">${m.label} <span class="px-2 py-0.5 rounded-full text-xs ${k === activeKind ? 'bg-white text-slate-800' : 'bg-gray-100 text-gray-700'}">${open}</span></button>`;
         }).join('');
         s.querySelector('#tpIntro').textContent = KINDS[activeKind].intro;
@@ -539,8 +758,16 @@
         list = sortRows(list);
         visibleIds = list.map(r => r.id);
         for (const id of [...selected]) if (!visibleIds.includes(id)) selected.delete(id);   // only what is on screen stays selected
+        const shown = list.slice(0, listLimit);
+        // heavy data of the cards about to be drawn (closed / parked tabs): ONE small read, then the list is drawn again
+        const missing = shown.filter(r => !heavyDone.has(r.id));
+        if (missing.length && !heavyBusy) {
+            heavyBusy = true;
+            ensureHeavy(missing).then(ch => { heavyBusy = false; if (ch) renderList(); }).catch(() => { heavyBusy = false; });
+        }
         s.querySelector('#tpList').innerHTML = list.length
-            ? list.map(card).join('')
+            ? shown.map(card).join('') + (list.length > shown.length
+                ? `<div class="text-center p-3"><button data-act="show-more" class="px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200">عرض المزيد (${list.length - shown.length} متبقية من ${list.length})</button></div>` : '')
             : '<div class="text-gray-500 p-6 text-center">لا توجد حالات في هذا التبويب بهذه الفلاتر</div>';
         renderSelBar();
     }
@@ -750,6 +977,15 @@
         }
         const lkBusy = r.lookup_status === 'RUNNING';
         if (kind !== 'ID_CARD') actions.unshift(`<button data-act="lookup" data-id="${r.id}" ${lkBusy ? 'disabled' : ''} class="px-3 py-1.5 rounded bg-sky-100 text-sky-900 ${lkBusy ? 'opacity-50' : 'hover:bg-sky-200'}">${lkBusy ? 'جارٍ فحص القرارات…' : 'فحص قرارات المريض'}</button>`);
+        // tracking: the request that was sent got an admin letter again (or was accepted) -> the user decides what happens next
+        if (r.status === 'SUBMITTED') {
+            const tk = trackOutcome(trackedCase(r), r).k;
+            if (tk === 'rejected' && r.plan_id && !olderTracked(r)) actions.push(`<button data-act="resubmit" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white" title="يُنشأ طلب جديد بنفس الخطة ويُربط بهذا الخطاب ثم يُتابَع من جديد">↻ إعادة تقديم الطلب (المحاولة ${attemptsOf(r).length + 1})</button>`);
+            if (tk === 'rejected' || tk === 'accepted') {
+                actions.push(`<button data-act="decide" data-d="RESOLVED" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-100 text-emerald-900">إغلاق (تم الحل)</button>`);
+                actions.push(`<button data-act="decide" data-d="DISMISSED" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-100 text-rose-800">تجاهل (لا إعادة طلب)</button>`);
+            }
+        }
         if (parked || r.status === 'RESOLVED') actions.push(`<button data-act="reopen" data-id="${r.id}" class="px-3 py-1.5 rounded bg-indigo-600 text-white">إعادة فتح</button>`);
 
         return `
@@ -762,15 +998,15 @@
               <div class="text-xs text-gray-500">${esc(r.plan_text || '')}</div>
               ${datesLine(r)}
             </div>
-            <div class="flex flex-col items-end gap-1">${evBadge}${linked}
+            <div class="flex flex-col items-end gap-1">${evBadge}${enoughBadge(r)}${linked}
               ${r.wait_until ? `<span class="text-xs text-amber-700">انتظار حتى ${fmtDate(r.wait_until)}</span>` : ''}</div>
           </div>
           ${evidenceHint(r, invs)}
-          ${cancelledBanner(r)}${triageBanner(r)}${resolvedBanner(r)}${r.status === 'RESOLVED' ? '<span class="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">مغلقة — تم الحل</span>' : ''}
+          ${famBanner(r)}${cancelledBanner(r)}${triageBanner(r)}${resolvedBanner(r)}${r.status === 'RESOLVED' ? '<span class="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">مغلقة — تم الحل</span>' : ''}
           ${manualReqBox}${letterPrev}${idBox}${countsBox}${isTopupLike(kind) ? doseBox(r, done) : ''}${protocolBox}${manualBox}${reportManualBox}${invBox}
           <details class="text-xs text-gray-600"><summary class="cursor-pointer">نص الخطاب الإداري</summary><div class="mt-1 whitespace-pre-wrap">${esc(r.letter_text || '')}</div></details>
           ${followupsBox(r)}
-          ${trackingBox(r)}
+          ${trackingBox(r)}${attemptsBox(r)}
           ${kind === 'ID_CARD' ? '' : lookupBox(r)}
           ${r.notes ? `<div class="text-xs text-gray-500">ملاحظات: ${esc(r.notes)}</div>` : ''}
           <div class="flex flex-wrap gap-2">${actions.join('')}</div>
@@ -815,11 +1051,29 @@
               ${can ? `<button data-act="redo-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">إلغاء الربط وإنشاء طلب جديد</button>` : ''}
               <button data-act="release-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-white border">إلغاء الربط وإعادته لقوائم العمل</button></div></div>`;
     }
+    // v10: the family rules, in words (live from memory, or the text the nightly job stored)
+    function famBanner(r) {
+        const box = (cls, html) => `<div class="p-2 rounded-lg border text-sm ${cls}">${html}</div>`;
+        const lock = `<button data-act="fam-release" data-id="${r.id}" class="px-2 py-1 rounded bg-white border text-xs" title="يُعامَل كخطاب مستقل ولا يُغلق تلقائياً مرة أخرى">معاملته كخطاب مستقل</button>`;
+        if (dupClosed(r)) return box('border-slate-300 bg-slate-50 text-slate-800', `📌 ${esc(r.evidence_message)} <span class="ms-2">${lock}</span>`);
+        if (familyClosed(r)) return box('border-emerald-300 bg-emerald-50 text-emerald-900', `✅ ${esc(r.evidence_message)}`);
+        const f = famOf(r);
+        if (!f) return '';
+        if (f.role === 'SUPERSEDED')
+            return box('border-slate-300 bg-slate-50 text-slate-800', `📌 خطاب مكرر: وصل المريض خطاب أحدث لنفس الخطة (إدخال <b>#${esc(f.leadId)}</b>) — هو الذي يُعمل عليه، وهذا الأقدم لا يحتاج طلباً مستقلاً. <span class="ms-2">${lock}</span>`);
+        if (f.role === 'SERVED')
+            return box('border-emerald-300 bg-emerald-50 text-emerald-900', `✅ خطة المريض هذه تمت خدمتها بالفعل: ${esc(f.text)} — لا حاجة لطلب جديد، وسيُغلق هذا الخطاب مع الفحص الليلي. <span class="ms-2">${lock}</span>`);
+        if (f.role === 'INFLIGHT')
+            return box('border-sky-300 bg-sky-50 text-sky-900', `⏳ ${esc(f.text)} — لا يُنشأ طلب جديد لنفس الخطة قبل أن يصل ذلك الطلب إلى نتيجة. <span class="ms-2">${lock}</span>`);
+        if (f.role === 'OLDER')
+            return box('border-amber-300 bg-amber-50 text-amber-900', `ℹ️ يوجد خطاب أحدث لنفس الخطة (إدخال #${esc(f.leadId)}) — أعد التقديم من الأحدث لا من هذا الخطاب كي لا يتكرر الطلب.`);
+        return '';
+    }
     // WHY this letter is not in a work queue (or what will happen to the request that is already linked)
     function triageBanner(r) {
         const t = tri(r), why = coveredReason(r);
         const box = (cls, html) => `<div class="p-2 rounded-lg border text-sm ${cls}">${html}</div>`;
-        if (waitingReady(r)) {
+        if (waitingReady(r) && !enoughValue(r)) {
             return box('border-indigo-300 bg-indigo-50 text-indigo-900',
                 `⏳ الطلب <b>#${esc(r.topup_case_id)}</b> لنفس المريض والخطة ما زال «جاهز للإرسال» في وحدة الإرسال ولم يُطلب بعد — سيمر بمنطق التجديد قبل إرساله (عدد الجرعات + فواتير القرار السابق + جملة التقرير) ولن يُرسل قبل اكتمالها.`);
         }
@@ -833,6 +1087,8 @@
                 `🔎 طُلب بالفعل قرار لاحق لنفس الخطة (طلب #${esc(t.later_pending_case_id)}${t.later_pending_at ? ` بتاريخ ${esc(fmtDate(t.later_pending_at))}` : ''}) وما زال قيد المراجعة${fu ? ` — الحالة: <b>${esc(statusLabel(fu))}</b>` : ` (${esc(t.later_pending_status || '')})`}. لا حاجة لطلب جديد الآن.`);
         }
         if (enoughValue(r)) {
+            const sb = sufficiencyBanner(r, box);
+            if (sb) return sb;
             const ds = Array.isArray(t.sufficient_decrees) ? t.sufficient_decrees : [];
             return box('border-emerald-300 bg-emerald-50 text-emerald-900',
                 `✅ للمريض قرار مفتوح من نفس الخطة قيمته المتبقية تكفي <b>${esc(t.sufficient_doses)}</b> جرعة (${t.cutoff_is_fixed ? 'حد الصرف الواحد للبروتوكول' : 'متوسط الجرعة من الفواتير'} <b>${money(t.dose_cutoff ?? t.avg_dose_value)}</b>): `
@@ -841,6 +1097,56 @@
         }
         return '';
     }
+    // ── sufficient value: texts ─────────────────────────────────────────────
+    const enoughBadge = r => enoughValue(r) ? '<span class="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">قيمة كافية للصرف</span>' : '';
+    function sufficiencyText(s) {
+        if (!s) return '';
+        const ds = (s.decrees || []).map(d => `قرار ${d.decree_number} — متبقٍ ${money(d.left)}${d.expiry_date ? ' حتى ' + fmtAnyDate(d.expiry_date) : ''} (${d.doses} جرعة)`).join(' ؛ ');
+        return `تكفي ${s.doses} جرعة (${BASIS_AR[s.basis] || s.basis}: ${money(s.cutoff)}) — ${ds}`;
+    }
+    function sufficiencyBanner(r, box) {
+        const cls = 'border-emerald-300 bg-emerald-50 text-emerald-900';
+        if (autoResolved(r)) return box(cls, `✅ ${esc(r.evidence_message)}`);
+        const s = sufficiency(r);
+        if (!s) return '';
+        const ds = (s.decrees || []).map(d => `قرار <b class="font-mono">${esc(d.decree_number)}</b> — متبقٍ ${money(d.left)}${d.expiry_date ? ` حتى ${esc(fmtAnyDate(d.expiry_date))}` : ''} (${esc(d.doses)} جرعة)`).join(' · ');
+        return box(cls, `✅ للمريض بعد هذا الطلب قرار من نفس الخطة قيمته المتبقية تكفي <b>${esc(s.doses)}</b> جرعة (${esc(BASIS_AR[s.basis] || s.basis)} <b>${money(s.cutoff)}</b>): ${ds} — لا يحتاج طلباً جديداً.`
+            + (r.status === 'SUBMITTED' ? ' (الطلب المُرسَل ما زال مرتبطاً ويمكن متابعته)' : ''));
+    }
+
+    // ── resubmission chain: every request filed for this letter, its status and its response ──────────────
+    function attemptsOf(r) {
+        const hist = [...(retriesByCand.get(r.id) || [])].sort((a, b) => a.attempt_no - b.attempt_no);
+        const list = hist.map(h => ({ attempt: h.attempt_no, case_id: Number(h.case_id), linked_at: h.linked_at, by: h.linked_by }));
+        const cur = Number(r.topup_case_id) || 0;
+        if (cur && !list.some(x => x.case_id === cur)) list.push({ attempt: (list.length ? Math.max(...list.map(x => x.attempt)) : 0) + 1, case_id: cur });
+        const fu = followupsByCand.get(r.id) || [];
+        return list.map(a => {
+            const o = fu.find(x => x.case_id === a.case_id) || null;
+            return { ...a, o, t: trackOutcome(o, a.case_id === cur ? r : null) };
+        });
+    }
+    function chainSummary(r) {
+        return attemptsOf(r).map(a => `${a.attempt}) ${a.o ? fmtAnyDate(a.o.created_at) + ' ' : ''}${a.t.label}${a.o ? ' — ' + statusLabel(a.o) : ''}`).join(' | ');
+    }
+    function decisionNote(r, note) {
+        const at = attemptsOf(r);
+        return `سجل التقديمات (${at.length}): ${chainSummary(r)}${note ? ' — ' + note : ''}`.slice(0, 900);
+    }
+    function attemptsBox(r) {
+        const at = attemptsOf(r);
+        if (at.length < 2) return '';
+        const lines = at.map(a => {
+            const text = (a.o?.response_text || '').trim();
+            return `<div class="px-3 py-2" style="background:${a.t.bg}">
+              <div><b>المحاولة ${a.attempt}</b> · طلب #${a.case_id}${a.o?.website_request_id ? ` (موقع: ${esc(a.o.website_request_id)})` : ''}
+                ${a.o?.created_at ? ` · ${esc(fmtAnyDate(a.o.created_at))}` : ''} · <b style="color:${a.t.color}">${a.t.label}</b>${a.o ? ` · ${esc(statusLabel(a.o))}` : ''}</div>
+              ${a.t.k === 'rejected' && text ? `<details class="text-xs mt-1"><summary class="cursor-pointer" style="color:#be123c">نص رد الخطاب الإداري</summary><div class="whitespace-pre-wrap" style="color:#7c2d12">${esc(text)}</div></details>` : ''}</div>`;
+        }).join('');
+        return `<div class="border rounded-lg text-sm divide-y bg-white">
+            <div class="px-3 py-2 font-semibold bg-slate-50">سجل التقديمات — قُدِّم هذا الطلب ${at.length} مرات</div>${lines}</div>`;
+    }
+
     function resolvedBanner(r) {
         if (!isFlagged(r)) return '';
         return `<div class="p-2 rounded-lg border border-emerald-300 bg-emerald-50 text-sm flex flex-wrap items-center justify-between gap-2">
@@ -855,11 +1161,12 @@
         const expired = d.expiry_date && d.expiry_date < today;
         const badge = d.match_kind === 'PLAN' ? '<span class="px-1.5 rounded bg-emerald-100 text-emerald-800">نفس الخطة</span>'
             : d.match_kind === 'PROTOCOL' ? '<span class="px-1.5 rounded bg-indigo-100 text-indigo-800">نفس البروتوكول</span>'
+            : famSame(r.plan_text, d.description) ? '<span class="px-1.5 rounded bg-emerald-100 text-emerald-800" title="نفس الخطة مع اختلاف عدد الجرعات / عبارة «شامل»">نفس عائلة الخطة</span>'
             : overlapKind(r, d) ? '<span class="px-1.5 rounded bg-violet-100 text-violet-800" title="قرار هرموني / زولاديكس / مشترك يُحتسب كقرار سابق لهذه الخطة">قرار متداخل</span>' : '';
         const flag = d.flag === 'expired' ? '<span class="px-1.5 rounded bg-orange-100 text-orange-800">تجاوز المدة</span>'
             : d.flag === 'stopped' ? '<span class="px-1.5 rounded bg-sky-100 text-sky-800">موقوف</span>' : '';
         const real = Number(d.real_value_left);
-        return `<tr class="border-t ${(d.match_kind || overlapKind(r, d)) ? 'bg-emerald-50/40' : ''}">
+        return `<tr class="border-t ${(d.match_kind || famSame(r.plan_text, d.description) || overlapKind(r, d)) ? 'bg-emerald-50/40' : ''}">
             <td class="p-1.5 font-mono">${esc(d.decree_number)}</td>
             <td class="p-1.5">${esc(d.description || '—')} ${badge}</td>
             <td class="p-1.5">${esc(fmtAnyDate(d.decree_date) || '—')}</td>
@@ -880,7 +1187,7 @@
         else head = `<span class="text-gray-600">آخر فحص: ${esc(fmtAnyDate(r.lookup_finished_at))} · ${esc(r.lookup_message || '')}</span>`;
         if (st !== 'DONE' || !ds.length) return `<div class="border rounded-lg p-2 text-xs bg-white">${head}${st === 'DONE' ? ' — لا توجد قرارات.' : ''}</div>`;
         const incl = kindOf(r) === 'PREV_INCLUSIVE';          // same PLAN only: no hormonal/Zoladex overlap for this kind
-        const isMine = d => incl ? !!d.match_kind : !!(d.match_kind || overlapKind(r, d));
+        const isMine = d => planMatch(r, d, incl);
         const mine = ds.filter(isMine), others = ds.filter(d => !isMine(d));
         const th = '<thead class="bg-gray-50 text-gray-600"><tr><th class="p-1.5 text-right">القرار</th><th class="p-1.5 text-right">الإجراء</th><th class="p-1.5 text-right">الإصدار</th><th class="p-1.5 text-right">الانتهاء</th><th class="p-1.5 text-right">الحالة</th><th class="p-1.5 text-right">القيمة</th><th class="p-1.5 text-right">المتبقي بالموقع</th><th class="p-1.5 text-right">معلّق للتسجيل</th><th class="p-1.5 text-right">المتبقي الحقيقي</th></tr></thead>';
         return `<div class="border rounded-lg p-2 text-xs bg-white space-y-1">
@@ -982,7 +1289,7 @@
         { k: 'retry-ev', label: 'إعادة طلب الفواتير / التقرير', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && r.evidence_status !== 'FETCHING' },
         { k: 'save-counts', label: 'حفظ الدورات المُدخلة', ok: r => isTopupLike(kindOf(r)) && isOpen(r) },
         { k: 'approve-inv', label: 'اعتماد فواتير المراجعة', ok: r => kindOf(r) !== 'ID_CARD' && isOpen(r) && (invoicesByCand.get(r.id) || []).some(i => i.status === 'REVIEW' && i.r2_key) },
-        { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => isReady(r) && !r.topup_case_id && !!r.plan_id },
+        { k: 'create-retry', label: 'إنشاء الطلبات', ok: r => isReady(r) && !r.topup_case_id && !!r.plan_id && !familyBlock(r) },
         { k: 'resolve', label: 'إغلاق (تم الحل)', ok: r => !['SUBMITTED', 'RESOLVED'].includes(r.status) },
         { k: 'release-retry', label: '↻ إلغاء ربط الطلب الملغي', ok: cancelledRetry },
         { k: 'wait', label: 'انتظار انتهاء المدة', ok: r => kindOf(r) === 'TOPUP' && isOpen(r) },           // only «التجديد في نهاية المدة»
@@ -1121,7 +1428,9 @@
             } else if (k === 'dismiss') {
                 res = await bulkEach(items, r => rpc('topup_dismiss', { p_id: Number(r.id), p_reason: arg || null }));
             } else if (k === 'reopen') {
-                res = await bulkEach(items, r => rpc('topup_reopen', { p_id: Number(r.id) }));
+                res = await bulkEach(items, r => (dupClosed(r) || familyClosed(r))
+                    ? rpc('topup_dedupe_unlock', { p_id: Number(r.id) }).then(x => { lockedIds.add(Number(r.id)); return x; })
+                    : rpc('topup_reopen', { p_id: Number(r.id) }));
             } else if (k === 'proto') {
                 res = await bulkEach(items, r => rpc('topup_set_protocol', { p_id: Number(r.id), p_protocol: arg }));
             } else if (k === 'save-counts') {
@@ -1168,13 +1477,21 @@
         } catch (e) { toast(`تعذر فتح الفاتورة: ${errText(e)}`, 'error'); }
     }
 
-    async function createRetry(id, bulk, plain, force) {
+    // again = RESUBMISSION: the request already sent for this letter got an admin letter again -> file a NEW request (same plan),
+    // keep the old one in the history (topup_relink_case, migration 16) and track the new one from scratch.
+    async function createRetry(id, bulk, plain, force, again) {
         const r = byId(id);
         const forced = !!force && idCardWaiting(r || {});
-        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)) || forced)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)) || forced || again)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        // v10: never a second request for a duplicate letter, an already-served plan, or a plan that has a request still pending
+        if (!again) {
+            const why = familyBlock(r);
+            if (why) return bulk ? 'skip' : toast(why, 'error');
+        }
+        const attemptNo = attemptsOf(r).length + 1;
         if (forced && !global.confirm(`⚠ تنبيه (لن يمنع إنشاء الطلب):\n${ID_CARD_WARNING}\n\nإنشاء طلب جديد للمريض ${r.patient_name} رغم ذلك؟`)) return;
         if (!r.plan_id) return bulk ? 'skip' : toast('الطلب الأصلي بخطة مخصصة — أنشئ طلب التجديد يدوياً من وحدة تسجيل الطلبات ثم اربطه', 'error');
-        if (!bulk && !forced && !global.confirm(plain ? `لا يوجد قرار سابق لنفس الخطة. سيتم إنشاء طلب عادي للمريض ${r.patient_name} بدون فواتير مرفقة. متابعة؟`
+        if (!bulk && !forced && !again && !global.confirm(plain ? `لا يوجد قرار سابق لنفس الخطة. سيتم إنشاء طلب عادي للمريض ${r.patient_name} بدون فواتير مرفقة. متابعة؟`
             : `سيتم إنشاء طلب قرار جديد للمريض ${r.patient_name} بنفس الخطة. متابعة؟`)) return;
 
         const src = (await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=*&id=eq.${r.source_case_id}&limit=1`,
@@ -1183,12 +1500,13 @@
         const unit = r.unit_word_ar || 'دورة';
         const kind = kindOf(r);
         const plainTopup = isContinuous(r) || isNoPrevious(r) || kind === 'PREV_INCLUSIVE';      // no "received / remaining" wording for continuous regimens or when there is no previous decree
-        const notes = plainTopup && kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل (الطلب المرفوض #${r.request_number})`
+        let notes = plainTopup && kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل (الطلب المرفوض #${r.request_number})`
             : plainTopup && kind === 'TOPUP' ? `تجديد في نهاية المدة (الطلب المرفوض #${r.request_number})`
             : kind === 'PREV_REPORT' ? `استيفاء خطاب إداري: إرفاق القرار السابق (الطلب المرفوض #${r.request_number})`
             : kind === 'ID_CARD' ? `استيفاء خطاب إداري: تم تصحيح صورة بطاقة الرقم القومي (الطلب المرفوض #${r.request_number})`
             : kind === 'PREV_INCLUSIVE' ? `القرار السابق شامل — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`
             : `تجديد في نهاية المدة — ${unit} مستلمة: ${r.cycles_received}، متبقية: ${r.cycles_remaining} (الطلب المرفوض #${r.request_number})`;
+        if (again) notes = `إعادة تقديم رقم ${attemptNo} بعد خطاب إداري على الطلب المرتبط #${r.topup_case_id} — ${notes}`;
         let body = {
             p_patient_id: Number(r.patient_id),
             p_treatment_plan_id: Number(r.plan_id),
@@ -1255,7 +1573,7 @@
         return '';
     }
     function matchLabel(d, r) {
-        return d.match_kind === 'PLAN' ? 'نفس الخطة' : d.match_kind === 'PROTOCOL' ? 'نفس البروتوكول' : overlapKind(r, d) ? 'قرار متداخل' : '';
+        return d.match_kind === 'PLAN' ? 'نفس الخطة' : d.match_kind === 'PROTOCOL' ? 'نفس البروتوكول' : famSame(r.plan_text, d.description) ? 'نفس عائلة الخطة' : overlapKind(r, d) ? 'قرار متداخل' : '';
     }
     function makeSheet(X, headers, data) {
         const ws = X.utils.aoa_to_sheet([headers, ...data]);
@@ -1271,6 +1589,8 @@
         const ids = selected.size ? visibleIds.filter(i => selected.has(i)) : visibleIds;
         const list = ids.map(byId).filter(Boolean);
         if (!list.length) return toast('لا توجد حالات لتصديرها في هذا العرض', 'error');
+        // the export links invoices / decrees / history: load them for the entries not in memory yet (100 per read)
+        try { while (await ensureHeavy(list)) { /* loops until every entry is loaded */ } } catch (e) { console.warn('[decree-topup] export load', e); }
         let X;
         try { X = await loadXlsx(); } catch (e) { return toast(errText(e), 'error'); }
         try {
@@ -1283,7 +1603,8 @@
                 'البروتوكول', 'الحالة', 'موقف العمل', 'حالة الفواتير / التقرير', 'ملاحظة الاستخراج', 'وحدة العد', 'مستلمة (محفوظة)', 'متبقية (محفوظة)',
                 'مستلمة (تلقائي)', 'معتمدة (تلقائي)', 'متبقية (تلقائي)', 'نمط الصرف', 'متوسط قيمة الجرعة', 'تاريخ الطلب', 'تاريخ استلام الخطاب', 'تاريخ رصد النظام',
                 'القرار السابق في الخطاب', 'تاريخ القرار السابق', 'طلب التجديد المرتبط', 'حالة الطلب المرتبط', 'نتيجة الطلب المتابَع',
-                'آخر فحص للقرارات', 'نتيجة فحص القرارات', 'عدد الطلبات اليدوية المعلّقة', 'عدد الفواتير', 'انتظار حتى', 'ملاحظات', 'نص الخطاب الإداري'];
+                'آخر فحص للقرارات', 'نتيجة فحص القرارات', 'عدد الطلبات اليدوية المعلّقة', 'عدد الفواتير', 'انتظار حتى', 'ملاحظات', 'نص الخطاب الإداري',
+                'عائلة الخطة (مجمّعة)', 'الإدخال الأحدث لنفس الخطة'];
             const D1 = list.map(r => {
                 const dc = doseByCand.get(r.id) || {};
                 const tracked = ['SUBMITTED', 'RESOLVED'].includes(r.status) && trackedCaseId(r) ? trackOutcome(trackedCase(r), r).label : '';
@@ -1294,7 +1615,8 @@
                     dc.avg_dose_value != null ? Number(dc.avg_dose_value) : '', xd(reqDate(r)), xd(letterDate(r)), xd(r.detected_at),
                     r.letter_prev_decree, xd(r.letter_prev_decree_date), r.topup_case_id, r.topup_case_status, tracked,
                     xd(r.lookup_finished_at), r.lookup_status === 'ERROR' ? 'فشل: ' + (r.lookup_message || '') : r.lookup_message, manualOf(r).length,
-                    (invoicesByCand.get(r.id) || []).length, xd(r.wait_until), r.notes, r.letter_text].map(xc);
+                    (invoicesByCand.get(r.id) || []).length, xd(r.wait_until), r.notes, r.letter_text,
+                    planFamily(r.plan_text), (famOf(r) || {}).leadId || ''].map(xc);
             });
 
             // 2) invoices / documents
@@ -1363,8 +1685,8 @@
         const act = el.dataset.act, id = el.dataset.id;
         touched = id ? [Number(id)] : null;
         switch (act) {
-            case 'kind': activeKind = el.dataset.kind; selected.clear(); activeTab = curTabs()[0].key; trackFilter = 'all'; coverFilter = 'all'; return render();
-            case 'tab': activeTab = el.dataset.tab; return renderList();
+            case 'kind': activeKind = el.dataset.kind; selected.clear(); activeTab = curTabs()[0].key; trackFilter = 'all'; coverFilter = 'all'; listLimit = PAGE; return render();
+            case 'tab': activeTab = el.dataset.tab; listLimit = PAGE; return renderList();
             case 'id-fix': return run('تصحيح البطاقة', () => rpc('topup_mark_id_fixed', { p_id: Number(id), p_note: (field(id, 'idnote')?.value || '').trim() || null }), 'تم — الطلب جاهز للإرسال من جديد');
             case 'live-check': return liveCheck([id]);
             case 'manual-ignore':
@@ -1447,7 +1769,7 @@
             case 'reset-filters':
                 Object.assign(F, { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' });
                 return render();
-            case 'track-filter': trackFilter = el.dataset.k; return renderList();
+            case 'track-filter': trackFilter = el.dataset.k; listLimit = PAGE; return renderList();
             case 'release-retry':
                 return run('إلغاء الربط', () => rpc('topup_release_cancelled', { p_id: Number(id) }), 'أُلغي الربط — عادت الحالة إلى قوائم العمل');
             case 'redo-retry':
@@ -1460,7 +1782,7 @@
                     else if (out === 'duplicate') toast('أُلغي الربط، لكن يوجد طلب مكرر لنفس الخطة — أنشئ الطلب يدوياً بعد مراجعته', 'info');
                     else toast('أُلغي الربط وعادت الحالة للقائمة — لم تصبح «جاهزة» بعد، أكمل الأعداد/الفواتير ثم أنشئ الطلب', 'info');
                 });
-            case 'cover-filter': coverFilter = el.dataset.k; return renderList();
+            case 'cover-filter': coverFilter = el.dataset.k; listLimit = PAGE; return renderList();
             case 'lookup': return run('فحص القرارات', () => lookupPatient(id));
             case 'resolve': {
                 const note = global.prompt('ملاحظة الإغلاق (اختياري):', '');
@@ -1468,7 +1790,16 @@
                 return run('الإغلاق', () => rpc('topup_resolve', { p_id: Number(id), p_note: note || null }), 'تم الإغلاق — انتقلت إلى تبويب «تم الحل»');
             }
             case 'resolve-flagged': return run('الإغلاق', resolveFlagged);
-            case 'reopen': return run('إعادة الفتح', () => rpc('topup_reopen', { p_id: Number(id) }), 'تمت إعادة الفتح');
+            case 'reopen': {
+                const rr = byId(id);
+                // closed by the nightly family rules: the unlock RPC re-opens it AND keeps the job from closing it again
+                if (rr && (dupClosed(rr) || familyClosed(rr))) return run('إعادة الفتح', async () => { await rpc('topup_dedupe_unlock', { p_id: Number(id) }); lockedIds.add(Number(id)); }, 'تمت إعادة الفتح — لن يُغلق تلقائياً مرة أخرى');
+                return run('إعادة الفتح', () => rpc('topup_reopen', { p_id: Number(id) }), 'تمت إعادة الفتح');
+            }
+            case 'fam-release':
+                if (!global.confirm('معاملة هذا الخطاب كخطاب مستقل؟ لن يُجمَّع مع الخطابات الأخرى لنفس الخطة ولن يُغلق تلقائياً.')) return;
+                return run('الفصل', async () => { await rpc('topup_dedupe_unlock', { p_id: Number(id) }); lockedIds.add(Number(id)); }, 'تم — يُعامَل كخطاب مستقل');
+            case 'show-more': listLimit += PAGE; return renderList();
         }
     }
 
@@ -1489,6 +1820,7 @@
                 const k = ev.target?.dataset?.flt;
                 if (!k) return;
                 if (k === 'sort') sortKey = ev.target.value; else F[k] = ev.target.value;
+                listLimit = PAGE;
                 clearTimeout(filterTimer);
                 filterTimer = setTimeout(renderList, k === 'q' ? 250 : 0);
             };
@@ -1512,5 +1844,5 @@
         }
     };
 
-    console.log('✅ Decree administrative-letters module loaded (v8 — light loading: partial reloads, single-call bulk lookup; v7 — live checks: manual SMC requests block new requests, new ID card saved in the patient file)');
+    console.log('✅ Decree administrative-letters module loaded (v10 — one letter per patient + plan family, duplicates / already-served plans closed, plan-family decree matching, light loading; v8 — light loading: partial reloads, single-call bulk lookup; v7 — live checks: manual SMC requests block new requests, new ID card saved in the patient file)');
 })(window);

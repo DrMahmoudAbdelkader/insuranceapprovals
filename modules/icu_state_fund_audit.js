@@ -239,8 +239,10 @@
     }
 
     async function fetchIcuBills() {
-        return fetchAll('icu_bills', 'id,bill_number,patient_nid,stay_from,stay_to,grand_total,financial_category_id,created_at,updated_at',
+        // continuation (استكمال) bills are partial re-claims of an original bill: never extract / match / count them
+        const rows = await fetchAll('icu_bills', 'id,bill_number,patient_nid,stay_from,stay_to,grand_total,financial_category_id,created_at,updated_at,bill_type',
             `created_at=gte.${TRACK_FROM}`);
+        return rows.filter(b => b.bill_type !== 'continuation');
     }
 
     // Link every icu_bill to the stay it belongs to (same patient + overlapping dates). Shared by the
@@ -1109,7 +1111,7 @@
                 fetchWhere('icu_stay_requests', `admission_id=eq.${admId}`, 'request_date.asc'),
                 fetchWhere('icu_stay_decrees', `admission_id=eq.${admId}`, 'decree_date.asc'),
                 fetchWhere('icu_stay_receipts', `admission_id=eq.${admId}`, 'registered_on.asc'),
-                nid ? fetchWhere('icu_bills', `patient_nid=eq.${encodeURIComponent(nid)}`, 'created_at.asc').catch(() => null) : Promise.resolve([]),
+                nid ? fetchWhere('icu_bills', `patient_nid=eq.${encodeURIComponent(nid)}`, 'created_at.asc').then(x => x.filter(b => b.bill_type !== 'continuation')).catch(() => null) : Promise.resolve([]),
             ]);
             const bs = _breaches.filter(b => b.admission_id === admId);
             modal(buildDetailsHTML(r, reqs, decs, recs, bills, bs), true);
