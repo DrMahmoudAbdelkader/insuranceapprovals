@@ -545,20 +545,31 @@
         const letterMs = (k) => { const d = Date.parse(committee.get(Number(k.source_case_id)) || k.detected_at || ''); return Number.isFinite(d) ? d : NaN; };
         const cutoff = Date.now() - SMC_ID_LETTER_MAX_DAYS * 86400000;
         const live = idRows.filter(k => !k.id_fixed_at && !(letterMs(k) < cutoff));
-        const newest = new Map();                                     // nid -> newest ID-card addition (ms)
+        const byNid = new Map();                                      // nid -> [{ id, at }] ID-card additions
+        const rejected = new Map();                                   // candidate id -> Set of addition ids the user rejected («البطاقة غير سارية»)
         try {
             const nids = [...new Set(live.map(k => smcCleanNid(k.national_id)).filter(n => n.length >= 6))];
             for (let i = 0; i < nids.length; i += 50) {
-                const res = await axios.get(`${SUPABASE_URL}/rest/v1/patient_document_additions?select=national_id,added_at,doc_codes&national_id=in.(${nids.slice(i, i + 50).join(',')})&order=added_at.desc&limit=2000`, { headers: getHeaders() });
-                (res.data || []).forEach(a => { const n = smcCleanNid(a.national_id); if ((Array.isArray(a.doc_codes) ? a.doc_codes : []).some(c => SMC_ID_CODES.includes(c)) && !newest.has(n)) newest.set(n, Date.parse(a.added_at)); });
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/patient_document_additions?select=id,national_id,added_at,doc_codes&national_id=in.(${nids.slice(i, i + 50).join(',')})&order=added_at.desc&limit=2000`, { headers: getHeaders() });
+                (res.data || []).forEach(a => {
+                    if (!(Array.isArray(a.doc_codes) ? a.doc_codes : []).some(c => SMC_ID_CODES.includes(c))) return;
+                    const n = smcCleanNid(a.national_id); if (!byNid.has(n)) byNid.set(n, []);
+                    byNid.get(n).push({ id: String(a.id), at: Date.parse(a.added_at) });
+                });
+            }
+            const lids = live.map(k => Number(k.id)).filter(Number.isFinite);
+            for (let i = 0; i < lids.length; i += 100) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_topup_candidates?select=id,idcard_rejected_ids&id=in.(${lids.slice(i, i + 100).join(',')})`, { headers: getHeaders() });
+                (res.data || []).forEach(r => rejected.set(Number(r.id), new Set((r.idcard_rejected_ids || []).map(String))));
             }
         } catch (e) { console.warn('[smc-submissions] patient-file additions not loaded', e?.message || e); }
         const drop = new Set();
         idRows.forEach(k => {
             const lm = letterMs(k);
             if (k.id_fixed_at || lm < cutoff) { drop.add(k); return; }
-            const at = newest.get(smcCleanNid(k.national_id));
-            const added = !!at && (!Number.isFinite(lm) || at >= lm);
+            const rej = rejected.get(Number(k.id)) || new Set();
+            const dayStart = Number.isFinite(lm) ? Date.parse(new Date(lm).toISOString().slice(0, 10)) : NaN;   // the nightly job compares dates, not times
+            const added = (byNid.get(smcCleanNid(k.national_id)) || []).some(a => !rej.has(a.id) && (!Number.isFinite(dayStart) || a.at >= dayStart));
             smcIdCardPending.push({ id: k.id, national_id: k.national_id, letterDate: Number.isFinite(lm) ? new Date(lm).toISOString() : null, added });
             if (added) drop.add(k);
         });
@@ -3354,7 +3365,7 @@
         try {
             const res = await axios.post(`${SUPABASE_URL}/functions/v1/submit-decree-requests`, { case_ids: targetIds }, { headers: getHeaders() });
             // the edge function may list the requests it skipped (field name unknown): remember them so they land in the top-up tab
-            const skippedRaw = res.data?.skipped_case_ids || res.data?.skipped_ids || res.data?.skipped || [];
+            const skippedRaw = res.data?.skipped_topup || res.data?.skipped_case_ids || res.data?.skipped_ids || res.data?.skipped || [];
             smcTopupSkippedIds = new Set((Array.isArray(skippedRaw) ? skippedRaw : []).map(x => Number(x?.case_id ?? x?.id ?? x)).filter(Number.isFinite));
             if (res.data?.queued) {
                 showSmcMessage(`<strong>وُضعت الجلسة في قائمة الانتظار.</strong> ${escapeHtml(res.data.message || '')}`, 'partial');

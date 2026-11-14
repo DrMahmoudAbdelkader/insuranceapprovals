@@ -90,19 +90,29 @@
         const out = { checked: list.length, fixed: [], notFound: [] };
         if (!list.length) return out;
         const nids = [...new Set(list.map((x) => cleanNid(x.national_id)))];
-        const newest = new Map();                           // nid -> time (ms) of the newest addition that carries an ID paper
+        const byNid = new Map();                            // nid -> [{ id, at }] additions that carry an ID paper, newest first
         for (let i = 0; i < nids.length; i += 50) {
             const chunk = nids.slice(i, i + 50);
-            const rows = await restGet(`patient_document_additions?select=national_id,added_at,doc_codes&national_id=in.(${chunk.join(',')})&order=added_at.desc&limit=2000`);
-            rows.forEach((a) => { const k = cleanNid(a.national_id); if (hasIdCode(a.doc_codes) && !newest.has(k)) newest.set(k, Date.parse(a.added_at)); });
+            const rows = await restGet(`patient_document_additions?select=id,national_id,added_at,doc_codes&national_id=in.(${chunk.join(',')})&order=added_at.desc&limit=2000`);
+            rows.forEach((a) => { if (!hasIdCode(a.doc_codes)) return; const k = cleanNid(a.national_id); if (!byNid.has(k)) byNid.set(k, []); byNid.get(k).push({ id: String(a.id), at: Date.parse(a.added_at) }); });
         }
+        // cards the user already rejected on a letter («البطاقة غير سارية») must not be accepted again - same rule as topup_live_checks.check_idcard
+        const rejected = new Map();                         // candidate id -> Set of addition ids
+        try {
+            for (let i = 0; i < list.length; i += 100) {
+                const rows = await restGet(`decree_topup_candidates?select=id,idcard_rejected_ids&id=in.(${list.slice(i, i + 100).map((x) => Number(x.id)).join(',')})`);
+                rows.forEach((r) => rejected.set(Number(r.id), new Set((r.idcard_rejected_ids || []).map(String))));
+            }
+        } catch (e) { console.warn('[patient-files] rejected ids not loaded', e?.message || e); }
         let n = 0;
         for (const x of list) {
             n += 1; if (onProgress) onProgress(n, list.length);
-            const at = newest.get(cleanNid(x.national_id));
-            const letterMs = x.letterDate ? Date.parse(x.letterDate) : NaN;
-            if (at && (!Number.isFinite(letterMs) || at >= letterMs)) {
-                try { await markIdFixed(x.id, `مزامنة: بطاقة محفوظة في ملف المريض بتاريخ ${new Date(at).toISOString().slice(0, 10)}`); out.fixed.push(x.id); }
+            // the letter counts from the START of its day (the nightly job compares dates, not times)
+            const letterMs = x.letterDate ? Date.parse(String(x.letterDate).slice(0, 10)) : NaN;
+            const rej = rejected.get(Number(x.id)) || new Set();
+            const hit = (byNid.get(cleanNid(x.national_id)) || []).find((a) => !rej.has(a.id) && (!Number.isFinite(letterMs) || a.at >= letterMs));
+            if (hit) {
+                try { await markIdFixed(x.id, `مزامنة: بطاقة محفوظة في ملف المريض بتاريخ ${new Date(hit.at).toISOString().slice(0, 10)}`); out.fixed.push(x.id); }
                 catch (e) { console.warn('[patient-files] sync mark failed', x.id, e?.response?.data?.message || e.message); out.notFound.push(x.id); }
             } else out.notFound.push(x.id);
         }
