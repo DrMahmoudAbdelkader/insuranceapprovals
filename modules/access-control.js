@@ -23,6 +23,8 @@
  *   The owner (OWNER_USER_ID) always has everything and is the only account
  *   that can open userManagement. Nobody else can ever be granted it.
  *
+ * v3: added `dashboard` module meta (feature `compare` = period comparison + PowerPoint) and `grandfather` support in canUse().
+ *
  * v2 PATCH NOTES
  *   - a transient error (network / expired token) while loading the profile no longer downgrades a migrated
  *     (strict) user to legacy role mode; legacy mode is entered ONLY when the module_permissions column truly
@@ -66,6 +68,16 @@
                 { key: 'compare', label: 'مقارنة فترتين',                 def: true },
                 { key: 'export',  label: 'تصدير Excel',                   def: true },
                 { key: 'values',  label: 'عرض قيم القرارات الصادرة',       def: true },
+            ],
+        },
+
+        // Main dashboard. The module id MUST equal the id used for the dashboard in loader.js's registerModules().
+        // 'compare' = Compare Periods + its panel/tables + comparison Excel + PowerPoint export (see dashboard.js).
+        dashboard: {
+            features: [
+                // def:false  -> newly granted dashboard users do NOT get comparison until you tick it
+                // grandfather:true -> users saved before this feature existed keep it until you untick it
+                { key: 'compare', label: 'مقارنة الفترات + تصدير PowerPoint', def: false, grandfather: true },
             ],
         },
 
@@ -247,8 +259,11 @@
         if (!canAccess(id)) return false;
         const m = byId[id];
         const g = grantsOf(profile);
-        if (g) return own(g[id].features, featureKey) && g[id].features[featureKey] === true;
         const f = (m.meta.features || []).find(x => x.key === featureKey);
+        if (g) {
+            if (own(g[id].features, featureKey)) return g[id].features[featureKey] === true;
+            return !!(f && f.grandfather);   // key never saved for this user: only features flagged grandfather default to ON
+        }
         return f ? legacyFeature(m, f, profile || {}) : true;
     }
 

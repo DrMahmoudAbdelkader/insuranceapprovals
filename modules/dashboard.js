@@ -513,6 +513,40 @@
             || '';
     }
 
+    /* ── "Period comparison" privilege ─────────────────────────────────────
+     * Separate from access to the dashboard itself. Covers everything under
+     * Compare Periods: the toggle + date inputs, the comparison panel (all its
+     * tables/charts/outlier toggle/normalisation), Export Excel (comparison)
+     * and Export PowerPoint. Granted per user in User Management →
+     * Dashboard → "مقارنة الفترات + PowerPoint" (module_permissions[dashboard].features.compare).
+     * Decided by AccessControl.canUse('dashboard','compare'): owner always; un-migrated users
+     * keep it (legacy); migrated users per their grant (missing key = grandfathered ON).
+     * NOTE: this hides/blocks the feature in the UI. The data itself is still
+     * governed by your Supabase RLS, as before. */
+    const DASHBOARD_MODULE_ID = 'dashboard';   // must equal the dashboard's id in loader.js registerModules() / MODULE_META
+    const COMPARE_FEATURE_KEY = 'compare';
+    let compareAllowed = false;
+
+    function canCompare() { return compareAllowed; }
+
+    async function resolveCompareAccess() {
+        const AC = window.AccessControl;
+        if (!AC) { console.warn('AccessControl not loaded — compare hidden'); compareAllowed = false; return; }
+        try {
+            await AC.ready();
+            if (!AC.isOwner() && !AC.getModule(DASHBOARD_MODULE_ID)) {
+                console.warn(`[dashboard] module id "${DASHBOARD_MODULE_ID}" is not registered in AccessControl — compare hidden. Fix DASHBOARD_MODULE_ID.`);
+            }
+            compareAllowed = !!AC.canUse(DASHBOARD_MODULE_ID, COMPARE_FEATURE_KEY);
+        } catch (err) {
+            console.warn('Compare access check failed — compare hidden', err);
+            compareAllowed = false;   // fail closed
+        }
+    }
+    function denyCompare() {
+        window.showToast ? window.showToast('ليس لديك صلاحية مقارنة الفترات', 'error') : alert('You do not have permission to use Period Comparison.');
+    }
+
     function stdDev(arr) {
         if (!arr.length) return 0;
         const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
@@ -1135,12 +1169,12 @@
         <button onclick="window.loadDashboard()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1 shadow-sm">
             <i class="ri-refresh-line"></i> Refresh</button>
-        <button onclick="window._db.toggleCompare()"
+        ${canCompare() ? `<button onclick="window._db.toggleCompare()"
             class="px-4 py-1.5 rounded-full text-sm font-medium flex items-center gap-1 shadow-sm border
                    ${state.compareMode
                        ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
                        : 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50'}">
-            <i class="ri-scales-3-line"></i> Compare Periods</button>
+            <i class="ri-scales-3-line"></i> Compare Periods</button>` : ''}
         <button id="dbExportBtn" onclick="window._db.exportExcel()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
@@ -1155,7 +1189,7 @@
 </div>
 
 <!-- ══ COMPARE INPUTS (shown when compare mode active) ══ -->
-${state.compareMode ? `
+${state.compareMode && canCompare() ? `
 <div class="bg-rose-50 border border-rose-200 rounded-xl p-4 mb-4">
     <p class="text-xs text-rose-700 font-bold uppercase tracking-wide mb-3 flex items-center gap-1">
         <i class="ri-scales-3-line"></i> Select Two Periods to Compare
@@ -3612,7 +3646,7 @@ ${state.compareMode ? `
     window._db = {
         toggleEl(id) { document.getElementById(id)?.classList.toggle('hidden'); },
         toggleCompareOutliers() {
-            if (!lastCompare) return;
+            if (!canCompare() || !lastCompare) return;
             cmpExcludeOutliers = !cmpExcludeOutliers;
             const { fromA, toA, fromB, toB } = lastCompare;
             renderComparePanel(lastCompare.mA, lastCompare.mB, lastCompare.daysA, lastCompare.daysB,
@@ -3673,6 +3707,7 @@ ${state.compareMode ? `
             }
         },
         async exportCompareExcel() {
+            if (!canCompare()) { denyCompare(); return; }
             try {
                 await exportCompareWorkbook();
             } catch (e) {
@@ -3686,6 +3721,7 @@ ${state.compareMode ? `
          * set Period A/B once on screen, this and the Excel export both
          * read the same numbers. See pptx-export.js for what's covered. */
         async exportComparePowerpoint() {
+            if (!canCompare()) { denyCompare(); return; }
             if (!window.PptxExport) { alert('PowerPoint export module (pptx-export.js) not loaded.'); return; }
             if (!lastCompare) { window.showToast ? window.showToast('Run a comparison first', 'error') : alert('Run a comparison first'); return; }
             const btn = document.getElementById('dbExportPptxBtn');
@@ -3714,6 +3750,7 @@ ${state.compareMode ? `
 
         /* ── Compare mode ── */
         toggleCompare() {
+            if (!canCompare()) { denyCompare(); return; }
             state.compareMode = !state.compareMode;
             if (!state.compareMode) {
                 state.cmpA = { from: null, to: null };
@@ -3773,6 +3810,7 @@ ${state.compareMode ? `
                 lastCompare.labelA, lastCompare.labelB, lastCompare.wdA, lastCompare.wdB, fromA, fromB, toA, toB);
         },
         applyDeptNorm(period) {
+            if (!canCompare()) return;
             if (!window.DeptNormalization) { alert('Normalization module not loaded.'); return; }
             if (!lastCompare) { alert('Run a comparison first.'); return; }
             const dept = state.deptNormUI.dept;
@@ -3873,6 +3911,7 @@ ${state.compareMode ? `
         },
 
         async runCompare() {
+            if (!canCompare()) { denyCompare(); return; }
             const fromA = document.getElementById('dbCmpFromA')?.value;
             const toA   = document.getElementById('dbCmpToA')?.value;
             const fromB = document.getElementById('dbCmpFromB')?.value;
@@ -4030,6 +4069,12 @@ ${state.compareMode ? `
             } else {
                 window.currentUserAllowedDeptIds = [];
             }
+        }
+
+        await resolveCompareAccess();
+        if (!compareAllowed && state.compareMode) {   // privilege revoked → make sure no compare UI lingers
+            state.compareMode = false; state.cmpA = { from: null, to: null }; state.cmpB = { from: null, to: null };
+            lastCompare = null; shellReady = false;
         }
 
         renderShell();

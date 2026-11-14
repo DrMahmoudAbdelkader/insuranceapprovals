@@ -58,6 +58,61 @@
     // same cleaning as the edge function / r2_client._key_for: letters + digits (passport numbers contain letters)
     const cleanNid = (s) => String(s || '').replace(/[^a-zA-Z0-9]/g, '');
 
+    // ------------------------------------------------ ID-card letters <-> patient file (ONE shared sync)
+    // An ID-card administrative letter (decree_topup_overview.kind = ID_CARD) is resolved the moment a National-ID page is saved
+    // in this module AFTER the letter's date. The old design waited for a nightly python job (or «فحص الآن» = a GitHub workflow) to
+    // read patient_document_additions, so a card added here showed as «still waiting» in the top-up module and in «إرسال طلبات SMC»
+    // for hours/days. Now:
+    //   * saving a page labeled National ID here marks that patient's open ID-card letters fixed immediately (1 small query + 1 RPC per letter);
+    //   * syncIdCards(items) does the same for cards that were ALREADY added earlier (the «مزامنة البطاقات» buttons of the other two modules).
+    // Both only touch rows of the patients involved - no table scan - and use the same RPC the «تم تصحيح البطاقة» button uses.
+    const OPEN_EXCL = 'SUBMITTED,RESOLVED,WAIT_FOR_EXPIRY,DISMISSED';
+    const REST = `${SUPABASE_URL}/rest/v1`;
+    async function restGet(path) { const r = await axios.get(`${REST}/${path}`, { headers: headers() }); return r.data || []; }
+    async function markIdFixed(candId, note) {
+        await axios.post(`${REST}/rpc/topup_mark_id_fixed`, { p_id: Number(candId), p_note: note || null }, { headers: { ...headers(), 'Content-Type': 'application/json' } });
+    }
+    const hasIdCode = (codes) => (Array.isArray(codes) ? codes : []).some((c) => ID_CODES.includes(c));
+
+    /** just saved a National-ID page for `nid`: mark its open, unfixed ID-card letters fixed. Returns the number marked. */
+    async function fixIdLettersForPatient(nid) {
+        const n = cleanNid(nid); if (n.length < 6) return 0;
+        const open = await restGet(`decree_topup_overview?select=id&national_id=eq.${n}&kind=eq.ID_CARD&id_fixed_at=is.null&status=not.in.(${OPEN_EXCL})`);
+        let done = 0;
+        for (const l of open) { try { await markIdFixed(l.id, 'أُضيفت بطاقة جديدة من «ملف المريض»'); done += 1; } catch (e) { console.warn('[patient-files] mark id fixed failed', l.id, e?.response?.data?.message || e.message); } }
+        return done;
+    }
+
+    /** items: [{ id: <decree_topup candidate id>, national_id, letterDate: ISO|null }]. A letter is fixed when the patient has an addition
+     *  carrying an ID_* paper type saved at/after the letter date. Returns { checked, fixed: [ids], notFound: [ids] }. */
+    async function syncIdCards(items, onProgress) {
+        const list = (items || []).filter((x) => x && x.id && cleanNid(x.national_id).length >= 6);
+        const out = { checked: list.length, fixed: [], notFound: [] };
+        if (!list.length) return out;
+        const nids = [...new Set(list.map((x) => cleanNid(x.national_id)))];
+        const newest = new Map();                           // nid -> time (ms) of the newest addition that carries an ID paper
+        for (let i = 0; i < nids.length; i += 50) {
+            const chunk = nids.slice(i, i + 50);
+            const rows = await restGet(`patient_document_additions?select=national_id,added_at,doc_codes&national_id=in.(${chunk.join(',')})&order=added_at.desc&limit=2000`);
+            rows.forEach((a) => { const k = cleanNid(a.national_id); if (hasIdCode(a.doc_codes) && !newest.has(k)) newest.set(k, Date.parse(a.added_at)); });
+        }
+        let n = 0;
+        for (const x of list) {
+            n += 1; if (onProgress) onProgress(n, list.length);
+            const at = newest.get(cleanNid(x.national_id));
+            const letterMs = x.letterDate ? Date.parse(x.letterDate) : NaN;
+            if (at && (!Number.isFinite(letterMs) || at >= letterMs)) {
+                try { await markIdFixed(x.id, `مزامنة: بطاقة محفوظة في ملف المريض بتاريخ ${new Date(at).toISOString().slice(0, 10)}`); out.fixed.push(x.id); }
+                catch (e) { console.warn('[patient-files] sync mark failed', x.id, e?.response?.data?.message || e.message); out.notFound.push(x.id); }
+            } else out.notFound.push(x.id);
+        }
+        return out;
+    }
+    /** tell the other modules (they listen, no DB work) that a patient's file changed */
+    function announceSaved(nid, codes, extra) {
+        try { global.dispatchEvent(new CustomEvent('patientfile:saved', { detail: { nationalId: nid, codes: codes || [], idCard: hasIdCode(codes), ...(extra || {}) } })); } catch (_) { /* */ }
+    }
+
     function loadScript(src) {
         return new Promise((res, rej) => {
             const s = document.createElement('script'); s.src = src; s.onload = res;
@@ -339,7 +394,10 @@
                     kind: existing ? (drop.length ? 'REPLACE' : 'ADD_TOP') : 'NEW', expectedEtag, pages: m.pages, added: m.added, removed: m.removed, codes,
                 }, status);
                 S.files = [];
-                toast(`تم الحفظ — أُضيفت ${m.added} صفحة${res.cleared_holds?.length ? ' ورُفع التنبيه' : ''}.`, 'success');
+                let idFixed = 0;
+                if (hasIdCode(codes)) { try { idFixed = await fixIdLettersForPatient(S.nid); } catch (e) { console.warn('[patient-files] id-letter sync failed', e?.message || e); } }
+                toast(`تم الحفظ — أُضيفت ${m.added} صفحة${res.cleared_holds?.length ? ' ورُفع التنبيه' : ''}${idFixed ? ` — وتم تصحيح ${idFixed} خطاب بطاقة` : ''}.`, 'success');
+                announceSaved(S.nid, codes, { idLettersFixed: idFixed });
                 if (typeof opts.onSaved === 'function') opts.onSaved({ nationalId: S.nid, codes, result: res });
                 await load();
                 status(`تم الحفظ (نسخة ${res.version}). الملف الجديد سيُستخدم في أي طلب قرار قادم.`);
@@ -359,8 +417,12 @@
                 setBusy(true, 'جارِ الحفظ…');
                 const stamps = await readStamps(rv.bytes);
                 if (!stamps.length) { status('حذفت كل الصفحات — لم يُحفظ شيء.'); setBusy(false); return; }
-                const res = await commit(S.nid, rv.bytes, { kind: 'NEW', expectedEtag: null, pages: stamps.length, added: stamps.length, removed: 0, codes: [...new Set(stamps.flat())], fromPending: true }, status);
-                toast('تم اعتماد ملف المريض.', 'success');
+                const pendCodes = [...new Set(stamps.flat())];
+                const res = await commit(S.nid, rv.bytes, { kind: 'NEW', expectedEtag: null, pages: stamps.length, added: stamps.length, removed: 0, codes: pendCodes, fromPending: true }, status);
+                let idFixed2 = 0;
+                if (hasIdCode(pendCodes)) { try { idFixed2 = await fixIdLettersForPatient(S.nid); } catch (e) { console.warn('[patient-files] id-letter sync failed', e?.message || e); } }
+                toast(`تم اعتماد ملف المريض${idFixed2 ? ` — وتم تصحيح ${idFixed2} خطاب بطاقة` : ''}.`, 'success');
+                announceSaved(S.nid, pendCodes, { idLettersFixed: idFixed2 });
                 if (typeof opts.onSaved === 'function') opts.onSaved({ nationalId: S.nid, result: res });
                 await load();
             } catch (e) { status('خطأ: ' + e.message); toast(e.message, 'error'); } finally { setBusy(false); }
@@ -455,6 +517,6 @@
     }
     global.loadPatientFiles = loadPatientFiles;
     global.patientFilesReady = true;
-    global.PatientFiles = { open, go, mount, _t: { mergeOnTop, readStamps, buildScanPdf } };
+    global.PatientFiles = { open, go, mount, syncIdCards, fixIdLettersForPatient, _t: { mergeOnTop, readStamps, buildScanPdf } };
     console.log('✅ Patient files module loaded');
 })(window);

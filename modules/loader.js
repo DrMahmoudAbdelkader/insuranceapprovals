@@ -72,6 +72,7 @@
         caseManagementAnalytics: false,
         hiPatientInsuranceData: false,
         insuranceApprovals: false,
+        approvalsImport: false,
         hiStatistics: false,
         activityMonitor: false,
     };
@@ -402,6 +403,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'dashboard',        title: 'Dashboard',                        icon: 'ri-dashboard-line',           allowedRoles: ['admin','manager','supervisor'] },
         { id: 'patients',         title: 'المرضى',                           icon: 'ri-user-line',                allowedRoles: ['admin','manager','supervisor','staff','viewer','rcm_authorizer'] },
         { id: 'approvals',        title: 'إضافة موافقة جديدة',              icon: 'ri-file-copy-line',           allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
+        // Bulk import of the insurer's approvals export — ADMIN ONLY (regular users no longer create approvals by hand once the manual button is closed).
+        { id: 'approvalsimport',  title: 'استيراد الموافقات (Excel)',        icon: 'ri-file-upload-line',         allowedRoles: ['admin'] },
         { id: 'purchases',        title: 'صرف جديد',                         icon: 'ri-shopping-cart-line',       allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
         { id: 'enhancedmonitor',  title: 'متابعة القرارات المغلقة',         icon: 'ri-eye-line',                 allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
         { id: 'submittedbills',   title: 'سجل الفواتير المُسجَّلة',          icon: 'ri-list-check-2',            allowedRoles: ['admin','manager','staff','rcm_authorizer'] },
@@ -522,7 +525,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'claims_group',
             label: 'التأمين الصحي',
             icon: 'ri-file-copy-2-line',
-            ids: ['approvals','purchases','submittedbills','hibundles','refunds','claims','claimsreports'],
+            ids: ['approvals','approvalsimport','purchases','submittedbills','hibundles','refunds','claims','claimsreports'],
         },
         {
             id: 'uhia_group',
@@ -598,6 +601,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             revenuestats:     'revenueStatsSection',
             treasurypayslips: 'treasuryPayslipsSection',
             claimsreports:    'claimsreportsSection',
+            approvalsimport:  'approvalsImportSection',
             uhiaapprovals:    'uhiaApprovalsSection',
             uhiadispensing:   'uhiaDispensingSection',
             uhiareports:      'uhiaReportsSection',
@@ -741,6 +745,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ensureSection('economyAdmissionsSection', 'القسم الاقتصادي - تسجيل اليوم');
         }
         // UHIA screens build their own markup on first open: make sure their section exists before it is un-hidden below
+        if (id === 'approvalsimport') ensureSection('approvalsImportSection', 'استيراد الموافقات');
         if (id === 'uhiaapprovals')  ensureSection('uhiaApprovalsSection',  'موافقات التأمين الشامل');
         if (id === 'uhiadispensing') ensureSection('uhiaDispensingSection', 'صرف جديد — التأمين الشامل');
         if (id === 'uhiareports')    ensureSection('uhiaReportsSection',    'التقارير الطبية — التأمين الشامل');
@@ -752,6 +757,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'dashboard'         && window.loadDashboard)  window.loadDashboard();
         if (id === 'approvals'         && window.loadApprovals)  window.loadApprovals();
         if (id === 'histats'           && window.loadHiStats)    window.loadHiStats();
+        if (id === 'approvalsimport'   && window.loadApprovalsImport) window.loadApprovalsImport();
         if (id === 'uhiaapprovals'     && window.loadUhiaApprovals)  window.loadUhiaApprovals();
         if (id === 'uhiadispensing'    && window.loadUhiaDispensing) window.loadUhiaDispensing();
         if (id === 'uhiareports'       && window.loadUhiaReports)    window.loadUhiaReports();
@@ -1090,6 +1096,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['hiPatientInsuranceData', 'modules/hi-patient-insurance-data.js'],
             ['purchasesEnhanced',     'modules/hi-dispensing.js'],
             ['insuranceApprovals',    'modules/hi-approvals-entry.js'],
+            ['approvalsImport',       'modules/hi-approvals-import.js?v=20261114'],
             ['financialClaims',       'modules/hi-claims.js'],
             ['uhiaApprovals',         'modules/uhia-approvals-entry.js?v=20261108'],
             ['uhiaDispensing',        'modules/uhia-dispensing.js?v=20261108'],
@@ -1187,6 +1194,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.refundsModuleReady)         ensureSection('refundsSection',           'مرتجع صرف');
             if (window.submittedBillsReady)        ensureSection('submittedBillsSection',    'سجل الفواتير المُسجَّلة');
             if (window.hiBundleBuilderReady)       ensureSection('hiBundleBuilderSection',   'تكوين الحِزم');
+            if (window.approvalsImportReady)       ensureSection('approvalsImportSection',   'استيراد الموافقات');
             if (window.uhiaApprovalsReady)         ensureSection('uhiaApprovalsSection',     'موافقات التأمين الشامل');
             if (window.uhiaDispensingReady)        ensureSection('uhiaDispensingSection',    'صرف جديد — التأمين الشامل');
             if (window.claimsReportsReady)         ensureSection('claimsreportsSection',     'تقارير المطالبات');

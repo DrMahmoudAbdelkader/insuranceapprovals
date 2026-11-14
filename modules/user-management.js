@@ -68,9 +68,15 @@
                         </button>
                     </div>
                 </div>
+                <div class="flex gap-2 mb-5 border-b">
+                    <button id="umTabUsers" onclick="window.setUmTab('users')" class="um-tab px-4 py-2 text-sm font-semibold border-b-2 border-indigo-600 text-indigo-700"><i class="ri-user-line"></i> حسب المستخدم</button>
+                    <button id="umTabModules" onclick="window.setUmTab('modules')" class="um-tab px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:text-gray-700"><i class="ri-apps-2-line"></i> حسب الوحدة / الصفحة</button>
+                </div>
                 <div id="usersTableContainer" class="overflow-x-auto">
                     <div class="text-center text-gray-400 py-8">جاري تحميل المستخدمين...</div>
                 </div>
+                <div id="moduleViewContainer" class="hidden"></div>
+                <div id="permModalRoot"></div>
             </div>`;
         mainContainer.appendChild(userSection);
         addSidebarButton();
@@ -172,8 +178,9 @@
                 <tbody id="usersTableBody"></tbody>
             </table>
             </div>
-            <div id="permModalRoot"></div>`;
+            `;
         renderUsersRows();
+        renderModuleView();
     }
 
     /* ───────────────────────── search + sort ───────────────────────── */
@@ -249,13 +256,20 @@
     }
 
     /* ───────────────────────── permissions panel ───────────────────────── */
-    function ensureDraftEntry(m) {
-        if (!draft.grants[m.id]) draft.grants[m.id] = { on: false };
-        const e = draft.grants[m.id];
-        if (m.meta.features && !e.features) { e.features = {}; m.meta.features.forEach(f => { e.features[f.key] = false; }); }
+    // Fills in any missing sub-part keys. A feature flagged `grandfather: true` in MODULE_META
+    // (e.g. dashboard "compare") counts as ON for users saved before the feature existed, so
+    // deploying never silently removes something they already had; once saved it is explicit.
+    function ensureEntry(grants, m) {
+        if (!grants[m.id]) grants[m.id] = { on: false };
+        const e = grants[m.id];
+        if (m.meta.features) {
+            if (!e.features) e.features = {};
+            m.meta.features.forEach(f => { if (typeof e.features[f.key] !== 'boolean') e.features[f.key] = !!f.grandfather; });
+        }
         if (m.meta.departments && e.departments === undefined) e.departments = null;
         return e;
     }
+    function ensureDraftEntry(m) { return ensureEntry(draft.grants, m); }
 
     function openPermissionsPanel(userId) {
         if (!isOwner() || userId === OWNER_USER_ID) return;
@@ -373,13 +387,13 @@
         </div>`;
     }
 
-    function setModuleOn(m, on) {
-        const e = ensureDraftEntry(m);
+    function applyModuleOn(grants, m, on) {
+        const e = ensureEntry(grants, m);
         e.on = !!on;
-        if (on && m.meta.features) m.meta.features.forEach(f => { if (e.features[f.key] !== true && e.features[f.key] !== false) e.features[f.key] = !!f.def; });
         if (on && m.meta.features && !Object.values(e.features).some(Boolean)) m.meta.features.forEach(f => { e.features[f.key] = !!f.def; });
         if (!on && m.meta.features) m.meta.features.forEach(f => { e.features[f.key] = false; });
     }
+    function setModuleOn(m, on) { applyModuleOn(draft.grants, m, on); }
 
     window._permToggleModule = (id, on) => { setModuleOn(AC().getModule(id), on); renderPermissionsPanel(); };
     window._permSetFeature = (id, key, on) => { draft.grants[id].features[key] = !!on; };
@@ -415,6 +429,21 @@
     };
     window._permCancel = () => { draft = null; const r = document.getElementById('permModalRoot'); if (r) r.innerHTML = ''; };
 
+    // keep only known, non-owner-only modules; hard-owner modules can never be granted
+    function normalizeGrants(grants) {
+        const out = {};
+        AC().getModules().forEach(m => {
+            if (m.meta.hardOwnerOnly) return;
+            const e = grants[m.id];
+            if (!e) return;
+            const entry = { on: !!e.on };
+            if (m.meta.features) { entry.features = {}; m.meta.features.forEach(f => { entry.features[f.key] = !!(e.on && e.features?.[f.key]); }); }
+            if (m.meta.departments) entry.departments = Array.isArray(e.departments) ? e.departments.map(Number) : null;
+            out[m.id] = entry;
+        });
+        return out;
+    }
+
     window._permSave = async () => {
         if (!draft || !isOwner()) return;
         // department scope "specific" with nothing ticked would silently mean "all" in the legacy column — refuse
@@ -425,17 +454,7 @@
                 return;
             }
         }
-        // store only known, non-owner-only modules; hard-owner modules can never be granted
-        const out = {};
-        AC().getModules().forEach(m => {
-            if (m.meta.hardOwnerOnly) return;
-            const e = draft.grants[m.id];
-            if (!e) return;
-            const entry = { on: !!e.on };
-            if (m.meta.features) { entry.features = {}; m.meta.features.forEach(f => { entry.features[f.key] = !!(e.on && e.features?.[f.key]); }); }
-            if (m.meta.departments) entry.departments = Array.isArray(e.departments) ? e.departments.map(Number) : null;
-            out[m.id] = entry;
-        });
+        const out = normalizeGrants(draft.grants);
         try {
             await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${draft.userId}`,
                 { module_permissions: out, ...AC().syncColumnsFor(out) }, { headers: hdrs() });
@@ -446,6 +465,165 @@
             const msg = e.response?.data?.message || e.message;
             toast('❌ تعذر الحفظ: ' + msg + (/module_permissions/.test(msg || '') ? ' — شغّل access_control_migration.sql' : ''), 'error');
         }
+    };
+
+    /* ───────────────────────── by-module view ─────────────────────────
+     * Pick ONE module/page → see exactly who has it, with its sub-parts (e.g. Dashboard →
+     * "Period comparison + PowerPoint"), and grant / revoke / toggle sub-parts per user.
+     * Every action writes the same module_permissions JSON the per-user panel writes. */
+    let umTab = 'users';
+    let modSel = '';
+    let modSearch = '';
+    let modAddSearch = '';
+
+    const grantsOf = u => u.module_permissions || AC().buildLegacyGrants(u);
+    const featOn = (e, f) => (typeof e?.features?.[f.key] === 'boolean') ? e.features[f.key] : !!f.grandfather;
+    const hasModule = (u, m) => !!grantsOf(u)[m.id]?.on;
+    const nonOwnerUsers = () => allUsers.filter(u => u.id !== OWNER_USER_ID);
+    const grantableModules = () => AC().getModules().filter(m => !m.meta.hardOwnerOnly);
+
+    window.setUmTab = tab => {
+        umTab = tab;
+        const on = 'um-tab px-4 py-2 text-sm font-semibold border-b-2 border-indigo-600 text-indigo-700';
+        const off = 'um-tab px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:text-gray-700';
+        document.getElementById('umTabUsers').className = tab === 'users' ? on : off;
+        document.getElementById('umTabModules').className = tab === 'modules' ? on : off;
+        document.getElementById('usersTableContainer').classList.toggle('hidden', tab !== 'users');
+        document.getElementById('moduleViewContainer').classList.toggle('hidden', tab !== 'modules');
+        if (tab === 'modules') renderModuleView();
+    };
+
+    function renderModuleView() {
+        const root = document.getElementById('moduleViewContainer');
+        if (!root) return;
+        if (!AC() || !allUsers.length) { root.innerHTML = '<div class="text-center text-gray-400 py-8">لا توجد بيانات — اضغط تحديث القائمة</div>'; return; }
+        const mods = grantableModules();
+        const seen = new Set();
+        const groups = AC().getGroups().map(g => ({ label: g.label, list: mods.filter(m => g.ids.includes(m.id)) }));
+        groups.forEach(g => g.list.forEach(m => seen.add(m.id)));
+        const rest = mods.filter(m => !seen.has(m.id));
+        if (rest.length) groups.push({ label: 'أخرى', list: rest });
+        const opt = m => `<option value="${esc(m.id)}" ${m.id === modSel ? 'selected' : ''}>${esc(m.title)} (${nonOwnerUsers().filter(u => hasModule(u, m)).length})</option>`;
+
+        const m = modSel && AC().getModule(modSel);
+        let body = '<div class="text-center text-gray-400 py-10"><i class="ri-arrow-up-line text-2xl"></i><div class="mt-1">اختر وحدة لعرض من يملك الوصول إليها</div></div>';
+        if (m && !m.meta.hardOwnerOnly) {
+            const withAcc = nonOwnerUsers().filter(u => hasModule(u, m));
+            const featSummary = (m.meta.features || []).map(f => {
+                const n = withAcc.filter(u => featOn(grantsOf(u)[m.id], f)).length;
+                return `<span class="text-xs px-2 py-1 rounded-full bg-violet-100 text-violet-700 font-semibold">${esc(f.label)}: ${n} من ${withAcc.length}</span>`;
+            }).join(' ');
+            body = `
+            <div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2"><i class="${esc(m.icon)} text-xl text-indigo-600"></i><b>${esc(m.title)}</b>
+                    <span class="text-xs px-2 py-1 rounded-full bg-indigo-600 text-white">${withAcc.length} مستخدم لديهم الوصول</span></div>
+                <div class="flex flex-wrap gap-1">${featSummary}</div>
+            </div>
+            <div class="grid lg:grid-cols-3 gap-4">
+                <div class="lg:col-span-2">
+                    <input type="text" placeholder="🔍 بحث داخل مستخدمي هذه الوحدة" value="${esc(modSearch)}" oninput="window._mvSearch(this.value)" class="border rounded-lg px-3 py-1.5 text-sm w-full mb-2" autocomplete="off">
+                    <div id="mvRows" class="space-y-2"></div>
+                </div>
+                <div>
+                    <div class="font-bold text-sm mb-2 text-gray-700"><i class="ri-user-add-line"></i> منح الوصول لمستخدمين</div>
+                    <input type="text" placeholder="🔍 بحث عن مستخدم" value="${esc(modAddSearch)}" oninput="window._mvAddSearch(this.value)" class="border rounded-lg px-3 py-1.5 text-sm w-full mb-2" autocomplete="off">
+                    <div id="mvAddList" class="space-y-1 max-h-[28rem] overflow-y-auto"></div>
+                </div>
+            </div>`;
+        }
+        root.innerHTML = `
+            <div class="mb-4 flex flex-wrap items-center gap-3">
+                <select onchange="window._mvSelect(this.value)" class="p-2 border rounded-lg text-sm min-w-[260px]">
+                    <option value="">— اختر وحدة / صفحة —</option>
+                    ${groups.filter(g => g.list.length).map(g => `<optgroup label="${esc(g.label)}">${g.list.map(opt).join('')}</optgroup>`).join('')}
+                </select>
+                <span class="text-xs text-gray-500">الرقم بين القوسين = عدد المستخدمين الذين يملكون الوحدة (المالك يملك كل شيء ولا يُحسب)</span>
+            </div>${body}`;
+        renderMvRows(); renderMvAddList();
+    }
+
+    function renderMvRows() {
+        const el = document.getElementById('mvRows');
+        const m = modSel && AC().getModule(modSel);
+        if (!el || !m) return;
+        const q = norm(modSearch);
+        const list = nonOwnerUsers().filter(u => hasModule(u, m) && (!q || norm(userName(u)).includes(q) || norm(u.email).includes(q)))
+            .sort((a, b) => SORT_COLLATOR.compare(userName(a), userName(b)));
+        if (!list.length) { el.innerHTML = '<div class="p-6 text-center text-gray-400 border rounded-lg">لا يوجد مستخدمون</div>'; return; }
+        el.innerHTML = list.map(u => {
+            const e = grantsOf(u)[m.id];
+            const legacy = !u.module_permissions;
+            const feats = (m.meta.features || []).map(f => `
+                <label class="flex items-center gap-2 text-xs cursor-pointer">
+                    <input type="checkbox" class="w-4 h-4 accent-indigo-600" ${featOn(e, f) ? 'checked' : ''} onchange="window._mvFeature('${esc(u.id)}','${esc(f.key)}',this.checked)">
+                    <span>${esc(f.label)}</span></label>`).join('');
+            let scope = '';
+            if (m.meta.departments) {
+                const all = e.departments == null;
+                const names = all ? 'كل الأقسام' : (e.departments || []).map(id => allDepts.find(d => Number(d.id) === Number(id))?.name_ar || id).join('، ');
+                scope = `<div class="text-xs text-gray-500">النطاق: <b>${esc(names)}</b> <button class="text-indigo-600 hover:underline" onclick="window.openPermissionsPanel('${esc(u.id)}')">تعديل</button></div>`;
+            }
+            return `<div class="border rounded-lg p-3 bg-white flex flex-wrap items-start justify-between gap-3">
+                <div class="min-w-[180px]">
+                    <div class="font-semibold text-sm">${esc(userName(u) || '-')} ${u.is_active ? '' : '<span class="text-[10px] px-1.5 py-0.5 rounded-full bg-red-100 text-red-600">غير نشط</span>'}
+                        ${legacy ? '<span class="text-[10px] px-1.5 py-0.5 rounded-full bg-gray-100 text-gray-600" title="يعمل بقواعد الدور القديمة">قديم</span>' : ''}</div>
+                    <div class="text-xs text-gray-500">${esc(u.email || '')} · ${esc(u.role || '')}</div>
+                    ${scope}
+                </div>
+                <div class="space-y-1 flex-1 min-w-[200px]">${feats}</div>
+                <button onclick="window._mvRemove('${esc(u.id)}')" class="text-xs px-3 py-1.5 rounded-lg border border-red-300 text-red-600 hover:bg-red-50"><i class="ri-user-unfollow-line"></i> إزالة الوصول</button>
+            </div>`;
+        }).join('');
+    }
+
+    function renderMvAddList() {
+        const el = document.getElementById('mvAddList');
+        const m = modSel && AC().getModule(modSel);
+        if (!el || !m) return;
+        const q = norm(modAddSearch);
+        const list = nonOwnerUsers().filter(u => !hasModule(u, m) && (!q || norm(userName(u)).includes(q) || norm(u.email).includes(q)))
+            .sort((a, b) => SORT_COLLATOR.compare(userName(a), userName(b)));
+        el.innerHTML = list.length ? list.map(u => `
+            <div class="flex items-center justify-between gap-2 border rounded-lg px-2 py-1.5 bg-white">
+                <div class="min-w-0"><div class="text-sm truncate">${esc(userName(u) || '-')}</div><div class="text-[11px] text-gray-400 truncate">${esc(u.role || '')}</div></div>
+                <button onclick="window._mvGrant('${esc(u.id)}')" class="text-xs px-2 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 whitespace-nowrap"><i class="ri-add-line"></i> منح</button>
+            </div>`).join('') : '<div class="p-4 text-center text-xs text-gray-400 border rounded-lg">كل المستخدمين لديهم الوصول</div>';
+    }
+
+    // one write path for every by-module action
+    async function mutateUserGrants(userId, fn, okMsg) {
+        if (!isOwner() || userId === OWNER_USER_ID) return;
+        const u = allUsers.find(x => x.id === userId);
+        if (!u) return;
+        if (!u.module_permissions && !confirm(`"${userName(u)}" يعمل حالياً بقواعد الدور القديمة.\nهذا التعديل سيحوّله إلى الصلاحيات الصريحة (مع الاحتفاظ بكل ما يصل إليه اليوم). متابعة؟`)) { renderModuleView(); return; }
+        const grants = clone(grantsOf(u));
+        grantableModules().forEach(m => ensureEntry(grants, m));
+        fn(grants);
+        const out = normalizeGrants(grants);
+        try {
+            await axios.patch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, { module_permissions: out, ...AC().syncColumnsFor(out) }, { headers: hdrs() });
+            u.module_permissions = out;
+            Object.assign(u, AC().syncColumnsFor(out));
+            toast(okMsg, 'success');
+        } catch (e) {
+            const msg = e.response?.data?.message || e.message;
+            toast('❌ تعذر الحفظ: ' + msg, 'error');
+        }
+        renderUsersRows(); renderModuleView();
+    }
+
+    window._mvSelect = id => { modSel = id; modSearch = ''; modAddSearch = ''; renderModuleView(); };
+    window._mvSearch = v => { modSearch = v; renderMvRows(); };
+    window._mvAddSearch = v => { modAddSearch = v; renderMvAddList(); };
+    window._mvGrant = id => { const m = AC().getModule(modSel); mutateUserGrants(id, g => applyModuleOn(g, m, true), '✅ تم منح الوصول'); };
+    window._mvRemove = id => {
+        const m = AC().getModule(modSel); const u = allUsers.find(x => x.id === id);
+        if (!confirm(`إزالة وصول "${userName(u)}" إلى "${m.title}"؟`)) return;
+        mutateUserGrants(id, g => applyModuleOn(g, m, false), '✅ تمت إزالة الوصول');
+    };
+    window._mvFeature = (id, key, on) => {
+        const m = AC().getModule(modSel);
+        mutateUserGrants(id, g => { g[m.id].features[key] = !!on; }, on ? '✅ تم منح الجزء' : '✅ تم سحب الجزء');
     };
 
     /* ───────────────────────── one-click migration ───────────────────────── */

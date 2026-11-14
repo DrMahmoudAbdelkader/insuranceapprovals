@@ -675,6 +675,7 @@
             <h2 class="text-xl font-bold">${TITLE}</h2>
             <div class="flex gap-2">
               <button data-act="refresh" class="px-3 py-2 rounded-lg bg-gray-100 hover:bg-gray-200">تحديث</button>
+              <button data-act="sync-id" class="px-3 py-2 rounded-lg bg-amber-100 text-amber-900 hover:bg-amber-200" title="يقرأ سجل «ملف المريض» لأصحاب خطابات البطاقة المفتوحة فقط، ويصحّح تلقائياً من أُضيفت لهم بطاقة بعد تاريخ الخطاب">🔄 مزامنة البطاقات</button>
               <button data-act="fetch-now" class="px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700" title="يشغّل: فحص قرارات المريض ← طلب تقارير القرارات السابقة ← طلب الفواتير الموقّعة">تشغيل الطلب الآن</button>
             </div>
           </div>
@@ -806,6 +807,29 @@
               </div>`).join('')}</div>
             <div class="flex flex-wrap items-center gap-2 text-xs text-gray-700">يُعاد الفحص تلقائياً كل 24 ساعة${lv.manual_check_at ? ` (آخر فحص ${esc(fmtDate(lv.manual_check_at))})` : ''}.
               <button data-act="live-check" data-id="${r.id}" class="px-2 py-1 rounded bg-sky-100 text-sky-900 hover:bg-sky-200">🔍 إعادة الفحص الآن</button></div></div>`;
+    }
+    // ID-card letters whose card was ALREADY added in «ملف المريض»: read the additions log of just these patients (one small query per 50)
+    // and mark the letters fixed through the same RPC as «تم تصحيح البطاقة». Nothing runs in the background and nothing scans a table.
+    async function syncIdCardsNow() {
+        if (busy) return;
+        if (!global.PatientFiles || !global.PatientFiles.syncIdCards) return toast('وحدة ملف المريض غير محمّلة.', 'error');
+        const open = rows.filter(r => kindOf(r) === 'ID_CARD' && isOpenStatus(r) && !r.id_fixed_at && !r.topup_case_id);
+        if (!open.length) return toast('لا توجد خطابات بطاقة مفتوحة تحتاج مزامنة.', 'success');
+        busy = true;
+        try {
+            toast(`جارٍ فحص ${open.length} خطاب بطاقة…`, 'success');
+            const res = await global.PatientFiles.syncIdCards(open.map(r => ({ id: r.id, national_id: r.national_id, letterDate: letterDate(r) })));
+            toast(res.fixed.length ? `تم تصحيح ${res.fixed.length} خطاب — بقي ${res.notFound.length} بانتظار بطاقة جديدة` : `لم تُوجد بطاقات جديدة محفوظة بعد تاريخ الخطاب (${res.checked} فُحصت)`, res.fixed.length ? 'success' : 'error');
+        } catch (e) { toast(`المزامنة: ${errText(e)}`, 'error'); }
+        finally { busy = false; }
+        await refresh(true);
+    }
+    // a card saved in «ملف المريض» already marks its letters fixed there; this just reminds the user to reload (no automatic DB work here)
+    if (!global.__topupPfListener) {
+        global.__topupPfListener = true;
+        global.addEventListener('patientfile:saved', (ev) => {
+            if (ev.detail && ev.detail.idCard && section() && section().offsetParent) toast('حُفظت بطاقة لمريض — اضغط «تحديث» ليظهر تصحيح خطابه هنا.', 'success');
+        });
     }
     async function liveCheck(ids) {
         try {
@@ -1703,6 +1727,7 @@
                 return run('النقل', () => rpc('topup_set_kind', { p_id: Number(id), p_kind: k }), 'تم النقل');
             }
             case 'refresh': return refresh(true);
+            case 'sync-id': return syncIdCardsNow();
             case 'fetch-now': return fetchNow();
             case 'export-xlsx': return exportExcel();
             case 'toggle-letter': {

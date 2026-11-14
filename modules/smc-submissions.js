@@ -521,7 +521,49 @@
         if (noPrev) return false;            // no earlier decree: the request goes out normally
         return true;
     }
-    const SMC_TOPUP_SELECT = 'id,kind,status,patient_id,plan_id,topup_case_id,request_number,resolved_by_case_id,evidence_status,evidence_message,lookup_status,protocol_key,manual_decree_numbers,manual_receipt_ids';
+    const SMC_TOPUP_SELECT = 'id,kind,status,patient_id,plan_id,topup_case_id,request_number,resolved_by_case_id,evidence_status,evidence_message,lookup_status,protocol_key,manual_decree_numbers,manual_receipt_ids,id_fixed_at,detected_at,national_id,source_case_id';
+    // ID-card letters only block / flag a request while they are RECENT and genuinely unresolved:
+    //   - older than a month (by the letter's committee date, else the date the system detected it) -> ignored, it was long since handled;
+    //   - id_fixed_at set (card corrected)                                                            -> ignored;
+    //   - the patient has a National-ID page saved in «ملف المريض» at/after the letter date           -> ignored (even if the letter was not
+    //     marked yet), and offered to «مزامنة البطاقات» so the top-up module catches up.
+    const SMC_ID_LETTER_MAX_DAYS = 30;
+    const SMC_ID_CODES = ['ID_FRONT', 'ID_BACK', 'ID_FRONT_BACK'];
+    const smcCleanNid = (v) => String(v || '').replace(/[^a-zA-Z0-9]/g, '');
+    async function smcFilterIdCardLetters(cands) {
+        const idRows = cands.filter(k => smcTopupKind(k) === 'ID_CARD');
+        smcIdCardPending = [];
+        if (!idRows.length) return cands;
+        const committee = new Map();                                  // source case id -> committee date of the letter
+        try {
+            const sids = [...new Set(idRows.map(k => Number(k.source_case_id)).filter(Number.isFinite))];
+            for (let i = 0; i < sids.length; i += 100) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_smc_status_tracking?select=case_id,admin_letter_committee_date&case_id=in.(${sids.slice(i, i + 100).join(',')})`, { headers: getHeaders() });
+                (res.data || []).forEach(t => { if (t.admin_letter_committee_date) committee.set(Number(t.case_id), t.admin_letter_committee_date); });
+            }
+        } catch (e) { console.warn('[smc-submissions] letter dates not loaded', e?.message || e); }
+        const letterMs = (k) => { const d = Date.parse(committee.get(Number(k.source_case_id)) || k.detected_at || ''); return Number.isFinite(d) ? d : NaN; };
+        const cutoff = Date.now() - SMC_ID_LETTER_MAX_DAYS * 86400000;
+        const live = idRows.filter(k => !k.id_fixed_at && !(letterMs(k) < cutoff));
+        const newest = new Map();                                     // nid -> newest ID-card addition (ms)
+        try {
+            const nids = [...new Set(live.map(k => smcCleanNid(k.national_id)).filter(n => n.length >= 6))];
+            for (let i = 0; i < nids.length; i += 50) {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/patient_document_additions?select=national_id,added_at,doc_codes&national_id=in.(${nids.slice(i, i + 50).join(',')})&order=added_at.desc&limit=2000`, { headers: getHeaders() });
+                (res.data || []).forEach(a => { const n = smcCleanNid(a.national_id); if ((Array.isArray(a.doc_codes) ? a.doc_codes : []).some(c => SMC_ID_CODES.includes(c)) && !newest.has(n)) newest.set(n, Date.parse(a.added_at)); });
+            }
+        } catch (e) { console.warn('[smc-submissions] patient-file additions not loaded', e?.message || e); }
+        const drop = new Set();
+        idRows.forEach(k => {
+            const lm = letterMs(k);
+            if (k.id_fixed_at || lm < cutoff) { drop.add(k); return; }
+            const at = newest.get(smcCleanNid(k.national_id));
+            const added = !!at && (!Number.isFinite(lm) || at >= lm);
+            smcIdCardPending.push({ id: k.id, national_id: k.national_id, letterDate: Number.isFinite(lm) ? new Date(lm).toISOString() : null, added });
+            if (added) drop.add(k);
+        });
+        return cands.filter(k => !drop.has(k));
+    }
     let smcTopupSkippedIds = new Set();   // ids the edge function itself reported as skipped on the last send (when it reports them)
 
     // Best effort: any failure just leaves the map empty (nothing is hidden, the python gate still protects the send).
@@ -539,6 +581,7 @@
                     + `&patient_id=in.(${chunk.join(',')})&topup_case_id=is.null&status=not.in.(${SMC_TOPUP_OPEN_EXCL.join(',')})`, { headers: getHeaders() });
                 cands.push(...(res.data || []));
             }
+            if (cands.length) { const kept = await smcFilterIdCardLetters(cands); cands.splice(0, cands.length, ...kept); }
             if (cands.length) {
                 // letters already covered (a newer letter / a later final decree / a later request under review) need no request
                 const covered = new Set();
@@ -571,6 +614,29 @@
         return map;
     }
 
+    // «مزامنة البطاقات»: ID-card letters of the patients on this screen whose card was already added in «ملف المريض» are marked fixed in the
+    // top-up module (same RPC as «تم تصحيح البطاقة»), then the list reloads. Only these patients are read - no table scan, nothing in the background.
+    let smcSyncingIds = false;
+    async function syncSmcIdCards() {
+        if (smcSyncingIds) return;
+        if (!global.PatientFiles || !global.PatientFiles.syncIdCards) { toast('وحدة ملف المريض غير محمّلة — افتحها مرة من القائمة ثم أعد المحاولة.', 'error'); return; }
+        smcSyncingIds = true;
+        const btn = getSection()?.querySelector('#smcSyncIdBtn'); if (btn) btn.disabled = true;
+        try {
+            const res = smcIdCardPending.length ? await global.PatientFiles.syncIdCards(smcIdCardPending) : { fixed: [], notFound: [], checked: 0 };
+            toast(res.checked ? `فُحص ${res.checked} خطاب بطاقة — صُحّح ${res.fixed.length}، وبقي ${res.notFound.length} بانتظار بطاقة جديدة` : 'لا توجد خطابات بطاقة مفتوحة حديثة لهذه الطلبات', res.fixed.length ? 'success' : 'partial');
+        } catch (e) { toast(`تعذرت المزامنة: ${e?.response?.data?.message || e?.message || ''}`, 'error'); }
+        finally { smcSyncingIds = false; if (btn) btn.disabled = false; }
+        await loadSmcSubmissionData();
+    }
+    // a card was just saved in «ملف المريض»: that module already fixed the patient's letters; only tell the user to reload (no automatic DB work)
+    if (!global.__smcPfListener) {
+        global.__smcPfListener = true;
+        global.addEventListener('patientfile:saved', (ev) => {
+            if (ev.detail && ev.detail.idCard && getSection()?.querySelector('#smcResults')) showSmcMessage('حُفظت بطاقة لمريض في «ملف المريض» — اضغط «تحديث القائمة» لينتقل طلبه من تبويب «الخطابات الإدارية».', 'partial');
+        });
+    }
+
     // Links the request to the letter that is already READY in the top-up module (same RPC decree-topup.js uses), so the
     // request is sent through the normal top-up logic without creating a second request there.
     async function linkSmcCaseToTopup(caseId, candId) {
@@ -597,6 +663,9 @@
     // ─── state ──────────────────────────────────────────────────────────
     let smcCaseRows = [];
     let smcRequirementsByCase = new Map();
+    let smcReqNewestAt = new Map();         // case id -> created_at of its newest OPEN requirement
+    let smcLastAttemptAt = new Map();       // case id -> created_at of its newest submission attempt
+    let smcIdCardPending = [];              // ID-card letters still unfixed after the last load (fed to «مزامنة البطاقات»)
     // case id -> open top-up letters (decree_topup_overview rows) of the same patient + plan that still need work in the top-up module
     let smcTopupBlockByCase = new Map();
     let smcCancerAliases = new Set();
@@ -941,6 +1010,7 @@
                     <div id="smcSummary" class="dre-muted"></div>
                     <div class="flex gap-2">
                         <button id="smcRefreshBtn" class="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200"><i class="ri-refresh-line"></i> تحديث القائمة</button>
+                        <button id="smcSyncIdBtn" class="px-3 py-2 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100" type="button" title="يحدّث وحدة الخطابات الإدارية بالبطاقات التي أُضيفت في «ملف المريض» ثم يعيد تحميل القائمة"><i class="ri-id-card-line"></i> مزامنة البطاقات</button>
                         <button id="smcImportBtn" class="px-3 py-2 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100" type="button" title="إنشاء طلبات قرارات حقيقية لقيود الإيرادات التي لا يوجد لها طلب بعد"><i class="ri-download-cloud-2-line"></i> استيراد من الإيرادات</button>
                         <button id="smcExportBtn" class="px-3 py-2 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>
                         <button id="smcSubmitReadyBtn" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"><i class="ri-send-plane-fill"></i> إرسال كل الجاهز الظاهر بعد الفلترة</button>
@@ -1002,6 +1072,7 @@
             try { sessionStorage.removeItem('_refcache_smc_official_plan_catalog'); } catch (_) {}
             loadSmcSubmissionData();
         });
+        section.querySelector('#smcSyncIdBtn').addEventListener('click', syncSmcIdCards);
         section.querySelector('#smcImportBtn').addEventListener('click', () => openRevenueImport());
         section.querySelector('#smcExportBtn').addEventListener('click', exportSmcResults);
         section.querySelector('#smcReviewExportBtn').addEventListener('click', exportSmcReviewQueue);
@@ -2018,6 +2089,10 @@
                 : `للمريض خطاب إداري مفتوح لنفس الخطة (${names}) لم يُعالج بعد. عالجه من «متابعة الخطابات الإداريه» ثم يعود هذا الطلب جاهزاً للإرسال.`);
         }
         const baseErrorTab = classifySmcErrorTab(openRequirements);
+        // the newest OPEN requirement was written BEFORE the last submission attempt: that attempt left no new error row, so the text shown
+        // (and the tab it decides) may describe an older attempt - flagged on the row instead of silently trusted
+        const reqAt = Date.parse(smcReqNewestAt.get(c.id) || ''), attAt = Date.parse(smcLastAttemptAt.get(Number(c.id)) || '');
+        const staleRequirement = !!(openRequirements.length && Number.isFinite(reqAt) && Number.isFinite(attAt) && reqAt + 60000 < attAt);
         return {
             ...c,
             patientName: patient?.name || `مريض #${c.patient_id}`,
@@ -2049,6 +2124,9 @@
             duplicateOthers: [],
             issues,
             openRequirements,
+            staleRequirement,
+            staleRequirementAt: staleRequirement ? smcReqNewestAt.get(c.id) : null,
+            lastAttemptAt: smcLastAttemptAt.get(Number(c.id)) || null,
             // Which tab this row belongs in — null means "no prior error",
             // i.e. it stays in the plain ready-to-submit tab. See
             // classifySmcErrorTab() / SMC_ERROR_TABS above.
@@ -2057,6 +2135,27 @@
             topupBlock,
             ready: issues.length === 0,
         };
+    }
+
+    // OPEN requirements, newest first. Two fixes versus the old plain GET: (1) it is PAGED - a plain GET stops at the server row cap
+    // (1000) and OPEN rows pile up for every case ever failed, so a case could lose its newest error; (2) ties on created_at are broken
+    // by id.desc, so «the newest requirement» is always the same row on every load (the tab never depends on arbitrary row order).
+    async function smcFetchOpenRequirements() {
+        const base = `${SUPABASE_URL}/rest/v1/decree_request_requirements?select=case_id,requirement_text,created_at&status=eq.OPEN`;
+        let data;
+        try { data = await fetchAllRows(`${base}&order=created_at.desc,id.desc`); }
+        catch (_) { data = await fetchAllRows(`${base}&order=created_at.desc`); }
+        return { data };
+    }
+    // newest attempt time per ready case - only used to flag a requirement that is OLDER than the last attempt (see staleRequirement)
+    async function smcLoadLastAttemptTimes(caseIds) {
+        smcLastAttemptAt = new Map();
+        for (let i = 0; i < caseIds.length; i += 100) {
+            try {
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_attempts?select=case_id,created_at&case_id=in.(${caseIds.slice(i, i + 100).join(',')})&order=created_at.desc&limit=2000`, { headers: getHeaders() });
+                (res.data || []).forEach(a => { const k = Number(a.case_id); if (!smcLastAttemptAt.has(k)) smcLastAttemptAt.set(k, a.created_at); });
+            } catch (e) { console.warn('[smc-submissions] last-attempt times not loaded', e?.message || e); break; }
+        }
     }
 
     async function loadSmcSubmissionData() {
@@ -2075,7 +2174,7 @@
             const readyCasesPromise = fetchAllRows(readyCasesUrl).then(data => ({ data }));
             const [casesRes, reqRes, aliasRes, reviewAttemptsRes] = await Promise.all([
                 readyCasesPromise,
-                axios.get(`${SUPABASE_URL}/rest/v1/decree_request_requirements?select=case_id,requirement_text,created_at&status=eq.OPEN&order=created_at.desc`, { headers: getHeaders() }),
+                smcFetchOpenRequirements(),
                 axios.get(`${SUPABASE_URL}/rest/v1/cancer_type_aliases?select=module_cancer_code&is_active=eq.true`, { headers: getHeaders() }),
                 // NEW: cases currently parked waiting for a human to review
                 // the freshly-extracted document (case_status = 'PENDING',
@@ -2105,9 +2204,11 @@
             const reviewAttempts = reviewAttemptsRes.data || [];
 
             smcRequirementsByCase = new Map();
+            smcReqNewestAt = new Map();
             (reqRes.data || []).forEach(r => {
                 if (!smcRequirementsByCase.has(r.case_id)) smcRequirementsByCase.set(r.case_id, []);
                 smcRequirementsByCase.get(r.case_id).push(r.requirement_text);
+                if (!smcReqNewestAt.has(r.case_id)) smcReqNewestAt.set(r.case_id, r.created_at);   // rows arrive newest-first
             });
             smcCancerAliases = new Set((aliasRes.data || []).map(a => a.module_cancer_code));
 
@@ -2299,6 +2400,7 @@
             // the "tie custom plan to official plan" resolution at all).
             await loadSmcSourceAndDuplicateContext(rawCases.map(c => c.patient_id), rawCases.map(c => c.id));
             smcTopupBlockByCase = await loadSmcTopupBlocks(rawCases);
+            await smcLoadLastAttemptTimes(rawCases.map(c => Number(c.id)).filter(Number.isFinite));
             smcCaseRows = rawCases.map(c => buildSmcCaseRow(c, patientById[c.patient_id], resolvePlanForCase(c, officialPlanById, customPlanById)));
             computeSmcDuplicates();
             // Prune selections pointing at ids that no longer exist in the
@@ -3138,6 +3240,7 @@
                         ${renderSmcRecentRequestsStrip(r)}
                         ${r.issues.length ? `<div class="mt-2 space-y-1">${r.issues.map(i => `<div class="text-xs text-amber-800 bg-amber-100 rounded px-2 py-1"><i class="ri-error-warning-line"></i> ${escapeHtml(i)}</div>`).join('')}</div>` : ''}
                         ${r.openRequirements.length ? `<div class="mt-2 space-y-1">${r.openRequirements.map(t => renderSmcRequirementChip(t)).join('')}</div>` : ''}
+                        ${r.staleRequirement ? `<div class="mt-1 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1"><i class="ri-history-line"></i> الخطأ أعلاه سُجّل في ${escapeHtml(String(r.staleRequirementAt || '').slice(0, 16).replace('T', ' '))} — قبل آخر محاولة إرسال (${escapeHtml(String(r.lastAttemptAt || '').slice(0, 16).replace('T', ' '))}) التي لم تسجّل خطأً جديداً، فقد لا يكون هو سبب فشلها الأخير.</div>` : ''}
                     </div>
                 </div>
                 <div class="flex flex-col items-end gap-2">
@@ -4144,10 +4247,17 @@
     }
 
     function applyNotifFeed(feed) {
+        const wasBusy = notifState.prepareActive > 0 || notifState.finalizeActive > 0;
         notifState.prepareActive = Number(feed.prepare_active || 0);
         notifState.prepareWaiting = Number(feed.prepare_waiting || 0);
         notifState.finalizeActive = Number(feed.finalize_active || 0);
         notifState.items = Array.isArray(feed.notifications) ? feed.notifications : [];
+        // a send / sign session just ENDED: every case it touched now has a new last attempt (and maybe a new error), so the list is re-read
+        // once - before, it was re-read a single time 20 s after pressing send, i.e. long before the session finished, and the rows kept
+        // showing the previous attempt's error under the previous tab until someone pressed «تحديث القائمة».
+        if (wasBusy && !(notifState.prepareActive > 0 || notifState.finalizeActive > 0) && !document.hidden && getSection()?.querySelector('#smcResults')) {
+            setTimeout(() => { try { loadSmcSubmissionData(); } catch (_) { /* */ } }, 4000);
+        }
 
         const maxId = notifState.items.reduce((m, n) => Math.max(m, Number(n.id)), 0);
         if (notifState.lastToastId === null) {
