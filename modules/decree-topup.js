@@ -594,6 +594,8 @@
     // SMC status and, for admin letters, the letter text. Built like the entry module: the cases table is the
     // complete list, decree_request_case_export adds status/letter detail, and decree_smc_status_tracking is a
     // best-effort source for plan wording and the letter's committee date. Never blocks the page if one fails.
+    const HIST_TTL_MS = 120000;
+    let histMemo = null;               // { sig, ts, cases } - the last BIG history load, reused for 2 minutes
     async function loadHistory(scope) {
         scope = scope || rows;
         if (scope === rows) { followupsByCand = new Map(); letterDateByCase = new Map(); }
@@ -604,22 +606,49 @@
         const since = dates.length ? `&created_at=gte.${encodeURIComponent(dates[0])}` : '';
 
         const cases = new Map();     // case_id -> merged row
-        for (const ch of chunks(pids, 40)) {
-            const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,created_at,case_status&patient_id=in.(${ch.join(',')})${since}&order=created_at.asc&limit=1000`, { headers });
-            for (const c of res.data || []) cases.set(Number(c.id), { case_id: Number(c.id), patient_id: c.patient_id, created_at: c.created_at, case_status: c.case_status });
-        }
-        try {
-            for (const ch of chunks(pids, 40)) {
-                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_case_export?select=case_id,patient_id,created_at,case_status,attempt_status,smc_status_raw,smc_status_normalized,response_text,reception_display_name,website_request_id&patient_id=in.(${ch.join(',')})${since}&order=created_at.desc&limit=1000`, { headers });
-                const seen = new Set();
-                for (const e of res.data || []) {
-                    const id = Number(e.case_id);
-                    if (seen.has(id)) continue;                       // one row per case (latest first)
-                    seen.add(id);
-                    cases.set(id, { ...(cases.get(id) || {}), ...e, case_id: id });
-                }
+        // ── DB-LOAD GUARD (HAR 14 Nov 2026: 30 calls to decree_request_case_export filtered by patient_id took up to 7 s EACH for ~80 rows,
+        //    i.e. the view was recomputed in full on every call, and the page froze the database for every user) ─────────────────────────
+        //  1) the export view is now read by case_id (the key the view is built on) for ONLY the cases the cheap cases-table query returned,
+        //     never by patient_id;
+        //  2) each patient chunk uses ITS OWN earliest date instead of the oldest date of the whole page;
+        //  3) a big full load is remembered for 2 minutes, so «تحديث» / «مزامنة» do not repeat all of it;
+        //  4) circuit breaker: when one export call is slow (> 4 s) or fails, the remaining ones are skipped (status detail is partial) - the
+        //     page never keeps hammering a database that is already struggling.
+        const big = scope.length > 60;
+        const sig = pids.join(',') + '|' + (dates[0] || '');
+        if (big && histMemo && histMemo.sig === sig && Date.now() - histMemo.ts < HIST_TTL_MS) {
+            histMemo.cases.forEach((v, k) => cases.set(k, v));
+        } else {
+            const earliest = new Map();                                // patient id -> earliest request date of its entries
+            for (const r of scope) {
+                const d = r.request_created_at || r.request_submitted_at || r.detected_at; if (r.patient_id == null || !d) continue;
+                if (!earliest.has(r.patient_id) || d < earliest.get(r.patient_id)) earliest.set(r.patient_id, d);
             }
-        } catch (e) { console.warn('[decree-topup] decree_request_case_export not available - status detail limited', e); }
+            const ordered = [...pids].sort((a, b) => String(earliest.get(a) || '').localeCompare(String(earliest.get(b) || '')));
+            for (const ch of chunks(ordered, 40)) {
+                const first = ch.map(p => earliest.get(p)).filter(Boolean).sort()[0];
+                const sinceCh = first ? `&created_at=gte.${encodeURIComponent(first)}` : '';
+                const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_cases?select=id,patient_id,created_at,case_status&patient_id=in.(${ch.join(',')})${sinceCh}&order=created_at.asc&limit=1000`, { headers });
+                for (const c of res.data || []) cases.set(Number(c.id), { case_id: Number(c.id), patient_id: c.patient_id, created_at: c.created_at, case_status: c.case_status });
+            }
+            let slowStop = false;
+            try {
+                for (const ch of chunks([...cases.keys()], 100)) {
+                    if (slowStop) break;
+                    const t0 = Date.now();
+                    const res = await axios.get(`${SUPABASE_URL}/rest/v1/decree_request_case_export?select=case_id,patient_id,created_at,case_status,attempt_status,smc_status_raw,smc_status_normalized,response_text,reception_display_name,website_request_id&case_id=in.(${ch.join(',')})&order=created_at.desc&limit=1000`, { headers, timeout: 20000 });
+                    const seen = new Set();
+                    for (const e of res.data || []) {
+                        const id = Number(e.case_id);
+                        if (seen.has(id)) continue;                       // one row per case (latest first)
+                        seen.add(id);
+                        cases.set(id, { ...(cases.get(id) || {}), ...e, case_id: id });
+                    }
+                    if (Date.now() - t0 > 4000) { slowStop = true; console.warn('[decree-topup] export view is slow (' + (Date.now() - t0) + ' ms) - remaining status detail skipped to protect the database'); }
+                }
+            } catch (e) { console.warn('[decree-topup] decree_request_case_export not available - status detail limited', e); }
+            if (big && !slowStop) histMemo = { sig, ts: Date.now(), cases: new Map(cases) };
+        }
 
         // best effort: plan wording for requests without a saved plan + the admin letter's committee date
         const wantTracking = new Set(scope.map(r => Number(r.source_case_id)));
