@@ -254,6 +254,11 @@
     const PROTO_COMPONENTS = { hormonal: ['h'], zoladex: ['z'], hormonal_zoladex: ['h', 'z'], tamoxifen: ['h'], aromasin: ['h'], tamoxifen_zoladex: ['h', 'z'] };
     // «القرار السابق شامل» and NO earlier decree of the same plan: the letter points at a DIFFERENT plan's decree -> the operator decides
     const isInclNoPrev = r => kindOf(r) === 'PREV_INCLUSIVE' && isNoPrevious(r);
+    // «سابق شامل» whose evidence run FAILED / needs review / is pending although the patient has NO decree of the same plan on SMC (the lookup is done,
+    // nobody typed decrees by hand): there is nothing to attach, so a plain request must be possible exactly like the «NO_PREVIOUS_DECREE» case.
+    const noSamePlanDecree = r => { const ds = lookupByCand.get(r.id) || []; return r.lookup_status === 'DONE' && (ds.length > 0 || heavyDone.has(r.id)) && !ds.some(d => planMatch(r, d, true)); };
+    const canPlain = r => kindOf(r) === 'PREV_INCLUSIVE' && isOpenStatus(r) && !r.topup_case_id && !hasManualInput(r)
+        && (isInclNoPrev(r) || (!['READY', 'FETCHING'].includes(r.evidence_status) && noSamePlanDecree(r)));
     const isContinuous = r => CONTINUOUS_PROTOCOLS.includes(String((r && r.protocol_key) || '').toLowerCase());
     const NO_PREVIOUS_PREFIX = 'لا يوجد قرار سابق';
     // ID-card letters: the new card should be added through «ملف المريض», but that is a WARNING, never a wall. Same wording as
@@ -1028,7 +1033,7 @@
         const actions = [];
         if (!done && !parked) {
             if (kind !== 'ID_CARD' && r.evidence_status !== 'FETCHING') actions.push(`<button data-act="retry-ev" data-id="${r.id}" class="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200">${kind === 'PREV_REPORT' ? 'إعادة طلب التقرير' : 'إعادة طلب الفواتير (استبدال القديمة)'}</button>`);
-            if (isInclNoPrev(r) && !r.topup_case_id) actions.push(`<button data-act="create-plain" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white" title="لا يوجد قرار سابق لنفس الخطة: يُنشأ طلب عادي بلا فواتير مرفقة">إعادة الطلب كطلب عادي</button>`);
+            if (canPlain(r)) actions.push(`<button data-act="create-plain" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white" title="لا يوجد قرار سابق لنفس الخطة: يُنشأ طلب عادي بلا فواتير مرفقة">إعادة الطلب كطلب عادي</button>`);
             if (idCardWaiting(r) && !isReady(r)) actions.push(`<button data-act="create-anyway" data-id="${r.id}" class="px-3 py-1.5 rounded bg-amber-500 text-white hover:bg-amber-600" title="تنبيه فقط: سيُرسل الطلب بملف المريض الحالي">إنشاء الطلب رغم التنبيه</button>`);
             if (isReady(r) && !r.topup_case_id) actions.push(`<button data-act="create-retry" data-id="${r.id}" class="px-3 py-1.5 rounded bg-emerald-600 text-white">${isTopupLike(kind) ? (kind === 'TOPUP' ? 'إنشاء طلب التجديد' : 'إنشاء الطلب من جديد (سابق شامل)') : 'إنشاء الطلب من جديد'}</button>`);
             if (replacesInvoices(r) && invs.some(i => i.doc_kind !== 'PREV_REPORT')) actions.push(`<button data-act="clear-inv" data-id="${r.id}" class="px-3 py-1.5 rounded bg-rose-50 text-rose-800 hover:bg-rose-100" title="يحذف الفواتير المخزنة (ملفات + سجلات) لهذه الحالة">حذف الفواتير</button>`);
@@ -1545,7 +1550,7 @@
     async function createRetry(id, bulk, plain, force, again) {
         const r = byId(id);
         const forced = !!force && idCardWaiting(r || {});
-        if (!r || !(isReady(r) || (plain && isInclNoPrev(r)) || forced || again)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
+        if (!r || !(isReady(r) || (plain && canPlain(r)) || forced || again)) return bulk ? 'skip' : toast('الحالة غير جاهزة بعد', 'error');
         // v10: never a second request for a duplicate letter, an already-served plan, or a plan that has a request still pending
         if (!again) {
             const why = familyBlock(r);
@@ -1590,9 +1595,14 @@
             res = await rpc('create_decree_request_case_v2', { ...body, p_force_duplicate: true });
         }
         if (!res?.case_id || res?.duplicate) throw new Error('لم يتم إنشاء طلب التجديد (مكرر)');
-        await rpc('topup_link_case', { p_id: Number(id), p_case_id: Number(res.case_id) });
+        if (plain && !isInclNoPrev(r)) {
+            // evidence did not come back as «no previous decree» (e.g. FAILED): linking would leave the letter «incomplete» for the send gate, so the letter is closed instead
+            await rpc('topup_resolve', { p_id: Number(id), p_note: `أُعيد الطلب كطلب عادي — طلب #${res.case_id} (لا يوجد قرار سابق لنفس الخطة)` });
+        } else {
+            await rpc('topup_link_case', { p_id: Number(id), p_case_id: Number(res.case_id) });
+        }
         if (bulk) return 'created';
-        toast(`تم إنشاء الطلب #${res.case_id} وربطه. أرسله من وحدة إرسال طلبات SMC${forced ? ' — سيظهر لك التنبيه هناك ويكفي أن توافق عليه' : ''}.`, 'success');
+        toast(`تم إنشاء الطلب #${res.case_id}${plain && !isInclNoPrev(r) ? ' وأُغلق الخطاب' : ' وربطه'}. أرسله من وحدة إرسال طلبات SMC${forced ? ' — سيظهر لك التنبيه هناك ويكفي أن توافق عليه' : ''}.`, 'success');
     }
 
     async function fetchNow() {
