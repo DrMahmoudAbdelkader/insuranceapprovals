@@ -96,7 +96,7 @@
     // ── triage (migration 14, view decree_topup_triage): which letters still NEED a new request ──────────────────────
     //  covered  = no new request needed:  a NEWER letter exists for the same plan (only the newest letter is worked) /
     //             a later request of the same plan got «قرار نهائي» / a later request was already requested and is under review
-    //  enough   = a still-open decree of the same plan already has value for one or more doses (TOPUP / سابق شامل only)
+    //  enough   = a decree of the same plan (open OR closed) whose real value left covers one or more doses (TOPUP / سابق شامل only)
     //  waiting  = a READY_TO_SUBMIT request is linked to the letter: it goes through the top-up logic when it is submitted
     //  Every work-queue tab below shows ONLY what really needs re-requesting.
     let triageByCand = new Map();      // candidate id -> row of decree_topup_triage
@@ -128,7 +128,11 @@
     //  Same 1 % tolerance as topup_resolution.py. The DB triage view (migration 14) is kept as an additional source.
     const SUPPORTIVE_DOSE_VALUE = 500;
     const SUFFICIENT_TOL = 0.01;
-    const SUPPORTIVE_PLAN_RE = /وقايه العظام|معالجه العظام|زيلودرونيك|زوليدرونيك|zoledron|دينوزوماب|دينوسوماب|denosumab|العلاج المساعد/;
+    // A decree's «الحالة» (مفتوح / مغلق) is deliberately NOT a condition: «المتبقي الحقيقي» already = value left on the site − bills closed while it
+    // was closed and not yet registered, so open or closed it is the real value left. Only an EXPIRED («تجاوز المدة») or STOPPED decree is
+    // skipped, because nothing can be dispensed on it any more. Set true to count an expired decree's remaining value too.
+    const SUFFICIENT_IGNORE_EXPIRY = false;
+    const SUPPORTIVE_PLAN_RE = /تدعيم|وقايه العظام|معالجه العظام|زيلودرونيك|زوليدرونيك|zoledron|دينوزوماب|دينوسوماب|denosumab|العلاج المساعد/;
     const AUTO_RESOLVED_PREFIX = 'تم الحل تلقائياً';
     const BASIS_AR = { supportive: 'حد الجرعة للقرارات التدعيمية', fixed: 'حد الصرف الواحد للبروتوكول', avg: 'متوسط سعر الجرعة من الصرف السابق' };
     let priceByCand = new Map();       // candidate id -> row of decree_topup_dose_price (migration 16)
@@ -161,10 +165,16 @@
             const hits = [];
             for (const d of ds) {
                 if (!planMatch(r, d, incl)) continue;      // same plan / plan FAMILY (+ hormonal/Zoladex overlap for TOPUP)
-                if (d.flag === 'expired' || d.flag === 'stopped') continue;
-                if (d.expiry_date && String(d.expiry_date).slice(0, 10) < today) continue;
+                if (d.flag === 'stopped') continue;
+                if (!SUFFICIENT_IGNORE_EXPIRY) {
+                    if (d.flag === 'expired') continue;
+                    if (d.expiry_date && String(d.expiry_date).slice(0, 10) < today) continue;
+                }
                 const dd = d.decree_date ? String(d.decree_date).slice(0, 10) : '';
-                if (day0 && (!dd || dd <= day0)) continue;                                           // must be issued AFTER the request that got the letter
+                // TOPUP (renewal at the end of the period): the usable decree is the one issued AFTER the request that got the letter.
+                // «القرار السابق شامل»: the decree the letter points at is OLDER than the declined request BY DEFINITION, so there is no
+                // date condition - only «same plan», «not expired / stopped» and «enough value left» (open or closed status never matters).
+                if (!incl && day0 && (!dd || dd <= day0)) continue;
                 const raw = d.real_value_left ?? d.value_left_website;
                 if (raw === null || raw === undefined || raw === '') continue;
                 const left = Number(raw);
