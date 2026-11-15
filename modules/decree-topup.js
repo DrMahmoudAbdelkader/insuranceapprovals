@@ -72,8 +72,20 @@
     const DUP_PREFIX = 'مكرر — خطاب أحدث لنفس المريض والخطة';
     const FAMILY_OK_PREFIX = 'مُغلق تلقائياً — حُلّ بقرار/طلب آخر لنفس الخطة';
     const FAMILY_IGNORE_DOSE_COUNT = true;       // false: 4 and 6 doses are different plans (same switch as TOPUP_FAMILY_IGNORE_DOSE_COUNT)
-    const dupClosed = r => r.status === 'DISMISSED' && String(r.evidence_message || '').startsWith(DUP_PREFIX);
-    const familyClosed = r => r.status === 'RESOLVED' && String(r.evidence_message || '').startsWith(FAMILY_OK_PREFIX);
+    // v11: AUTO-CLOSE. The page itself now closes (through the existing topup_dismiss / topup_resolve_many RPCs) every older letter of the
+    // same patient + plan family, every plan already served, and every entry whose decree has enough value left — no manual step.
+    // The marker text is searched in evidence_message AND notes (whichever column the RPC writes the reason into), and the kind is also
+    // remembered in localStorage so the classification survives even if the RPC stores the reason somewhere this page does not read.
+    const AUTO_STORE_KEY = 'decreeTopupAutoMarks';
+    const AUTO_ON_KEY = 'decreeTopupAutoClose';
+    const autoMarks = new Map();
+    try { Object.entries(JSON.parse(localStorage.getItem(AUTO_STORE_KEY) || '{}')).forEach(([k, v]) => autoMarks.set(Number(k), v)); } catch (e) { /* ignore */ }
+    const saveAutoMarks = () => { try { localStorage.setItem(AUTO_STORE_KEY, JSON.stringify(Object.fromEntries(autoMarks))); } catch (e) { /* ignore */ } };
+    let autoOn = true;
+    try { autoOn = localStorage.getItem(AUTO_ON_KEY) !== '0'; } catch (e) { /* ignore */ }
+    const markText = r => `${String(r.evidence_message || '')} | ${String(r.notes || '')}`;
+    const dupClosed = r => ['DISMISSED', 'RESOLVED'].includes(r.status) && (markText(r).includes(DUP_PREFIX) || autoMarks.get(Number(r.id)) === 'DUP');
+    const familyClosed = r => r.status === 'RESOLVED' && (markText(r).includes(FAMILY_OK_PREFIX) || autoMarks.get(Number(r.id)) === 'FAMILY');
     function planFamily(text) {
         let t = String(text || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
         t = t.replace(/\([^)]*شامل[^)]*\)/g, ' ');                                     // «(شامل المتابعه والتحاليل)»
@@ -139,7 +151,7 @@
     let protoCutoff = new Map();       // protocol_key -> fixed one-dose limit (decree_topup_protocols.value_cutoff)
     let retriesByCand = new Map();     // candidate id -> rows of decree_topup_retry_cases (migration 16): every request filed for the letter
     const sufCache = new Map();        // cleared after every data load
-    const autoResolved = r => r.status === 'RESOLVED' && String(r.evidence_message || '').startsWith(AUTO_RESOLVED_PREFIX);
+    const autoResolved = r => r.status === 'RESOLVED' && !dupClosed(r) && !familyClosed(r) && (markText(r).includes(AUTO_RESOLVED_PREFIX) || autoMarks.get(Number(r.id)) === 'ENOUGH');
     const isSupportive = r => SUPPORTIVE_PLAN_RE.test(normAr(r.plan_text)) || /support/i.test(String(r.protocol_key || '')) || /تدعيمي|مساعد/.test(normAr(r.protocol_label_ar));
     function doseCutoff(r) {
         if (isSupportive(r)) return { value: SUPPORTIVE_DOSE_VALUE, basis: 'supportive' };
@@ -213,7 +225,7 @@
         { key: 'recancel', label: '↻ الطلب المرتبط أُلغي — أعد الطلب', test: r => retryAction(r) },
         { key: 'waiting', label: 'طلب جاهز للإرسال (لم يتم ارساله بعد)', test: r => waitingReady(r) && !enoughValue(r) },
         { key: 'submitted', label: 'تم إرسال الطلب — متابعة', test: r => r.status === 'SUBMITTED' && !cancelledRetry(r) && !enoughValue(r) },
-        { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' && !autoResolved(r) && !familyClosed(r) },
+        { key: 'resolved', label: 'تم الحل (مغلقة)', test: r => r.status === 'RESOLVED' && !autoResolved(r) && !familyClosed(r) && !dupClosed(r) },
         { key: 'covered', label: 'سبق التعامل معها (لا تحتاج طلباً)', test: r => !!coveredReason(r) },
         { key: 'parked', label: 'مؤجل / مستبعد', test: r => (r.status === 'WAIT_FOR_EXPIRY' || r.status === 'DISMISSED') && !dupClosed(r) },
         { key: 'all', label: 'الكل', test: () => true }
@@ -310,8 +322,32 @@
         req_asc: ['تاريخ الطلب — الأقدم أولاً', (a, b) => toMs(reqDate(a)) - toMs(reqDate(b))],
         protocol: ['البروتوكول', (a, b) => String(a.protocol_label_ar || 'ي').localeCompare(String(b.protocol_label_ar || 'ي'), 'ar') || toMs(letterDate(b)) - toMs(letterDate(a))],
         patient: ['اسم المريض', (a, b) => String(a.patient_name || '').localeCompare(String(b.patient_name || ''), 'ar')],
-        detected_desc: ['تاريخ الرصد — الأحدث أولاً', (a, b) => toMs(b.detected_at) - toMs(a.detected_at)]
+        detected_desc: ['تاريخ الرصد — الأحدث أولاً', (a, b) => toMs(b.detected_at) - toMs(a.detected_at)],
+        // v11: every part of an entry can now be sorted on, so a whole group can be ticked and acted on together
+        plan: ['الخطة (مجمّعة بحسب عائلة الخطة)', (a, b) => planFamily(a.plan_text).localeCompare(planFamily(b.plan_text), 'ar') || toMs(letterDate(b)) - toMs(letterDate(a))],
+        nid: ['الرقم القومي', (a, b) => String(a.national_id || '').localeCompare(String(b.national_id || ''))],
+        patient_plan: ['المريض ثم الخطة (لإظهار المكرر متجاوراً)', (a, b) => String(a.patient_name || '').localeCompare(String(b.patient_name || ''), 'ar') || planFamily(a.plan_text).localeCompare(planFamily(b.plan_text), 'ar') || toMs(letterDate(b)) - toMs(letterDate(a))],
+        evidence: ['حالة الفواتير / التقرير', (a, b) => String(EVIDENCE_AR[a.evidence_status] || a.evidence_status || 'ي').localeCompare(String(EVIDENCE_AR[b.evidence_status] || b.evidence_status || 'ي'), 'ar')],
+        status: ['حالة الإدخال', (a, b) => String(STATUS_AR[a.status] || a.status || '').localeCompare(String(STATUS_AR[b.status] || b.status || ''), 'ar')],
+        remaining_asc: ['الجرعات المتبقية — الأقل أولاً', (a, b) => (Number(a.cycles_remaining ?? 1e9)) - (Number(b.cycles_remaining ?? 1e9))],
+        remaining_desc: ['الجرعات المتبقية — الأكثر أولاً', (a, b) => (Number(b.cycles_remaining ?? -1)) - (Number(a.cycles_remaining ?? -1))],
+        left_desc: ['المتبقي الحقيقي في قرار نفس الخطة — الأكبر أولاً', (a, b) => bestLeft(b) - bestLeft(a)],
+        left_asc: ['المتبقي الحقيقي في قرار نفس الخطة — الأصغر أولاً', (a, b) => bestLeft(a) - bestLeft(b)],
+        req_no: ['رقم الطلب المرفوض', (a, b) => Number(b.request_number || 0) - Number(a.request_number || 0)],
+        file_no: ['رقم ملف المريض', (a, b) => String(a.patient_file_number || '').localeCompare(String(b.patient_file_number || ''), undefined, { numeric: true })],
+        linked_status: ['حالة الطلب المرتبط', (a, b) => String(a.topup_case_status || 'ي').localeCompare(String(b.topup_case_status || 'ي'))]
     };
+    // highest «المتبقي الحقيقي» among the patient's decrees of the SAME plan (family) — used by the sort and by the «قيمة» filters
+    function bestLeft(r) {
+        let best = -1e12;
+        for (const d of (lookupByCand.get(r.id) || [])) {
+            if (!(d.match_kind || famSame(r.plan_text, d.description))) continue;
+            const v = Number(d.real_value_left ?? d.value_left_website);
+            if (isFinite(v) && v > best) best = v;
+        }
+        return best;
+    }
+    const daysSince = v => { const t = toMs(v); return t ? Math.floor((Date.now() - t) / 86400000) : null; };
     const EVIDENCE_AR = {
         PENDING: 'بانتظار الطلب', FETCHING: 'جارٍ الطلب', READY: 'جاهزة', NEEDS_REVIEW: 'تحتاج مراجعة',
         NO_PREVIOUS_DECREE: 'لا يوجد قرار سابق', NEEDS_PROTOCOL: 'يلزم تحديد البروتوكول', FAILED: 'فشل الطلب', REPORT_PENDING: 'بانتظار طلب التقرير'
@@ -327,11 +363,13 @@
     let letterDateByCase = new Map();  // source case id -> committee date of the admin letter
     let busy = false;
     let sortKey = 'letter_desc';
+    let sortKey2 = '';                 // optional secondary sort (v11)
     const selected = new Set();        // candidate ids ticked for a bulk action
     let visibleIds = [];               // ids shown in the current tab/filter view
     let trackFilter = 'all';
     let coverFilter = 'all';          // reason chip inside the «سبق التعامل معها» tab
-    const F = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' };
+    const F = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '', plan: '', evidence: '', ageMin: '', ageMax: '', leftMin: '', leftMax: '', linked: '' };
+    const FILTER_DEFAULTS = { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '', plan: '', evidence: '', ageMin: '', ageMax: '', leftMin: '', leftMax: '', linked: '' };
     let lookupByCand = new Map();      // candidate id -> decrees read from SMC (decree_topup_lookup_view)
     let manualByCand = new Map();      // candidate id -> requests filed BY HAND on the SMC website, still pending (migration 15, topup_live_checks.py)
     let liveByCand = new Map();        // candidate id -> decree_topup_live_state row (last manual-request / ID-card check)
@@ -356,9 +394,33 @@
                 .some(x => String(x ?? '').toLowerCase().includes(q)))
             && (activeKind !== 'TOPUP' || !F.protocol || (F.protocol === '__none' ? !r.protocol_key : r.protocol_key === F.protocol))
             && inRange(reqDate(r), F.reqFrom, F.reqTo)
-            && inRange(letterDate(r), F.letFrom, F.letTo));
+            && inRange(letterDate(r), F.letFrom, F.letTo)
+            && (!F.plan || planFamily(r.plan_text) === F.plan)
+            && (!F.evidence || r.evidence_status === F.evidence)
+            && (!F.linked || (F.linked === 'yes' ? !!r.topup_case_id : !r.topup_case_id))
+            && ageOk(r) && leftOk(r));
     }
-    const sortRows = list => [...list].sort(SORTS[sortKey][1]);
+    // letter age in days (since the admin-letter date) and the real value left in a same-plan decree
+    function ageOk(r) {
+        if (F.ageMin === '' && F.ageMax === '') return true;
+        const d = daysSince(letterDate(r));
+        if (d === null) return false;
+        if (F.ageMin !== '' && d < Number(F.ageMin)) return false;
+        if (F.ageMax !== '' && d > Number(F.ageMax)) return false;
+        return true;
+    }
+    function leftOk(r) {
+        if (F.leftMin === '' && F.leftMax === '') return true;
+        const v = bestLeft(r);
+        if (v < -1e11) return false;                       // no same-plan decree read yet
+        if (F.leftMin !== '' && v < Number(F.leftMin)) return false;
+        if (F.leftMax !== '' && v > Number(F.leftMax)) return false;
+        return true;
+    }
+    const sortRows = list => {
+        const f1 = SORTS[sortKey][1], f2 = sortKey2 && SORTS[sortKey2] ? SORTS[sortKey2][1] : null;
+        return [...list].sort((a, b) => f1(a, b) || (f2 ? f2(a, b) : 0));
+    };
 
     global[READY_FLAG] = true;
 
@@ -550,7 +612,7 @@
             groups.get(k).push(r);
         }
         for (const g of groups.values()) {
-            if (!g.some(isOpenStatus)) continue;                                   // nothing left to decide in this family
+            if (g.length < 2) continue;                                            // a lone letter has no family to resolve (v11: older SUBMITTED ones are closed too)
             const sorted = [...g].sort((a, b) => toMs(letterDate(b)) - toMs(letterDate(a)) || Number(b.id) - Number(a.id));
             const lead = sorted[0], sibs = sorted.slice(1);
             const fam = planFamily(lead.plan_text);
@@ -583,7 +645,7 @@
             }
             for (const m of g) {
                 if (!isOpenStatus(m)) {
-                    if (m.id !== lead.id && isOpenStatus(lead)) next.set(m.id, { role: 'OLDER', leadId: lead.id });    // history / tracked: only blocks a duplicate resubmission
+                    if (m.id !== lead.id && !dupClosed(m) && (isOpenStatus(lead) || m.status === 'SUBMITTED')) next.set(m.id, { role: 'OLDER', leadId: lead.id });    // history / tracked: blocks a duplicate resubmission; a rejected SUBMITTED one is auto-closed (autoSweep)
                     continue;
                 }
                 if (success) next.set(m.id, { role: 'SERVED', leadId: lead.id, text: success.text });
@@ -604,6 +666,78 @@
         return null;
     }
     const olderTracked = r => { const f = famOf(r); return !!f && f.role === 'OLDER'; };
+
+    // ── v11: AUTO-SWEEP ───────────────────────────────────────────────────────────────────────────────────────────────
+    //  Runs after every load (when «إغلاق تلقائي» is on). It closes, with no click:
+    //   1. DUP     older letters of the same patient + plan family when a newer letter exists (open ones, and SUBMITTED ones whose
+    //              tracked request came back rejected with an admin letter — i.e. the newer letter IS the answer to it);
+    //   2. FAMILY  letters whose plan was already served by a later «قرار نهائي» / a decree issued after the request;
+    //   3. ENOUGH  open letters of the patient whose same-plan decree has enough value left for at least one dose.
+    //  Re-open is always available; a re-opened entry is remembered (noAuto) and never auto-closed again.
+    const NOAUTO_KEY = 'decreeTopupNoAuto';
+    const noAuto = new Set();
+    try { JSON.parse(localStorage.getItem(NOAUTO_KEY) || '[]').forEach(x => noAuto.add(Number(x))); } catch (e) { /* ignore */ }
+    const saveNoAuto = () => { try { localStorage.setItem(NOAUTO_KEY, JSON.stringify([...noAuto])); } catch (e) { /* ignore */ } };
+    const releaseAuto = ids => { ids.forEach(i => { noAuto.add(Number(i)); autoMarks.delete(Number(i)); }); saveNoAuto(); saveAutoMarks(); };
+    let sweeping = false;
+    const sweepTried = new Set();
+    function sweepPlan() {
+        const dup = [], served = [], enough = [];
+        for (const r of rows) {
+            const id = Number(r.id);
+            if (!isTopupLike(kindOf(r)) || sweepTried.has(id) || noAuto.has(id) || lockedIds.has(id) || !heavyDone.has(r.id)) continue;
+            const f = famOf(r);
+            const open = isOpenStatus(r) && !r.topup_case_id;
+            if (open && f && f.role === 'SUPERSEDED') dup.push(r);
+            else if (open && f && f.role === 'SERVED') served.push(r);
+            else if (r.status === 'SUBMITTED' && f && f.role === 'OLDER' && trackOutcome(trackedCase(r), r).k === 'rejected') dup.push(r);
+            else if (open && !autoResolved(r) && enoughValue(r)) enough.push(r);
+        }
+        return { dup, served, enough };
+    }
+    async function poolRun(items, fn, n) {
+        let i = 0, ok = 0;
+        const errs = [];
+        await Promise.all(Array.from({ length: Math.min(n || 5, items.length) }, async () => {
+            while (i < items.length) {
+                const it = items[i++];
+                try { await fn(it); ok++; } catch (e) { errs.push(errText(e)); }
+            }
+        }));
+        return { ok, errs };
+    }
+    async function autoSweep() {
+        if (!autoOn || sweeping || busy) return;
+        const { dup, served, enough } = sweepPlan();
+        if (!dup.length && !served.length && !enough.length) return;
+        sweeping = true;
+        const changed = [];
+        let nDup = 0, nFam = 0, nEnough = 0;
+        const errs = [];
+        try {
+            [...dup, ...served, ...enough].forEach(r => sweepTried.add(Number(r.id)));
+            const a = await poolRun(dup, async r => {
+                const why = `${DUP_PREFIX} (إدخال #${(famOf(r) || {}).leadId}) — أُغلق تلقائياً`;
+                try { await rpc('topup_dismiss', { p_id: Number(r.id), p_reason: why }); }
+                catch (e) { await rpc('topup_resolve', { p_id: Number(r.id), p_note: why }); }      // e.g. a SUBMITTED entry cannot be dismissed
+                autoMarks.set(Number(r.id), 'DUP'); changed.push(Number(r.id));
+            });
+            const b = await poolRun(served, async r => {
+                await rpc('topup_resolve', { p_id: Number(r.id), p_note: `${FAMILY_OK_PREFIX}: ${(famOf(r) || {}).text || ''}` });
+                autoMarks.set(Number(r.id), 'FAMILY'); changed.push(Number(r.id));
+            });
+            const c = await poolRun(enough, async r => {
+                await rpc('topup_resolve', { p_id: Number(r.id), p_note: `${AUTO_RESOLVED_PREFIX} — ${sufficiencyText(sufficiency(r))}`.slice(0, 900) });
+                autoMarks.set(Number(r.id), 'ENOUGH'); changed.push(Number(r.id));
+            });
+            nDup = a.ok; nFam = b.ok; nEnough = c.ok;
+            errs.push(...a.errs, ...b.errs, ...c.errs);
+            saveAutoMarks();
+        } finally { sweeping = false; }
+        if (nDup + nFam + nEnough) toast(`إغلاق تلقائي: ${nDup} خطاب مكرر/أقدم · ${nFam} خطة سبق حلّها · ${nEnough} قيمة كافية للصرف`, 'success');
+        if (errs.length) { console.warn('[decree-topup] auto-sweep errors', errs); toast(`تعذّر إغلاق ${errs.length} حالة تلقائياً: ${errs[0]}`, 'error'); }
+        if (changed.length) { await refresh(false, changed); }
+    }
 
     // Later requests for the same patient (everything created AFTER the declined request), each with its live
     // SMC status and, for admin letters, the letter text. Built like the entry module: the cases table is the
@@ -698,6 +832,7 @@
             render();
             if (anyLookupActive() && Date.now() > pollUntil) pollUntil = Date.now() + 12 * 60 * 1000;
             schedulePoll();
+            setTimeout(() => { autoSweep().catch(e => console.warn('[decree-topup] auto-sweep', e)); }, 400);   // v11: close duplicates / served / enough-value entries with no click
             if (manual) toast('تم تحديث البيانات', 'success');
         } catch (e) {
             const s = section();
@@ -713,11 +848,20 @@
         if (!s) return;
         const protoOpts = protocols.map(p => `<option value="${esc(p.protocol_key)}" ${F.protocol === p.protocol_key ? 'selected' : ''}>${esc(p.label_ar)}</option>`).join('');
         const inp = 'border rounded px-2 py-1 text-sm bg-white';
+        // plan families present in this group (with how many entries each) -> one click filters every letter of a plan
+        const famCount = new Map();
+        for (const r of rowsOfKind()) { const f = planFamily(r.plan_text); if (!f) continue; const e = famCount.get(f) || { n: 0, label: r.plan_text }; e.n++; famCount.set(f, e); }
+        const planOpts = [...famCount.entries()].sort((a, b) => b[1].n - a[1].n)
+            .map(([f, e]) => `<option value="${esc(f)}" ${F.plan === f ? 'selected' : ''}>${esc(String(e.label || f).slice(0, 70))} (${e.n})</option>`).join('');
+        const evOpts = Object.entries(EVIDENCE_AR).map(([k, v]) => `<option value="${k}" ${F.evidence === k ? 'selected' : ''}>${esc(v)}</option>`).join('');
+        const sortOpts = sel => Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v[0]}</option>`).join('');
         s.innerHTML = `
         <div dir="rtl" class="p-4 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-xl font-bold">${TITLE}</h2>
-            <div class="flex gap-2">
+            <div class="flex gap-2 items-center">
+              <label class="inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white cursor-pointer text-sm" title="يُغلق النظام تلقائياً: الخطابات الأقدم لنفس المريض والخطة، والخطط التي سبق حلّها، والحالات التي تكفي قيمة قرارها. يمكنك إعادة فتح أي حالة وعندها لا تُغلق تلقائياً مرة أخرى.">
+                <input type="checkbox" data-act="auto-toggle" ${autoOn ? 'checked' : ''}> إغلاق تلقائي</label>
               <button data-act="refresh" class="px-3 py-2 rounded-lg bg-gray-100 hover:bg-gray-200">تحديث</button>
               <button data-act="sync-id" class="px-3 py-2 rounded-lg bg-amber-100 text-amber-900 hover:bg-amber-200" title="يقرأ سجل «ملف المريض» لأصحاب خطابات البطاقة المفتوحة فقط، ويصحّح تلقائياً من أُضيفت لهم بطاقة بعد تاريخ الخطاب">🔄 مزامنة البطاقات</button>
               <button data-act="fetch-now" class="px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700" title="يشغّل: فحص قرارات المريض ← طلب تقارير القرارات السابقة ← طلب الفواتير الموقّعة">تشغيل الطلب الآن</button>
@@ -729,7 +873,15 @@
           <div class="border rounded-xl p-3 bg-slate-50 space-y-2">
             <div class="flex flex-wrap items-end gap-3">
               <label class="text-xs">ترتيب حسب
-                <select data-flt="sort" class="block ${inp}">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === sortKey ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></label>
+                <select data-flt="sort" class="block ${inp}">${sortOpts(sortKey)}</select></label>
+              <label class="text-xs">ثم حسب
+                <select data-flt="sort2" class="block ${inp}"><option value="">—</option>${sortOpts(sortKey2)}</select></label>
+              <label class="text-xs">الخطة
+                <select data-flt="plan" class="block ${inp}" style="max-width:260px"><option value="">كل الخطط</option>${planOpts}</select></label>
+              <label class="text-xs">حالة الفواتير
+                <select data-flt="evidence" class="block ${inp}"><option value="">الكل</option>${evOpts}</select></label>
+              <label class="text-xs">الطلب المرتبط
+                <select data-flt="linked" class="block ${inp}"><option value="">الكل</option><option value="yes" ${F.linked === 'yes' ? 'selected' : ''}>له طلب مرتبط</option><option value="no" ${F.linked === 'no' ? 'selected' : ''}>بلا طلب مرتبط</option></select></label>
               <label class="text-xs" style="${isTopupLike(activeKind) ? '' : 'display:none'}">البروتوكول
                 <select data-flt="protocol" class="block ${inp}"><option value="">الكل</option>${protoOpts}<option value="__none" ${F.protocol === '__none' ? 'selected' : ''}>بدون بروتوكول</option></select></label>
               <label class="text-xs">بحث (اسم / رقم قومي / رقم الطلب)
@@ -740,6 +892,10 @@
               <label class="text-xs">إلى<input data-flt="reqTo" type="date" value="${esc(F.reqTo)}" class="block ${inp}"></label>
               <label class="text-xs">تاريخ الخطاب من<input data-flt="letFrom" type="date" value="${esc(F.letFrom)}" class="block ${inp}"></label>
               <label class="text-xs">إلى<input data-flt="letTo" type="date" value="${esc(F.letTo)}" class="block ${inp}"></label>
+              <label class="text-xs">عمر الخطاب (يوم) من<input data-flt="ageMin" type="number" min="0" value="${esc(F.ageMin)}" class="block w-24 ${inp}"></label>
+              <label class="text-xs">إلى<input data-flt="ageMax" type="number" min="0" value="${esc(F.ageMax)}" class="block w-24 ${inp}"></label>
+              <label class="text-xs">المتبقي الحقيقي من<input data-flt="leftMin" type="number" value="${esc(F.leftMin)}" class="block w-28 ${inp}"></label>
+              <label class="text-xs">إلى<input data-flt="leftMax" type="number" value="${esc(F.leftMax)}" class="block w-28 ${inp}"></label>
               <button data-act="reset-filters" class="px-3 py-1.5 rounded bg-gray-200 hover:bg-gray-300 text-sm">مسح الفلاتر</button>
             </div>
           </div>
@@ -1061,7 +1217,7 @@
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
               <label class="inline-flex items-center gap-1 text-xs text-indigo-700 mb-1 cursor-pointer"><input type="checkbox" data-act="sel" data-id="${r.id}" ${selected.has(r.id) ? 'checked' : ''}> تحديد</label>
-              <div class="font-bold">${esc(r.patient_name || '—')} <span class="text-gray-500 font-normal text-sm">${esc(r.national_id || '')}</span></div>
+              <div class="font-bold">${esc(r.patient_name || '—')} ${r.national_id ? `<button type="button" data-act="copy-nid" data-value="${esc(r.national_id)}" title="نسخ الرقم القومي" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200"><i class="ri-file-copy-line"></i> ${esc(r.national_id)}</button>` : ''}</div>
               <div class="text-xs text-gray-600">طلب مرفوض #${esc(r.request_number || '')} · ${isTopupLike(kind) ? esc((kind === 'PREV_INCLUSIVE' ? 'سابق شامل · ' : '') + (r.protocol_label_ar || 'بدون بروتوكول')) : esc(KINDS[kind].label)}</div>
               <div class="text-xs text-gray-500">${esc(r.plan_text || '')}</div>
               ${datesLine(r)}
@@ -1123,7 +1279,7 @@
     function famBanner(r) {
         const box = (cls, html) => `<div class="p-2 rounded-lg border text-sm ${cls}">${html}</div>`;
         const lock = `<button data-act="fam-release" data-id="${r.id}" class="px-2 py-1 rounded bg-white border text-xs" title="يُعامَل كخطاب مستقل ولا يُغلق تلقائياً مرة أخرى">معاملته كخطاب مستقل</button>`;
-        if (dupClosed(r)) return box('border-slate-300 bg-slate-50 text-slate-800', `📌 ${esc(r.evidence_message)} <span class="ms-2">${lock}</span>`);
+        if (dupClosed(r)) return box('border-slate-300 bg-slate-50 text-slate-800', `📌 ${esc(String(r.evidence_message || '').startsWith(DUP_PREFIX) ? r.evidence_message : DUP_PREFIX + ' — أُغلق تلقائياً')} <span class="ms-2">${lock}</span>`);
         if (familyClosed(r)) return box('border-emerald-300 bg-emerald-50 text-emerald-900', `✅ ${esc(r.evidence_message)}`);
         const f = famOf(r);
         if (!f) return '';
@@ -1496,6 +1652,7 @@
             } else if (k === 'dismiss') {
                 res = await bulkEach(items, r => rpc('topup_dismiss', { p_id: Number(r.id), p_reason: arg || null }));
             } else if (k === 'reopen') {
+                releaseAuto(items.map(r => Number(r.id)));
                 res = await bulkEach(items, r => (dupClosed(r) || familyClosed(r))
                     ? rpc('topup_dedupe_unlock', { p_id: Number(r.id) }).then(x => { lockedIds.add(Number(r.id)); return x; })
                     : rpc('topup_reopen', { p_id: Number(r.id) }));
@@ -1826,6 +1983,19 @@
                 if (reason === null) return;
                 return run('الاستبعاد', () => rpc('topup_dismiss', { p_id: Number(id), p_reason: reason || null }), 'تم الاستبعاد');
             }
+            case 'auto-toggle':
+                autoOn = !!el.checked;
+                try { localStorage.setItem(AUTO_ON_KEY, autoOn ? '1' : '0'); } catch (e) { /* ignore */ }
+                toast(autoOn ? 'الإغلاق التلقائي مفعّل' : 'الإغلاق التلقائي متوقف', 'success');
+                if (autoOn) autoSweep().catch(e => console.warn('[decree-topup] auto-sweep', e));
+                return;
+            case 'copy-nid': {
+                const v = el.dataset.value || '';
+                if (!v) return;
+                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(v).then(() => toast('تم نسخ الرقم القومي', 'success')).catch(() => toast('تعذر نسخ الرقم القومي', 'error'));
+                else toast('النسخ التلقائي غير متاح في هذا المتصفح', 'error');
+                return;
+            }
             case 'sel': {
                 const n = Number(id);
                 el.checked ? selected.add(n) : selected.delete(n);
@@ -1841,7 +2011,8 @@
             case 'sel-none': selected.clear(); return renderList();
             case 'bulk': return doBulk(el.dataset.b);
             case 'reset-filters':
-                Object.assign(F, { q: '', protocol: '', reqFrom: '', reqTo: '', letFrom: '', letTo: '' });
+                Object.assign(F, FILTER_DEFAULTS);
+                sortKey2 = '';
                 return render();
             case 'track-filter': trackFilter = el.dataset.k; listLimit = PAGE; return renderList();
             case 'release-retry':
@@ -1866,12 +2037,14 @@
             case 'resolve-flagged': return run('الإغلاق', resolveFlagged);
             case 'reopen': {
                 const rr = byId(id);
+                releaseAuto([Number(id)]);       // v11: a hand-reopened entry is never auto-closed again
                 // closed by the nightly family rules: the unlock RPC re-opens it AND keeps the job from closing it again
                 if (rr && (dupClosed(rr) || familyClosed(rr))) return run('إعادة الفتح', async () => { await rpc('topup_dedupe_unlock', { p_id: Number(id) }); lockedIds.add(Number(id)); }, 'تمت إعادة الفتح — لن يُغلق تلقائياً مرة أخرى');
                 return run('إعادة الفتح', () => rpc('topup_reopen', { p_id: Number(id) }), 'تمت إعادة الفتح');
             }
             case 'fam-release':
                 if (!global.confirm('معاملة هذا الخطاب كخطاب مستقل؟ لن يُجمَّع مع الخطابات الأخرى لنفس الخطة ولن يُغلق تلقائياً.')) return;
+                releaseAuto([Number(id)]);
                 return run('الفصل', async () => { await rpc('topup_dedupe_unlock', { p_id: Number(id) }); lockedIds.add(Number(id)); }, 'تم — يُعامَل كخطاب مستقل');
             case 'show-more': listLimit += PAGE; return renderList();
         }
@@ -1893,7 +2066,7 @@
             const onFilter = ev => {
                 const k = ev.target?.dataset?.flt;
                 if (!k) return;
-                if (k === 'sort') sortKey = ev.target.value; else F[k] = ev.target.value;
+                if (k === 'sort') sortKey = ev.target.value; else if (k === 'sort2') sortKey2 = ev.target.value; else F[k] = ev.target.value;
                 listLimit = PAGE;
                 clearTimeout(filterTimer);
                 filterTimer = setTimeout(renderList, k === 'q' ? 250 : 0);
