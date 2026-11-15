@@ -1,3 +1,9 @@
+/* v4.24 (Nov 2026) — CLAIMED APPROVALS ARE MARKED BEFORE DISPENSING STARTS + OWNER-ONLY REOPEN.
+ *  • The approval picker is split in two groups: «موافقات متاحة للصرف» and «🔒 مُطالَب بها». A claimed approval shows the claim name, is disabled for ordinary users and admins (expired or not),
+ *    is never auto-picked, and the save is stopped with a clear message (the database rule stays the last line of defence).
+ *  • The APP OWNER ONLY (OWNER_USER_ID / AccessControl.isOwner — NOT every admin) gets «🔓 إعادة فتح للصرف» on a claimed approval: reason is mandatory, it is logged (approval_claim_reopens),
+ *    and the reopen closes by itself when the next claim is created (or by «🔒 إغلاق» ). Needs sql/hi_claimed_approval_guard.sql — without it nothing is reopened and the lock simply stays.
+ *  • «⇄ نقل» never offers a claimed approval as a target.
 /* v4.23 (Nov 2026) — IV / injectable OUTPATIENT visit = TWO separate lines: «كشف طبي» 40 + «إشراف طبي» 75 (= 115). Oral outpatient visit = «كشف طبي» 40 only (unchanged).
 /* v4.22 (Nov 2026) — BILL KIND TABS (عيادة خارجية / إقامة داخلية / رعاية مركزة / عمليات) + mandatory outpatient visit fee choice (40 / 75 / none-when-no-meds),
  *  IV warning (insisting locks the line: notes = visit_fee:manual), one fee per visit, residence-period checks (discharge day inside the stay). Needs hi_med_standard_names.sql for the route columns (works without it using drug names). */
@@ -235,6 +241,39 @@
         } catch (_) { return false; }
     }
     const approvalIsExpired = (a, today) => !!a && (a.status !== 'active' || (a.expiry_date && a.expiry_date < today));
+
+    // ══ v4.24 · CLAIMED APPROVALS ══
+    // «claimed» = the approval is inside a real claim; the database refuses new purchases on it. The screen asks the SAME question up front (RPC hi_approval_claim_state, one source of truth
+    // with the database rule); if the RPC is not installed yet it falls back to claim_approvals + financial_claims. The OWNER alone can reopen such an approval (RPC hi_reopen_claimed_approval).
+    function isOwnerUser() {                      // stricter than isAdminUser(): the app owner only
+        try {
+            if (window.AccessControl && typeof window.AccessControl.isOwner === 'function' && window.AccessControl.isOwner()) return true;
+            return !!(window.currentUser && window.currentUser.user && window.currentUser.user.id === OWNER_USER_ID);
+        } catch (_) { return false; }
+    }
+    let _claimState = {};                          // approval id → { claimed, claimNo, claimedAt, reopened, reason, reopenedAt }
+    async function loadClaimStates(ids) {
+        ids = [...new Set((ids || []).map(x => String(x)).filter(x => /^\d+$/.test(x)))];
+        const out = {}; if (!ids.length) return out;
+        const H = { ...window.getHeaders(), 'Content-Type': 'application/json' };
+        try {
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_approval_claim_state`, { p_ids: ids.map(Number) }, { headers: H });
+            (r.data || []).forEach(x => { out[String(x.approval_id)] = { claimed: !!x.claimed, claimNo: x.claim_number || (x.claim_id != null ? '#' + x.claim_id : ''), claimedAt: x.claimed_at || '', reopened: !!x.reopened, reason: x.reopen_reason || '', reopenedAt: x.reopened_at || '' }; });
+            return out;
+        } catch (e) {
+            if (e?.response?.status !== 404) console.warn('hi_approval_claim_state failed, using the fallback', e?.message);
+        }
+        try {                                      // fallback: read the claim links directly (no reopen knowledge → the lock simply stays)
+            const ca = (await axios.get(`${SUPABASE_URL}/rest/v1/claim_approvals?select=approval_id,claim_id&approval_id=in.(${ids.join(',')})&limit=5000`, { headers: window.getHeaders() })).data || [];
+            const cids = [...new Set(ca.map(x => x.claim_id).filter(x => x != null))];
+            const fc = {}; if (cids.length) ((await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,claim_number,generated_at,rejected_at&id=in.(${cids.join(',')})&limit=5000`, { headers: window.getHeaders() })).data || []).forEach(c => { fc[String(c.id)] = c; });
+            ca.forEach(x => { const c = fc[String(x.claim_id)]; if (!c || c.rejected_at) return;         // a rejected claim no longer locks the approval
+             out[String(x.approval_id)] = { claimed: true, claimNo: c.claim_number || ('#' + c.id), claimedAt: c.generated_at || '', reopened: false, reason: '', reopenedAt: '' }; });
+        } catch (e2) { console.warn('claim state could not be read — the database rule still protects the save', e2?.message); }
+        return out;
+    }
+    const claimLocked = id => { const c = _claimState[String(id)]; return !!(c && c.claimed && !c.reopened); };
+    const fmtClaimAt = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
 
     // ══ v4.7 · DISPENSING DATE: never defaulted to today — only the year is pre-filled, the user completes month + day ══
     function isRealISO(v) {
@@ -766,6 +805,11 @@
         #approvalDescription .ap-exp.none{background:#e2e8f0;color:#475569}
         #approvalDescription .ap-desc{white-space:normal;word-break:break-word;line-height:1.9;max-height:none}
         #approvalDescription .ap-warn{margin-top:6px;color:#b91c1c;font-weight:700}
+        #approvalDescription .ap-claimed{margin-top:8px;padding:8px 12px;border-radius:10px;border:2px solid #dc2626;background:#fef2f2;color:#991b1b;line-height:1.9}
+        #approvalDescription .ap-claimed.reopened{border-color:#d97706;background:#fffbeb;color:#92400e}
+        #approvalDescription .ap-claimed button{margin-inline-start:8px;padding:3px 12px;border-radius:8px;border:1px solid currentColor;background:#fff;font-weight:800;cursor:pointer}
+        #purchaseApproval optgroup{font-weight:800}
+        #purchaseApproval option:disabled{color:#94a3b8}
         #hiPriceFilter{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;padding:8px 10px;border:1px dashed #cbd5e1;border-radius:12px;background:#f8fafc}
         #hiPriceFilter.on{border-color:#f59e0b;background:#fffbeb}
         #hiPriceFilter .pf-lab{font-size:12.5px;font-weight:800;color:#334155}
@@ -1249,12 +1293,10 @@
                 { headers: window.getHeaders() }
             );
             const rows = res.data || [];
+            _claimState = await loadClaimStates(rows.map(a => a.id));
+            _apRows = rows;
             if (rows.length) {
-                selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' + rows.map(a => {
-                    const lab = approvalLabel(a, today);
-                    return `<option value="${U.escapeHtml(a.id)}" title="${U.escapeHtml(lab.full)}" data-no="${U.escapeHtml(a.approval_number || '')}" data-desc="${U.escapeHtml(a.description || '')}" data-expiry="${U.escapeHtml(a.expiry_date || '')}" data-expired="${approvalIsExpired(a, today) ? '1' : ''}">${U.escapeHtml(lab.short)}</option>`;
-                }).join('');
-                if (rows.length === 1) { selectApproval.value = String(rows[0].id); onApprovalChange(); }   // convenience
+                renderApprovalSelect(selectApproval, rows, today, true);
             } else {
                 selectApproval.innerHTML = '<option value="">لا توجد موافقات سارية لهذا المريض</option>';
                 U.toast('لا توجد موافقات سارية لهذا المريض', 'warning');
@@ -1269,6 +1311,22 @@
         focusAfterPatient();
     }
 
+    let _apRows = [];
+    // draws the approval picker: usable approvals first, claimed ones (🔒) in their own group; `auto` = first draw (may auto-pick / warn), false = silent redraw after a reopen / close
+    function renderApprovalSelect(selectApproval, rows, today, auto) {
+        const optHtml = a => {
+            const lab = approvalLabel(a, today), cs = _claimState[String(a.id)] || {}, locked = claimLocked(a.id);
+            const pre = locked ? '🔒 مُطالَب بها' + (cs.claimNo ? ' (' + cs.claimNo + ')' : '') + ' · ' : (cs.claimed && cs.reopened ? '🔓 مُعاد فتحها · ' : '');
+            const dis = locked && !isOwnerUser();                      // the owner must be able to pick it to reach «إعادة فتح»
+            return `<option value="${U.escapeHtml(a.id)}"${dis ? ' disabled' : ''} title="${U.escapeHtml(pre + lab.full)}" data-no="${U.escapeHtml(a.approval_number || '')}" data-desc="${U.escapeHtml(a.description || '')}" data-expiry="${U.escapeHtml(a.expiry_date || '')}" data-expired="${approvalIsExpired(a, today) ? '1' : ''}" data-claimed="${cs.claimed ? '1' : ''}" data-locked="${locked ? '1' : ''}" data-claim-no="${U.escapeHtml(cs.claimNo || '')}" data-claim-at="${U.escapeHtml(cs.claimedAt || '')}" data-reopened="${cs.claimed && cs.reopened ? '1' : ''}" data-reopen-reason="${U.escapeHtml(cs.reason || '')}">${U.escapeHtml(pre + lab.short)}</option>`;
+        };
+        const usable = rows.filter(a => !claimLocked(a.id)), lockedRows = rows.filter(a => claimLocked(a.id));
+        selectApproval.innerHTML = '<option value="">اختر الموافقة</option>' +
+            (lockedRows.length ? `<optgroup label="✅ موافقات متاحة للصرف (${usable.length})">${usable.map(optHtml).join('')}</optgroup><optgroup label="🔒 موافقات مُطالَب بها — لا يُسجَّل عليها (${lockedRows.length})">${lockedRows.map(optHtml).join('')}</optgroup>` : usable.map(optHtml).join(''));
+        if (auto && usable.length === 1) { selectApproval.value = String(usable[0].id); onApprovalChange(); }   // convenience: the only approval that can still take a dispensing
+        else if (auto && !usable.length) { U.toast(isOwnerUser() ? 'كل موافقات المريض مُطالَب بها — يمكنك إعادة فتح إحداها (للمالك فقط)' : 'كل موافقات هذا المريض مُطالَب بها — لا توجد موافقة متاحة للصرف', 'warning'); }
+    }
+
     // v4.15 — approval helpers
     function fmtDMY(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? `${m[3]}/${m[2]}/${m[1]}` : (iso || ''); }
     function approvalLabel(a, today) {
@@ -1279,6 +1337,49 @@
         const head = `${expired ? '⛔ ' : ''}${exp}${a.approval_number || ''}`;
         const short = head + ' · ' + (d.length > 38 ? d.slice(0, 38) + '…' : d);
         return { short, full: head + ' · ' + d };
+    }
+
+    // the red / amber box under the approval: claimed + (owner only) the reopen / close buttons
+    function claimPanelHtml(id, opt) {
+        if (!opt || !opt.dataset.claimed) return '';
+        const e = U.escapeHtml, no = opt.dataset.claimNo || '', at = fmtClaimAt(opt.dataset.claimAt), owner = isOwnerUser();
+        if (opt.dataset.reopened) return `<div class="ap-claimed reopened">🔓 <b>موافقة مُطالَب بها (${e(no)}${at ? ' · ' + e(at) : ''}) — مُعاد فتحها للصرف</b> بقرار المالك${opt.dataset.reopenReason ? ' · السبب: ' + e(opt.dataset.reopenReason) : ''}. المشتريات الجديدة ستدخل المطالبة القادمة.` +
+            (owner ? ` <button type="button" data-act="ownerclose" data-id="${e(id)}">🔒 إغلاق مرة أخرى</button>` : '') + '</div>';
+        return `<div class="ap-claimed">🔒 <b>موافقة مُطالَب بها (${e(no)}${at ? ' · ' + e(at) : ''})</b> — لن يُحفظ أي صرف عليها. اختر موافقة أخرى.` +
+            (owner ? ` <button type="button" data-act="ownerreopen" data-id="${e(id)}">🔓 إعادة فتح للصرف (المالك فقط)</button>` : '') + '</div>';
+    }
+    async function ownerReopenApproval(id) {
+        if (!isOwnerUser()) { U.toast('إعادة الفتح لمالك التطبيق فقط', 'error'); return; }
+        const sel = $('purchaseApproval'), opt = sel && sel.options[sel.selectedIndex];
+        const no = (opt && opt.dataset.no) || ('#' + id), cn = (opt && opt.dataset.claimNo) || '';
+        const reason = (prompt(`إعادة فتح الموافقة ${no} (المطالبة ${cn}) لتسجيل صرف جديد عليها.\nاكتب سبب القرار (إلزامي — يُسجَّل باسمك):`) || '').trim();
+        if (!reason) return;
+        if (reason.length < 5) { U.toast('اكتب سببًا واضحًا (5 أحرف على الأقل)', 'error'); return; }
+        if (!confirm(`تأكيد: فتح الموافقة ${no} للصرف رغم مطالبتها (${cn}).\nالمشتريات الجديدة ستدخل المطالبة القادمة.\nالسبب: ${reason}`)) return;
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_reopen_claimed_approval`, { p_approval_id: Number(id), p_reason: reason }, { headers: { ...window.getHeaders(), 'Content-Type': 'application/json' } });
+            U.toast('تم فتح الموافقة للصرف — سُجّل القرار باسمك', 'success');
+            await refreshClaimUi(id);
+        } catch (e) {
+            const m = String(U.errMsg(e) || '');
+            U.toast(e?.response?.status === 404 ? 'نفّذ ملف hi_claimed_approval_guard.sql في قاعدة البيانات أولاً' : 'تعذر فتح الموافقة: ' + m, 'error');
+        }
+    }
+    async function ownerCloseReopen(id) {
+        if (!isOwnerUser()) { U.toast('لمالك التطبيق فقط', 'error'); return; }
+        if (!confirm('إغلاق الموافقة مرة أخرى (لن يُقبل صرف جديد عليها)؟')) return;
+        try {
+            await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_close_reopened_approval`, { p_approval_id: Number(id) }, { headers: { ...window.getHeaders(), 'Content-Type': 'application/json' } });
+            U.toast('أُغلقت الموافقة مرة أخرى', 'success'); await refreshClaimUi(id);
+        } catch (e) { U.toast('تعذر الإغلاق: ' + U.errMsg(e), 'error'); }
+    }
+    // after a reopen / close: re-read the states and redraw the picker keeping the same approval selected
+    async function refreshClaimUi(keepId) {
+        const sel = $('purchaseApproval'); if (!sel || !_apRows.length) return;
+        _claimState = await loadClaimStates(_apRows.map(r => r.id));
+        renderApprovalSelect(sel, _apRows, U.localISODate(), false);                 // the cart and the date stay untouched
+        if (keepId != null && Array.from(sel.options).some(o => o.value === String(keepId))) sel.value = String(keepId);
+        onApprovalChange();
     }
 
     function onApprovalChange() {
@@ -1294,7 +1395,7 @@
             const txt = !exp ? 'بدون تاريخ انتهاء' : (left < 0 ? `انتهت في ${fmtDMY(exp)} (منذ ${-left} يوم)` : left === 0 ? `تنتهي اليوم ${fmtDMY(exp)}` : `تنتهي في ${fmtDMY(exp)} · متبقي ${left} يوم`);
             descDiv.innerHTML = `<div class="ap-top"><span class="ap-no">رقم الموافقة: ${e(opt.dataset.no || '')}</span><span class="ap-exp ${cls}">⏳ ${e(txt)}</span></div>` +
                 `<div class="ap-desc"><b>الوصف:</b> ${e(opt.dataset.desc || 'بدون وصف')}</div>` +
-                (opt.dataset.expired ? '<div class="ap-warn">⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط</div>' : '');
+                (opt.dataset.expired ? '<div class="ap-warn">⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط</div>' : '') + claimPanelHtml(sel.value, opt);
             sel.title = opt.title || '';
         } else { descDiv.innerHTML = ''; sel.title = ''; }
         updateReady();
@@ -1909,7 +2010,7 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap, 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+            pill(!!ap && !claimLocked(ap), (ap && claimLocked(ap)) ? 'الموافقة مُطالَب بها — اختر غيرها' : 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
     }
 
     function renderCartTable() {
@@ -2624,6 +2725,9 @@
             // the approval may have expired / been cancelled since it was selected
             const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,expiry_date&id=eq.${approvalId}`, { headers: window.getHeaders() });
             const ap = chk.data && chk.data[0];
+            // v4.24: claimed approval → stop BEFORE anything is written (fresh read: the state may have changed since the picker was drawn)
+            { const cs = (await loadClaimStates([approvalId]))[String(approvalId)]; if (cs) _claimState[String(approvalId)] = cs;
+              if (cs && cs.claimed && !cs.reopened) { U.toast(`هذه الموافقة مُطالَب بها (${cs.claimNo || ''}) — لا يُسجَّل عليها صرف جديد. اختر موافقة أخرى${isOwnerUser() ? ' أو أعد فتحها (للمالك)' : ''}`, 'error'); try { onApprovalChange(); } catch (_) {} return; } }
             const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < dates[dates.length - 1]);
             if (lapsed) {
                 // only admins may record purchases on an expired approval (a cancelled one is never allowed)
@@ -2693,6 +2797,7 @@
             const raw = String(U.errMsg(e) || '');
             if (/custom_item_name|custom_type_id|stay_from|stay_to|service_item_id/.test(raw) || e?.response?.status === 400 && /column|schema/i.test(raw))
                 U.toast('تعذر الحفظ: نفّذ ملف hi_custom_items_and_stay_periods.sql في قاعدة البيانات أولاً (' + raw + ')', 'error');
+            else if ([400, 403, 409].includes(e?.response?.status) && /claim|مطالب/i.test(raw)) U.toast('رفضت قاعدة البيانات الحفظ: الموافقة مُطالَب بها. اختر موافقة أخرى' + (isOwnerUser() ? ' أو أعد فتحها (للمالك)' : '') + ' — ' + raw, 'error');
             else U.toast('خطأ في حفظ البيانات: ' + raw, 'error');
         } finally {
             _submitting = false;
@@ -2746,6 +2851,8 @@
                 if (a === 'movebill')  { ev.stopPropagation(); moveHistBill(parseInt(act.dataset.gi, 10)); return; }
                 if (a === 'recall')    { ev.stopPropagation(); recallPurchases(parseInt(act.dataset.gi, 10), act.dataset.mode); return; }
                 if (a === 'togglebill') { const bill = act.closest('.pe-bill'), body = $('hiBill' + act.dataset.gi); if (bill && body) { const open = body.style.display === 'none'; body.style.display = open ? 'block' : 'none'; bill.classList.toggle('open', open); } return; }
+                if (a === 'ownerreopen')  { ev.stopPropagation(); ownerReopenApproval(act.dataset.id); return; }
+                if (a === 'ownerclose')   { ev.stopPropagation(); ownerCloseReopen(act.dataset.id); return; }
                 if (a === 'canceledit') { exitEdit(true); return; }
                 if (a === 'addbundle')     { addBundleToCart(act.dataset.bid); return; }
                 if (a === 'reloadbundles') { loadBundles(true).then(renderBundleBox); return; }
@@ -3125,6 +3232,8 @@
             targets = (r.data || []).filter(a => String(a.id) !== String(b.approvalId) && !/^(cancel+ed|rejected|deleted)$/i.test(String(a.status || '')));
             if (!admin) targets = targets.filter(a => a.status === 'active' && (!a.expiry_date || a.expiry_date >= (b.date || today)));
         } catch (er) { $('hiMvBody').innerHTML = '<span style="color:#dc2626">تعذر تحميل الموافقات: ' + e(U.errMsg(er)) + '</span>'; return; }
+        const _mvCs = await loadClaimStates(targets.map(a => a.id));
+        targets = targets.filter(a => !(_mvCs[String(a.id)] && _mvCs[String(a.id)].claimed && !_mvCs[String(a.id)].reopened));       // v4.24: a claimed approval is never a target
         if (!targets.length) { $('hiMvBody').innerHTML = '<span style="color:#b45309">لا توجد موافقة أخرى مناسبة لنفس المريض' + (admin ? '' : ' (سارية في تاريخ هذا الصرف)') + '.</span>'; return; }
         $('hiMvBody').className = '';
         $('hiMvBody').innerHTML = '<label style="font-weight:700">انقل إلى الموافقة:</label><select id="hiMvSel" style="width:100%;margin-top:4px;padding:8px;border:1px solid #cbd5e1;border-radius:8px"><option value="">— اختر الموافقة —</option>' +
@@ -3483,7 +3592,7 @@
         const t = ev.target;
         if (!t || t.id !== 'purchaseApproval' || !window.selectedPatientForPurchase) return;
         if (!t.value) {                                                      // nothing chosen: auto-pick the only real approval, otherwise leave Tab alone
-            const real = Array.from(t.options || []).filter(o => o.value);
+            const real = Array.from(t.options || []).filter(o => o.value && !o.disabled && !o.dataset.locked);
             if (real.length !== 1) return;
             t.value = real[0].value;
         }
