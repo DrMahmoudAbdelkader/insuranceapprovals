@@ -133,6 +133,9 @@
   const canEdit = (c) => !!uid() && (isSuper() || [c.case_manager_id, c.supervisor_id].includes(uid()));
   // supervisors may record a patient claim on ANY case (not only the cases they manage or supervise)
   const canClaim = (c) => canEdit(c) || isSupervisor();
+  // Transfer: a case manager may send any case ASSIGNED TO THEM to another case manager; the super user may send ANY case.
+  // (The database function cm_transfer_case enforces the same rule: this is only the UI gate.)
+  const canTransfer = (c) => !!uid() && (isSuper() || c.case_manager_id === uid());
   const canRegister = () => !!(me()?.is_case_manager || me()?.is_case_manager_supervisor);
   const catLabel = (k) => OVR.find((c) => c.key === k)?.label || k;
   const isSupervisor = () => !!me()?.is_case_manager_supervisor || isSuper();
@@ -432,8 +435,9 @@
     "Pick any active case: as a supervisor you can record a claim on a case you do not manage. Type to filter by patient name, national ID, DMS number or case number.": "اختر أي حالة نشطة: بصفتك مشرفًا يمكنك تسجيل شكوى على حالة لا تديرها. اكتب للتصفية باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة.",
     "Date of death": "تاريخ الوفاة",
   };
+  const UI_AR_X6 = {"Transfer Case": "نقل الحالة", "Transfer to": "نقل إلى", "Reason (optional)": "السبب (اختياري)", "Case transferred": "تم نقل الحالة", "Failed to transfer the case": "تعذّر نقل الحالة", "You cannot transfer this case": "لا يمكنك نقل هذه الحالة", "Select the case manager to transfer to": "اختر مدير الحالة المراد النقل إليه", "The case is already assigned to this case manager": "الحالة مسندة بالفعل لمدير الحالة هذا", "Transfer this case to {0}?": "نقل هذه الحالة إلى {0}؟", "No other active case manager is available.": "لا يوجد مدير حالة نشط آخر متاح.", "This case is closed. Reopen it before transferring.": "هذه الحالة مغلقة. أعد فتحها قبل النقل."};
   const UI_AR_X5 = {"The fast case list is not installed yet: run case_management_v6.sql in the Supabase SQL editor, then reload.": "قائمة الحالات السريعة غير مثبتة بعد: شغّل ملف case_management_v6.sql في محرر SQL ثم أعد التحميل.", "Run case_management_v6.sql in the Supabase SQL editor first.": "شغّل ملف case_management_v6.sql في محرر SQL أولًا.", "Could not load the case list": "تعذّر تحميل قائمة الحالات", "Search failed": "فشل البحث", "Showing the first 30 matches: type more of the name or the national ID to narrow it down": "يعرض أول 30 نتيجة: اكتب المزيد من الاسم أو الرقم القومي لتضييق النتائج", "Pick any active case: as the super supervisor you can record on every case. Type to filter by patient name, national ID, DMS number or case number.": "اختر أي حالة نشطة: بصفتك المشرف الأعلى يمكنك التسجيل على كل الحالات. اكتب للتصفية باسم المريض أو الرقم القومي أو رقم DMS أو رقم الحالة."};
-  const UI_ALL = Object.assign(Object.create(null), UI_AR, UI_AR_X, UI_AR_X2, UI_AR_X3, UI_AR_X4, UI_AR_X5);
+  const UI_ALL = Object.assign(Object.create(null), UI_AR, UI_AR_X, UI_AR_X2, UI_AR_X3, UI_AR_X4, UI_AR_X5, UI_AR_X6);
   // keys that contain {0}, {1}: match the text with the numbers filled in (digits / dates / hours only, so free text is never touched)
   const TR_TEMPLATES = Object.keys(UI_ALL).filter((k) => /\{\d\}/.test(k)).map((k) => ({
     re: new RegExp("^" + k.replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\{(\d)\}/g, "(\\d[\\w.:/%-]*(?: [hd])?)") + "$"),
@@ -877,6 +881,7 @@
     <div class="bg-white rounded shadow p-5 mb-4"${finStyle(finName(c))}><div class="flex justify-between items-start"><h3 class="font-bold text-lg">${esc(c.case_number)} — ${esc(c.patient_name)}</h3>
       <span class="text-xs px-2 py-1 rounded ${edit ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-600"}">${edit ? "You can edit this case" : isSupervisor() ? "Supervisor: you can record an incident or a patient claim" : "View only"}</span></div>
       <div class="grid md:grid-cols-3 gap-2 text-sm mt-3">${row("DMS No.", c.patient_dms_number)}${row("Phone", c.patient_phone)}${row("Age / Gender", `${c.age ?? "—"} / ${c.gender ?? "—"}`)}${row("Cancer Type", c.cancer_type)}${row("Category", c.case_category)}${row("Financial Category", finName(c))}${row("Case Manager", pname(c.case_manager_id))}${row("Supervisor", pname(c.supervisor_id))}${row("Registered", fmt(c.created_at))}${row("Case Status", closed ? `Closed — ${lkLabel("closure_reason", x.closure_reason)} (${fmt(x.closed_at)})` : "Active")}${x.death_date ? row("Date of death", fmtD(x.death_date)) : ""}</div></div>
+    ${transferPanel(c, closed)}
     ${patientPanel(c, edit)}
     ${journeyPanel(c, stages, jlog, editOpen)}
     ${clinicalPanel(x, edit)}
@@ -895,6 +900,37 @@
     bindJourney(c, stages);
     bindExtras(c, x);
     bindPatientEdit(c);
+    bindTransfer(c);
+  }
+
+  /* ---------------- Transfer a case to another case manager ---------------- */
+  // Case managers: only their own cases. Super user: any case, from any case manager.
+  function transferPanel(c, closed) {
+    if (!canTransfer(c)) return "";
+    const targets = profiles.filter((p) => p.is_case_manager && p.is_active !== false && p.id !== c.case_manager_id).map((p) => [p.id, p.full_name]);
+    const note = isSuper() && c.case_manager_id !== uid()
+      ? "As the super user you can move this case from its current case manager to any other case manager."
+      : "This case is assigned to you. You can send it to another case manager; the full case history moves with it.";
+    return `<div class="bg-white rounded shadow p-5 mb-4"><h4 class="font-bold mb-1">Transfer Case</h4>
+      <p class="text-xs text-gray-500 mb-3">${note} Current case manager: <b>${esc(pname(c.case_manager_id))}</b>.</p>
+      ${closed ? '<div class="text-sm text-gray-500">This case is closed. Reopen it before transferring.</div>'
+        : !targets.length ? '<div class="text-sm text-amber-700">No other active case manager is available.</div>'
+        : `<div class="grid md:grid-cols-3 gap-3 items-end">${select("trTarget", "Transfer to", targets, true)}<div class="md:col-span-2">${input("trNote", "Reason (optional)")}</div></div>
+      <button id="trGo" class="mt-3 bg-indigo-600 text-white px-4 py-2 rounded">Transfer Case</button>`}</div>`;
+  }
+  function bindTransfer(c) {
+    const btn = $("trGo");
+    if (!btn) return;
+    btn.onclick = async () => {
+      if (!canTransfer(c)) return toast("You cannot transfer this case", "error");
+      const to = val("trTarget");
+      if (!to) return toast("Select the case manager to transfer to", "error");
+      if (to === c.case_manager_id) return toast("The case is already assigned to this case manager", "error");
+      if (!confirm(`Transfer this case to ${pname(to)}?`)) return;
+      btn.disabled = true;
+      await v4Call("cm_transfer_case", { p_case_id: c.id, p_new_manager_id: to, p_note: val("trNote") }, "Case transferred", "Failed to transfer the case");
+      btn.disabled = false;
+    };
   }
 
   /* ---------------- Patient main data (editable by the case manager / supervisor) ---------------- */
