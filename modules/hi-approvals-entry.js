@@ -46,7 +46,7 @@
  *
  * v11 — what changed
  *  EXTENSIONS  An approval can be extended by «sub approvals»: same number + _R1, _R2 … (e.g. 2026-3147B0001 01/01→30/01, …_R1 31/01→10/02, …_R2 11/02→25/02).
- *              Every approval row in the list has «➕ اضافة استكمال»: it opens the add dialog with the patient locked, the next number (_R<n>) generated,
+ *              Every approval row in the list has «➕ اضافة استكمال»: it opens the add dialog with the patient locked, the number (_R<n>) chosen FREELY from a list (R2 can be saved before / without R1; default = next after the highest),
  *              the start date = the day after the family's latest expiry, and the branch + description inherited (all editable). Nothing is added to the
  *              database schema: an extension is a normal `approvals` row, so dispensing / refunds / claims already treat it as its OWN approval with its own
  *              dispensings. The list tags extensions («↪ استكمال R1») and mains that have some («🔗 n استكمال»); validateApprovalNumber accepts the _R<n> tail;
@@ -458,26 +458,45 @@
         let fam;
         try { fam = await loadFamily(row.patient_id, info.base); } catch (e) { err('تعذر تحميل استكمالات هذه الموافقة: ' + errMsg(e)); fam = [row]; }
         if (!fam.some(x => String(x.id) === String(row.id))) fam.push(row);
-        const maxN = Math.max(0, ...fam.map(x => extOf(x.approval_number).n));
+        const nOf = x => extOf(x.approval_number).n;
+        const taken = new Map(fam.filter(x => extOf(x.approval_number).isExt).map(x => [nOf(x), x]));
+        const maxN = Math.max(0, ...taken.keys());
         const last = fam.reduce((acc, x) => (!acc || String(x.expiry_date || '') > String(acc.expiry_date || '')) ? x : acc, null);
         const main = fam.find(x => !extOf(x.approval_number).isExt) || null;
-        const number = `${info.base}_R${maxN + 1}`;
-        const startISO = last && last.expiry_date ? addDays(last.expiry_date, 1) : localISO();
-        M.ext = { base: info.base, number, n: maxN + 1, lastExpiry: last?.expiry_date || '', startISO, famNumbers: new Set(fam.map(x => String(x.approval_number).trim().toUpperCase())) };
+        // the user chooses ANY free number: _R2 can be saved before _R1 (or without it ever existing). The suggested start is the day after the latest
+        // expiry among the family members that come BEFORE the chosen number (the main counts as 0) — only a suggestion, both dates stay editable.
+        const startFor = n => { const prev = fam.filter(x => nOf(x) < n && x.expiry_date).map(x => String(x.expiry_date).slice(0, 10)).sort().pop(); return prev ? addDays(prev, 1) : localISO(); };
+        const defN = maxN + 1;                                          // default = the next one after the highest registered
+        const startISO = startFor(defN);
+        M.ext = { base: info.base, number: `${info.base}_R${defN}`, n: defN, startISO, fam, famNumbers: new Set(fam.map(x => String(x.approval_number).trim().toUpperCase())) };
 
         await choosePatient({ id: row.patient_id, name: p.name, national_id: p.national_id });   // the patient of an extension is always the patient of the approval
         $('hiaChange')?.remove();
         const head = document.querySelector('#hiaOverlay .hia-mhead > div');
-        if (head) head.innerHTML = `<div style="font-size:18px;font-weight:800">إضافة استكمال للموافقة ${esc(info.base)}</div><div style="font-size:12px;opacity:.85">${esc(p.name || '')} — استكمال رقم ${maxN + 1}: يبدأ بعد آخر انتهاء مسجل</div>`;
+        if (head) head.innerHTML = `<div style="font-size:18px;font-weight:800">إضافة استكمال للموافقة ${esc(info.base)}</div><div style="font-size:12px;opacity:.85">${esc(p.name || '')} — اختر رقم الاستكمال وتواريخه</div>`;
         const sv = $('hiaSave'); if (sv) sv.textContent = 'حفظ الاستكمال';
 
         const sfx = $('hiaNumSuffix'), wrap = sfx && sfx.closest('.hia-num') ? sfx.closest('.hia-num').parentElement : null;
-        if (wrap) wrap.innerHTML = `<label class="hia-lbl" for="hiaExtNum">رقم الاستكمال <span style="font-weight:400;color:#64748b">— يُولَّد تلقائيًا</span></label>
-            <input id="hiaExtNum" class="hia-in" dir="ltr" readonly value="${esc(number)}" style="font-family:ui-monospace,Consolas,monospace;font-weight:700">
-            <div style="font-size:11px;color:#64748b;margin-top:3px">استكمال رقم ${maxN + 1} للموافقة ${esc(info.base)}${last?.expiry_date ? ' — آخر انتهاء مسجل ' + esc(last.expiry_date) : ''}</div>
+        const opts = []; for (let n = 1; n <= maxN + 5; n++) opts.push(`<option value="${n}"${taken.has(n) ? ' disabled' : ''}${n === defN ? ' selected' : ''}>R${n}${taken.has(n) ? ' — مسجل بالفعل' : ''}</option>`);
+        const fmtR = x => { const i = extOf(x.approval_number); return `${i.isExt ? 'R' + i.n : 'الأصلية'} (${esc(String(x.issue_date || '').slice(0, 10))} ← ${esc(String(x.expiry_date || '').slice(0, 10))})`; };
+        const refreshInfo = () => {
+            const el = $('hiaExtInfo'); if (!el) return;
+            const reg = fam.slice().sort((x, y) => nOf(x) - nOf(y)).map(fmtR).join(' · ');
+            const miss = []; for (let n = 1; n < M.ext.n; n++) if (!taken.has(n)) miss.push('R' + n);
+            el.innerHTML = `<div>المسجل لهذه الموافقة: ${reg || '—'}</div>` + (miss.length ? `<div style="color:#b45309">ملاحظة: ${miss.join('، ')} غير مسجل حاليًا — لا مشكلة، يمكن إضافته لاحقًا</div>` : '');
+        };
+        if (wrap) wrap.innerHTML = `<label class="hia-lbl" for="hiaExtN">رقم الاستكمال <span style="font-weight:400;color:#64748b">— اختر أي رقم، لا يلزم تسجيل R1 قبل R2</span></label>
+            <div dir="ltr" style="display:flex;gap:6px;align-items:center"><span style="font:700 13px ui-monospace,Consolas,monospace;direction:ltr">${esc(info.base)}_</span><select id="hiaExtN" class="hia-in" style="max-width:190px;font-weight:700">${opts.join('')}</select></div>
+            <div id="hiaExtInfo" style="font-size:11px;color:#64748b;margin-top:4px;line-height:1.7"></div>
             ${main ? '' : '<div style="font-size:11px;color:#b45309;margin-top:2px">⚠ الموافقة الأصلية ' + esc(info.base) + ' غير مسجلة لهذا المريض</div>'}`;
+        refreshInfo();
+
 
         const issue = $('hiaIssue'); issue.value = startISO; issue.dispatchEvent(new Event('change'));          // expiry follows the chosen duration…
+        const nSel = $('hiaExtN'); if (nSel) nSel.addEventListener('change', () => {            // another number chosen → number + suggested start follow it (dates stay editable)
+            const n = Number(nSel.value); M.ext.n = n; M.ext.number = `${info.base}_R${n}`; M.ext.startISO = startFor(n);
+            issue.value = M.ext.startISO; issue.dispatchEvent(new Event('change')); refreshInfo();
+        });
         const ex = $('hiaExpiry'); ex.readOnly = false;                                                           // …or can simply be typed (extensions end on arbitrary dates)
         const lbl = ex.previousElementSibling; if (lbl) lbl.innerHTML = 'تاريخ الانتهاء <span style="font-weight:400;color:#64748b">— اختر مدة أو اكتب التاريخ مباشرة</span>';
         ex.addEventListener('change', () => { const i = issue.value, x = ex.value, el = $('hiaDur'); if (!el) return; const n = i && x ? daysBetween(i, x) : null; el.style.color = n !== null && n < 0 ? '#dc2626' : '#64748b'; el.textContent = n === null ? '' : (n < 0 ? 'تاريخ الانتهاء قبل الإصدار' : `مدة الصلاحية: ${n} يوم`); });
@@ -695,7 +714,10 @@
         if (!expiry) { if (M.dur === 'custom') $('hiaCustomDays').focus(); return err(M.dur === 'custom' ? 'أدخل عدد أيام الصلاحية (من 1 إلى 365)' : 'تعذر حساب تاريخ الانتهاء'); }
         const v = E ? { ok: true, value: E.number, year: new Date().getFullYear() } : validateApprovalNumber(rawNum);   // an extension inherits the main number as-is (legacy formats included)
         if (!v.ok) return err(v.message);
-        if (E && E.lastExpiry && issue <= E.lastExpiry && !confirm(`⚠ تاريخ بداية الاستكمال (${issue}) ليس بعد آخر انتهاء مسجل لهذه الموافقة (${E.lastExpiry}).\nهل تريد المتابعة؟`)) return;
+        if (E) {                                                    // warn (never block) when this period overlaps another approval of the same family
+            const clash = E.fam.filter(x => x.issue_date && x.expiry_date && issue <= String(x.expiry_date).slice(0, 10) && expiry >= String(x.issue_date).slice(0, 10));
+            if (clash.length && !confirm(`⚠ فترة هذا الاستكمال تتداخل مع:\n${clash.map(x => '• ' + x.approval_number + ' (' + String(x.issue_date).slice(0, 10) + ' ← ' + String(x.expiry_date).slice(0, 10) + ')').join('\n')}\n\nهل تريد المتابعة؟`)) return;
+        }
         if (expiry < issue) return err('تاريخ الانتهاء قبل تاريخ الإصدار');
         const brVal = readBranch('hiaBranch');                                   // v5: the approval's branch is REQUIRED
         if (!BR.on) return err('عمود «الفرع» غير موجود في جدول approvals — نفّذ sql/01_approvals_branch_schema.sql ثم أعد تحميل الصفحة');
