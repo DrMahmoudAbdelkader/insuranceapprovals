@@ -2001,6 +2001,10 @@
     }
 
     // «what is still missing before saving» next to the save button
+    // «نوع الفاتورة» readiness pill (the kind box now sits right above the save button); guarded because _kind/_fee are declared further down the file
+    function kindPill(pill) {
+        try { if (_edit) return ''; const need = _kind === 'out' && _fee === null; return pill(!need, need ? 'اختر رسم الزيارة (نوع الفاتورة)' : 'نوع الفاتورة'); } catch (_) { return ''; }
+    }
     function updateReady() {
         try { rangeSync(); } catch (_) { /* box not mounted yet */ }
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]'); if (!btn || !btn.parentNode) return;
@@ -2011,7 +2015,7 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap && !claimLocked(ap), (ap && claimLocked(ap)) ? 'الموافقة مُطالَب بها — اختر غيرها' : 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
+            pill(!!ap && !claimLocked(ap), (ap && claimLocked(ap)) ? 'الموافقة مُطالَب بها — اختر غيرها' : 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل') + kindPill(pill);
     }
 
     function renderCartTable() {
@@ -2579,15 +2583,17 @@
     const cartStayLines = items => items.filter(i => i.stay_from && i.stay_to && !COMPANION_RE.test(String(i.item_name || '')));
     function kindBox() {
         let box = $('hiKindBox'); if (box && box.isConnected) return box;
-        const ref = $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
-        box = document.createElement('div'); box.id = 'hiKindBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:8px 0';
+        // placed with the saving area: after the dispensing date (+ repeat box), directly above the «قبل الحفظ» pills and the save button
+        const saveBtn = document.querySelector('[onclick*="submitMultiPurchase"]');
+        const ref = $('hiReady') || saveBtn || $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
+        box = document.createElement('div'); box.id = 'hiKindBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:10px 0';
         ref.parentNode.insertBefore(box, ref);
         box.addEventListener('click', ev => {
             const b = ev.target.closest && ev.target.closest('[data-kind],[data-fee]'); if (!b || b.disabled) return;
             ev.stopPropagation();
             if (b.dataset.kind) { if (_kind !== b.dataset.kind) { _kind = b.dataset.kind; if (_kind !== 'out') _fee = null; } }
             else _fee = Number(b.dataset.fee);
-            renderKindBox();
+            renderKindBox(); try { updateReady(); } catch (_) { /* pills not mounted yet */ }
         });
         return box;
     }
