@@ -8,6 +8,8 @@
  *      isExpired(a)   – an approval is expired when its status says so OR expiry_date < as-of date (expiry day itself is still valid)
  *      effStatus(a)   – 'sent_to_insurance' | 'expired' | 'active'
  *      NOT_REFUNDED   – PostgREST filter "is_refunded IS NOT TRUE" (keeps NULL rows; `neq.true` silently drops them)
+ *      extInfo(no)    – approval EXTENSIONS: an extension is an ordinary approvals row numbered <main number>_R<n> (_R1, _R2 …).
+ *                       It has its own dates, its own dispensings, refunds and claim — extInfo only tells main from extension.
  */
 (function () {
     'use strict';
@@ -101,7 +103,16 @@
     const kpi = (label, value, sub) => `<div class="hiu-kpi"><div class="l">${esc(label)}</div><div class="v">${esc(value)}</div>${sub ? `<div class="s">${esc(sub)}</div>` : ''}</div>`;
     const header = (title, sub, actionsHtml) => `<div class="hiu-head"><div><div class="hiu-title">${esc(title)}</div>${sub ? `<div class="hiu-sub">${esc(sub)}</div>` : ''}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${actionsHtml || ''}</div></div>`;
 
+    /* ───────────── approval extensions («استكمال») ───────────── */
+    const EXT_RE = /^(.+?)_R(\d+)$/i;
+    function extInfo(no) {                         // '2026-3147B0001_R2' → { isExt:true, base:'2026-3147B0001', n:2 }
+        const s = String(no ?? '').trim().toUpperCase(), m = EXT_RE.exec(s);
+        return m ? { isExt: true, base: m[1], n: Number(m[2]), no: s } : { isExt: false, base: s, n: 0, no: s };
+    }
+    const baseNumber = no => extInfo(no).base;
+    const extBadge = no => { const i = extInfo(no); return i.isExt ? badge('↪ استكمال R' + i.n, 'warn') : ''; };
+
     ensureStyles();
-    window.HIUI = { ensureStyles, esc, today, isExpired, effStatus, STATUS_AR, STATUS_TONE, NOT_REFUNDED, fmtDate, badge, statusBadge, loading, empty, notice, kpi, header };
+    window.HIUI = { ensureStyles, esc, today, isExpired, effStatus, STATUS_AR, STATUS_TONE, NOT_REFUNDED, fmtDate, badge, statusBadge, loading, empty, notice, kpi, header, extInfo, baseNumber, extBadge };
     window.hiUiReady = true;
 })();

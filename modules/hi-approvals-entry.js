@@ -44,6 +44,14 @@
  *              The Excel import accepts the insurer's export («رقم الخطاب» + «Branch Name»). Bulk matching of the existing approvals is done by sql/02-04.
  *
  *
+ * v11 — what changed
+ *  EXTENSIONS  An approval can be extended by «sub approvals»: same number + _R1, _R2 … (e.g. 2026-3147B0001 01/01→30/01, …_R1 31/01→10/02, …_R2 11/02→25/02).
+ *              Every approval row in the list has «➕ اضافة استكمال»: it opens the add dialog with the patient locked, the next number (_R<n>) generated,
+ *              the start date = the day after the family's latest expiry, and the branch + description inherited (all editable). Nothing is added to the
+ *              database schema: an extension is a normal `approvals` row, so dispensing / refunds / claims already treat it as its OWN approval with its own
+ *              dispensings. The list tags extensions («↪ استكمال R1») and mains that have some («🔗 n استكمال»); validateApprovalNumber accepts the _R<n> tail;
+ *              renaming a main number that has extensions asks first (their numbers are NOT renamed automatically). The Excel import still takes mains only.
+ *
  * Globals overridden (index.html stays untouched; modules load after it):  loadApprovals · showAddApprovalModal · addApproval
  * Public API: window.HIApprovals { descriptions: {...}, validateApprovalNumber, openAddModal, reload }
  *             window.InsuranceApprovals.validateApprovalNumber  (kept for backward compatibility)
@@ -164,10 +172,15 @@
     const likeParams = (col, text) => String(text ?? '').trim().split(/\s+/).map(likeWord).filter(w => w.replace(/_/g, '')).map(w => `&${col}=ilike.*${encodeURIComponent(w)}*`).join('');
 
     /* ══════════════════ approval number ══════════════════ */
+    // approval EXTENSIONS: <main number>_R<n>.  extOf('X_R2') → { isExt:true, base:'X', n:2 }
+    const EXT_RE = /^(.+?)_R(\d+)$/i;
+    const extOf = no => { const t = String(no ?? '').trim().toUpperCase(), m = EXT_RE.exec(t); return m ? { isExt: true, base: m[1], n: Number(m[2]) } : { isExt: false, base: t, n: 0 }; };
     function validateApprovalNumber(raw) {
         const value = String(raw ?? '').trim().toUpperCase();
-        if (!/^\d{4}-[0-9A-Z]+$/.test(value)) return { ok: false, value, message: 'صيغة رقم الموافقة غير صحيحة — مثال: 2025-3147B0006706391 (السنة - ثم الرقم)' };
-        return { ok: true, value, year: Number(value.slice(0, 4)) };
+        const m = /^(\d{4}-[0-9A-Z]+?)(?:_R(\d+))?$/.exec(value);     // main: <year>-<letters/digits>   extension: the same + _R1, _R2 …
+        if (!m) return { ok: false, value, message: 'صيغة رقم الموافقة غير صحيحة — مثال: 2025-3147B0006706391 (السنة - ثم الرقم)، وللاستكمال يُضاف _R1 أو _R2 … في النهاية' };
+        if (m[2] !== undefined && Number(m[2]) < 1) return { ok: false, value, message: 'ترقيم الاستكمالات يبدأ من _R1' };
+        return { ok: true, value, year: Number(value.slice(0, 4)), base: m[1], isExt: m[2] !== undefined, extN: m[2] !== undefined ? Number(m[2]) : 0 };
     }
 
     /* ══════════════════ capped / paged GET ══════════════════ */
@@ -338,11 +351,12 @@
     }
 
     /* ══════════════════ ADD-APPROVAL MODAL ══════════════════ */
-    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0, numSeq: 0, prevOverflow: '', dur: 'month', editId: null, orig: null };
+    const M = { patient: null, desc: '', pick: null, saving: false, descItems: [], searchSeq: 0, numSeq: 0, prevOverflow: '', dur: 'month', editId: null, orig: null, ext: null };
 
     // anything the user typed/picked beyond the defaults? (then closing asks first)
     function isDirty() {
         if (M.editId) return editChanged();
+        if (M.ext) return ($('hiaIssue')?.value || '') !== M.ext.startISO || !!($('hiaNewDesc')?.value || '').trim();   // extension dialog starts pre-filled
         return !!(M.patient || M.desc || ($('hiaNumSuffix')?.value || '').trim() || M.dur !== 'month' || ($('hiaNewDesc')?.value || '').trim() || ($('hiaDescQ')?.value || '').trim());
     }
     function closeModal(force) {
@@ -357,9 +371,10 @@
     // approval number = fixed prefix + typed digits
     const fullNumber = () => (($('hiaNumPrefix')?.value || '').trim().toUpperCase() + ($('hiaNumSuffix')?.value || '').trim());
 
-    async function openAddModal() {
+    async function openAddModal(opts) {
+        const extFrom = opts && opts.extendFrom ? opts.extendFrom : null;          // v11: «➕ اضافة استكمال» passes the approval row to extend
         injectStyles(); closeModal(true);
-        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null });
+        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null, ext: null });
         const today = localISO();
         const ov = document.createElement('div'); ov.id = 'hiaOverlay'; ov.className = 'hia-ov'; ov.dir = 'rtl';
         ov.innerHTML = `
@@ -427,7 +442,51 @@
         // descriptions load in the background; the rest of the form is usable immediately
         try { M.descItems = await D.load(); } catch (e) { M.descItems = []; console.warn(e); }
         renderDescList(); updateDescStat();
-        $('hiaPatientQ')?.focus();
+        if (extFrom) await setupExtension(extFrom); else $('hiaPatientQ')?.focus();
+    }
+
+    /* ── extension («استكمال») setup: turns the add dialog into «add extension to approval X» ── */
+    // family = the main approval + every «<main>_R<n>» of the SAME patient
+    async function loadFamily(patientId, base) {
+        const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,description${BR.on ? ',branch' : ''}&patient_id=eq.${parseInt(patientId, 10)}&approval_number=like.${encodeURIComponent(base)}*&order=issue_date.asc,id.asc&limit=200`, { headers: hdrs() });
+        const re = new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:_R\\d+)?$', 'i');
+        return (r.data || []).filter(x => re.test(String(x.approval_number || '').trim()));
+    }
+    async function setupExtension(row) {
+        const err = m => { const el = $('hiaErr'); if (el) el.textContent = m || ''; };
+        const p = row.patients || {}, info = extOf(row.approval_number);
+        let fam;
+        try { fam = await loadFamily(row.patient_id, info.base); } catch (e) { err('تعذر تحميل استكمالات هذه الموافقة: ' + errMsg(e)); fam = [row]; }
+        if (!fam.some(x => String(x.id) === String(row.id))) fam.push(row);
+        const maxN = Math.max(0, ...fam.map(x => extOf(x.approval_number).n));
+        const last = fam.reduce((acc, x) => (!acc || String(x.expiry_date || '') > String(acc.expiry_date || '')) ? x : acc, null);
+        const main = fam.find(x => !extOf(x.approval_number).isExt) || null;
+        const number = `${info.base}_R${maxN + 1}`;
+        const startISO = last && last.expiry_date ? addDays(last.expiry_date, 1) : localISO();
+        M.ext = { base: info.base, number, n: maxN + 1, lastExpiry: last?.expiry_date || '', startISO, famNumbers: new Set(fam.map(x => String(x.approval_number).trim().toUpperCase())) };
+
+        await choosePatient({ id: row.patient_id, name: p.name, national_id: p.national_id });   // the patient of an extension is always the patient of the approval
+        $('hiaChange')?.remove();
+        const head = document.querySelector('#hiaOverlay .hia-mhead > div');
+        if (head) head.innerHTML = `<div style="font-size:18px;font-weight:800">إضافة استكمال للموافقة ${esc(info.base)}</div><div style="font-size:12px;opacity:.85">${esc(p.name || '')} — استكمال رقم ${maxN + 1}: يبدأ بعد آخر انتهاء مسجل</div>`;
+        const sv = $('hiaSave'); if (sv) sv.textContent = 'حفظ الاستكمال';
+
+        const sfx = $('hiaNumSuffix'), wrap = sfx && sfx.closest('.hia-num') ? sfx.closest('.hia-num').parentElement : null;
+        if (wrap) wrap.innerHTML = `<label class="hia-lbl" for="hiaExtNum">رقم الاستكمال <span style="font-weight:400;color:#64748b">— يُولَّد تلقائيًا</span></label>
+            <input id="hiaExtNum" class="hia-in" dir="ltr" readonly value="${esc(number)}" style="font-family:ui-monospace,Consolas,monospace;font-weight:700">
+            <div style="font-size:11px;color:#64748b;margin-top:3px">استكمال رقم ${maxN + 1} للموافقة ${esc(info.base)}${last?.expiry_date ? ' — آخر انتهاء مسجل ' + esc(last.expiry_date) : ''}</div>
+            ${main ? '' : '<div style="font-size:11px;color:#b45309;margin-top:2px">⚠ الموافقة الأصلية ' + esc(info.base) + ' غير مسجلة لهذا المريض</div>'}`;
+
+        const issue = $('hiaIssue'); issue.value = startISO; issue.dispatchEvent(new Event('change'));          // expiry follows the chosen duration…
+        const ex = $('hiaExpiry'); ex.readOnly = false;                                                           // …or can simply be typed (extensions end on arbitrary dates)
+        const lbl = ex.previousElementSibling; if (lbl) lbl.innerHTML = 'تاريخ الانتهاء <span style="font-weight:400;color:#64748b">— اختر مدة أو اكتب التاريخ مباشرة</span>';
+        ex.addEventListener('change', () => { const i = issue.value, x = ex.value, el = $('hiaDur'); if (!el) return; const n = i && x ? daysBetween(i, x) : null; el.style.color = n !== null && n < 0 ? '#dc2626' : '#64748b'; el.textContent = n === null ? '' : (n < 0 ? 'تاريخ الانتهاء قبل الإصدار' : `مدة الصلاحية: ${n} يوم`); });
+
+        const bn = canonBranch(last?.branch || row.branch), bsel = $('hiaBranch');                                // branch + description are inherited, both editable
+        if (bsel && bn) { if (![...bsel.options].some(o => o.value === bn)) bsel.insertBefore(new Option(bn, bn), bsel.options[bsel.options.length - 1]); bsel.value = bn; }
+        const dtext = String((main || last || row).description || '').replace(/\s+/g, ' ').trim();
+        if (dtext) { const k = norm(dtext); chooseDesc(M.descItems.find(i => i.key === k) || { text: dtext, key: k, predefinedId: null, used: 0, lastUsed: null }); }
+        issue.focus();
     }
 
     function wireModal() {
@@ -626,20 +685,22 @@
         if (M.saving) return;
         const err = m => { const el = $('hiaErr'); if (el) el.textContent = m || ''; };
         err('');
-        const pid = M.patient?.id, sfx = ($('hiaNumSuffix').value || '').trim(), rawNum = fullNumber(), issue = $('hiaIssue').value, expiry = $('hiaExpiry').value;
+        const pid = M.patient?.id, E = M.ext, sfx = M.ext ? '' : ($('hiaNumSuffix').value || '').trim(), rawNum = M.ext ? M.ext.number : fullNumber(), issue = $('hiaIssue').value, expiry = $('hiaExpiry').value;
         let desc = M.desc;
         if (!pid) return err('اختر المريض أولًا');
-        if (!$('hiaNumPrefix').readOnly) return err('ثبّت الجزء الثابت من رقم الموافقة أولًا (زر 🔒) أو اضغط Enter');
-        if (!sfx) { $('hiaNumSuffix').focus(); return err('أدخل رقم الموافقة'); }
-        if (!new RegExp(`^\\d{${SUFFIX_MIN},${SUFFIX_MAX}}$`).test(sfx)) { $('hiaNumSuffix').focus(); return err(`رقم الموافقة يجب أن يتكون من ${SUFFIX_LABEL} أرقام بعد الجزء الثابت`); }
+        if (!E && !$('hiaNumPrefix').readOnly) return err('ثبّت الجزء الثابت من رقم الموافقة أولًا (زر 🔒) أو اضغط Enter');
+        if (!E && !sfx) { $('hiaNumSuffix').focus(); return err('أدخل رقم الموافقة'); }
+        if (!E && !new RegExp(`^\\d{${SUFFIX_MIN},${SUFFIX_MAX}}$`).test(sfx)) { $('hiaNumSuffix').focus(); return err(`رقم الموافقة يجب أن يتكون من ${SUFFIX_LABEL} أرقام بعد الجزء الثابت`); }
         if (!issue) return err('أدخل تاريخ الإصدار');
         if (!expiry) { if (M.dur === 'custom') $('hiaCustomDays').focus(); return err(M.dur === 'custom' ? 'أدخل عدد أيام الصلاحية (من 1 إلى 365)' : 'تعذر حساب تاريخ الانتهاء'); }
-        const v = validateApprovalNumber(rawNum); if (!v.ok) return err(v.message);
+        const v = E ? { ok: true, value: E.number, year: new Date().getFullYear() } : validateApprovalNumber(rawNum);   // an extension inherits the main number as-is (legacy formats included)
+        if (!v.ok) return err(v.message);
+        if (E && E.lastExpiry && issue <= E.lastExpiry && !confirm(`⚠ تاريخ بداية الاستكمال (${issue}) ليس بعد آخر انتهاء مسجل لهذه الموافقة (${E.lastExpiry}).\nهل تريد المتابعة؟`)) return;
         if (expiry < issue) return err('تاريخ الانتهاء قبل تاريخ الإصدار');
         const brVal = readBranch('hiaBranch');                                   // v5: the approval's branch is REQUIRED
         if (!BR.on) return err('عمود «الفرع» غير موجود في جدول approvals — نفّذ sql/01_approvals_branch_schema.sql ثم أعد تحميل الصفحة');
         if (!brVal) { $('hiaBranch')?.focus(); return err('اختر فرع الموافقة — حقل إلزامي'); }
-        if (v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
+        if (!E && v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
         // text typed in the "new description" box but never added: do not lose it silently
         const pending = ($('hiaNewDesc')?.value || '').trim();
         if (pending && !desc) return err('كتبت وصفًا جديدًا ولم تضفه — اضغط «إضافة كوصف جاهز» أو امسحه');
@@ -647,12 +708,12 @@
         M.saving = true; const btn = $('hiaSave'); btn.disabled = true;
         try {
             const dup = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id&approval_number=eq.${encodeURIComponent(v.value)}&limit=1`, { headers: hdrs() });
-            if (dup.data && dup.data.length) { err('رقم الموافقة مسجل بالفعل'); return; }
+            if (dup.data && dup.data.length) { err(E ? `رقم الاستكمال ${E.number} سُجّل بالفعل (ربما من مستخدم آخر) — أغلق النافذة وافتحها من جديد` : 'رقم الموافقة مسجل بالفعل'); return; }
             // v5: warn (never block) when this patient already has an approval covering the same dates
             try {
                 const ov = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/hi_overlapping_approvals`,
                     { p_patient_id: parseInt(pid, 10), p_issue: issue, p_expiry: expiry, p_exclude: null }, { headers: hdrs() });
-                const list = ov.data || [];
+                const list = (ov.data || []).filter(a => !(E && E.famNumbers.has(String(a.approval_number || '').trim().toUpperCase())));   // the family itself was checked above
                 if (list.length) {
                     const txt = list.slice(0, 5).map(a => `• ${a.approval_number} (${a.issue_date} ← ${a.expiry_date})${a.description ? ' — ' + a.description : ''}`).join('\n');
                     if (!confirm(`⚠ لهذا المريض موافقة أخرى تتداخل مع نفس الفترة:\n${txt}\n\nهل تريد الحفظ رغم التداخل؟`)) return;
@@ -684,7 +745,7 @@
             closeModal(true);
             if (typeof window.loadDashboard === 'function') { try { await window.loadDashboard(); } catch (_) {} }
             await loadApprovals();
-            toast('تمت الإضافة', 'success');
+            toast(E ? 'تمت إضافة الاستكمال ' + E.number : 'تمت الإضافة', 'success');
             // v10: the patient's FIRST action in this workflow is the moment to settle the diagnosis: silent when it is known / decided by the clinic rules,
             // otherwise the «please confirm the diagnosis» dialog — answered once, then stored for the patient and never asked again
             if (window.HIDiagnosis && newApprovalId != null) {
@@ -706,7 +767,7 @@
 
     async function openEditModal(id) {
         injectStyles(); closeModal(true);
-        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null });
+        Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null, ext: null });
         let a = (L.rows || []).find(r => String(r.id) === String(id));
         try {                                                      // always edit the CURRENT database row, not a stale list copy
             const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=${SEL}&id=eq.${encodeURIComponent(id)}&limit=1`, { headers: hdrs() });
@@ -842,6 +903,14 @@
             if (numChanged) {
                 const dup = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id&approval_number=eq.${encodeURIComponent(number)}&id=neq.${encodeURIComponent(M.editId)}&limit=1`, { headers: hdrs() });
                 if (dup.data && dup.data.length) { err('رقم الموافقة مسجل بالفعل لموافقة أخرى'); return; }
+                if (!extOf(o.number).isExt) {                          // v11: extensions are linked to their main by NUMBER — warn before the link is cut
+                    try {
+                        const fr = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=approval_number&patient_id=eq.${parseInt(o.patientId, 10)}&approval_number=like.${encodeURIComponent(o.number)}*&limit=50`, { headers: hdrs() });
+                        const re = new RegExp('^' + o.number.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '_R\\d+$', 'i');
+                        const exts = (fr.data || []).map(x => String(x.approval_number)).filter(x => re.test(x));
+                        if (exts.length && !confirm(`⚠ لهذه الموافقة ${exts.length} استكمال مسجل (${exts.join('، ')}).\nأرقام الاستكمالات لا تتغير تلقائيًا، فإذا غيّرت رقم الموافقة الأصلية ستنفصل الاستكمالات عنها.\nهل تريد المتابعة؟`)) return;
+                    } catch (_) { /* optional safeguard — never blocks saving */ }
+                }
             }
             if (issueChanged || expiryChanged) {                       // warn (never block) when another approval of this patient covers the same dates
                 try {
@@ -1091,6 +1160,7 @@
             const th = e.target.closest('th[data-sort]');
             if (th) { const k = th.dataset.sort; if (L.sort === k) L.dir = L.dir === 'asc' ? 'desc' : 'asc'; else { L.sort = k; L.dir = (k === 'id' || k.endsWith('_date')) ? 'desc' : 'asc'; } $('hiaSort').value = L.sort; sortChanged(); return; }
             const ea = e.target.closest('[data-hi-edit-approval]'); if (ea) { openEditModal(ea.dataset.hiEditApproval); return; }
+            const ex = e.target.closest('[data-hi-extend]'); if (ex) { const row = (L.rows || []).find(r => String(r.id) === ex.dataset.hiExtend); if (row) openAddModal({ extendFrom: row }); else toast('تعذر العثور على الموافقة في القائمة', 'error'); return; }
             const ed = e.target.closest('[data-hi-edit-patient]');
             if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => loadApprovals() }); return; }
             const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
@@ -1135,6 +1205,8 @@
         const th = (k, label) => `<th data-sort="${k}">${label}${arrow(k)}</th>`;
         const miss = '<span class="hia-badge" style="background:#fee2e2;color:#991b1b">ناقص</span>';
         const today = localISO();
+        const extCount = {}; (L.rows || []).forEach(r => { const i = extOf(r.approval_number); if (i.isExt) extCount[i.base] = (extCount[i.base] || 0) + 1; });
+        const extTag = a => { const i = extOf(a.approval_number); return i.isExt ? `<div><span class="hia-badge" style="background:#fef3c7;color:#92400e" title="استكمال للموافقة ${esc(i.base)}">↪ استكمال R${i.n}</span></div>` : (extCount[i.base] ? `<div><span class="hia-badge" style="background:#ede9fe;color:#5b21b6" title="لهذه الموافقة استكمالات مسجلة">🔗 ${extCount[i.base]} استكمال</span></div>` : ''); };
         const body = slice.map(a => {
             const p = a.patients || {}, st = effStatus(a), ins = isIns(p);
             const left = a.expiry_date ? daysBetween(today, a.expiry_date) : null;
@@ -1142,7 +1214,7 @@
             const leftTxt = st === 'active' && left !== null ? `<div style="font-size:11px;color:${left <= 14 ? '#c2410c' : '#64748b'}">متبقي ${left} يوم</div>` : (st === 'expired' && left !== null ? `<div style="font-size:11px;color:#94a3b8">منذ ${-left} يوم</div>` : '');
             return `<tr>
               <td><div style="font-weight:700">${esc(p.name || 'غير محدد')}</div><div style="font-size:11px;color:#64748b" dir="ltr">${p.national_id ? `<button type="button" data-copy="${esc(p.national_id)}" title="نسخ الرقم القومي" style="display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:6px;border:1px solid #e2e8f0;background:#f1f5f9;color:#334155;font-family:monospace;font-size:11px;font-weight:600;cursor:pointer">⧉ ${esc(p.national_id)}</button>` : ''} · #${esc(a.patient_id ?? '')}</div></td>
-              <td><span dir="ltr" style="font-family:monospace">${esc(a.approval_number)}</span> <button type="button" data-copy="${esc(a.approval_number)}" title="نسخ" style="border:0;background:none;cursor:pointer;color:#94a3b8">⧉</button></td>
+              <td><span dir="ltr" style="font-family:monospace">${esc(a.approval_number)}</span> <button type="button" data-copy="${esc(a.approval_number)}" title="نسخ" style="border:0;background:none;cursor:pointer;color:#94a3b8">⧉</button>${extTag(a)}</td>
               <td><span class="hia-badge" style="${stBadge}">${esc(STATUS_AR[st] || st)}</span>${leftTxt}</td>
               <td style="white-space:nowrap"><div>${esc(a.issue_date || '')}</div><div style="color:#64748b">${esc(a.expiry_date || '')}</div></td>
               <td>${ins ? (p.insurance_number ? `<b dir="ltr">${esc(p.insurance_number)}</b>` : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
@@ -1152,6 +1224,7 @@
               <td style="max-width:260px;font-size:12px;color:#475569" title="${esc(a.description || '')}">${esc((a.description || '').length > 90 ? a.description.slice(0, 90) + '…' : (a.description || ''))}</td>
               <td style="white-space:nowrap"><div style="display:flex;flex-direction:column;gap:6px;align-items:flex-start">
                 <button type="button" data-hi-edit-approval="${esc(a.id)}" class="hia-chip" style="background:#eef2ff;color:#4338ca;border-color:#c7d2fe">✏️ تعديل الموافقة</button>
+                <button type="button" data-hi-extend="${esc(a.id)}" class="hia-chip" style="background:#fffbeb;color:#92400e;border-color:#fde68a" title="إضافة موافقة استكمال (_R) لهذه الموافقة">➕ اضافة استكمال</button>
                 ${ins ? `<button type="button" data-hi-edit-patient="${esc(p.id)}" class="hia-chip" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️ ${(p.insurance_number && p.usufruct_law) ? 'تعديل' : 'إدخال'} بيانات التأمين</button>` : ''}</div></td>
             </tr>`;
         }).join('');
@@ -1233,7 +1306,7 @@
         if (typeof XLSX === 'undefined') { toast('مكتبة Excel غير محمّلة', 'error'); return; }
         const safe = v => (U && U.xlsxSafe) ? U.xlsxSafe(v) : ((typeof v === 'string' && /^[=+\-@\t\r]/.test(v)) ? "'" + v : v);
         const data = rows.map(a => ({
-            'المريض': safe(a.patients?.name || ''), 'رقم المريض': a.patient_id, 'الرقم القومي': safe(a.patients?.national_id || ''), 'رقم الموافقة': safe(a.approval_number),
+            'المريض': safe(a.patients?.name || ''), 'رقم المريض': a.patient_id, 'الرقم القومي': safe(a.patients?.national_id || ''), 'رقم الموافقة': safe(a.approval_number), 'نوع الموافقة': extOf(a.approval_number).isExt ? 'استكمال R' + extOf(a.approval_number).n : 'أصلية', 'الموافقة الأصلية': safe(extOf(a.approval_number).base),
             'الحالة': STATUS_AR[effStatus(a)], 'تاريخ الإصدار': a.issue_date, 'تاريخ الانتهاء': a.expiry_date,
             'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? (a.patients?.usufruct_law || '') : ''), 'الوصف': safe(a.description || ''), 'الفرع': safe(branchOf(a) || 'بدون فرع'),
             'سُجّلت بواسطة': safe((a.created_by && L.users[String(a.created_by)]) || ''), 'وقت التسجيل (القاهرة)': a.created_at ? AUD.cairoTime(a.created_at) : '',
@@ -1254,7 +1327,7 @@
     window.InsuranceApprovals = { validateApprovalNumber };
     window.HIApprovals = {
         descriptions: { norm, similarity, findSimilar: D.findSimilar, search: D.search, likeWord, load: D.load, add: D.add, promoteAll: D.promoteAll },
-        validateApprovalNumber, openAddModal, openEditModal, reload: loadApprovals
+        validateApprovalNumber, extInfo: extOf, openAddModal, openEditModal, reload: loadApprovals
     };
 
     function init() {

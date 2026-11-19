@@ -1286,7 +1286,7 @@
             // admins: ALL approvals of the patient, expired ones are tagged and may receive late purchases
             const admin = isAdminUser();
             const res = await axios.get(
-                `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,expiry_date,status` +
+                `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,issue_date,expiry_date,status` +
                 `&patient_id=eq.${U.intId(id)}` +
                 (admin ? '' : `&status=eq.active&or=(expiry_date.is.null,expiry_date.gte.${today})`) +
                 `&order=issue_date.desc,id.desc`,
@@ -1334,7 +1334,8 @@
         const d = clean(a.description || '') || 'بدون وصف';
         const left = a.expiry_date ? Math.round((isoToUtc(a.expiry_date) - isoToUtc(today)) / 86400000) : null;
         const exp = a.expiry_date ? `⏳ ${left < 0 ? 'انتهت' : 'تنتهي'} ${fmtDMY(a.expiry_date)}${left >= 0 ? ' (' + left + ' يوم)' : ''} · ` : '';
-        const head = `${expired ? '⛔ ' : ''}${exp}${a.approval_number || ''}`;
+        const extM = /_R(\d+)$/i.exec(String(a.approval_number || '')), notYet = a.issue_date && a.issue_date > today;       // extension («استكمال») = its own approval; not-yet-started ones are flagged
+        const head = `${expired ? '⛔ ' : ''}${notYet ? '🕓 تبدأ ' + fmtDMY(a.issue_date) + ' · ' : ''}${exp}${extM ? '↪ استكمال · ' : ''}${a.approval_number || ''}`;
         const short = head + ' · ' + (d.length > 38 ? d.slice(0, 38) + '…' : d);
         return { short, full: head + ' · ' + d };
     }
@@ -1393,7 +1394,7 @@
             const left = exp ? Math.round((isoToUtc(exp) - isoToUtc(today)) / 86400000) : null;
             const cls = !exp ? 'none' : (opt.dataset.expired || left < 0) ? 'bad' : (left <= 30 ? 'soon' : 'ok');
             const txt = !exp ? 'بدون تاريخ انتهاء' : (left < 0 ? `انتهت في ${fmtDMY(exp)} (منذ ${-left} يوم)` : left === 0 ? `تنتهي اليوم ${fmtDMY(exp)}` : `تنتهي في ${fmtDMY(exp)} · متبقي ${left} يوم`);
-            descDiv.innerHTML = `<div class="ap-top"><span class="ap-no">رقم الموافقة: ${e(opt.dataset.no || '')}</span><span class="ap-exp ${cls}">⏳ ${e(txt)}</span></div>` +
+            descDiv.innerHTML = `<div class="ap-top"><span class="ap-no">رقم الموافقة: ${e(opt.dataset.no || '')}</span>${/_R\d+$/i.test(opt.dataset.no || '') ? '<span class="ap-no" style="background:#fef3c7;color:#92400e">↪ موافقة استكمال</span>' : ''}<span class="ap-exp ${cls}">⏳ ${e(txt)}</span></div>` +
                 `<div class="ap-desc"><b>الوصف:</b> ${e(opt.dataset.desc || 'بدون وصف')}</div>` +
                 (opt.dataset.expired ? '<div class="ap-warn">⚠ موافقة منتهية — التسجيل عليها متاح للمسؤولين فقط</div>' : '') + claimPanelHtml(sel.value, opt);
             sel.title = opt.title || '';
@@ -3228,7 +3229,7 @@
         ov.addEventListener('mousedown', ev => { if (ev.target === ov) closeMoveBill(); });
         let targets = [];
         try {
-            const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,expiry_date,status&patient_id=eq.${U.intId(b.patientId)}&order=issue_date.desc,id.desc&limit=200`, { headers: window.getHeaders() });
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,description,issue_date,expiry_date,status&patient_id=eq.${U.intId(b.patientId)}&order=issue_date.desc,id.desc&limit=200`, { headers: window.getHeaders() });
             targets = (r.data || []).filter(a => String(a.id) !== String(b.approvalId) && !/^(cancel+ed|rejected|deleted)$/i.test(String(a.status || '')));
             if (!admin) targets = targets.filter(a => a.status === 'active' && (!a.expiry_date || a.expiry_date >= (b.date || today)));
         } catch (er) { $('hiMvBody').innerHTML = '<span style="color:#dc2626">تعذر تحميل الموافقات: ' + e(U.errMsg(er)) + '</span>'; return; }
