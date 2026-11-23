@@ -1,3 +1,8 @@
+/* v4.25 (Nov 2026) — DATE-FRAME GUARD + EDITABLE YEAR.
+ *  • A dispensing date (every day of a repeated period, and a bill moved to another approval) must lie inside the approval's own issue_date … expiry_date. Refused for EVERYONE, admins and the owner included.
+ *    The admin privilege stays: pick an approval that is already expired today and record dispensings dated inside its frame (confirm box kept).
+ *  • Year part of the dispensing date: defaults to the current year, admins can click it and type another year (e.g. 2025) without paging the calendar back; other users keep it fixed.
+ */
 /* v4.24 (Nov 2026) — CLAIMED APPROVALS ARE MARKED BEFORE DISPENSING STARTS + OWNER-ONLY REOPEN.
  *  • The approval picker is split in two groups: «موافقات متاحة للصرف» and «🔒 مُطالَب بها». A claimed approval shows the claim name, is disabled for ordinary users and admins (expired or not),
  *    is never auto-picked, and the save is stopped with a clear message (the database rule stays the last line of defence).
@@ -240,6 +245,18 @@
             return role === 'admin';
         } catch (_) { return false; }
     }
+    // v4.25: DATE FRAME — a dispensing date must lie inside [issue_date … expiry_date] of its approval. NO ONE is exempt (admin / owner included):
+    // the admin privilege is only to pick an approval that is already expired TODAY and to record dispensings dated inside its own frame.
+    const isoDay = v => String(v || '').slice(0, 10);
+    function frameProblem(ap, dates, no) {
+        if (!ap) return '';
+        const iss = isoDay(ap.issue_date), exp = isoDay(ap.expiry_date), ds = (dates || []).filter(Boolean).map(isoDay).sort();
+        if (!ds.length) return '';
+        const lo = ds[0], hi = ds[ds.length - 1], label = no ? ` (${no})` : '';
+        if (iss && lo < iss) return `تاريخ الصرف ${fmtDMY(lo)} قبل بداية الموافقة${label} (${fmtDMY(iss)}) — لا يمكن تسجيل صرف خارج فترة الموافقة`;
+        if (exp && hi > exp) return `تاريخ الصرف ${fmtDMY(hi)} بعد انتهاء الموافقة${label} (${fmtDMY(exp)}) — لا يمكن تسجيل صرف خارج فترة الموافقة`;
+        return '';
+    }
     const approvalIsExpired = (a, today) => !!a && (a.status !== 'active' || (a.expiry_date && a.expiry_date < today));
 
     // ══ v4.24 · CLAIMED APPROVALS ══
@@ -335,7 +352,7 @@
         const wrap = document.createElement('div'); wrap.id = 'hiDateWrap'; wrap.style.cssText = 'display:flex;gap:6px;align-items:stretch;position:relative';
         inp.parentNode.insertBefore(wrap, inp); wrap.appendChild(inp);
         const segs = document.createElement('div'); segs.id = 'hiDateSegs'; segs.className = 'hi-segs'; segs.dir = 'ltr';
-        segs.innerHTML = '<input id="hiDateY" class="hi-seg y" readonly tabindex="-1" size="4" aria-label="السنة (ثابتة)" title="السنة ثابتة — ↑ ↓ لتغييرها عند الضرورة">' +
+        segs.innerHTML = '<input id="hiDateY" class="hi-seg y" tabindex="-1" size="4" maxlength="4" inputmode="numeric" autocomplete="off" aria-label="السنة" title="السنة الحالية افتراضيًا — للمسؤول: انقر واكتب السنة مباشرة (مثل 2025) · ↑ ↓ للتغيير">' +
             '<span class="hi-sep">-</span><input id="hiDateM" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="MM" autocomplete="off" aria-label="الشهر">' +
             '<span class="hi-sep">-</span><input id="hiDateD" class="hi-seg" inputmode="numeric" maxlength="2" placeholder="DD" autocomplete="off" aria-label="اليوم">';
         wrap.appendChild(segs);
@@ -345,7 +362,7 @@
         pk.style.cssText = 'position:absolute;opacity:0;pointer-events:none;width:1px;height:1px;left:0;bottom:0;padding:0;border:0';
         wrap.appendChild(cal); wrap.appendChild(pk);
         const hint = document.createElement('div'); hint.id = 'hiDateHint'; hint.dir = 'rtl';
-        hint.innerHTML = '⚠ تاريخ الصرف <b>لا يُملأ تلقائياً</b> — السنة ثابتة: اكتب <b>الشهر</b> ثم <b>اليوم</b> (ينتقل المؤشر تلقائياً) · الأسهم ← → للتنقل و ↑ ↓ لتغيير القيمة.';
+        hint.innerHTML = '⚠ تاريخ الصرف <b>لا يُملأ تلقائياً</b> — السنة الحالية افتراضيًا (للمسؤول: انقر على السنة واكتبها مباشرة): اكتب <b>الشهر</b> ثم <b>اليوم</b> (ينتقل المؤشر تلقائياً) · الأسهم ← → للتنقل و ↑ ↓ لتغيير القيمة.';
         wrap.parentNode.insertBefore(hint, wrap.nextSibling);
 
         const digits = v => String(v || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\D/g, '');
@@ -353,7 +370,7 @@
         const compose = () => Y.value + '-' + M.value + (D.value ? '-' + D.value : '');
         function fill(v) {                                          // value written by other code («2026-», «2026-10-28», a recalled bill's date) → segments
             const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ''), y = /^(\d{4})/.exec(v || '');
-            Y.value = m ? m[1] : (y ? y[1] : String(new Date().getFullYear()));
+            Y.value = m ? m[1] : (y ? y[1] : String(new Date().getFullYear())); Y.dataset.last = Y.value;
             M.value = m ? m[2] : ''; D.value = m ? m[3] : '';
         }
         function commit() {                                         // segments → the real input + readiness + colour
@@ -386,6 +403,16 @@
         M.addEventListener('input', onMonth); D.addEventListener('input', onDay);
         [M, D].forEach(el => { el.addEventListener('focus', () => setTimeout(() => { try { el.select(); } catch (_) { /* ignore */ } }, 0)); el.addEventListener('click', () => { try { el.select(); } catch (_) { /* ignore */ } }); });
         Y.addEventListener('focus', () => { try { Y.select(); } catch (_) { /* ignore */ } });
+        Y.dataset.last = Y.value || String(new Date().getFullYear());
+        Y.addEventListener('click', () => { try { Y.select(); } catch (_) { /* ignore */ } });
+        Y.addEventListener('input', () => {                          // v4.25: admins type the year directly; everyone else keeps the fixed year
+            if (!isAdminUser()) { Y.value = Y.dataset.last; return; }
+            const v = digits(Y.value).slice(0, 4); Y.value = v;
+            if (v.length === 4) { Y.dataset.last = v; commit(); go(M); }
+        });
+        Y.addEventListener('blur', () => {                           // an unfinished year («20») falls back to the last complete one
+            if (!/^\d{4}$/.test(Y.value)) { Y.value = Y.dataset.last || String(new Date().getFullYear()); commit(); }
+        });
 
         const step = (el, d, lo, hi) => { const cur = parseInt(el.value, 10); let n = isNaN(cur) ? (d > 0 ? lo : hi) : cur + d; if (n > hi) n = lo; if (n < lo) n = hi; el.value = String(n).padStart(2, '0'); commit(); try { el.select(); } catch (_) { /* ignore */ } };
         segs.addEventListener('keydown', ev => {
@@ -396,10 +423,10 @@
             if (k === 'ArrowUp' || k === 'ArrowDown') {
                 ev.preventDefault(); const d = k === 'ArrowUp' ? 1 : -1;
                 if (el === M) step(M, d, 1, 12); else if (el === D) step(D, d, 1, 31);
-                else if (el === Y) { Y.value = String((parseInt(Y.value, 10) || new Date().getFullYear()) + d); commit(); try { Y.select(); } catch (_) { /* ignore */ } }
+                else if (el === Y) { Y.value = String((parseInt(Y.value, 10) || new Date().getFullYear()) + d); Y.dataset.last = Y.value; commit(); try { Y.select(); } catch (_) { /* ignore */ } }
                 return;
             }
-            if (el === Y) { if (k.length === 1 || k === 'Backspace' || k === 'Delete') ev.preventDefault(); return; }       // the year can never be typed over or erased
+            if (el === Y) { if (!isAdminUser() && (k.length === 1 || k === 'Backspace' || k === 'Delete')) ev.preventDefault(); return; }       // v4.25: only admins may type over the year
             if (k === 'Backspace' && !el.value && el === D) { ev.preventDefault(); go(M); return; }
             if (/^[\/\-.,\s]$/.test(k)) {                              // separator = "this part is finished"
                 ev.preventDefault();
@@ -411,7 +438,7 @@
             const t = (ev.clipboardData && ev.clipboardData.getData('text')) || '';
             let m = /(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/.exec(t), y, mo, d;
             if (m) { y = m[1]; mo = m[2]; d = m[3]; } else if ((m = /(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/.exec(t))) { d = m[1]; mo = m[2]; y = m[3]; } else return;
-            ev.preventDefault(); Y.value = y; M.value = mo.padStart(2, '0'); D.value = d.padStart(2, '0'); commit(); go(D);
+            ev.preventDefault(); Y.value = y; Y.dataset.last = y; M.value = mo.padStart(2, '0'); D.value = d.padStart(2, '0'); commit(); go(D);
         });
 
         fill(keep || yearPrefix()); markDate();
@@ -904,7 +931,7 @@
         .hi-segs:focus-within{border-color:#6366f1;box-shadow:0 0 0 3px #c7d2fe}
         .hi-segs.pe-date-bad{border-color:#f59e0b;background:#fffbeb}.hi-segs.pe-date-ok{border-color:#10b981;background:#f0fdf4}
         .hi-segs .hi-seg{border:0!important;outline:0!important;box-shadow:none!important;background:transparent!important;text-align:center;font-weight:800;padding:2px 0!important;margin:0!important;width:3.2ch!important;min-width:0}
-        .hi-segs .hi-seg.y{width:4.8ch!important;color:#475569;cursor:default;background:#f1f5f9!important;border-radius:6px!important}
+        .hi-segs .hi-seg.y{width:4.8ch!important;color:#475569;cursor:text;background:#f1f5f9!important;border-radius:6px!important}
         .hi-segs .hi-seg::placeholder{color:#cbd5e1;font-weight:600}.hi-sep{color:#94a3b8;font-weight:700}
         #hiDateCal{flex:0 0 auto;border:1.5px solid #c7d2fe;background:#eef2ff;border-radius:12px;padding:0 14px;cursor:pointer;font-size:19px;line-height:1}
         #hiDateCal:hover{background:#e0e7ff}
@@ -2001,10 +2028,6 @@
     }
 
     // «what is still missing before saving» next to the save button
-    // «نوع الفاتورة» readiness pill (the kind box now sits right above the save button); guarded because _kind/_fee are declared further down the file
-    function kindPill(pill) {
-        try { if (_edit) return ''; const need = _kind === 'out' && _fee === null; return pill(!need, need ? 'اختر رسم الزيارة (نوع الفاتورة)' : 'نوع الفاتورة'); } catch (_) { return ''; }
-    }
     function updateReady() {
         try { rangeSync(); } catch (_) { /* box not mounted yet */ }
         const btn = document.querySelector('[onclick*="submitMultiPurchase"]'); if (!btn || !btn.parentNode) return;
@@ -2015,7 +2038,7 @@
         const n = cart().length;
         const pill = (ok, t) => `<span class="pe-rd ${ok ? 'ok' : 'no'}">${ok ? '✓' : '○'} ${t}</span>`;
         el.innerHTML = '<span style="font-weight:800;color:#334155">قبل الحفظ:</span>' +
-            pill(!!ap && !claimLocked(ap), (ap && claimLocked(ap)) ? 'الموافقة مُطالَب بها — اختر غيرها' : 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل') + kindPill(pill);
+            pill(!!ap && !claimLocked(ap), (ap && claimLocked(ap)) ? 'الموافقة مُطالَب بها — اختر غيرها' : 'اختيار الموافقة') + pill(isRealISO(dt || ''), 'تاريخ الصرف الفعلي (الشهر واليوم)') + pill(n > 0, n ? `${n} بند في السلة` : 'أضف بندًا واحدًا على الأقل');
     }
 
     function renderCartTable() {
@@ -2583,17 +2606,15 @@
     const cartStayLines = items => items.filter(i => i.stay_from && i.stay_to && !COMPANION_RE.test(String(i.item_name || '')));
     function kindBox() {
         let box = $('hiKindBox'); if (box && box.isConnected) return box;
-        // placed with the saving area: after the dispensing date (+ repeat box), directly above the «قبل الحفظ» pills and the save button
-        const saveBtn = document.querySelector('[onclick*="submitMultiPurchase"]');
-        const ref = $('hiReady') || saveBtn || $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
-        box = document.createElement('div'); box.id = 'hiKindBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:10px 0';
+        const ref = $('hiIcuBox'); if (!ref || !ref.parentNode) return null;
+        box = document.createElement('div'); box.id = 'hiKindBox'; box.dir = 'rtl'; box.style.cssText = 'grid-column:1/-1;width:100%;margin:8px 0';
         ref.parentNode.insertBefore(box, ref);
         box.addEventListener('click', ev => {
             const b = ev.target.closest && ev.target.closest('[data-kind],[data-fee]'); if (!b || b.disabled) return;
             ev.stopPropagation();
             if (b.dataset.kind) { if (_kind !== b.dataset.kind) { _kind = b.dataset.kind; if (_kind !== 'out') _fee = null; } }
             else _fee = Number(b.dataset.fee);
-            renderKindBox(); try { updateReady(); } catch (_) { /* pills not mounted yet */ }
+            renderKindBox();
         });
         return box;
     }
@@ -2730,11 +2751,17 @@
         let saved = false;
         try {
             // the approval may have expired / been cancelled since it was selected
-            const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,expiry_date&id=eq.${approvalId}`, { headers: window.getHeaders() });
+            const chk = await axios.get(`${SUPABASE_URL}/rest/v1/approvals?select=status,issue_date,expiry_date,approval_number&id=eq.${approvalId}`, { headers: window.getHeaders() });
             const ap = chk.data && chk.data[0];
             // v4.24: claimed approval → stop BEFORE anything is written (fresh read: the state may have changed since the picker was drawn)
             { const cs = (await loadClaimStates([approvalId]))[String(approvalId)]; if (cs) _claimState[String(approvalId)] = cs;
               if (cs && cs.claimed && !cs.reopened) { U.toast(`هذه الموافقة مُطالَب بها (${cs.claimNo || ''}) — لا يُسجَّل عليها صرف جديد. اختر موافقة أخرى${isOwnerUser() ? ' أو أعد فتحها (للمالك)' : ''}`, 'error'); try { onApprovalChange(); } catch (_) {} return; } }
+            // v4.25: hard stop for EVERYONE when the date (or any day of a repeated period) is outside the approval's own frame.
+            // When editing a saved bill, only a CHANGED date or newly added lines are re-checked (old bills are never blocked just for a qty/price edit).
+            if (ap && (!_edit || serviceDate !== _edit.date || items.some(i => i._pid == null))) {
+                const fp = frameProblem(ap, dates, ap.approval_number);
+                if (fp) { U.toast('🚫 لم يتم حفظ الصرف: ' + fp, 'error'); markDate(); try { if (window.hiFocusDate) window.hiFocusDate(); } catch (_) {} return; }
+            }
             const lapsed = !ap || ap.status !== 'active' || (ap.expiry_date && ap.expiry_date < dates[dates.length - 1]);
             if (lapsed) {
                 // only admins may record purchases on an expired approval (a cancelled one is never allowed)
@@ -3244,14 +3271,14 @@
         if (!targets.length) { $('hiMvBody').innerHTML = '<span style="color:#b45309">لا توجد موافقة أخرى مناسبة لنفس المريض' + (admin ? '' : ' (سارية في تاريخ هذا الصرف)') + '.</span>'; return; }
         $('hiMvBody').className = '';
         $('hiMvBody').innerHTML = '<label style="font-weight:700">انقل إلى الموافقة:</label><select id="hiMvSel" style="width:100%;margin-top:4px;padding:8px;border:1px solid #cbd5e1;border-radius:8px"><option value="">— اختر الموافقة —</option>' +
-            targets.map(a => `<option value="${e(a.id)}" data-no="${e(a.approval_number || '')}" data-exp="${e(a.expiry_date || '')}">${e(approvalLabel(a, today).full)}${a.status !== 'active' ? ' [' + e(a.status || '') + ']' : ''}</option>`).join('') +
+            targets.map(a => `<option value="${e(a.id)}" data-no="${e(a.approval_number || '')}" data-iss="${e(a.issue_date || '')}" data-exp="${e(a.expiry_date || '')}">${e(approvalLabel(a, today).full)}${a.status !== 'active' ? ' [' + e(a.status || '') + ']' : ''}</option>`).join('') +
             '</select><div style="margin-top:8px;color:#b45309;font-size:12.5px">⚠ إذا كانت الفاتورة قد أُدرجت في مطالبة أو تقرير مُرسل، فالنقل لا يحدّثه تلقائيًا. يُسجَّل النقل في سجل تعديلات الفاتورة.</div>';
         const sel = $('hiMvSel'), ok = $('hiMvOk');
         sel.onchange = () => { ok.disabled = !sel.value; };
         ok.onclick = async () => {
             const opt = sel.options[sel.selectedIndex]; if (!sel.value) return;
             const newId = U.intId(sel.value), newNo = opt.dataset.no || ('#' + newId), exp = opt.dataset.exp || '';
-            if (exp && b.date && exp < b.date && !confirm(`⚠ الموافقة ${newNo} تنتهي ${exp} قبل تاريخ هذا الصرف (${b.date}). هل تريد النقل رغم ذلك؟`)) return;
+            { const fp = frameProblem({ issue_date: opt.dataset.iss || '', expiry_date: exp }, [b.date], newNo); if (fp) { U.toast('🚫 لم يتم النقل: ' + fp, 'error'); return; } }
             if (!confirm(`نقل فاتورة صرف ${b.date} (${b.lines.length} بند، ${money2(b.total)})\nمن الموافقة ${b.approvalNo || ('#' + b.approvalId)}\nإلى الموافقة ${newNo}؟`)) return;
             ok.disabled = true; ok.textContent = '⏳ جارٍ النقل...';
             try {
