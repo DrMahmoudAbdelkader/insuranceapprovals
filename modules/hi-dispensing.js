@@ -3250,7 +3250,7 @@
         const e = U.escapeHtml, today = U.localISODate(), admin = isAdminUser();
         const ov = document.createElement('div'); ov.id = 'hiMvOverlay'; ov.dir = 'rtl';
         ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px';
-        ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:560px;width:100%;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,.3);font-size:14px">
+        ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:680px;width:100%;max-height:calc(100vh - 32px);overflow:auto;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,.3);font-size:14px">
             <div style="font-weight:900;font-size:16px;margin-bottom:6px">⇄ نقل الفاتورة إلى موافقة أخرى</div>
             <div style="color:#475569;margin-bottom:10px">المريض: <b>${e(b.patientName || '—')}</b><br>الفاتورة: صرف <b>${e(b.date || '—')}</b> · ${b.lines.length} بند · <b>${e(money2(b.total))}</b><br>الموافقة الحالية: <b>${e(b.approvalNo || ('#' + b.approvalId))}</b></div>
             <div id="hiMvBody" class="pe-hint">جارٍ تحميل موافقات المريض…</div>
@@ -3270,14 +3270,39 @@
         targets = targets.filter(a => !(_mvCs[String(a.id)] && _mvCs[String(a.id)].claimed && !_mvCs[String(a.id)].reopened));       // v4.24: a claimed approval is never a target
         if (!targets.length) { $('hiMvBody').innerHTML = '<span style="color:#b45309">لا توجد موافقة أخرى مناسبة لنفس المريض' + (admin ? '' : ' (سارية في تاريخ هذا الصرف)') + '.</span>'; return; }
         $('hiMvBody').className = '';
-        $('hiMvBody').innerHTML = '<label style="font-weight:700">انقل إلى الموافقة:</label><select id="hiMvSel" style="width:100%;margin-top:4px;padding:8px;border:1px solid #cbd5e1;border-radius:8px"><option value="">— اختر الموافقة —</option>' +
-            targets.map(a => `<option value="${e(a.id)}" data-no="${e(a.approval_number || '')}" data-iss="${e(a.issue_date || '')}" data-exp="${e(a.expiry_date || '')}">${e(approvalLabel(a, today).full)}${a.status !== 'active' ? ' [' + e(a.status || '') + ']' : ''}</option>`).join('') +
-            '</select><div style="margin-top:8px;color:#b45309;font-size:12.5px">⚠ إذا كانت الفاتورة قد أُدرجت في مطالبة أو تقرير مُرسل، فالنقل لا يحدّثه تلقائيًا. يُسجَّل النقل في سجل تعديلات الفاتورة.</div>';
-        const sel = $('hiMvSel'), ok = $('hiMvOk');
-        sel.onchange = () => { ok.disabled = !sel.value; };
+        // The approvals are shown as a list INSIDE the dialog (a native <select> popup printed every long description on a single line, outside the dialog,
+        // so the approval number / dates / description could not be read). Each card: number + status + dates, then the full description, wrapped.
+        const stAr = { active: 'سارية', expired: 'منتهية', sent_to_insurance: 'أُرسلت للتأمين' };
+        const card = a => {
+            const lab = approvalLabel(a, today), exp = approvalIsExpired(a, today), ext = /_R(\d+)$/i.exec(String(a.approval_number || ''));
+            const stTxt = exp ? 'منتهية' : (stAr[a.status] || a.status || '');
+            const stCol = exp ? 'background:#fee2e2;color:#991b1b' : (a.status === 'active' ? 'background:#dcfce7;color:#166534' : 'background:#dbeafe;color:#1e40af');
+            const desc = clean(a.description || '');
+            return `<label class="hi-mv-row" data-id="${e(a.id)}" data-no="${e(a.approval_number || '')}" data-iss="${e(a.issue_date || '')}" data-exp="${e(a.expiry_date || '')}" style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-bottom:1px solid #e2e8f0;cursor:pointer">
+              <input type="radio" name="hiMvPick" value="${e(a.id)}" style="margin-top:4px;flex:0 0 auto">
+              <div style="flex:1;min-width:0">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <b dir="ltr" style="font-family:ui-monospace,Consolas,monospace;font-size:13px">${e(a.approval_number || ('#' + a.id))}</b>
+                  ${ext ? '<span style="padding:1px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#fef3c7;color:#92400e">↪ استكمال R' + e(ext[1]) + '</span>' : ''}
+                  <span style="padding:1px 8px;border-radius:999px;font-size:11px;font-weight:700;${stCol}">${e(stTxt)}</span>
+                  <span style="font-size:12px;color:#64748b">${e(fmtDMY(a.issue_date))} ← ${e(fmtDMY(a.expiry_date))}</span>
+                </div>
+                <div style="margin-top:4px;font-size:12.5px;color:${desc ? '#334155' : '#94a3b8'};line-height:1.6;white-space:normal;overflow-wrap:anywhere;word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden" title="${e(desc)}">${e(desc || 'بدون وصف')}</div>
+              </div></label>`;
+        };
+        $('hiMvBody').innerHTML = '<div style="font-weight:700;margin-bottom:4px">انقل إلى الموافقة:</div>' +
+            '<div id="hiMvList" style="max-height:min(46vh,380px);overflow-y:auto;border:1px solid #cbd5e1;border-radius:10px;background:#fff">' + targets.map(card).join('') + '</div>' +
+            '<div style="margin-top:8px;color:#b45309;font-size:12.5px">⚠ إذا كانت الفاتورة قد أُدرجت في مطالبة أو تقرير مُرسل، فالنقل لا يحدّثه تلقائيًا. يُسجَّل النقل في سجل تعديلات الفاتورة.</div>';
+        const ok = $('hiMvOk'), list = $('hiMvList');
+        let chosen = null;
+        list.addEventListener('change', ev => {
+            const r = ev.target.closest('.hi-mv-row'); if (!r) return;
+            chosen = r; ok.disabled = false;
+            list.querySelectorAll('.hi-mv-row').forEach(x => { x.style.background = x === r ? '#eef2ff' : ''; });
+        });
         ok.onclick = async () => {
-            const opt = sel.options[sel.selectedIndex]; if (!sel.value) return;
-            const newId = U.intId(sel.value), newNo = opt.dataset.no || ('#' + newId), exp = opt.dataset.exp || '';
+            const opt = chosen; if (!opt) return;
+            const newId = U.intId(opt.dataset.id), newNo = opt.dataset.no || ('#' + newId), exp = opt.dataset.exp || '';
             { const fp = frameProblem({ issue_date: opt.dataset.iss || '', expiry_date: exp }, [b.date], newNo); if (fp) { U.toast('🚫 لم يتم النقل: ' + fp, 'error'); return; } }
             if (!confirm(`نقل فاتورة صرف ${b.date} (${b.lines.length} بند، ${money2(b.total)})\nمن الموافقة ${b.approvalNo || ('#' + b.approvalId)}\nإلى الموافقة ${newNo}؟`)) return;
             ok.disabled = true; ok.textContent = '⏳ جارٍ النقل...';
