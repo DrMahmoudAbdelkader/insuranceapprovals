@@ -1629,7 +1629,12 @@
         </div>`;
     }
 
+    // v4.25 — a one-off «➕ صنف آخر» item can be created by the APP OWNER ONLY (admins and regular users cannot). Enforced in three places:
+    // the row is not offered (here), selectCustomItem() refuses, and the add-to-cart step refuses a custom item (covers any stale / scripted path).
+    const customAllowed = () => isOwnerUser();
+    const CUSTOM_DENIED = 'إضافة صنف جديد (غير موجود بالقائمة) متاحة لمالك التطبيق فقط — اختر صنفًا من القائمة أو اطلب من المالك إضافته';
     function customRowHtml() {
+        if (!customAllowed()) return '<div class="pe-hint" style="font-size:12px">لا يوجد الصنف المطلوب؟ إضافة صنف جديد متاحة لمالك التطبيق فقط.</div>';
         return `<div class="pe-custom-row pe-row" role="option" data-custom="1"><div>➕ صنف آخر<small>غير موجود بالقائمة — أكتب اسمه وتصنيفه ويُسجَّل على هذا الصرف فقط</small></div><span>‹</span></div>`;
     }
 
@@ -1861,6 +1866,7 @@
     }
 
     function selectCustomItem() {
+        if (!customAllowed()) { U.toast(CUSTOM_DENIED, 'error'); return; }
         const inp = $('serviceItemSearchInput');
         const typed = clean(inp.value);
         hideQuote();                                                   // clears any previous quote / stay panel and resets _custom
@@ -1960,6 +1966,7 @@
 
         // ── one-off «صنف آخر» ───────────────────────────────────────────
         if ($('selectedServiceItemId').value === CUSTOM_ID) {
+            if (!customAllowed()) { hideQuote(); $('selectedServiceItemId').value = ''; { const si = $('serviceItemSearchInput'); if (si) si.value = ''; } U.toast(CUSTOM_DENIED, 'error'); return; }
             const name = clean($('hiCustomName') && $('hiCustomName').value);
             const typeId = U.intId($('hiCustomType') && $('hiCustomType').value);
             const typeName = typeId !== null ? _typeNames[String(typeId)] : null;
