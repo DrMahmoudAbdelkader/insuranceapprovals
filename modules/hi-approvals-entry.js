@@ -65,7 +65,7 @@
     window.insuranceApprovalsReady = false;
     window.hiApprovalsEntryReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     // Approval-number format: <fixed prefix><SUFFIX_MIN..SUFFIX_MAX digits>. The custom branch uses 8 digits after the fixed part,
     // approvals issued from other branches carry only 7 — both are accepted. Change the range / default tail here if the insurer's
     // format changes; the prefix itself can also be edited from the dialog (✏️) and is remembered per browser.

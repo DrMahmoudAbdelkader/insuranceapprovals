@@ -92,7 +92,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const SECTION_ID = 'decreeRequestEntrySection';
     const READY_FLAG = 'decreeRequestEntryReady';
     const ALLOWED_ROLES = ['admin', 'manager', 'staff', 'rcm_authorizer'];

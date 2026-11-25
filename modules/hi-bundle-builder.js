@@ -33,7 +33,7 @@
     'use strict';
     window.hiBundleBuilderReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const ID_CHUNK = 120;
     const MAX_LINES = 10000;           // purchase lines analysed per period (≈ several hundred bills)
     const MIN_CLUSTER_BILLS = 3;       // a recurring pattern needs at least this many bills

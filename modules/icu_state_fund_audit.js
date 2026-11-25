@@ -23,7 +23,7 @@
     console.log('🔄 ICU Billing Workflow Module loading...');
     window.icuRevenueCycleReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const PAGE_SIZE = 50;
 
     const STAGE_LABELS = {

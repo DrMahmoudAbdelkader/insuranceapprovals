@@ -20,8 +20,8 @@
     console.log('🔪 O.R Bill Module loading...');
     window.orBillReady = false;
 
-    const LOGO_URL     = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const LOGO_URL     = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const _SIG_BASE    = `${SUPABASE_URL}/storage/v1/object/public/logos/signatures`;
 
     /* ─── Signature store (shared filenames with ICU — same hospital sigs) ─── */

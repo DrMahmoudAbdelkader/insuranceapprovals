@@ -20,7 +20,7 @@
     'use strict';
     window.hiPatientInsuranceReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const INSURANCE_CATEGORY_ID = 1;
     const DEFAULT_LAWS = ['معاشات', 'طلبة', 'موظفين', 'مواليد 123', 'ارامل', 'المراه المعيله'];
     const OTHER = '__other__';

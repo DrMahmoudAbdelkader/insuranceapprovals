@@ -1,0 +1,9 @@
+{
+  "name": "claim-pdf-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Renders claim print-parts (HTML) to vector PDF with headless Chrome and merges them into one file",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "postinstall": "npx playwright install chromium" },
+  "dependencies": { "pdf-lib": "^1.17.1", "playwright": "^1.48.0" }
+}

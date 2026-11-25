@@ -264,7 +264,7 @@
  *      (State fund / Private) the stay counted against.
  *
  * Both exports open with the hospital logo (fetched from
- * https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png),
+ * https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png),
  * a bold title naming the department in full ("Intensive Care Unit
  * (I.C.U) Department" or "Bone Marrow Transplantation (B.M.T)
  * Department"), and are signed at the bottom with the exact date + time
@@ -292,7 +292,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
 
     // Only used as a label for months that have ZERO overlapping admission
     // rows: before this date a zero-row month renders "—" (no tracking yet),
@@ -357,7 +357,7 @@
     }
 
     // ── Excel export report constants (see header "EXCEL EXPORTS") ────
-    const REPORT_LOGO_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/Logo_EN.png';
+    const REPORT_LOGO_URL = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/Logo_EN.png';
     // Full department name (English) used as the bold title at the top
     // of every exported report.
     const DEPT_REPORT_TITLES = {

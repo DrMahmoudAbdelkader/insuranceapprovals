@@ -39,7 +39,7 @@
     console.log('🔄 BMT Billing Workflow Module loading...');
     window.bmtRevenueCycleReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const PAGE_SIZE = 50;
 
     // must match bmt_billing_tracker.py

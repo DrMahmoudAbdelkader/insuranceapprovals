@@ -62,7 +62,7 @@
     const SECTION_ID = 'decreeTopupSection';
     const READY_FLAG = 'decreeTopupReady';
     const TITLE = 'متابعة الخطابات الإداريه';
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const FN_URL = `${SUPABASE_URL}/functions/v1`;
 
     const isFlagged = r => !!r.resolved_by_case_id && !['SUBMITTED', 'DISMISSED', 'RESOLVED'].includes(r.status);

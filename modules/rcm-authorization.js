@@ -17,7 +17,7 @@
 
     window.rcmAuthReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const T_ADMISSIONS  = 'economy_daily_admissions';
     const T_PHYSICIANS  = 'economy_physicians';
     const T_FINCATS      = 'financial_categories';
@@ -941,7 +941,7 @@
         if (!_openOrder) return;
 
         const headers    = window.getHeaders ? window.getHeaders() : {};
-        const logoUrl    = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl    = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const printDate  = new Date().toLocaleDateString('ar-EG', { year:'numeric', month:'long', day:'numeric' });
         const printTime  = new Date().toLocaleTimeString('ar-EG');
 

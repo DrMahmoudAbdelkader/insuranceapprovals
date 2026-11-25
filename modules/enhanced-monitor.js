@@ -65,7 +65,7 @@
         const uniqueIds = [...new Set(userIds.filter(id => id))];
         if (uniqueIds.length === 0) return {};
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -115,7 +115,7 @@
             return userNameCache.get(userId);
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -443,7 +443,7 @@
             return role === 'admin' || role === 'manager';
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         if (!userId) return false;
@@ -484,7 +484,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         // Clear previous timeout
@@ -545,7 +545,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -608,7 +608,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const viewAll = await canViewAllData();
         const userId = getCurrentUserId();
@@ -690,7 +690,7 @@
     // ============ LOAD SERVICE DATA ============
 
     async function loadServiceData() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         // EGRESS FIX: this catalogue was re-downloaded in full (service_types +
@@ -932,7 +932,7 @@
         const itemDateOf = (item) => (keepOwnDate && item.dispensing_date) ? item.dispensing_date : dispensingDate;
         const orderDate = cartItems.map(itemDateOf).sort().pop();   // latest dispensing date among the lines
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1198,7 +1198,7 @@
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
@@ -1438,7 +1438,7 @@
 
     async function emPatchOrdersStatus(ids, status) {
         if (!ids || ids.length === 0) return;
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const payload = status === 'completed'
             ? { status: 'completed', completed_at: new Date().toISOString() }
@@ -1602,7 +1602,7 @@
     }
 
     async function viewOrderDetails(orderId) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1685,7 +1685,7 @@
     }
 
     async function editOrder(orderId) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1747,7 +1747,7 @@
     async function markDecreeCompletedEnhanced(id) {
         if (!confirm('تأكيد تنفيذ الإجراء على هذا القرار؟')) return;
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1868,7 +1868,7 @@
         }
 
         const orderId = pendingDeleteOrderId;
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {

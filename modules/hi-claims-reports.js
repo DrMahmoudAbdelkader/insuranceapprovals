@@ -11,7 +11,7 @@
     console.log('📊 Claims Reports Module loading...');
 
     window.claimsReportsReady = false;
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const U = window.RCM;                                   // shared-utils.js must load first
     const esc = v => (U ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
     const fmt = v => (U && U.money ? U.money(v) : Number(v || 0).toLocaleString());

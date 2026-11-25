@@ -34,7 +34,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co'; // same project as other modules — update if investigations lives elsewhere
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co'; // same project as other modules — update if investigations lives elsewhere
 
     const PALETTE = [
         '#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6',

@@ -116,7 +116,7 @@
   }
 
   /* ---------- plumbing for this app: axios-style auth in localStorage, REST via fetch ---------- */
-  function baseUrl() { return (typeof SUPABASE_URL !== 'undefined' && SUPABASE_URL) || 'https://rwvxhoubyztyeeyhamrn.supabase.co'; }
+  function baseUrl() { return (typeof SUPABASE_URL !== 'undefined' && SUPABASE_URL) || 'https://mafonoitqwwztotgigjg.supabase.co'; }
   function hdrs() { return typeof global.getHeaders === 'function' ? global.getHeaders() : { 'Content-Type': 'application/json' }; }
   function defaultRpc(name, args) {
     function call() { return fetch(baseUrl() + '/rest/v1/rpc/' + name, { method: 'POST', headers: hdrs(), body: JSON.stringify(args || {}) }); }

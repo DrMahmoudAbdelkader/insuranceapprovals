@@ -31,7 +31,7 @@
 
     window.decreeValueLeftReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const POLL_INTERVAL_MS = 2000;
     const POLL_TIMEOUT_MS = 5 * 60 * 1000; // give up after 5 minutes
 

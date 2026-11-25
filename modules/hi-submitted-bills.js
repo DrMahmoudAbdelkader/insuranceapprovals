@@ -22,7 +22,7 @@
     'use strict';
     window.submittedBillsReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
 
     // If the diagnosis column is not found automatically (the screen then shows «—»), put its name here.
     // approvalsCol → a column of the approvals table · patientsCol → a column of the patients table.

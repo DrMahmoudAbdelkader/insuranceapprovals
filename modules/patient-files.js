@@ -26,7 +26,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const EDGE = `${SUPABASE_URL}/functions/v1/patient-file`;
     const ID_CODES = ['ID_FRONT', 'ID_BACK', 'ID_FRONT_BACK'];
     const MAX_IMG_SIDE = 2000;      // px, ~A4 at 240 dpi - readable, small

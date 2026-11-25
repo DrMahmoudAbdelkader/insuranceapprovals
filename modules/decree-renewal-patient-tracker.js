@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const SECTION_ID = 'decreeRenewalPatientTrackerSection';
     const READY_FLAG = 'decreeRenewalPatientTrackerReady';
     const DATE_INPUT_OPTIONS = { year: 'numeric', month: '2-digit', day: '2-digit' };

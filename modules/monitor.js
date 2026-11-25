@@ -31,7 +31,7 @@
 
     if (!window.RCM) { console.error('monitor: shared-utils.js (window.RCM) is required'); return; }
     const U = window.RCM;
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const $ = id => document.getElementById(id);
     const _seq = U.sequence();
     let _saving = false;

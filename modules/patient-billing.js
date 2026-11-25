@@ -22,7 +22,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
 
     // ── Fixed vocabulary ────────────────────────────────────────────────────
     const ROOM_GRADES = [
@@ -956,7 +956,7 @@
     function pbPrintBill() {
         if (!selectedPatient) { window.showToast('اختر مريضاً أولاً', 'error'); return; }
 
-        const logoUrl   = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl   = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const printDate = new Date().toLocaleDateString('ar-EG', { year:'numeric', month:'long', day:'numeric' });
         const printTime = new Date().toLocaleTimeString('ar-EG');
         const p         = selectedPatient;

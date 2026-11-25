@@ -44,7 +44,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const UPSERT_KEY = 'patient_code,period,dispensing_pharmacy';
     const CHUNK_SIZE = 500;
 

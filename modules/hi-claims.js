@@ -35,7 +35,7 @@
     
     window.financialClaimsReady = false;
     
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const U = window.RCM;                       // shared helpers (shared-utils.js must load first)
     const esc = v => (U ? U.escapeHtml(v) : String(v ?? ''));
     const fmt = v => (U ? U.money(v) : String(v ?? 0));
@@ -1083,7 +1083,7 @@
     const PDF_PX = { portrait: 794, landscape: 1123 };       // A4 at 96 dpi
     const PDF_SCALE = 1.4;                                   // raster resolution (1.25 = ~20% faster / smaller, text still sharp)
     const PDF_MAX_CANVAS_PX = 15000;                         // a tall canvas silently goes blank past ~16k px → long documents are rendered in slices
-    const LOGO_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+    const LOGO_URL = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
     let _logoData = null;
     // the logo is fetched ONCE and embedded as a data URI: no network / decode per document (the HAR showed 3 logo requests for every document)
     async function logoDataUrl() {
@@ -2616,7 +2616,7 @@
         opts = opts || {};
         _claimIndex = opts.claimIndex != null ? opts.claimIndex : null;      // v16: the real claim's own id (financial_claims.id) is printed beside its name; a trial print has none
         _signOn = !!opts.sign && !!_SIGS;
-        const logoUrl = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const supervisorName = U.userDisplayName();
         const now = new Date().toLocaleDateString('ar-EG');
         

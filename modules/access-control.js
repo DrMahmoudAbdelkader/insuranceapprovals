@@ -41,7 +41,7 @@
 (function (global) {
     'use strict';
 
-    const SUPABASE_URL  = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL  = 'https://mafonoitqwwztotgigjg.supabase.co';
     const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
 
     /* ── Per-module extras. Anything not listed here is a plain on/off module.

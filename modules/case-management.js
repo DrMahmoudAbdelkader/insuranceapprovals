@@ -10,7 +10,7 @@
  * an optional OVR classification supplement, and oncology / post-BMT OVR categories.
  */
 (function () {
-  const BASE = "https://rwvxhoubyztyeeyhamrn.supabase.co";
+  const BASE = "https://mafonoitqwwztotgigjg.supabase.co";
   const SECTION_ID = "casemanagementSection";
   // Table(s) that feed the "Patient Financial Category" dropdown. The first one that exists is used.
   // If yours has a different name, put it first in this list.

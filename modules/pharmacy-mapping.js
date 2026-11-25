@@ -51,7 +51,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const PAGE_SIZE_OPTIONS = [50, 100, 200, 500, 1000];
     // Confirmed accepted value (from your direct patients_UPLOAD_1.csv
     // import) — used whenever this screen has to create a brand-new

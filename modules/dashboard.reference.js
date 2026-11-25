@@ -22,7 +22,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const MED_KEYWORDS = ['داي كير', 'صيدلية الخارجي', 'صيدلية الداخلي'];
     // Any entry tagged with this service_type (from the 8 mixed-service depts —
     // ICU, BMT, ER, Economic, Surgery, Pediatrics, Inpatient Oncology, Outpatient

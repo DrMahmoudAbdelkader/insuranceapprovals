@@ -616,7 +616,7 @@ async function _revSelectRetry(query, run) {
     let DECREE_RENEWAL_NAMES = [...DECREE_RENEWAL_NAMES_FALLBACK];
 
     async function loadDecreeTreatmentPlanNames() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         // Pulls from BOTH sources the decree-request-entry.js catalog does:
         // the official catalog (decree_treatment_plans) AND custom plans
@@ -746,7 +746,7 @@ async function _revSelectRetry(query, run) {
         if (!userIds || userIds.length === 0) return {};
         const unique = [...new Set(userIds.filter(Boolean))];
         if (unique.length === 0) return {};
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const response = await axios.get(
@@ -1245,7 +1245,7 @@ async function _revSelectRetry(query, run) {
 
     // Load departments and financial categories
     async function loadRevenueData() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         // Fired in parallel with the rest of this function — it only
@@ -1430,7 +1430,7 @@ async function _revSelectRetry(query, run) {
     }
 
     async function _loadRevenueEntriesListImpl(term, mode) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();
@@ -1655,7 +1655,7 @@ async function _revSelectRetry(query, run) {
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         if (patientSearchTimeout) clearTimeout(patientSearchTimeout);
@@ -1725,7 +1725,7 @@ async function _revSelectRetry(query, run) {
 
     // Edit revenue entry
     async function editRevenueEntry(id) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1876,7 +1876,7 @@ async function _revSelectRetry(query, run) {
         const reason = prompt('⚠️ سيتم حذف هذا الإيراد نهائياً وأرشفته في سجل الحذف.\nيمكنك إضافة سبب الحذف (اختياري):');
         if (reason === null) return; // user pressed Cancel on the prompt itself
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -1996,7 +1996,7 @@ async function _revSelectRetry(query, run) {
             return [];
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -2153,7 +2153,7 @@ async function _revSelectRetry(query, run) {
     // Arabic message when it cannot be resolved, so the caller can toast it.
     async function ensureSatellitePatient() {
         if (_satellitePatient && _satellitePatient.id) return _satellitePatient;
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const found = await axios.get(
             `${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id&name=eq.${encodeURIComponent(SATELLITE_PATIENT_NAME)}&order=id.asc&limit=1`,
@@ -2379,7 +2379,7 @@ async function _revSelectRetry(query, run) {
     let _revenuePlanCatalog = null;
     async function _ensureRevenuePlanCatalog() {
         if (_revenuePlanCatalog) return _revenuePlanCatalog;
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             // Paginate with the Range header — the catalog is well past the
@@ -2598,7 +2598,7 @@ async function _revSelectRetry(query, run) {
         unsubmitted: 'طلب جاهز للتقديم لم يُرسل بعد',
     };
     async function checkRevenueDecreeDuplicateRisk(patientId) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const res = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/check_decree_duplicate_risk`,
@@ -2625,7 +2625,7 @@ async function _revSelectRetry(query, run) {
     }
 
     async function syncRevenueDecreeRequestCase(revenueEntryId, patientId, snap, existingCaseId, forceDuplicate = false) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             // Editing an entry that already produced a case: never create a
@@ -2888,7 +2888,7 @@ async function _revSelectRetry(query, run) {
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -3128,7 +3128,7 @@ async function _revSelectRetry(query, run) {
             }
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId  = getCurrentUserId();
 
@@ -3502,7 +3502,7 @@ async function _revSelectRetry(query, run) {
 
         clearTimeout(_payslipPatientSearchTimeout);
         _payslipPatientSearchTimeout = setTimeout(async () => {
-            const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+            const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
             const headers = window.getHeaders ? window.getHeaders() : {};
             try {
                 const res = await axios.get(
@@ -3583,7 +3583,7 @@ async function _revSelectRetry(query, run) {
         if (!listEl) return;
         listEl.innerHTML = `<div class="text-xs text-gray-400">جاري البحث عن دفعات مقدمة سابقة...</div>`;
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         try {
             const query = `${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}` +
@@ -3672,7 +3672,7 @@ async function _revSelectRetry(query, run) {
             if (!proceed) return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId  = getCurrentUserId();
         const rcmName = await getUserName(userId);
@@ -3730,7 +3730,7 @@ async function _revSelectRetry(query, run) {
     // dashed cut line. A closed slip prints with a clear "مُلغى" watermark
     // so it can never be mistaken for a live one.
     function printTreasuryPayslip(data) {
-        const logoUrl = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const printedAt = new Date().toLocaleString('ar-EG');
         const isEdited = data.status === 'edited';
         const isClosed = data.status === 'closed';
@@ -4131,7 +4131,7 @@ async function _revSelectRetry(query, run) {
 
     // page === undefined -> stay on the current page (used after edit/close/delete)
     async function loadTreasuryPayslips(page) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         if (typeof page === 'number') _payslipPage = Math.max(1, page);
         const seq = ++_payslipLoadSeq;
@@ -4166,7 +4166,7 @@ async function _revSelectRetry(query, run) {
     // Totals over ALL filtered rows (not just the visible page). Only pulls
     // two tiny columns, so it stays cheap even with thousands of rows.
     async function loadPayslipTotals(filterQS, seq) {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const summaryEl = document.getElementById('payslipsSummary');
         if (!summaryEl) return;
@@ -4259,7 +4259,7 @@ async function _revSelectRetry(query, run) {
             if (!advance) {
                 // linked advance slip may sit on another page — fetch just its number
                 try {
-                    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+                    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
                     const headers = window.getHeaders ? window.getHeaders() : {};
                     const r = await axios.get(`${SUPABASE_URL}/rest/v1/${TREASURY_PAYINS_TABLE}?select=payin_number&id=eq.${row.related_payin_id}`, { headers });
                     advance = (r.data || [])[0];
@@ -4330,7 +4330,7 @@ async function _revSelectRetry(query, run) {
         }
         if (!amount || amount <= 0) { window.showToast('الرجاء إدخال قيمة صحيحة', 'error'); return; }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -4359,7 +4359,7 @@ async function _revSelectRetry(query, run) {
         const reason = prompt('سبب الإغلاق (مثال: المريض أجّل الخدمة):');
         if (reason === null) return;
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId  = getCurrentUserId();
         const userName = userId ? await getUserName(userId) : 'غير معروف';
@@ -4387,7 +4387,7 @@ async function _revSelectRetry(query, run) {
     async function reopenTreasuryPayslip(id) {
         if (!confirm('إعادة فتح هذا الإيصال وإعادته إلى قائمة الإيصالات النشطة؟')) return;
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -4421,7 +4421,7 @@ async function _revSelectRetry(query, run) {
         const reason = prompt('⚠️ سيتم حذف إيصال التوريد نهائياً وأرشفته. سبب الحذف:');
         if (reason === null) return;
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
@@ -4458,7 +4458,7 @@ async function _revSelectRetry(query, run) {
     }
 
     async function exportTreasuryPayslipsToExcel() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         let allRows;
         try {
@@ -4501,7 +4501,7 @@ async function _revSelectRetry(query, run) {
     // Used as proof that RCM has recorded the service — must be attached to
     // the medical order form before the department provides the service.
     function printRevenueReceipt(data) {
-        const logoUrl = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+        const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
 
         // Type label and color
         const typeMap = {
@@ -4882,7 +4882,7 @@ async function _revSelectRetry(query, run) {
 
     // Load today's statistics
     async function loadTodayStats() {
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const today = new Date().toISOString().split('T')[0];
         const viewAll = await canViewAllData();
@@ -5064,7 +5064,7 @@ async function _revSelectRetry(query, run) {
             return;
         }
 
-        const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+        const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const userId = getCurrentUserId();
         const viewAll = await canViewAllData();

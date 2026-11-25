@@ -15,7 +15,7 @@
  */
 
 const AppCache = (() => {
-  const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+  const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
   const _cache = new Map();
   const _inflight = new Map();
 

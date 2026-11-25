@@ -20,7 +20,7 @@
 
     window.permissionsReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
 
     let currentUserPermissions = [];
     let currentUserRole = null;

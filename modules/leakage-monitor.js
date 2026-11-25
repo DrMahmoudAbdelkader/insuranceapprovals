@@ -27,7 +27,7 @@
 (function () {
     'use strict';
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const SECTION_ID = 'leakageMonitorSection';
     const RUN_FN_TIMEOUT_MS = 150000;
     const POLL_EVERY_MS = 10000;   // was 5000: every poll is a DB call, and the DB is the thing that freezes

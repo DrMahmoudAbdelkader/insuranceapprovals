@@ -20,7 +20,7 @@
     console.log('👥 User Management Module loading...');
     window.userManagementReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const OWNER_USER_ID = '9b8fa9a6-0567-4a93-8e21-d0f8bc098394';
     const AC = () => window.AccessControl;
 

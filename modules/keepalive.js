@@ -14,7 +14,7 @@ function startKeepAlive() {
   stopKeepAlive();
   const FOUR_MINUTES = 4 * 60 * 1000;
   const TIMEOUT_MS = 15 * 1000;
-  const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+  const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
 
   async function ping() {
     if (_keepAliveBusy) return;                                   // previous ping still in flight

@@ -22,7 +22,7 @@
     const pnum   = v => { if (v == null || v === '') return 0; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/,/g, '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).trim()); return isFinite(n) ? n : 0; };
     const round2 = v => Math.round((pnum(v) + Number.EPSILON) * 100) / 100;
     const money2 = (v, d) => { const k = (d == null ? 2 : d); return pnum(v).toLocaleString('en-US', { minimumFractionDigits: k, maximumFractionDigits: k }); };
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const $ = id => document.getElementById(id);
     const MAX_DROPDOWN = 60;
     const PAGE = 1000;          // the API never returns more than this per request

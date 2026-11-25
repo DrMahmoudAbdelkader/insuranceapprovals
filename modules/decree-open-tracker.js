@@ -19,7 +19,7 @@
     console.log('🔧 Decree Open Tracker loading...');
     window.decreeOpenTrackerReady = false;
 
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
     const SECTION_ID = 'decreeOpenTrackerSection';
 
     // ---------------- state ----------------

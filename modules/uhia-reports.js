@@ -9,8 +9,8 @@
  */
 (function () {
     'use strict';
-    const SUPABASE_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co';
-    const LOGO_URL = 'https://rwvxhoubyztyeeyhamrn.supabase.co/storage/v1/object/public/logos/logo.png';
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
+    const LOGO_URL = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
     const U = window.RCM || {};
     const $ = id => document.getElementById(id);
     const esc = v => (U.escapeHtml ? U.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
