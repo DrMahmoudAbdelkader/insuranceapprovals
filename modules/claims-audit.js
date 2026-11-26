@@ -377,12 +377,34 @@
         });
         return r2(v);
     }
-    const bucketGroup = n => /^state fund$/i.test(String(n).trim()) ? 'SF' : /^hio (out|bmt)/i.test(String(n).trim()) ? 'HIO' : /^uhia/i.test(String(n).trim()) ? 'UHIA' : 'OTHER';
-    /** closing-ledger claimed for one payer in one month (null = the ledger has nothing per-payer for that month) */
-    function ledgerClaimed(D, grp, m) {
-        const rows = (D.breakdown || []).filter(r => ym(r.period_month) === m); if (!rows.length) return null;
-        return r2(rows.filter(r => bucketGroup(r.bucket_name) === grp).reduce((s, r) => s + num(r.claimed_amount), 0));
+    /** closing-ledger bucket name → payer attribute + sub-attribute (same bucket names classifyBucket() writes in revenue-cycle-closing.js).
+     *  The attribute is decided by what the NAME mentions:
+     *    UHIA                       → UHIA
+     *    HIO                        → HIO  (HIO Out/InPatient = regular · HIO Waiting List · HIO BMT)
+     *    State Fund / SF            → SF   (State Fund = regular · SF Waiting List · BMT)
+     *    Private Cash               → PRIVATE_CASH (one attribute)
+     *    anything else              → PRIVATE_COMPANIES (MERSAL, contractors, Other Contractors … whatever the name) */
+    function bucketClass(name) {
+        const l = String(name == null ? '' : name).trim().toLowerCase();
+        const sub = /waiting|انتظار/.test(l) ? 'waiting' : /bmt|زرع/.test(l) ? 'bmt' : 'regular';
+        if (/uhia|تأمين\s*صحي\s*شامل|التأمين\s*الشامل/.test(l)) return { grp: 'UHIA', sub };
+        if (/(^|[^a-z])hio([^a-z]|$)|التأمين\s*الصحي/.test(l)) return { grp: 'HIO', sub };
+        /* State Fund: «State Fund», «SF Waiting List», «ICU SF», «INPATIENT SF», «INVOICES ON DASHBOARD» and a bare «BMT» (HIO BMT was caught above) */
+        if (/state\s*fund|(^|[^a-z])sf([^a-z]|$)|نفقة|invoices\s*on\s*dashboard|^bmt$/.test(l)) return { grp: 'SF', sub };
+        if (/private\s*cash|كاش|اقتصادي/.test(l)) return { grp: 'PRIVATE_CASH', sub: 'regular' };
+        return { grp: 'PRIVATE_COMPANIES', sub: 'regular' };
     }
+    const bucketGroup = n => { const g = bucketClass(n).grp; return (g === 'SF' || g === 'HIO' || g === 'UHIA') ? g : 'OTHER'; };
+    const LEDGER_GROUPS = ['SF', 'HIO', 'UHIA', 'PRIVATE_CASH', 'PRIVATE_COMPANIES'];
+    /** closing-ledger claimed of one month split by attribute and sub-attribute (null = the ledger has no per-payer rows for that month) */
+    function ledgerBreakdown(D, m) {
+        const rows = (D.breakdown || []).filter(r => ym(r.period_month) === m); if (!rows.length) return null;
+        const o = { total: 0, buckets: {} }; LEDGER_GROUPS.forEach(g => { o[g] = { total: 0, regular: 0, waiting: 0, bmt: 0 }; });
+        rows.forEach(r => { const c = bucketClass(r.bucket_name), v = num(r.claimed_amount); o[c.grp].total += v; o[c.grp][c.sub] += v; o.total += v; o.buckets[r.bucket_name] = (o.buckets[r.bucket_name] || 0) + v; });
+        LEDGER_GROUPS.forEach(g => ['total', 'regular', 'waiting', 'bmt'].forEach(k => { o[g][k] = r2(o[g][k]); })); o.total = r2(o.total); return o;
+    }
+    /** closing-ledger claimed of one attribute in one month, ALL its sub-attributes included (null = no per-payer rows that month) */
+    function ledgerClaimed(D, grp, m) { const b = ledgerBreakdown(D, m); return b ? (b[grp] ? b[grp].total : 0) : null; }
     const batchesIn = (D, payer, m, counted) => (D.batches || []).filter(b => b.payer === payer && ym(b.claim_month) === m && (!counted || batchCounts(b, cutoffOf(D))));
     /** claims of one payer in one month from letters (+ the ledger when there is no letter for that month) */
     function letterClaimed(D, payer, m) {
@@ -506,11 +528,13 @@
         const hasSF = !!(D.sfDaily && D.sfDaily.length);
         const rows = monthsBetween(from, cur).map(m => {
             const rev = sumRevenue(D, mStart(m), mEnd(m)), hasDaily = daily.has(m), x = sfm[m];
-            const mk = (g, claimed, src, extra) => ({ revenue: hasDaily ? rev[g] : null, claimed, src, legacy: ledgerClaimed(D, g, m), ...(extra || {}) });
+            const lb = ledgerBreakdown(D, m);
+            /* months with no daily revenue: the revenue side is the closing ledger's claimed figure of the SAME attribute (its waiting-list / BMT sub-attributes included) */
+            const mk = (g, claimed, src, extra) => ({ revenue: hasDaily ? rev[g] : null, ledgerRev: (!hasDaily && lb) ? lb[g].total : null, ledgerSub: lb ? lb[g] : null, claimed, src, legacy: ledgerClaimed(D, g, m), ...(extra || {}) });
             const lcH = letterClaimed(D, 'HIO', m), lcU = letterClaimed(D, 'UHIA', m);
             const hioClaim = lcH.src === 'letter' ? lcH.total : (lcH.src === 'app' ? appClaimedBetween(D, mStart(m), mEnd(m)) : null);
             return {
-                month: m, site: m < newM ? 'old' : m === newM ? 'mixed' : 'new', hasDaily, current: m === cur, legacyRevenue: rev.LEGACY || 0, other: hasDaily ? rev.OTHER : null,
+                month: m, site: m < newM ? 'old' : m === newM ? 'mixed' : 'new', hasDaily, current: m === cur, legacyRevenue: rev.LEGACY || 0, other: hasDaily ? rev.OTHER : null, ledger: lb,
                 SF: mk('SF', hasSF && x ? r2(x.v) : null, 'service-ledger', x ? { low: r2(Math.min(x.v, x.main)), high: r2(Math.max(x.v, x.main)), drug: r2(x.drug), service: r2(x.service), receipts: x.receipts } : {}),
                 HIO: mk('HIO', hioClaim, lcH.src === 'letter' ? 'files' : lcH.src === 'app' ? 'app' : 'none', { dispensed: r2(appDisp[m] || 0) }),
                 UHIA: mk('UHIA', lcU.src === 'letter' ? lcU.total : null, lcU.src === 'letter' ? 'files' : 'none'),
@@ -529,9 +553,16 @@
             const rz = mad ? 0.6745 * (ratios[i] - med) / mad : null, rel = Math.abs(gap) / rev, tol = (tolPct || 2) / 100;
             by[r.month] = { gap, ratio: ratios[i], z: s ? (ratios[i] - m) / s : null, rz, cum, status: rel <= tol ? 'ok' : rel <= 3 * tol ? 'warn' : 'bad', outlier: rz != null && Math.abs(rz) > 2.5 };
         });
+        /* months with no daily revenue: compare the claim with the closing-ledger figure of the same attribute; shown per row, never mixed into the statistics */
+        const byL = {};
+        rows.forEach(r => {
+            if (r.current || r.hasDaily) return; const lr = val(r, 'ledgerRev'), cl = val(r, 'claimed'); if (!(lr > 0) || cl == null) return;
+            const gap = r2(lr - cl), rel = Math.abs(gap) / lr, tol = (tolPct || 2) / 100;
+            byL[r.month] = { gap, ratio: cl / lr, status: rel <= tol ? 'ok' : rel <= 3 * tol ? 'warn' : 'bad' };
+        });
         const revS = rows.map(r => (r.current ? null : (val(r, 'revenue') > 0 ? val(r, 'revenue') : null))), clmS = rows.map(r => (r.current ? null : val(r, 'claimed')));
         const lags = lagScan(revS, clmS, 3), gaps = pts.map(r => by[r.month].gap), sumRev = pts.reduce((a, r) => a + val(r, 'revenue'), 0);
-        return { pts, by, val, lags, best: bestLag(lags), stats: { n: pts.length, mean: m, median: med, sd: s, cv: m ? s / m : null, mad, r: STAT.pearson(pts.map(r => val(r, 'revenue')), pts.map(r => val(r, 'claimed'))),
+        return { pts, by, byL, val, lags, best: bestLag(lags), stats: { n: pts.length, mean: m, median: med, sd: s, cv: m ? s / m : null, mad, r: STAT.pearson(pts.map(r => val(r, 'revenue')), pts.map(r => val(r, 'claimed'))),
             bias: sumRev ? gaps.reduce((a, b) => a + b, 0) / sumRev : null, mape: pts.length ? STAT.mean(pts.map(r => Math.abs(by[r.month].gap) / val(r, 'revenue'))) : null, slope: STAT.slope(gaps), cum, outliers: pts.filter(r => by[r.month].outlier).length } };
     }
     /** state fund, day by day: daily SF revenue vs service-date ledger */
@@ -558,7 +589,7 @@
         num, r2, dayOf, localToday, ym, addM, mStart, mEnd, monthsBetween, toISODate, grossOf, GROUPS, GROUP_AR,
         SMC_STAGES, parseSmcDashboardHtml, parseSmcSumPage, parseSmcHar, buildSnapshot, smcTotals, smcCollectorSource,
         parsePastedLines, parseUhiaSheets, parseHioCombined, batchCounts, batchTotal, batchChecks,
-        groupOf, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
+        groupOf, bucketClass, bucketGroup, ledgerBreakdown, LEDGER_GROUPS, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
     };
     
 
@@ -805,6 +836,15 @@
     }
 
     /* ───────── TAB — service-month analysis ───────── */
+    const ATTR_AR = { SF: 'نفقة الدولة', HIO: 'التأمين الصحي', UHIA: 'التأمين الشامل', PRIVATE_CASH: 'كاش خاص', PRIVATE_COMPANIES: 'شركات خاصة' };
+    const subLine = o => { const t = [o.regular ? 'عادي ' + fmt(o.regular) : '', o.waiting ? 'قائمة انتظار ' + fmt(o.waiting) : '', o.bmt ? 'زرع نخاع ' + fmt(o.bmt) : ''].filter(Boolean); return t.length > 1 ? `<span class="cau-sub">${t.join(' · ')}</span>` : ''; };
+    /** closing-ledger claimed by attribute, month by month — the figure months without daily revenue are compared against */
+    function ledgerAttrCard(rows) {
+        const list = rows.filter(r => r.ledger).slice().reverse(); if (!list.length) return '';
+        const cell = o => o.total ? fmt(o.total) + subLine(o) : '<span class="cau-gap mute">—</span>';
+        const body = list.map(r => `<tr><td class="hiu-num"><b>${monthAr(r.month)}</b>${r.hasDaily ? '' : '<span class="cau-sub">بلا إيراد يومي</span>'}</td>${LEDGER_GROUPS.map(g => `<td class="hiu-num">${cell(r.ledger[g])}</td>`).join('')}<td class="hiu-num"><b>${fmt(r.ledger.total)}</b></td></tr>`).join('');
+        return `<div class="hiu-card"><div class="hiu-h">مطالب دفتر الإغلاق حسب الجهة</div><div class="hiu-sub" style="margin-bottom:8px">كل بند في الدفتر يُنسب بحسب اسمه: ما يذكر نفقة الدولة ← نفقة الدولة، التأمين الصحي ← HIO، التأمين الشامل ← UHIA، الكاش الخاص ← كاش خاص، وأي بند آخر (مثل MERSAL) ← شركات خاصة. ملاحظة: الكاش الخاص والشركات الخاصة غير مغطّين بالمطالبات في هذه الوحدة حالياً (للعرض فقط). قائمة الانتظار وزرع النخاع تظهر كتفصيل تحت الجهة.</div><div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th>${LEDGER_GROUPS.map(g => `<th>${ATTR_AR[g]}</th>`).join('')}<th>الإجمالي</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+    }
     function viewSvc(D) {
         const V = state.svc, g = V.payer, tolPct = num(D.settings.tolerance_pct) || 2, rows = serviceMonthly(D), an = payerAnalysis(rows, g, tolPct), S = an.stats, meta = D.sfMeta;
         const pct = (x, d) => x == null ? '—' : (x * 100).toFixed(d == null ? 1 : d) + '%', f2 = x => x == null ? '—' : x.toFixed(2);
@@ -825,16 +865,17 @@
             ${kpi('ميل الفرق / شهر', fmtS(S.slope == null ? null : Math.round(S.slope)), 'اتجاه الفجوة عبر الأشهر')}</div>`;
         const isSF = g === 'SF', hdrClaim = isSF ? 'خدمات منفَّذة (دفتر تاريخ الخدمة)' : g === 'ALL' ? 'مطالب (الثلاثة)' : 'مطالب (ملفات التفصيل — شهر المطالبة)';
         const body = rows.slice().reverse().map(r => {
-            const a = an.by[r.month], rev = an.val(r, 'revenue'), cl = an.val(r, 'claimed'), P = r[g];
+            const a = an.by[r.month], aL = an.byL[r.month], rev = an.val(r, 'revenue'), cl = an.val(r, 'claimed'), P = r[g], lrev = an.val(r, 'ledgerRev');
+            const attrName = g === 'ALL' ? 'الثلاثة معاً' : ATTR_AR[g], subTxt = (g !== 'ALL' && P && P.ledgerSub) ? subLine(P.ledgerSub) : '';
             const leg = g === 'ALL' ? (['SF', 'HIO', 'UHIA'].every(p => r[p].legacy != null) ? ['SF', 'HIO', 'UHIA'].reduce((s, p) => s + r[p].legacy, 0) : null) : (P ? P.legacy : null);
             const band = isSF && P && P.low != null ? `<span class="cau-sub">نطاق ${fmt(P.low)} – ${fmt(P.high)} · أدوية ${fmt(P.drug)} · خدمات ${fmt(P.service)}</span>` : (g === 'HIO' && P ? `<span class="cau-sub">صرف التطبيق ${fmt(P.dispensed)}</span>` : '');
-            const flags = [r.current ? B('جارٍ', 'mute') : '', r.site === 'old' ? B('موقع قديم', 'mute') : r.site === 'mixed' ? B('قديم+جديد', 'info') : '', a && a.outlier ? B('شاذ', 'bad') : '', !r.hasDaily && !r.current ? B('إيراد قديم', 'mute') : ''].join(' ');
+            const flags = [r.current ? B('جارٍ', 'mute') : '', r.site === 'old' ? B('موقع قديم', 'mute') : r.site === 'mixed' ? B('قديم+جديد', 'info') : '', a && a.outlier ? B('شاذ', 'bad') : '', !r.hasDaily && !r.current ? B(lrev != null ? 'مقابل دفتر الإغلاق' : 'إيراد قديم', lrev != null ? 'info' : 'mute') : ''].join(' ');
             const legTxt = leg == null ? '—' : fmt(leg), dl = (leg != null && cl != null) ? cl - leg : null;
             return `<tr><td class="hiu-num"><b>${monthAr(r.month)}</b></td><td>${flags}</td>
-              <td class="hiu-num">${rev == null ? '<span class="cau-gap mute">—</span>' : fmt(rev)}${!r.hasDaily && r.legacyRevenue ? `<span class="cau-sub">إجمالي الإغلاق ${fmt(r.legacyRevenue)} (بلا توزيع)</span>` : ''}</td>
+              <td class="hiu-num">${rev != null ? fmt(rev) : (lrev != null ? `${fmt(lrev)}<span class="cau-sub">مطالب دفتر الإغلاق — ${esc(attrName)}</span>${subTxt}` : '<span class="cau-gap mute">—</span>')}${!r.hasDaily && r.legacyRevenue && lrev == null ? `<span class="cau-sub">إجمالي الإغلاق ${fmt(r.legacyRevenue)} (بلا توزيع — لا تفصيل للجهات)</span>` : ''}</td>
               <td class="hiu-num">${cl == null ? '<span class="cau-gap mute">لا مصدر</span>' : fmt(cl)}${band}</td>
-              <td class="hiu-num"><span class="cau-gap ${cls(a)}">${a ? fmtS(a.gap) : '—'}</span></td>
-              <td class="hiu-num">${a ? pct(a.ratio) : '—'}</td><td class="hiu-num">${a ? f2(a.rz) : '—'}</td><td class="hiu-num">${a ? fmtS(a.cum) : '—'}</td>
+              <td class="hiu-num"><span class="cau-gap ${a ? cls(a) : (aL ? aL.status : 'mute')}">${a ? fmtS(a.gap) : (aL ? fmtS(aL.gap) : '—')}</span>${!a && aL ? '<span class="cau-sub">مقابل دفتر الإغلاق</span>' : ''}</td>
+              <td class="hiu-num">${a ? pct(a.ratio) : (aL ? pct(aL.ratio) : '—')}</td><td class="hiu-num">${a ? f2(a.rz) : '—'}</td><td class="hiu-num">${a ? fmtS(a.cum) : '—'}</td>
               <td class="hiu-num">${legTxt}<span class="cau-sub">رقم دفتر الإغلاق (قديم)</span></td><td class="hiu-num">${dl == null ? '—' : `<span class="cau-gap ${Math.abs(dl) <= 0.02 * Math.max(1, cl) ? 'ok' : 'warn'}">${fmtS(dl)}</span>`}</td></tr>`;
         }).join('');
         const lagRows = an.lags.map(l => `<tr><td>${l.lag === 0 ? 'نفس الشهر' : 'بعد ' + l.lag + ' شهر'}</td><td class="hiu-num">${l.n}</td><td class="hiu-num">${f2(l.r)}</td><td class="hiu-num">${pct(l.cover)}</td></tr>`).join('');
@@ -862,7 +903,7 @@
           <div class="hiu-sub" style="margin-bottom:8px">الأشهر تتداخل (الخدمة تُطالَب لاحقاً)، لذلك التراكمي والارتباط مع التأخير أهم من فرق الشهر منفرداً. الأعمدة «قديم» هي رقم دفتر الإغلاق المسجّل سابقاً.</div>
           <div class="cau-tabs" style="margin-bottom:10px">${chips}</div>${kpis}
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th><th></th><th>الإيراد (نظام الإيرادات)</th><th>${hdrClaim}</th><th>الفرق</th><th>مطالب ÷ إيراد</th><th>z متين</th><th>تراكمي</th><th>مطالب في دفتر الإغلاق (قديم)</th><th>جديد − قديم</th></tr></thead><tbody>${body}</tbody></table></div></div>
-        <div class="hiu-card"><div class="hiu-h">أثر التأخير بين الإيراد والمطالبة (شهرياً)</div><div class="hiu-sub" style="margin-bottom:8px">إيراد الشهر t مقابل مطالبات الشهر t+k. أعلى ارتباط/تغطية يدل على متوسط تأخير المطالبة.</div>
+        ${ledgerAttrCard(rows)}<div class="hiu-card"><div class="hiu-h">أثر التأخير بين الإيراد والمطالبة (شهرياً)</div><div class="hiu-sub" style="margin-bottom:8px">إيراد الشهر t مقابل مطالبات الشهر t+k. أعلى ارتباط/تغطية يدل على متوسط تأخير المطالبة.</div>
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>التأخير</th><th>أزواج</th><th>الارتباط r</th><th>مطالب ÷ إيراد</th></tr></thead><tbody>${lagRows}</tbody></table></div></div>${sfExtra}`;
     }
 
