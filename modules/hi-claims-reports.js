@@ -314,6 +314,8 @@
                             <td>${esc(claim.generated_by_name)}</td>
                             <td style="white-space:nowrap">
                                 <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-sm" title="${claim.has_snapshot ? 'إعادة الطباعة طبق الأصل من النسخة المحفوظة' : 'مطالبة بلا نسخة محفوظة — تُعاد من البيانات الحالية وقد تختلف عن الطباعة الأولى'}">🖨 إعادة طباعة${claim.has_snapshot ? '' : ' <small>(من البيانات الحالية)</small>'}</button>
+                                <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber, 'pdf-covers')" class="hiu-btn hiu-btn-sm" title="إعادة طباعة أغطية المطالبة فقط (طباعة / PDF)">🖨 الأغطية PDF</button>
+                                <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber, 'xlsx')" class="hiu-btn hiu-btn-sm" title="تنزيل أغطية المطالبة كملف Excel">📊 الأغطية Excel</button>
                                 ${claim.status === 'claimed' && mayClose
                                     ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-ok hiu-btn-sm">إغلاق</button>`
                                     : ''}
@@ -480,14 +482,21 @@
 
     // v8 — reprint a claim exactly as it was first printed. The printing code lives in hi-claims.js (same builders as the first print), which reads the frozen copy.
     let _reprinting = false;
-    async function reprintClaim(id, claimNumber) {
+    // mode: undefined = the full claim in the print center · 'pdf-covers' = covers only (print / PDF) · 'xlsx' = covers as an Excel file
+    async function reprintClaim(id, claimNumber, mode) {
         if (_reprinting) return;
         if (typeof window.reprintClaimSnapshot !== 'function') {
             window.showToast('وحدة «المطالبات المالية» لم تُحمَّل بعد — افتح صفحة المطالبات المالية مرة واحدة ثم أعد المحاولة', 'error');
             return;
         }
         _reprinting = true;
-        try { await window.reprintClaimSnapshot(id, claimNumber, { canFreeze: canVoidClaims() }); }
+        try {
+            await window.reprintClaimSnapshot(id, claimNumber, {
+                canFreeze: canVoidClaims(),
+                ...(mode === 'xlsx' ? { format: 'xlsx' } : {}),
+                ...(mode === 'pdf-covers' ? { coversOnly: true } : {})
+            });
+        }
         finally { _reprinting = false; }
     }
 
