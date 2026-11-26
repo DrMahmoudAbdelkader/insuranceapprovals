@@ -1420,93 +1420,259 @@
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // v21 — COVERS AS EXCEL (.xlsx) beside the PDF / print
+    // v22 — COVERS AS A DESIGNED EXCEL WORKBOOK (.xlsx, ExcelJS) + COVER BREAKDOWN + REPRINT OPTIONS
     //   Same covers as the printed ones (makeCoverGroups: law + branch, ≤ COVER_MAX_ROWS patients, whole claim), same columns, same order.
-    //   Workbook: «الملخص» (main-cover totals) · «كل الأغطية» (one flat table, filterable) · one sheet per cover.
-    //   SheetJS is loaded from cdnjs on first use; if it cannot be loaded an Excel-readable .xls (HTML table) is saved instead.
+    //   Workbook: «الملخص» (main cover) · «تفصيل الأغطية» (one line per cover: patients, value before / after discount, content) ·
+    //   «كل الأغطية» (every cover under its own heading band with the claim logo, page break between covers) · one sheet per cover (same design).
+    //   ExcelJS is loaded from cdnjs on first use; if it cannot be loaded an Excel-readable .xls (HTML) with the same layout is saved instead.
     // ═══════════════════════════════════════════════════════════════════════════
     const wantCoversExcel = () => $('claimCoversExcel')?.checked === true;
     const COVER_XL_HEAD = ['#', 'اسم المريض', 'الرقم القومي', 'رقم الموافقة', 'الرقم التأميني', 'قانون الانتفاع', 'تاريخ الإصدار', 'الحالة', 'رقم الفاتورة النهائية', 'القيمة بعد الخصم', 'اسم الفرع'];
+    const COVER_XL_W = [5, 28, 17, 15, 16, 22, 13, 11, 13, 14, 16];
+    const SUM_XL_W = [30, 30, 22, 22];
+    const BR_HEAD = ['الغطاء', 'وصف المحتوى', 'عدد المرضى', 'القيمة قبل الخصم', 'القيمة بعد الخصم'];
+    const BR_W = [10, 72, 12, 18, 18];
     const xlNum = v => { const n = Number(v); return (v !== '' && v != null && isFinite(n)) ? n : (v == null ? '' : v); };
+    // description of what a cover contains: its law, branch, part and the alphabetical patient range
+    function coverDesc(c) {
+        const n = c.rows.length, first = String(c.rows[0]?.patient_name || ''), last = String(c.rows[n - 1]?.patient_name || '');
+        return `غطاء قانون الانتفاع «${c.law}» — فرع «${c.branch}»${c.parts > 1 ? ` — جزء ${c.part} من ${c.parts}` : ''} — المرضى من «${first}» إلى «${last}»`;
+    }
+    // one line per cover of the WHOLE claim — used by the printed 2nd page of the main cover and by the Excel breakdown sheet
+    function coverBreakdown(covers) {
+        return covers.map(c => ({ idx: c.idx, total: c.total, desc: coverDesc(c), count: c.rows.length,
+            gross: U.round2(c.rows.reduce((s, a) => s + U.num(a.total_value), 0)), net: U.round2(c.rows.reduce((s, a) => s + U.num(a.net_total), 0)) }));
+    }
     function coverApprovalRow(a, i) {
         return [i + 1, String(a.patient_name || ''), String(a.patient_national_id || ''), String(a.approval_number || ''), String(a.insurance_number || '-'), String(a.usufruct_law || '-'),
             String(a.issue_date || ''), String(a.status || ''), a.final_serial == null ? '-' : xlNum(a.final_serial), U.round2(U.num(a.net_total)), branchOf(a.branch)];
     }
-    function buildCoversWorkbookData(ctx) {
+    function coversMeta(ctx) {
         const covers = makeCoverGroups(ctx.approvals), t = claimTotals(ctx.approvals);
         const pd = ctx.printedAt ? new Date(ctx.printedAt) : new Date();
         const pds = `${String(pd.getDate()).padStart(2, '0')}/${String(pd.getMonth() + 1).padStart(2, '0')}/${pd.getFullYear()}`;
-        const nameCell = String(ctx.claimNumber) + (ctx.claimIndex != null ? ` (Index #${ctx.claimIndex})` : '');
         const period = (ctx.dateFrom || ctx.dateTo) ? `${ctx.dateFrom ? (dmy(ctx.dateFrom) || ctx.dateFrom) : '…'} → ${ctx.dateTo ? (dmy(ctx.dateTo) || ctx.dateTo) : '…'}` : '';
-        const summary = [['الغطاء الرئيسي للمطالبة المالية'], [], ['اسم المطالبة', nameCell], ['تاريخ الطباعة', pds], ['تاريخ الاحتساب', dmy(ctx.asOf) || ctx.asOf || '-'],
-            ['فترة انتهاء الموافقات', period || '-'], ['عدد الموافقات', t.count], ['عدد الأغطية', t.covers],
-            ['إجمالي القيمة قبل الخصم', t.gross], ['قيمة الخصم', t.disc], ['إجمالي القيمة بعد الخصم', t.net]];
-        const flat = [['رقم الغطاء', 'قانون الانتفاع (الغطاء)', 'الفرع (الغطاء)'].concat(COVER_XL_HEAD)];
-        const sheets = covers.map(c => {
-            const rows = [['غطاء مطالبة مالية - Claim Cover Letter'], ['رقم المطالبة', nameCell, 'تاريخ الاحتساب', dmy(ctx.asOf) || ctx.asOf || '-'],
-                ['قانون الانتفاع', c.law, 'الفرع', c.branch, 'الغطاء', `${c.part} / ${c.parts} (${c.idx} من ${c.total})`], [], COVER_XL_HEAD];
-            c.rows.forEach((a, i) => { const r = coverApprovalRow(a, i); rows.push(r); flat.push([`${c.idx}/${c.total}`, c.law, c.branch].concat(r)); });
-            const net = U.round2(c.rows.reduce((s, a) => s + U.num(a.net_total), 0));
-            const tot = new Array(COVER_XL_HEAD.length).fill(''); tot[0] = `إجمالي هذا الغطاء (${c.rows.length} فاتورة)`; tot[9] = net; rows.push(tot);
-            rows.push([], [`إجمالي عدد الموافقات في المطالبة: ${t.count}`]);
-            return { name: `${c.idx}-${c.law}-${c.branch}`, rows };
+        return { covers, t, pds, period, asOfTxt: dmy(ctx.asOf) || ctx.asOf || '-', nameCell: String(ctx.claimNumber) + (ctx.claimIndex != null ? ` (Index #${ctx.claimIndex})` : ''),
+            breakdown: coverBreakdown(covers), file: `${String(ctx.claimNumber).replace(/[^\w\-\u0600-\u06FF]+/g, '_')}_covers` };
+    }
+    async function logoImageInfo() {
+        const url = await logoDataUrl(); if (!url) return null;
+        const dim = await new Promise(res => { const im = new Image(); im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight }); im.onerror = () => res(null); im.src = url; });
+        if (!dim || !dim.w || !dim.h) return null;
+        return { url, ext: /^data:image\/jpe?g/i.test(url) ? 'jpeg' : 'png', ratio: dim.w / dim.h };
+    }
+    const XL = { navy: 'FF2C3E50', gold: 'FFB8860B', grey: 'FFF8F9FA', head: 'FFF2F2F2', blue: 'FFE8F4F8', green: 'FFD4EDDA', info: 'FFF5F5F5', line: 'FFBBBBBB', zebra: 'FFFAFAFA' };
+    const xlFill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+    const xlBox = { top: { style: 'thin', color: { argb: XL.line } }, left: { style: 'thin', color: { argb: XL.line } }, bottom: { style: 'thin', color: { argb: XL.line } }, right: { style: 'thin', color: { argb: XL.line } } };
+    const xlPx = w => Math.round(w * 7 + 5);
+    // a merged cell (columns c1..c2 of row r) with text + style
+    function xlCell(ws, r, c1, c2, text, o) {
+        o = o || {};
+        if (c2 > c1) ws.mergeCells(r, c1, r, c2);
+        const cell = ws.getCell(r, c1);
+        cell.value = text;
+        cell.font = { name: 'Arial', size: o.size || 10, bold: !!o.bold, color: { argb: o.color || 'FF000000' } };
+        cell.alignment = { horizontal: o.align || 'center', vertical: 'middle', wrapText: o.wrap !== false, readingOrder: 'rtl' };
+        if (o.fill) for (let c = c1; c <= c2; c++) ws.getCell(r, c).fill = xlFill(o.fill);
+        if (o.box) for (let c = c1; c <= c2; c++) ws.getCell(r, c).border = xlBox;
+        if (o.bottom) for (let c = c1; c <= c2; c++) ws.getCell(r, c).border = { bottom: { style: 'medium', color: { argb: o.bottom } } };
+        if (o.numFmt) cell.numFmt = o.numFmt;
+        return cell;
+    }
+    // the claim logo centred on a banner row (same logo.png as the PDF claims)
+    function xlLogo(ws, X, widths, rowNo, hPt) {
+        if (!X.logo || X.imgId == null) return;
+        const cols = widths.map(xlPx), total = cols.reduce((a, b) => a + b, 0), rowPx = hPt * 96 / 72;
+        let h = rowPx - 10, w = h * X.logo.ratio;
+        if (w > total * 0.5) { w = total * 0.5; h = w / X.logo.ratio; }
+        let x = (total - w) / 2, c = 0; while (c < cols.length - 1 && x >= cols[c]) { x -= cols[c]; c++; }
+        ws.addImage(X.imgId, { tl: { col: c + x / cols[c], row: rowNo - 1 + ((rowPx - h) / 2) / rowPx }, ext: { width: Math.round(w), height: Math.round(h) }, editAs: 'oneCell' });
+    }
+    function xlBanner(ws, X, widths, r, n) {                 // company band + logo band → next free row
+        xlCell(ws, r, 1, n, 'Goustave Roussy International Egypt', { fill: XL.navy, color: 'FFFFFFFF', size: 12, bold: true }); ws.getRow(r).height = 22;
+        xlCell(ws, r + 1, 1, n, '', { fill: XL.grey }); ws.getRow(r + 1).height = 50; xlLogo(ws, X, widths, r + 1, 50);
+        return r + 2;
+    }
+    function xlSheet(wb, X, name, widths, landscape) {
+        let s = String(name).replace(/[\\\/\?\*\[\]:]/g, '_').trim().slice(0, 28) || 'Sheet', u = s, j = 1;
+        while (X.used.has(u.toLowerCase())) u = s.slice(0, 25) + '_' + (++j);
+        X.used.add(u.toLowerCase());
+        const ws = wb.addWorksheet(u, { views: [{ rightToLeft: true, showGridLines: false }], pageSetup: { paperSize: 9, orientation: landscape ? 'landscape' : 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0, margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.2, footer: 0.2 } } });
+        ws.columns = widths.map(w => ({ width: w }));
+        return ws;
+    }
+    // ONE cover: heading (company + logo + title + claim / law / branch lines), table, total, page break → next free row
+    function xlCoverBlock(ws, X, r, c, M) {
+        const n = COVER_XL_HEAD.length;
+        r = xlBanner(ws, X, COVER_XL_W, r, n);
+        xlCell(ws, r, 1, n, 'غطاء مطالبة مالية - Claim Cover Letter', { color: XL.navy, size: 15, bold: true, bottom: XL.gold }); ws.getRow(r).height = 30; r++;
+        const info = (parts) => { parts.forEach(([c1, c2, t]) => xlCell(ws, r, c1, c2, t, { fill: XL.info, bold: true, size: 10, box: true })); ws.getRow(r).height = 20; r++; };
+        info([[1, 4, `رقم المطالبة: ${M.nameCell}`], [5, 8, `تاريخ الاحتساب: ${M.asOfTxt}`], [9, 11, `الغطاء: ${c.part} / ${c.parts} (${c.idx} من ${c.total})`]]);
+        info([[1, 6, `قانون الانتفاع: ${c.law}`], [7, 11, `الفرع: ${c.branch}`]]);
+        COVER_XL_HEAD.forEach((h, i) => { const cell = ws.getCell(r, i + 1); cell.value = h; cell.font = { name: 'Arial', size: 10, bold: true }; cell.fill = xlFill(XL.head); cell.border = xlBox; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true, readingOrder: 'rtl' }; });
+        ws.getRow(r).height = 28; r++;
+        c.rows.forEach((a, i) => {
+            coverApprovalRow(a, i).forEach((v, k) => {
+                const cell = ws.getCell(r, k + 1); cell.value = v; cell.font = { name: 'Arial', size: 10 }; cell.border = xlBox;
+                if (i % 2) cell.fill = xlFill(XL.zebra);
+                cell.alignment = { horizontal: k === 1 ? 'right' : 'center', vertical: 'middle', wrapText: true, readingOrder: k === 1 ? 'rtl' : 'ltr' };
+                if (k === 9) cell.numFmt = '#,##0.00'; else if (k === 8 && typeof v === 'number') cell.numFmt = '0'; else if (typeof v === 'string' && k !== 1) cell.numFmt = '@';
+            });
+            ws.getRow(r).height = 20; r++;
         });
-        return { summary, flat, sheets, file: `${String(ctx.claimNumber).replace(/[^\w\-\u0600-\u06FF]+/g, '_')}_covers` };
+        const net = U.round2(c.rows.reduce((s, a) => s + U.num(a.net_total), 0));
+        xlCell(ws, r, 1, 9, `إجمالي هذا الغطاء (${c.rows.length} فاتورة)`, { fill: XL.blue, bold: true, box: true, align: 'left' });
+        xlCell(ws, r, 10, 10, net, { fill: XL.blue, bold: true, box: true, numFmt: '#,##0.00' }); xlCell(ws, r, 11, 11, '', { fill: XL.blue, box: true });
+        ws.getRow(r).height = 22; r++;
+        xlCell(ws, r, 1, n, `إجمالي عدد الموافقات في المطالبة: ${M.t.count}`, { size: 9, color: 'FF555555' }); r++;
+        ws.getRow(r).addPageBreak();                          // the next cover starts on a new printed page
+        return r + 2;
+    }
+    function xlSummarySheet(wb, X, ctx, M) {
+        const ws = xlSheet(wb, X, 'الملخص', SUM_XL_W, false), n = SUM_XL_W.length;
+        let r = xlBanner(ws, X, SUM_XL_W, 1, n);
+        xlCell(ws, r, 1, n, 'الغطاء الرئيسي للمطالبة المالية', { color: XL.navy, size: 18, bold: true, bottom: XL.gold }); ws.getRow(r).height = 34; r++;
+        xlCell(ws, r, 1, n, 'INSURANCE CLAIM — MAIN COVER', { color: 'FF6B7280', size: 10 }); r += 2;
+        xlCell(ws, r, 1, n, 'اسم المطالبة · Claim Name', { color: 'FF475569', size: 10, fill: 'FFEEF3F8', box: true }); r++;
+        xlCell(ws, r, 1, n, M.nameCell, { color: 'FF1F2D3D', size: 26, bold: true, fill: 'FFEEF3F8', box: true }); ws.getRow(r).height = 48; r += 2;
+        const row = (label, val, o) => { o = o || {}; xlCell(ws, r, 1, 2, label, { bold: true, align: 'right', box: true, size: o.size || 12, fill: o.fill }); xlCell(ws, r, 3, 4, val, { bold: !!o.bold, box: true, size: o.size || 12, numFmt: typeof val === 'number' && !o.int ? '#,##0.00 "ج.م"' : undefined, fill: o.fill }); ws.getRow(r).height = o.h || 26; r++; };
+        row('تاريخ الطباعة', M.pds); row('تاريخ الاحتساب', M.asOfTxt); row('فترة انتهاء الموافقات', M.period || '-');
+        row('عدد الموافقات', M.t.count, { int: true }); row('عدد الأغطية', M.t.covers, { int: true });
+        row('إجمالي القيمة قبل الخصم', M.t.gross, { bold: true }); row(`قيمة الخصم (${_pct}% على الفئات الخاضعة للخصم)`, M.t.disc, { bold: true });
+        row('إجمالي القيمة بعد الخصم', M.t.net, { bold: true, size: 16, fill: XL.green, h: 36 });
+        return ws;
+    }
+    function xlBreakdownSheet(wb, X, M) {
+        const ws = xlSheet(wb, X, 'تفصيل الأغطية', BR_W, false), n = BR_W.length;
+        let r = xlBanner(ws, X, BR_W, 1, n);
+        xlCell(ws, r, 1, n, `تفصيل أغطية المطالبة — ${M.nameCell}`, { color: XL.navy, size: 15, bold: true, bottom: XL.gold }); ws.getRow(r).height = 30; r += 2;
+        BR_HEAD.forEach((h, i) => { const cell = ws.getCell(r, i + 1); cell.value = h; cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } }; cell.fill = xlFill(XL.navy); cell.border = xlBox; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true, readingOrder: 'rtl' }; });
+        ws.getRow(r).height = 26; const headRow = r; r++;
+        M.breakdown.forEach((b, i) => {
+            const vals = [`${b.idx}/${b.total}`, b.desc, b.count, b.gross, b.net];
+            vals.forEach((v, k) => {
+                const cell = ws.getCell(r, k + 1); cell.value = v; cell.font = { name: 'Arial', size: 10 }; cell.border = xlBox;
+                if (i % 2) cell.fill = xlFill(XL.zebra);
+                cell.alignment = { horizontal: k === 1 ? 'right' : 'center', vertical: 'middle', wrapText: true, readingOrder: 'rtl' };
+                if (k >= 3) cell.numFmt = '#,##0.00';
+            });
+            ws.getRow(r).height = Math.max(20, Math.ceil(b.desc.length / 68) * 15 + 4); r++;
+        });
+        xlCell(ws, r, 1, 2, `الإجمالي (${M.breakdown.length} غطاء)`, { fill: XL.green, bold: true, box: true, align: 'left', size: 11 });
+        xlCell(ws, r, 3, 3, M.t.count, { fill: XL.green, bold: true, box: true, size: 11 });
+        xlCell(ws, r, 4, 4, M.t.gross, { fill: XL.green, bold: true, box: true, size: 11, numFmt: '#,##0.00' });
+        xlCell(ws, r, 5, 5, M.t.net, { fill: XL.green, bold: true, box: true, size: 11, numFmt: '#,##0.00' }); ws.getRow(r).height = 24;
+        ws.views = [{ rightToLeft: true, showGridLines: false, state: 'frozen', ySplit: headRow }];
+        return ws;
+    }
+    // fallback when ExcelJS cannot be loaded: an Excel-readable HTML file with the same structure (logo + one heading per cover)
+    async function coversXlsHtml(ctx, M) {
+        const logo = await logoDataUrl(), e = esc, f = v => U.round2(U.num(v)).toLocaleString('en-US', { minimumFractionDigits: 2 });
+        const head = t => `<table border="0" width="100%"><tr><td colspan="11" style="background:#2c3e50;color:#fff;text-align:center;font-weight:bold">Goustave Roussy International Egypt</td></tr>`
+            + `<tr><td colspan="11" style="background:#f8f9fa;text-align:center;height:60px">${logo ? `<img src="${logo}" height="50">` : ''}</td></tr>`
+            + `<tr><td colspan="11" style="text-align:center;font-size:16pt;font-weight:bold;color:#2c3e50;border-bottom:3px solid #b8860b">${e(t)}</td></tr></table>`;
+        const txt = 'style="mso-number-format:\'\\@\';border:1px solid #bbb;text-align:center"';
+        let h = `<html dir="rtl"><head><meta charset="UTF-8"></head><body>${head('الغطاء الرئيسي للمطالبة المالية')}<table border="1"><tr><td>اسم المطالبة</td><td>${e(M.nameCell)}</td></tr><tr><td>تاريخ الطباعة</td><td>${M.pds}</td></tr><tr><td>تاريخ الاحتساب</td><td>${e(M.asOfTxt)}</td></tr><tr><td>عدد الموافقات</td><td>${M.t.count}</td></tr><tr><td>عدد الأغطية</td><td>${M.t.covers}</td></tr><tr><td>قبل الخصم</td><td>${f(M.t.gross)}</td></tr><tr><td>الخصم</td><td>${f(M.t.disc)}</td></tr><tr><td>بعد الخصم</td><td>${f(M.t.net)}</td></tr></table><br>`;
+        h += `${head('تفصيل أغطية المطالبة')}<table border="1"><tr>${BR_HEAD.map(x => `<th style="background:#2c3e50;color:#fff">${x}</th>`).join('')}</tr>${M.breakdown.map(b => `<tr><td ${txt}>${b.idx}/${b.total}</td><td>${e(b.desc)}</td><td>${b.count}</td><td>${f(b.gross)}</td><td>${f(b.net)}</td></tr>`).join('')}</table><br>`;
+        M.covers.forEach(c => {
+            h += `${head('غطاء مطالبة مالية - Claim Cover Letter')}<table border="1"><tr><td colspan="4">رقم المطالبة: ${e(M.nameCell)}</td><td colspan="4">تاريخ الاحتساب: ${e(M.asOfTxt)}</td><td colspan="3">الغطاء: ${c.part} / ${c.parts} (${c.idx} من ${c.total})</td></tr><tr><td colspan="6">قانون الانتفاع: ${e(c.law)}</td><td colspan="5">الفرع: ${e(c.branch)}</td></tr><tr>${COVER_XL_HEAD.map(x => `<th style="background:#f2f2f2">${x}</th>`).join('')}</tr>`
+                + c.rows.map((a, i) => `<tr>${coverApprovalRow(a, i).map((v, k) => `<td ${txt}>${e(k === 9 ? f(v) : v)}</td>`).join('')}</tr>`).join('')
+                + `<tr style="background:#e8f4f8;font-weight:bold"><td colspan="9">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${f(c.rows.reduce((s, a) => s + U.num(a.net_total), 0))}</td><td></td></tr></table><br style="page-break-before:always">`;
+        });
+        return h + '</body></html>';
     }
     async function exportCoversExcel(ctx) {
         if (!ctx || !Array.isArray(ctx.approvals) || !ctx.approvals.length) { window.showToast('لا توجد موافقات لتصدير أغطيتها', 'error'); return false; }
-        const d = buildCoversWorkbookData(ctx);
+        const M = coversMeta(ctx);
         try {
-            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js', () => !!window.XLSX);
-            const X = window.XLSX, wb = X.utils.book_new(), used = new Set();
-            const safe = (n, k) => { let s = String(n).replace(/[\\\/\?\*\[\]:]/g, '_').slice(0, 28) || ('S' + k), u = s, j = 1; while (used.has(u.toLowerCase())) u = s.slice(0, 26) + '_' + (++j); used.add(u.toLowerCase()); return u; };
-            const add = (name, rows, widths) => { const ws = X.utils.aoa_to_sheet(rows); ws['!cols'] = widths.map(w => ({ wch: w })); X.utils.book_append_sheet(wb, ws, safe(name, used.size + 1)); return ws; };
-            add('الملخص', d.summary, [28, 40, 18, 18]);
-            const wsFlat = add('كل الأغطية', d.flat, [10, 22, 18, 6, 30, 18, 16, 18, 14, 12, 12, 14, 12, 18]);
-            wsFlat['!autofilter'] = { ref: X.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: d.flat.length - 1, c: d.flat[0].length - 1 } }) };
-            d.sheets.forEach(s => add(s.name, s.rows, [6, 30, 18, 16, 18, 22, 14, 12, 14, 14, 16]));
-            wb.Workbook = { Views: [{ RTL: true }] };
-            const bytes = X.write(wb, { bookType: 'xlsx', type: 'array' });
-            downloadBytes(bytes, d.file + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-            window.showToast(`تم حفظ أغطية المطالبة ${ctx.claimNumber} كملف Excel (${d.sheets.length} غطاء)`, 'success');
+            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js', () => !!window.ExcelJS);
+            const wb = new window.ExcelJS.Workbook(); wb.creator = 'Goustave Roussy International Egypt'; wb.created = new Date();
+            const logo = await logoImageInfo(), X = { logo, imgId: null, used: new Set() };
+            if (logo) X.imgId = wb.addImage({ base64: logo.url, extension: logo.ext });
+            xlSummarySheet(wb, X, ctx, M);
+            xlBreakdownSheet(wb, X, M);
+            const wsAll = xlSheet(wb, X, 'كل الأغطية', COVER_XL_W, true); let r = 1;
+            M.covers.forEach(c => { r = xlCoverBlock(wsAll, X, r, c, M); });
+            M.covers.forEach(c => { const ws = xlSheet(wb, X, `${c.idx}-${c.law}-${c.branch}`, COVER_XL_W, true); xlCoverBlock(ws, X, 1, c, M); });
+            const bytes = await wb.xlsx.writeBuffer();
+            downloadBytes(bytes, M.file + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            window.showToast(`تم حفظ أغطية المطالبة ${ctx.claimNumber} كملف Excel (${M.covers.length} غطاء)`, 'success');
             return true;
         } catch (e) {
-            console.warn('xlsx library unavailable — saving an Excel-readable .xls instead', e);
+            console.warn('ExcelJS unavailable — saving an Excel-readable .xls instead', e);
             try {
-                const cell = v => `<td${typeof v === 'number' ? '' : ' style="mso-number-format:\'\\@\'"'}>${esc(v)}</td>`;
-                const tbl = rows => `<table border="1">${rows.map(r => `<tr>${r.map(cell).join('')}</tr>`).join('')}</table>`;
-                const html = `<html dir="rtl"><head><meta charset="UTF-8"></head><body><h3>${esc(d.summary[0][0])}</h3>${tbl(d.summary.slice(2))}<br>${tbl(d.flat)}</body></html>`;
-                downloadBytes('\ufeff' + html, d.file + '.xls', 'application/vnd.ms-excel');
-                window.showToast('تعذر تحميل مكتبة Excel — حُفظ ملف .xls مبسّط (ملخص + جدول كل الأغطية)', 'info');
+                downloadBytes('\ufeff' + await coversXlsHtml(ctx, M), M.file + '.xls', 'application/vnd.ms-excel');
+                window.showToast('تعذر تحميل مكتبة Excel — حُفظ ملف .xls بنفس التنظيم (قد يطلب Excel تأكيد فتحه)', 'info');
                 return true;
             } catch (e2) { console.error('covers excel', e2); window.showToast('تعذر إنشاء ملف Excel: ' + U.errMsg(e2), 'error'); return false; }
         }
     }
     window.exportClaimCoversExcel = exportCoversExcel;
 
+    // The reprint options window — the same choices the claims screen offers when a claim is printed, plus the output format.
+    // ctx = the claim as it was printed first (its own options are the defaults). Resolves null when cancelled.
+    function askReprintOptions(ctx, claimNumber) {
+        return new Promise(resolve => {
+            $('reprintOptsOv')?.remove();
+            const ov = document.createElement('div'); ov.id = 'reprintOptsOv';
+            ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
+            const ck = (id, label, on) => `<label class="flex items-start gap-2 p-2 border rounded-lg cursor-pointer"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} class="mt-1"><span class="text-sm">${label}</span></label>`;
+            const ty = ctx.claimType || 'both';
+            ov.innerHTML = `<div dir="rtl" class="bg-white rounded-2xl shadow-xl w-full max-w-xl p-5 space-y-3 max-h-full overflow-auto">
+                <h3 class="text-lg font-extrabold">إعادة طباعة المطالبة <span dir="ltr">${esc(claimNumber)}</span></h3>
+                <p class="text-xs text-gray-600">المحتوى هو نفسه المحفوظ للمطالبة؛ الخيارات تحدد فقط ما يُطبع منه وصيغة الإخراج. الأغطية والغطاء الرئيسي (صفحتان: الإجماليات + تفصيل كل غطاء) يمكن تصديرها PDF أو Excel.</p>
+                <div><label class="block text-xs font-bold mb-1" for="rpType">نوع المطالبة</label><select id="rpType" class="w-full p-2 border rounded-lg">
+                    ${[['both', 'كلا الفاتورتين (Detailed + Final)'], ['detailed', 'تفصيلية فقط (Detailed Invoice)'], ['final', 'نهائية فقط (Final Invoice)'], ['report', 'التقارير الطبية فقط']].map(([v, t]) => `<option value="${v}" ${v === ty ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+                ${ck('rpReport', '<b>إرفاق التقرير الطبي</b> لكل موافقة', ctx.withReport !== false)}
+                ${ck('rpSign', '<b>توقيع وختم المطالبة</b> (بحبر أزرق)', ctx.sign !== false)}
+                ${ck('rpMain', '<b>الغطاء الرئيسي للمطالبة</b> — صفحة الإجماليات + صفحة تفصيل الأغطية (سطر لكل غطاء)', !!ctx.mainCover)}
+                ${ck('rpCovers', '<b>الأغطية فقط</b> — بدون الفواتير ولا التقارير الطبية', !!ctx.coversOnly)}
+                <div class="p-2 border rounded-lg bg-green-50 space-y-1"><div class="text-xs font-bold">صيغة الإخراج</div>
+                    <label class="flex items-center gap-2 text-sm"><input type="radio" name="rpOut" value="print" checked> طباعة / PDF (أجزاء الطباعة)</label>
+                    <label class="flex items-center gap-2 text-sm"><input type="radio" name="rpOut" value="xlsx"> Excel — الأغطية + تفصيل الأغطية (ملف .xlsx)</label>
+                    <label class="flex items-center gap-2 text-sm"><input type="radio" name="rpOut" value="both"> الاثنان معًا</label></div>
+                <div class="flex gap-2 justify-end"><button type="button" id="rpCancel" class="px-4 py-2 rounded-lg border">إلغاء</button><button type="button" id="rpOk" class="px-5 py-2 rounded-lg bg-emerald-600 text-white font-bold">متابعة</button></div></div>`;
+            document.body.appendChild(ov);
+            const done = v => { ov.remove(); resolve(v); };
+            ov.querySelector('#rpCancel').onclick = () => done(null);
+            ov.addEventListener('click', e => { if (e.target === ov) done(null); });
+            ov.querySelector('#rpOk').onclick = () => {
+                const claimType = ov.querySelector('#rpType').value, coversOnly = ov.querySelector('#rpCovers').checked;
+                done({ output: ov.querySelector('input[name="rpOut"]:checked').value,
+                    print: { claimType, coversOnly, mainCover: ov.querySelector('#rpMain').checked, sign: ov.querySelector('#rpSign').checked, withReport: !coversOnly && (claimType === 'report' || ov.querySelector('#rpReport').checked) } });
+            };
+        });
+    }
+
     // Reprint a real claim: the frozen copy when there is one (exact), otherwise the flagged rebuild. Always through the print center (no pop-up window).
     // opt = { canFreeze: bool (show «حفظ كنسخة أصلية» on a rebuilt claim), options: print options for a rebuild,
+    //         askOptions: true → the options window (type / report / signatures / main cover / covers only / PDF or Excel),
     //         format: 'xlsx' → download the covers as Excel instead of opening the print center · coversOnly: true → print center with the covers only (PDF / print) }
     async function reprintClaimById(claimId, claimNumber, opt) {
         opt = opt || {};
         if (claimId == null || claimId === '') { window.showToast('معرّف المطالبة غير معروف', 'error'); return; }
         window.showToast('جاري تحميل المطالبة...', 'info');
         try {
+            let ctx;
             const saved = await loadClaimSnapshot(claimId);
             if (saved) {
-                const ctx = { ...saved.snap, claimIndex: saved.snap.claimIndex != null ? saved.snap.claimIndex : claimId };
+                ctx = { ...saved.snap, claimIndex: saved.snap.claimIndex != null ? saved.snap.claimIndex : claimId };
                 delete ctx.v;
                 ctx.snapshotInfo = { savedAt: saved.created_at };
-                if (opt.format === 'xlsx') { await exportCoversExcel(ctx); return; }
-                if (opt.coversOnly) ctx.coversOnly = true;
-                await openPrintCenter(ctx);
-                return;
+            } else {
+                if (!confirm(`المطالبة ${claimNumber || ''} أُنشئت قبل تفعيل حفظ نسخة الطباعة، فلا توجد منها نسخة طبق الأصل.\n\nسيتم إعادة بنائها من البيانات الحالية (تاريخ الطباعة والمستخدم والفترة وترتيب الفواتير مأخوذة من سجل المطالبة)، وقد تختلف عن الطباعة الأولى إذا تغيّرت البيانات بعدها.\n\nهل تريد المتابعة؟`)) return;
+                ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS, ...(opt.options || {}), ...(opt.coversOnly ? { coversOnly: true } : {}) });
+                ctx.canFreeze = !!opt.canFreeze;
             }
-            if (!confirm(`المطالبة ${claimNumber || ''} أُنشئت قبل تفعيل حفظ نسخة الطباعة، فلا توجد منها نسخة طبق الأصل.\n\nسيتم إعادة بنائها من البيانات الحالية (تاريخ الطباعة والمستخدم والفترة وترتيب الفواتير مأخوذة من سجل المطالبة)، وقد تختلف عن الطباعة الأولى إذا تغيّرت البيانات بعدها.\n\nهل تريد المتابعة؟`)) return;
-            const ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS, ...(opt.options || {}), ...(opt.coversOnly ? { coversOnly: true } : {}) });
-            ctx.canFreeze = !!opt.canFreeze;
-            if (opt.format === 'xlsx') { await exportCoversExcel(ctx); return; }
-            await openPrintCenter(ctx);
+            let output = opt.format === 'xlsx' ? 'xlsx' : 'print';
+            if (opt.askOptions) {
+                const o = await askReprintOptions(ctx, claimNumber);
+                if (!o) return;
+                Object.assign(ctx, o.print); output = o.output;
+            }
+            if (opt.coversOnly) ctx.coversOnly = true;
+            if (output === 'xlsx' || output === 'both') await exportCoversExcel(ctx);
+            if (output !== 'xlsx') await openPrintCenter(ctx);
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
     }
     window.reprintClaimSnapshot = reprintClaimById;
@@ -1520,7 +1686,7 @@
             const cr = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,claim_number&claim_number=eq.${encodeURIComponent(no)}`, { headers });
             if (!(cr.data || []).length) { window.showToast('لا توجد مطالبة بهذا الاسم', 'error'); return; }
             if (cr.data.length > 1) { window.showToast('يوجد أكثر من مطالبة بهذا الاسم — اكتب الاسم الكامل (مثال NOV-2026-2)', 'error'); return; }
-            await reprintClaimById(cr.data[0].id, cr.data[0].claim_number, { options: uiPrintOptions() });
+            await reprintClaimById(cr.data[0].id, cr.data[0].claim_number, { options: uiPrintOptions(), askOptions: true });
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
     }
     window.reprintExistingClaim = reprintExistingClaim;
@@ -2778,7 +2944,8 @@
     //   Totals are those of the WHOLE claim (claimTotals over every approval), never of one printing part.
     function claimTotals(list) {
         const gross = U.round2(list.reduce((t, a) => t + U.num(a.total_value), 0)), net = U.round2(list.reduce((t, a) => t + U.num(a.net_total), 0));
-        return { gross, net, disc: U.round2(gross - net), count: list.length, covers: makeCoverGroups(list).length };
+        const coverList = makeCoverGroups(list);
+        return { gross, net, disc: U.round2(gross - net), count: list.length, covers: coverList.length, coverList };
     }
     const MAIN_COVER_CSS = `
             .main-cover { page-break-after: always; break-after: page; height: 258mm; box-sizing: border-box; padding: 4mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -2802,7 +2969,22 @@
             .main-cover .mc-meta div { flex: 1 1 0; border: 1px solid #cbd5e1; border-radius: 8px; text-align: center; padding: 7px 4px; background: #f8fafc; }
             .main-cover .mc-meta small { display: block; font-size: 10px; color: #64748b; }
             .main-cover .mc-meta b { font-size: 14px; color: #1f2d3d; direction: ltr; unicode-bidi: plaintext; }
-            .main-cover .mc-foot { margin-top: auto; padding-bottom: 14px; display: flex; justify-content: center; }`;
+            .main-cover .mc-foot { margin-top: auto; padding-bottom: 14px; display: flex; justify-content: center; }
+            .main-cover2 { page-break-after: always; break-after: page; box-sizing: border-box; padding: 4mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .main-cover2 .mc-band { background: #2c3e50; color: #fff; text-align: center; padding: 8px 6px; font-size: 14px; font-weight: bold; }
+            .main-cover2 .mc-logo { background: #f8f9fa; text-align: center; padding: 6px 0; border-bottom: 3px solid #b8860b; }
+            .main-cover2 .mc-logo img { height: 60px; width: auto; object-fit: contain; }
+            .main-cover2 h3 { text-align: center; font-size: 16px; color: #2c3e50; margin: 10px 0 2px; }
+            .main-cover2 .mc2-sub { text-align: center; font-size: 11px; color: #64748b; margin-bottom: 8px; }
+            .main-cover2 table.mc2 { width: 100%; border-collapse: collapse; page-break-inside: auto; }
+            .main-cover2 table.mc2 thead { display: table-header-group; }
+            .main-cover2 table.mc2 tr { page-break-inside: avoid; break-inside: avoid; }
+            .main-cover2 table.mc2 th { background: #2c3e50; color: #fff; font-size: 10px; padding: 6px 4px; border: 1px solid #2c3e50; }
+            .main-cover2 table.mc2 td { border: 1px solid #cbd5e1; padding: 5px 5px; font-size: 9px; text-align: center; }
+            .main-cover2 table.mc2 td.d { text-align: right; line-height: 1.5; }
+            .main-cover2 table.mc2 td.n { direction: ltr; white-space: nowrap; }
+            .main-cover2 table.mc2 tr:nth-child(even) td { background: #f8fafc; }
+            .main-cover2 table.mc2 tfoot td { background: #d4edda; font-weight: bold; font-size: 11px; border-color: #86b999; }`;
     function buildMainCoverHtml(claimNumber, logoUrl, t, o) {
         o = o || {};
         const d = _printAt || new Date(), pd = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
@@ -2830,7 +3012,22 @@
             </div>
             ${period ? `<div style="text-align:center;font-size:11px;color:#475569;margin-top:4px">فترة انتهاء الموافقات: <span dir="ltr">${esc(period)}</span></div>` : ''}
             <div class="mc-foot" style="padding-top:${R.above}px;padding-bottom:${Math.max(14, R.below)}px">${stamp}</div>
-        </div></div>`;
+        </div></div>${buildCoverBreakdownPage(claimNumber, logoUrl, t)}`;
+    }
+    // v22 — 2nd page of the main cover: ONE LINE PER COVER of the whole claim — its patients, value before / after discount and a description of its content
+    function buildCoverBreakdownPage(claimNumber, logoUrl, t) {
+        const bd = coverBreakdown(t.coverList || []);
+        if (!bd.length) return '';
+        const rows = bd.map(b => `<tr><td>${b.idx} / ${b.total}</td><td class="d">${esc(b.desc)}</td><td>${b.count}</td><td class="n">${fmt(b.gross)}</td><td class="n">${fmt(b.net)}</td></tr>`).join('');
+        return `<div class="main-cover2">
+            <div class="mc-band">Goustave Roussy International Egypt</div>
+            <div class="mc-logo"><img src="${logoUrl}" alt="Logo"></div>
+            <h3>تفصيل أغطية المطالبة <span dir="ltr">${esc(claimNumber)}</span>${_claimIndex != null ? ` <small dir="ltr" style="color:#64748b">(Index #${esc(_claimIndex)})</small>` : ''}</h3>
+            <div class="mc2-sub">سطر لكل غطاء: عدد المرضى · القيمة قبل الخصم · القيمة بعد الخصم · وصف المحتوى</div>
+            <table class="mc2"><thead><tr><th style="width:9%">الغطاء</th><th>وصف المحتوى</th><th style="width:9%">عدد المرضى</th><th style="width:15%">القيمة قبل الخصم (ج.م)</th><th style="width:15%">القيمة بعد الخصم (ج.م)</th></tr></thead>
+                <tbody>${rows}</tbody>
+                <tfoot><tr><td colspan="2" style="text-align:left">الإجمالي (${bd.length} غطاء)</td><td>${t.count}</td><td class="n">${fmt(t.gross)}</td><td class="n">${fmt(t.net)}</td></tr></tfoot></table>
+        </div>`;
     }
 
     // v20 — opts.printedAt (ISO) / opts.supervisor / opts.discountPct come from the frozen copy of a saved claim; without them the live values are used (trial print, first print of a new claim before it is frozen)

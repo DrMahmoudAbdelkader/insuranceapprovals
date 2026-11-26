@@ -313,7 +313,7 @@
                             <td><span class="hiu-badge ${statusTone[claim.status] || 'mute'}">${esc(statusLabel[claim.status] || claim.status)}</span></td>
                             <td>${esc(claim.generated_by_name)}</td>
                             <td style="white-space:nowrap">
-                                <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-sm" title="${claim.has_snapshot ? 'إعادة الطباعة طبق الأصل من النسخة المحفوظة' : 'مطالبة بلا نسخة محفوظة — تُعاد من البيانات الحالية وقد تختلف عن الطباعة الأولى'}">🖨 إعادة طباعة${claim.has_snapshot ? '' : ' <small>(من البيانات الحالية)</small>'}</button>
+                                <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber, 'options')" class="hiu-btn hiu-btn-sm" title="${claim.has_snapshot ? 'إعادة الطباعة طبق الأصل من النسخة المحفوظة — مع كل خيارات الطباعة (النوع، التقارير، التوقيع، الغطاء الرئيسي، الأغطية فقط، PDF / Excel)' : 'مطالبة بلا نسخة محفوظة — تُعاد من البيانات الحالية وقد تختلف عن الطباعة الأولى'}">🖨 إعادة طباعة / خيارات${claim.has_snapshot ? '' : ' <small>(من البيانات الحالية)</small>'}</button>
                                 <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber, 'pdf-covers')" class="hiu-btn hiu-btn-sm" title="إعادة طباعة أغطية المطالبة فقط (طباعة / PDF)">🖨 الأغطية PDF</button>
                                 <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber, 'xlsx')" class="hiu-btn hiu-btn-sm" title="تنزيل أغطية المطالبة كملف Excel">📊 الأغطية Excel</button>
                                 ${claim.status === 'claimed' && mayClose
@@ -482,7 +482,7 @@
 
     // v8 — reprint a claim exactly as it was first printed. The printing code lives in hi-claims.js (same builders as the first print), which reads the frozen copy.
     let _reprinting = false;
-    // mode: undefined = the full claim in the print center · 'pdf-covers' = covers only (print / PDF) · 'xlsx' = covers as an Excel file
+    // mode: 'options' = the full options window (type / report / signatures / main cover / covers only · PDF or Excel) · undefined = the full claim in the print center · 'pdf-covers' = covers only (print / PDF) · 'xlsx' = covers as an Excel file
     async function reprintClaim(id, claimNumber, mode) {
         if (_reprinting) return;
         if (typeof window.reprintClaimSnapshot !== 'function') {
@@ -494,6 +494,7 @@
             await window.reprintClaimSnapshot(id, claimNumber, {
                 canFreeze: canVoidClaims(),
                 ...(mode === 'xlsx' ? { format: 'xlsx' } : {}),
+                ...(mode === 'options' ? { askOptions: true } : {}),
                 ...(mode === 'pdf-covers' ? { coversOnly: true } : {})
             });
         }
