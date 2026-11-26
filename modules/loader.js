@@ -61,6 +61,7 @@
         leakageMonitor: false,
         hisMonthlyAudit: false,
         revenueCycleClosing: false,
+        claimsAudit: false,
         decreeValueLeft: false,
         decreeDailyScan: false,
         decreeOpenTracker: false,
@@ -424,6 +425,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'icurevenuecycle',  title: 'ICU Audit — تدقيق فوترة العناية',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
         { id: 'bmtrevenuecycle',  title: 'BMT Audit — تدقيق فوترة زرع النخاع', icon: 'ri-heart-pulse-line',         allowedRoles: ['admin','manager','supervisor'] },
         { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
+        { id: 'claimsaudit',      title: 'Claims ⇄ Revenue Audit',      icon: 'ri-scales-3-line',            allowedRoles: ['admin','manager'] },
         { id: 'patientBalances',  title: 'Patient Balances Across Depts',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
@@ -553,7 +555,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
+            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',
@@ -628,6 +630,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             dataingest:               'dataIngestSection',
             leakagemonitor:           'leakageMonitorSection',
             hisaudit:         'hisMonthlyAuditSection',
+            claimsaudit:      'claimsAuditSection',
             decreevalueleft: 'decreeValueLeftSection',
             decreedailyscan: 'decreeDailyScanSection',
             decreeopentracker: 'decreeOpenTrackerSection',
@@ -696,7 +699,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (!uid && window.currentUser?.user?.id) uid = window.currentUser.user.id;
             if (!uid) return false;
             const headers = window.getHeaders ? window.getHeaders() : {};
-            const r = await axios.get(`https://mafonoitqwwztotgigjg.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${encodeURIComponent(uid)}`, { headers });
+            const r = await axios.get(`https://rwvxhoubyztyeeyhamrn.supabase.co/rest/v1/profiles?select=is_case_management_pm&id=eq.${encodeURIComponent(uid)}`, { headers });
             _cmPmCache = r.data?.[0]?.is_case_management_pm === true;
         } catch (_) { return false; } // fail closed, but don't cache the failure — retry on next render
         return _cmPmCache;
@@ -780,6 +783,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'dataingest' && window.loadDataIngest) window.loadDataIngest();
         if (id === 'leakagemonitor' && window.loadLeakageMonitor) window.loadLeakageMonitor();
         if (id === 'hisaudit' && window.loadHisMonthlyAudit) window.loadHisMonthlyAudit();
+        if (id === 'claimsaudit' && window.loadClaimsAudit) window.loadClaimsAudit();
         if (id === 'bmtrevenuecycle' && window.loadBmtRevenueCycle) window.loadBmtRevenueCycle();
         if (id === 'revenuecycleledger' && window.loadRevenueCycleLedger) window.loadRevenueCycleLedger();
         if (id === 'decreevalueleft' && window.loadDecreeValueLeft) window.loadDecreeValueLeft();
@@ -1145,6 +1149,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['leakageMonitor',             'modules/leakage-monitor.js'],
             ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
             ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
+            ['claimsAudit',                'modules/claims-audit.js?v=20261124'],
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
@@ -1230,6 +1235,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.leakageMonitorReady)           ensureSection('leakageMonitorSection',           'مراقب التسرب المالي');
             if (window.hisMonthlyAuditReady)        ensureSection('hisMonthlyAuditSection',         'تدقيق HIS الشهري');
             if (window.revenueCycleClosingReady)    ensureSection('revenueCycleLedgerSection',      'دورة الإيراد الشهرية الكاملة');
+            if (window.claimsAuditReady)            ensureSection('claimsAuditSection',             'مطابقة المطالبات بالإيرادات');
             if (window.decreeValueLeftReady)        ensureSection('decreeValueLeftSection',         'القيمة المتبقية بقرارات المريض');
             if (window.decreeDailyScanReady)        ensureSection('decreeDailyScanSection',          'متابعة حجز المرضي بالداي كير');
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');

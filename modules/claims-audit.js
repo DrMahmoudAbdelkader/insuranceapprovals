@@ -612,6 +612,7 @@
             breakdown: () => getAll('monthly_revenue_claimed_breakdown?select=period_month,bucket_name,claimed_amount&order=period_month.asc'),
             sfdaily: () => getAll('audit_sf_service_daily?select=service_date,cat,value,value_main,pieces,receipts,patients&order=service_date.asc'),
             sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
+            sflog: () => getAll('audit_sf_ingest_log?select=run_id,run_at,mode,lines_in_source,lines_new,lines_changed,lines_removed,value_new,value_changed,value_removed,late_lines,late_value,late_days,min_new_date,max_new_date&order=run_at.desc'),
             claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
             pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
         };
@@ -619,7 +620,7 @@
         const res = await Promise.allSettled(names.map(n => jobs[n]().then(v => { onProgress && onProgress(++done, names.length, n); return v; })));
         const R = {}; res.forEach((r, i) => { if (r.status === 'fulfilled') R[names[i]] = r.value; else { R[names[i]] = []; D.errors[names[i]] = r.reason; } });
 
-        D.sfDaily = R.sfdaily || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
+        D.sfDaily = R.sfdaily || []; D.sfLog = R.sflog || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
         D.revenueByDay = aggregateRevenue(R.entries); D.entryCount = R.entries.length;
@@ -781,6 +782,21 @@
         return items ? `<div class="hiu-card"><div class="hiu-h">٣) مطابقة «المطالب» في دفتر الإغلاق مع الدليل المستقل</div><div class="hiu-sub" style="margin-bottom:8px">يشمل المطالب في الدفتر الكاش/المتعاقدين أيضاً، لذلك الفرق الصغير الموجب طبيعي. فرق كبير = قيمة مدخلة في الدفتر لا يسندها خطاب أو لقطة.</div><div class="hiu-twrap"><table class="hiu-table"><thead><tr><th>الشهر</th><th>الفترة</th><th>مطالب الدفتر (بعد الاسترداد)</th><th>مطالب الدليل (3 جهات)</th><th>الفرق</th></tr></thead><tbody>${items}</tbody></table></div></div>` : '';
     }
 
+    /** daily ingest log (line-level ledger): what each run found NEW / CHANGED / REMOVED */
+    function ingestCard(D) {
+        const L = (D.sfLog || []).slice(0, 15); if (!L.length) return '';
+        const kpi = (l, v, s2) => `<div class="hiu-kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
+        const inc = L.filter(x => x.mode !== 'initial'), last = L[0], newV = inc.reduce((a, x) => a + num(x.value_new), 0), lateV = inc.reduce((a, x) => a + num(x.late_value), 0);
+        const modeAr = { initial: 'تحميل أولي', incremental: 'يومي', full: 'كامل' };
+        const rows = L.map(x => `<tr><td class="hiu-num">${esc(String(x.run_at || '').slice(0, 16).replace('T', ' '))}</td><td>${modeAr[x.mode] || esc(x.mode)}</td><td class="hiu-num">${fmt(x.lines_new)}</td><td class="hiu-num">${fmt(x.value_new)}</td>
+          <td class="hiu-num">${fmt(x.lines_changed)}</td><td class="hiu-num">${fmt(x.lines_removed)}${num(x.value_removed) ? `<span class="cau-sub">${fmt(x.value_removed)}</span>` : ''}</td>
+          <td class="hiu-num">${fmt(x.late_lines)}${num(x.late_value) ? `<span class="cau-sub">${fmt(x.late_value)}</span>` : ''}</td><td class="hiu-num">${x.min_new_date ? dmy(x.min_new_date) + ' – ' + dmy(x.max_new_date) : '—'}</td></tr>`).join('');
+        return `<div class="hiu-card"><div class="hiu-h">سجل التحديث اليومي لدفتر الخدمة (مشتريات/صرف جديد)</div>
+          <div class="hiu-sub" style="margin-bottom:8px">كل تشغيل يقارن ملف الصرف بما هو محفوظ: «جديد» = أسطر لم تُرَ من قبل، «معدّل» = ملاحظات/مريض/قرار تغيّر، «محذوف» = اختفى من ملف كامل، «متأخر» = جديد لكن تاريخ صرفه أقدم من ${num(last.late_days) || 7} أيام (تسجيل متأخر).</div>
+          <div class="hiu-kpis">${kpi('آخر تشغيل', esc(String(last.run_at || '').slice(0, 10)), (modeAr[last.mode] || '') + ' · ' + fmt(last.lines_in_source) + ' سطر في المصدر')}${kpi('جديد في آخر تشغيل', fmt(last.lines_new), fmt(last.value_new) + ' ج.م')}${kpi('إجمالي الجديد (تشغيلات يومية)', fmt(newV), fmt(inc.reduce((a, x) => a + num(x.lines_new), 0)) + ' سطر')}${kpi('نسبة التسجيل المتأخر', newV ? (100 * lateV / newV).toFixed(1) + '%' : '—', fmt(lateV) + ' ج.م صرفٌ أقدم من أسبوع')}</div>
+          <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>وقت التشغيل</th><th>النوع</th><th>أسطر جديدة</th><th>قيمة جديدة</th><th>معدّلة</th><th>محذوفة</th><th>متأخرة</th><th>نطاق تواريخ الجديد</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    }
+
     /* ───────── TAB — service-month analysis ───────── */
     function viewSvc(D) {
         const V = state.svc, g = V.payer, tolPct = num(D.settings.tolerance_pct) || 2, rows = serviceMonthly(D), an = payerAnalysis(rows, g, tolPct), S = an.stats, meta = D.sfMeta;
@@ -835,7 +851,7 @@
               <div class="hiu-kpis">${kpi('إجمالي لوحة SMC', fmt(ck.dash), 'لقطة ' + dmy(ck.snap.snapshot_date))}${kpi('دفتر الخدمة حتى ' + dmy(ck.to), fmt(ck.ledgerTo), 'خدمات بتاريخ ≥ ' + dmy(ck.from))}${kpi('الفرق', fmtS(ck.diff), pct(ck.pct) + ' من اللوحة')}${kpi('الدفتر حتى اليوم', fmt(ck.ledgerAll), 'يشمل ما بعد تاريخ البحث')}</div>
               <div class="hiu-sub" style="margin-top:6px">فرق موجب = خدمات صُرفت ولم تظهر بعد في اللوحة (لم تُرسل/تُسجَّل أو خارج نطاق البحث)؛ فرق سالب = فواتير في اللوحة بلا أسطر صرف في الملفات. ملاحظة: لقطة اللوحة تضم أيضاً الفواتير المدفوعة (قد تكون كل الفترات) فقارنها بحذر.</div></div>`;
         }
-        return `${notes}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات</div>
+        return `${notes}${isSF ? ingestCard(D) : ''}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات</div>
           <div class="hiu-sub" style="margin-bottom:8px">الأشهر تتداخل (الخدمة تُطالَب لاحقاً)، لذلك التراكمي والارتباط مع التأخير أهم من فرق الشهر منفرداً. الأعمدة «قديم» هي رقم دفتر الإغلاق المسجّل سابقاً.</div>
           <div class="cau-tabs" style="margin-bottom:10px">${chips}</div>${kpis}
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th><th></th><th>الإيراد (نظام الإيرادات)</th><th>${hdrClaim}</th><th>الفرق</th><th>مطالب ÷ إيراد</th><th>z متين</th><th>تراكمي</th><th>مطالب في دفتر الإغلاق (قديم)</th><th>جديد − قديم</th></tr></thead><tbody>${body}</tbody></table></div></div>
