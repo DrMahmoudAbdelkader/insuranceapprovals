@@ -318,8 +318,14 @@
         return by;
     }
     /** months of the closing ledger that have no daily entries (the typed legacy months) enter as ONE undivided LEGACY figure on the 1st of the month */
-    function addLegacy(byDay, periods) {
-        const has = new Set(Object.keys(byDay).filter(d => Object.keys(byDay[d]).some(k => k !== 'LEGACY')).map(d => d.slice(0, 7))), legacy = [];
+    /** distinct revenue days per month (LEGACY pseudo-days excluded) */
+    function dayCounts(byDay) {
+        const c = {}; Object.keys(byDay || {}).forEach(d => { if (Object.keys(byDay[d]).some(k => k !== 'LEGACY')) { const m = d.slice(0, 7); c[m] = (c[m] || 0) + 1; } }); return c;
+    }
+    /** a month counts as «has daily revenue» only with >= minDays distinct days (a stray entry must not make a month look complete); the current month is always accepted */
+    function addLegacy(byDay, periods, minDays, curMonth) {
+        const dc = dayCounts(byDay), need = Math.max(1, Number(minDays) || 1);
+        const has = new Set(Object.keys(dc).filter(m => dc[m] >= need || m === curMonth)), legacy = [];
         (periods || []).forEach(p => {
             const m = ym(p.period_month); if (!m || has.has(m)) return;
             const v = p.actual_revenue_total != null ? num(p.actual_revenue_total) : num(p.billed_total); if (!v) return;
@@ -495,7 +501,7 @@
             const o = sfm[m] || (sfm[m] = { v: 0, main: 0, drug: 0, service: 0, receipts: 0, pd: 0 });
             o.v += v; o.main += num(r.value_main); o[r.cat === 'drug' ? 'drug' : 'service'] += v; o.receipts += num(r.receipts); o.pd += num(r.patients);
         });
-        const daily = new Set(); Object.keys(D.revenueByDay || {}).forEach(d => { if (Object.keys(D.revenueByDay[d]).some(k => k !== 'LEGACY')) daily.add(ym(d)); });
+        const need = Math.max(1, Number(S.min_revenue_days) || 1), dcs = dayCounts(D.revenueByDay), daily = new Set(Object.keys(dcs).filter(m => dcs[m] >= need || m === cur));
         const appDisp = {}; (D.purchases || []).forEach(p => { if (p.is_refunded === true) return; const m = ym(p.service_date); if (m) appDisp[m] = (appDisp[m] || 0) + grossOf(p); });
         const hasSF = !!(D.sfDaily && D.sfDaily.length);
         const rows = monthsBetween(from, cur).map(m => {
@@ -552,7 +558,7 @@
         num, r2, dayOf, localToday, ym, addM, mStart, mEnd, monthsBetween, toISODate, grossOf, GROUPS, GROUP_AR,
         SMC_STAGES, parseSmcDashboardHtml, parseSmcSumPage, parseSmcHar, buildSnapshot, smcTotals, smcCollectorSource,
         parsePastedLines, parseUhiaSheets, parseHioCombined, batchCounts, batchTotal, batchChecks,
-        groupOf, aggregateRevenue, addLegacy, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
+        groupOf, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
     };
     
 
@@ -560,7 +566,7 @@
      *  DATA LAYER
      * ═════════════════════════════════════════════════════════════════════════ */
     const hdrs = () => (window.getHeaders ? window.getHeaders() : {});
-    const DEFAULTS = { window_start: '2025-06-01', hi_app_cutoff: '', closed_through: '', other_share_pct: '', tolerance_pct: 2, new_site_start: '2026-01-15', opening: { SF: 0, HIO: 0, UHIA: 0 }, accepted: null };
+    const DEFAULTS = { window_start: '2025-06-01', hi_app_cutoff: '', closed_through: '', other_share_pct: '', tolerance_pct: 2, min_revenue_days: 15, new_site_start: '2026-01-15', opening: { SF: 0, HIO: 0, UHIA: 0 }, accepted: null };
     const isMissingTable = e => { const t = JSON.stringify(e && e.response && e.response.data || '') + String(e && e.message || ''); return (e && e.response && e.response.status === 404) || /PGRST205|42P01|Could not find the table|does not exist/i.test(t); };
 
     async function getAll(path, { pageSize = 1000, conc = 4 } = {}) {
@@ -593,38 +599,54 @@
         const [st, sn, ba, li, bl] = await Promise.all([g('audit_settings', 'audit_settings?select=key,value&key=eq.main'), g('audit_smc_snapshots', 'audit_smc_snapshots?select=*&order=snapshot_date.asc'), g('audit_claim_batches', 'audit_claim_batches?select=*&order=claim_month.asc,id.asc'), g('audit_claim_lines', 'audit_claim_lines?select=batch_id,amount,flag&order=id.asc'), g('audit_manual_balances', 'audit_manual_balances?select=*&order=as_of.asc')]);
         if (st) { D.rawSettings = (st[0] && st[0].value) || {}; D.settings = withCutoff(mergeSettings(D.rawSettings), D.claims); }
         if (sn) D.snaps = sn; if (bl) D.balances = bl; if (ba && li) D.batches = joinBatchLines(ba, li);
-        Object.assign(D.errors, errs);
+        Object.assign(D.errors, errs); cacheClear();
     }
+    /* ── light-weight loading ──────────────────────────────────────────────────────────────────────────────
+     *  1. revenue_entries and purchases are NOT downloaded row by row any more: the database sums them (RPCs of migration v5)
+     *     and only a few thousand grouped rows travel. If the RPCs are not installed yet the old row-by-row path is used.
+     *  2. the whole source bundle is cached in localStorage for 20 minutes (same day only): re-opening the module or reloading the page
+     *     costs no request at all. «Refresh all sources» (or saving something) bypasses / clears the cache. */
+    const CACHE_KEY = 'claimsAudit.cache.v2', CACHE_TTL = 20 * 60 * 1000;
+    const cacheClear = () => { try { localStorage.removeItem(CACHE_KEY); } catch (_) { } };
+    function cacheRead() { try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.today === localToday() && Date.now() - c.at < CACHE_TTL) return c; } catch (_) { } return null; }
+    function cacheWrite(raw, R) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), today: localToday(), raw, R })); } catch (_) { cacheClear(); } }
+    const rpc = (fn, args) => axios.post(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, args, { headers: { ...hdrs(), 'Content-Type': 'application/json' } }).then(r => r.data);
     /** loads every source in parallel; a failing source is reported in D.errors and does not stop the others */
-    async function loadAll(onProgress) {
-        const today = localToday(), D = { errors: {}, loadedAt: Date.now(), today };
-        let raw = {}; try { const r = await getAll('audit_settings?select=key,value&key=eq.main'); raw = (r[0] && r[0].value) || {}; } catch (e) { D.errors.audit_settings = e; }
+    async function loadAll(onProgress, { force = false } = {}) {
+        const today = localToday(), D = { errors: {}, loadedAt: Date.now(), today, fallbacks: [] };
+        const hit = force ? null : cacheRead();
+        let raw = {}, R = {};
+        if (hit) { raw = hit.raw || {}; R = hit.R || {}; D.loadedAt = hit.at; D.fromCache = true; }
+        else {
+            try { const r = await getAll('audit_settings?select=key,value&key=eq.main'); raw = (r[0] && r[0].value) || {}; } catch (e) { D.errors.audit_settings = e; }
+            const from = mergeSettings(raw).window_start;
+            const heavyEntries = () => getAll(`revenue_entries?select=total_value,revenue_date,department_id,sub_department_id,financial_category_id&revenue_date=gte.${from}&revenue_date=lte.${today}&order=id.asc`);
+            const heavyPurchases = () => getAll(`purchases?select=id,quantity,unit_price,service_date,claim_id,is_refunded&service_date=gte.${from}&order=id.asc`);
+            const jobs = {
+                periods: () => getAll('monthly_revenue_periods?select=id,period_month,status,data_source,billed_total,actual_revenue_total,audit_recovered_amount&order=period_month.asc'),
+                entries: () => rpc('audit_revenue_daily', { p_from: from, p_to: today }).then(rows => rows.map(r => ({ ...r, sub_department_id: r.department_id }))).catch(() => { D.fallbacks.push('revenue_entries'); return heavyEntries(); }),
+                snaps: () => getAll('audit_smc_snapshots?select=*&order=snapshot_date.asc'),
+                batches: () => getAll('audit_claim_batches?select=*&order=claim_month.asc,id.asc'),
+                lines: () => getAll('audit_claim_lines?select=batch_id,amount,flag&order=id.asc'),
+                balances: () => getAll('audit_manual_balances?select=*&order=as_of.asc'),
+                purchases: () => rpc('audit_app_purchases_agg', { p_from: from }).then(rows => rows.map(r => ({ service_date: r.service_date, claim_id: r.claim_id, is_refunded: r.is_refunded, quantity: 1, unit_price: r.gross, n: r.n }))).catch(() => { D.fallbacks.push('purchases'); return heavyPurchases(); }),
+                breakdown: () => getAll('monthly_revenue_claimed_breakdown?select=period_month,bucket_name,claimed_amount&order=period_month.asc'),
+                sfdaily: () => getAll('audit_sf_service_daily?select=service_date,cat,value,value_main,pieces,receipts,patients&order=service_date.asc'),
+                sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
+                claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
+                pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
+            };
+            const names = Object.keys(jobs); let done = 0;
+            const res = await Promise.allSettled(names.map(n => jobs[n]().then(v => { onProgress && onProgress(++done, names.length, n); return v; })));
+            res.forEach((r, i) => { if (r.status === 'fulfilled') R[names[i]] = r.value; else { R[names[i]] = []; D.errors[names[i]] = r.reason; } });
+            if (!Object.keys(D.errors).length) cacheWrite(raw, R);       // only a clean load is cached
+        }
         const settings = mergeSettings(raw);
-        const from = settings.window_start;
-        const jobs = {
-            periods: () => getAll('monthly_revenue_periods?select=id,period_month,status,data_source,billed_total,actual_revenue_total,audit_recovered_amount&order=period_month.asc'),
-            entries: () => getAll(`revenue_entries?select=total_value,revenue_date,department_id,sub_department_id,financial_category_id&revenue_date=gte.${from}&revenue_date=lte.${today}&order=id.asc`),
-            snaps: () => getAll('audit_smc_snapshots?select=*&order=snapshot_date.asc'),
-            batches: () => getAll('audit_claim_batches?select=*&order=claim_month.asc,id.asc'),
-            lines: () => getAll('audit_claim_lines?select=batch_id,amount,flag&order=id.asc'),
-            balances: () => getAll('audit_manual_balances?select=*&order=as_of.asc'),
-            purchases: () => getAll(`purchases?select=id,quantity,unit_price,service_date,claim_id,is_refunded&service_date=gte.${from}&order=id.asc`),
-            breakdown: () => getAll('monthly_revenue_claimed_breakdown?select=period_month,bucket_name,claimed_amount&order=period_month.asc'),
-            sfdaily: () => getAll('audit_sf_service_daily?select=service_date,cat,value,value_main,pieces,receipts,patients&order=service_date.asc'),
-            sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
-            sflog: () => getAll('audit_sf_ingest_log?select=run_id,run_at,mode,lines_in_source,lines_new,lines_changed,lines_removed,value_new,value_changed,value_removed,late_lines,late_value,late_days,min_new_date,max_new_date&order=run_at.desc'),
-            claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
-            pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
-        };
-        const names = Object.keys(jobs); let done = 0;
-        const res = await Promise.allSettled(names.map(n => jobs[n]().then(v => { onProgress && onProgress(++done, names.length, n); return v; })));
-        const R = {}; res.forEach((r, i) => { if (r.status === 'fulfilled') R[names[i]] = r.value; else { R[names[i]] = []; D.errors[names[i]] = r.reason; } });
-
-        D.sfDaily = R.sfdaily || []; D.sfLog = R.sflog || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
+        D.sfDaily = R.sfdaily || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
-        D.revenueByDay = aggregateRevenue(R.entries); D.entryCount = R.entries.length;
-        D.legacyMonths = addLegacy(D.revenueByDay, R.periods);
+        D.revenueByDay = aggregateRevenue(R.entries); D.entryCount = (R.entries || []).reduce((s, r) => s + (Number(r.n) || 1), 0);
+        D.legacyMonths = addLegacy(D.revenueByDay, R.periods, settings.min_revenue_days, ym(today));
         D.batches = joinBatchLines(R.batches, R.lines);
         D.pendingItems = []; R.pending.forEach(o => (o.items || []).forEach(it => D.pendingItems.push({ total_value: it.total_value, dispensing_date: it.dispensing_date, order_dispensing_date: o.dispensing_date, created_at: o.created_at, order_status: o.status, completed_at: o.completed_at, decree: o.decree_number })));
         D.lastRevenueDate = Object.keys(D.revenueByDay).filter(d => Object.keys(D.revenueByDay[d]).some(k => k !== 'LEGACY')).sort().pop() || '';
@@ -782,21 +804,6 @@
         return items ? `<div class="hiu-card"><div class="hiu-h">٣) مطابقة «المطالب» في دفتر الإغلاق مع الدليل المستقل</div><div class="hiu-sub" style="margin-bottom:8px">يشمل المطالب في الدفتر الكاش/المتعاقدين أيضاً، لذلك الفرق الصغير الموجب طبيعي. فرق كبير = قيمة مدخلة في الدفتر لا يسندها خطاب أو لقطة.</div><div class="hiu-twrap"><table class="hiu-table"><thead><tr><th>الشهر</th><th>الفترة</th><th>مطالب الدفتر (بعد الاسترداد)</th><th>مطالب الدليل (3 جهات)</th><th>الفرق</th></tr></thead><tbody>${items}</tbody></table></div></div>` : '';
     }
 
-    /** daily ingest log (line-level ledger): what each run found NEW / CHANGED / REMOVED */
-    function ingestCard(D) {
-        const L = (D.sfLog || []).slice(0, 15); if (!L.length) return '';
-        const kpi = (l, v, s2) => `<div class="hiu-kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
-        const inc = L.filter(x => x.mode !== 'initial'), last = L[0], newV = inc.reduce((a, x) => a + num(x.value_new), 0), lateV = inc.reduce((a, x) => a + num(x.late_value), 0);
-        const modeAr = { initial: 'تحميل أولي', incremental: 'يومي', full: 'كامل' };
-        const rows = L.map(x => `<tr><td class="hiu-num">${esc(String(x.run_at || '').slice(0, 16).replace('T', ' '))}</td><td>${modeAr[x.mode] || esc(x.mode)}</td><td class="hiu-num">${fmt(x.lines_new)}</td><td class="hiu-num">${fmt(x.value_new)}</td>
-          <td class="hiu-num">${fmt(x.lines_changed)}</td><td class="hiu-num">${fmt(x.lines_removed)}${num(x.value_removed) ? `<span class="cau-sub">${fmt(x.value_removed)}</span>` : ''}</td>
-          <td class="hiu-num">${fmt(x.late_lines)}${num(x.late_value) ? `<span class="cau-sub">${fmt(x.late_value)}</span>` : ''}</td><td class="hiu-num">${x.min_new_date ? dmy(x.min_new_date) + ' – ' + dmy(x.max_new_date) : '—'}</td></tr>`).join('');
-        return `<div class="hiu-card"><div class="hiu-h">سجل التحديث اليومي لدفتر الخدمة (مشتريات/صرف جديد)</div>
-          <div class="hiu-sub" style="margin-bottom:8px">كل تشغيل يقارن ملف الصرف بما هو محفوظ: «جديد» = أسطر لم تُرَ من قبل، «معدّل» = ملاحظات/مريض/قرار تغيّر، «محذوف» = اختفى من ملف كامل، «متأخر» = جديد لكن تاريخ صرفه أقدم من ${num(last.late_days) || 7} أيام (تسجيل متأخر).</div>
-          <div class="hiu-kpis">${kpi('آخر تشغيل', esc(String(last.run_at || '').slice(0, 10)), (modeAr[last.mode] || '') + ' · ' + fmt(last.lines_in_source) + ' سطر في المصدر')}${kpi('جديد في آخر تشغيل', fmt(last.lines_new), fmt(last.value_new) + ' ج.م')}${kpi('إجمالي الجديد (تشغيلات يومية)', fmt(newV), fmt(inc.reduce((a, x) => a + num(x.lines_new), 0)) + ' سطر')}${kpi('نسبة التسجيل المتأخر', newV ? (100 * lateV / newV).toFixed(1) + '%' : '—', fmt(lateV) + ' ج.م صرفٌ أقدم من أسبوع')}</div>
-          <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>وقت التشغيل</th><th>النوع</th><th>أسطر جديدة</th><th>قيمة جديدة</th><th>معدّلة</th><th>محذوفة</th><th>متأخرة</th><th>نطاق تواريخ الجديد</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
-    }
-
     /* ───────── TAB — service-month analysis ───────── */
     function viewSvc(D) {
         const V = state.svc, g = V.payer, tolPct = num(D.settings.tolerance_pct) || 2, rows = serviceMonthly(D), an = payerAnalysis(rows, g, tolPct), S = an.stats, meta = D.sfMeta;
@@ -851,7 +858,7 @@
               <div class="hiu-kpis">${kpi('إجمالي لوحة SMC', fmt(ck.dash), 'لقطة ' + dmy(ck.snap.snapshot_date))}${kpi('دفتر الخدمة حتى ' + dmy(ck.to), fmt(ck.ledgerTo), 'خدمات بتاريخ ≥ ' + dmy(ck.from))}${kpi('الفرق', fmtS(ck.diff), pct(ck.pct) + ' من اللوحة')}${kpi('الدفتر حتى اليوم', fmt(ck.ledgerAll), 'يشمل ما بعد تاريخ البحث')}</div>
               <div class="hiu-sub" style="margin-top:6px">فرق موجب = خدمات صُرفت ولم تظهر بعد في اللوحة (لم تُرسل/تُسجَّل أو خارج نطاق البحث)؛ فرق سالب = فواتير في اللوحة بلا أسطر صرف في الملفات. ملاحظة: لقطة اللوحة تضم أيضاً الفواتير المدفوعة (قد تكون كل الفترات) فقارنها بحذر.</div></div>`;
         }
-        return `${notes}${isSF ? ingestCard(D) : ''}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات</div>
+        return `${notes}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات</div>
           <div class="hiu-sub" style="margin-bottom:8px">الأشهر تتداخل (الخدمة تُطالَب لاحقاً)، لذلك التراكمي والارتباط مع التأخير أهم من فرق الشهر منفرداً. الأعمدة «قديم» هي رقم دفتر الإغلاق المسجّل سابقاً.</div>
           <div class="cau-tabs" style="margin-bottom:10px">${chips}</div>${kpis}
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th><th></th><th>الإيراد (نظام الإيرادات)</th><th>${hdrClaim}</th><th>الفرق</th><th>مطالب ÷ إيراد</th><th>z متين</th><th>تراكمي</th><th>مطالب في دفتر الإغلاق (قديم)</th><th>جديد − قديم</th></tr></thead><tbody>${body}</tbody></table></div></div>
@@ -978,21 +985,28 @@
     /* ═════════════════════════════════════════════════════════════════════════
      *  ACTIONS (wired to inline handlers as window.__ca.*)
      * ═════════════════════════════════════════════════════════════════════════ */
-    const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
+    /** Excel import/export needs SheetJS (global XLSX). If the host app did not load it, load it once from cdnjs instead of failing silently. */
+let xlsxLoading = null;
+const ensureXLSX = () => {
+    if (typeof XLSX !== 'undefined') return Promise.resolve(true);
+    if (!xlsxLoading) xlsxLoading = new Promise(res => { const sc = document.createElement('script'); sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'; sc.onload = () => res(typeof XLSX !== 'undefined'); sc.onerror = () => { xlsxLoading = null; res(false); }; document.head.appendChild(sc); });
+    return xlsxLoading;
+};
+const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
     const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { console.error('[claims-audit]', e); toast('خطأ: ' + (e && e.response && e.response.data && (e.response.data.message || e.response.data.hint) || e.message || e), 'error'); } };
     const afterWrite = async () => { await refreshAudit(); paint(); };
     const readFile = (f, as) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); as === 'buf' ? r.readAsArrayBuffer(f) : r.readAsText(f); });
 
-    async function reload() {
+    async function reload(force) {
         state.busy = true; state.loadMsg = 'جاري تحميل المصادر...'; paint();
-        try { state.D = await loadAll((d, n, name) => { state.loadMsg = `تم تحميل ${d} من ${n} (${name})`; const el = root(); const m = el && el.querySelector('.hiu-empty div'); if (m) m.textContent = state.loadMsg; }); if (!state.asOf) state.asOf = state.D.today; }
+        try { state.D = await loadAll((d, n, name) => { state.loadMsg = `تم تحميل ${d} من ${n} (${name})`; const el = root(); const m = el && el.querySelector('.hiu-empty div'); if (m) m.textContent = state.loadMsg; }, { force: !!force }); if (!state.asOf) state.asOf = state.D.today; }
         catch (e) { console.error(e); toast('تعذّر تحميل البيانات: ' + (e.message || e), 'error'); }
         state.busy = false; paint();
     }
 
     const A = {
         tab: k => { state.tab = k; paint(); },
-        reload: guard(reload),
+        reload: guard(() => reload(true)),
         setAsOf: v => { state.asOf = v; paint(); },
         payer: p => { state.letters.payer = p; state.letters.uhiaPreview = null; state.letters.hioPreview = null; paint(); },
         toggleForm: () => { state.letters.form = !state.letters.form; paint(); },
@@ -1011,7 +1025,7 @@
             const prevStart = state.D.settings.window_start;
             const patch = { window_start: val('cauS_window_start') || DEFAULTS.window_start, hi_app_cutoff: val('cauS_hi_app_cutoff'), new_site_start: val('cauS_new_site_start') || DEFAULTS.new_site_start, tolerance_pct: num(val('cauS_tolerance_pct') || 2), other_share_pct: val('cauS_other_share_pct'), opening: { SF: num(val('cauS_op_SF')), HIO: num(val('cauS_op_HIO')), UHIA: num(val('cauS_op_UHIA')) } };
             await saveSettings(patch); toast('تم الحفظ', 'success');
-            if (patch.window_start !== prevStart) await reload(); else await afterWrite();
+            if (patch.window_start !== prevStart) await reload(true); else await afterWrite();
         }),
         addBal: guard(async () => {
             const amount = val('cauM_M_amt'); if (amount === '') return toast('أدخل القيمة', 'warning');
@@ -1068,7 +1082,7 @@
         linesQ: v => { if (state.linesModal) { state.linesModal.q = v; const pos = v.length; paint(); const i = document.querySelector('.hiu-modal input'); if (i) { i.focus(); i.setSelectionRange(pos, pos); } } },
         uhiaFile: guard(async f => {
             if (!f) return;
-            if (typeof XLSX === 'undefined') { state.letters.uhiaPreview = { error: 'مكتبة XLSX غير محمّلة' }; return paint(); }
+            if (!(await ensureXLSX())) { state.letters.uhiaPreview = { error: 'مكتبة XLSX غير محمّلة (تعذّر تحميلها من cdnjs — تحقق من الاتصال)' }; return paint(); }
             const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
             const sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) }));
             const pv = parseUhiaSheets(sheets);
@@ -1091,7 +1105,7 @@
 
         hioFile: guard(async f => {
             if (!f) return;
-            if (typeof XLSX === 'undefined') { state.letters.hioPreview = { error: 'مكتبة XLSX غير محمّلة' }; return paint(); }
+            if (!(await ensureXLSX())) { state.letters.hioPreview = { error: 'مكتبة XLSX غير محمّلة (تعذّر تحميلها من cdnjs — تحقق من الاتصال)' }; return paint(); }
             const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
             const sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) }));
             const pv = parseHioCombined(sheets, { windowStart: state.D.settings.window_start });
@@ -1113,7 +1127,7 @@
         svcPayer: p => { state.svc.payer = p; paint(); },
         svcMonth: v => { state.svc.month = v; paint(); },
         exportXlsx: guard(async () => {
-            if (typeof XLSX === 'undefined') return toast('مكتبة XLSX غير محمّلة', 'error');
+            if (!(await ensureXLSX())) return toast('مكتبة XLSX غير محمّلة', 'error');
             const D = state.D, asOf = state.asOf || D.today, E = evalAt(D, asOf), S = D.settings, wb = XLSX.utils.book_new();
             const T = [['البند', 'القيمة'], ['حتى تاريخ', asOf], ['إيراد نفقة الدولة', E.revenue.SF], ['إيراد HIO', E.revenue.HIO], ['إيراد UHIA', E.revenue.UHIA], ['إيراد جهات أخرى', E.revenue.OTHER], ['إيراد قديم (إجماليات)', E.revenue.LEGACY], ['إجمالي الإيراد', E.revenue.total],
                 ['مطالب — نفقة الدولة (SMC)', E.claimed.SF], ['مطالب — HIO', E.claimed.HIO], ['مطالب — UHIA', E.claimed.UHIA], ['مفتوح — نفقة الدولة', E.open.SF], ['مفتوح — HIO', E.open.HIO], ['مفتوح — UHIA', E.open.UHIA], ['جهات أخرى متوقعة', E.expectedOther], ['رصيد افتتاحي مخصوم', E.openingAdj], ['إجمالي المفسَّر', E.evidence], ['الفجوة', E.gap], ['نسبة الفجوة', E.gapPct]];
@@ -1136,7 +1150,7 @@
     }
     window.loadClaimsAudit = async function () {
         ensureCss(); ensureSection();
-        if (!state.D || Date.now() - state.D.loadedAt > 10 * 60 * 1000) await reload(); else paint();
+        if (!state.D || Date.now() - state.D.loadedAt > 30 * 60 * 1000) await reload(); else paint();
     };
     window.ClaimsAudit = { core, state, _paint: paint };
     window.claimsAuditReady = true;
