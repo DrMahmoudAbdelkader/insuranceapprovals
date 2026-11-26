@@ -5,6 +5,9 @@
  * chunked IN() lookups that throw on failure, inclusive end-date on timestamps,
  * local-date defaults (no UTC off-by-one), race-safe + permission-checked closeClaim,
  * not-claimed report aligned with the claims module (claim_id IS NULL).
+ * v8 (Nov 2026): «إعادة طباعة» on every claim row — reprints the claim EXACTLY as it was first claimed and printed, from the frozen print copy that hi-claims.js stores
+ *     when the claim is created (table hi_claim_snapshots). Claims made before that have no copy: they are rebuilt from the current data (clearly flagged) and the owner / admin
+ *     can then «حفظ كنسخة أصلية». The report also marks which claims have an exact copy.
  */
 
 (function() {
@@ -245,10 +248,17 @@
         } catch (e) { console.warn('claims report: user names not loaded', e?.message); }
         if (seq !== _reportSeq) return;
 
+        // which claims have a frozen print copy — cosmetic (flag only, the payload is not downloaded): if it fails every claim is simply shown as «no copy»
+        const snapIds = new Set();
+        try { (await fetchIn('hi_claim_snapshots', 'claim_id', claimIds, 'claim_id')).forEach(x => snapIds.add(String(x.claim_id))); }
+        catch (e) { console.warn('claims report: snapshot flags not loaded', e?.message); }
+        if (seq !== _reportSeq) return;
+
         const enriched = claims.map(claim => ({
             ...claim,
             claim_approvals: caByClaimId[claim.id] || [],
-            generated_by_name: userNameMap[claim.generated_by] || 'غير معروف'
+            generated_by_name: userNameMap[claim.generated_by] || 'غير معروف',
+            has_snapshot: snapIds.has(String(claim.id))
         }));
 
         displayClaimsReport(enriched, patientNameFilter, container);
@@ -295,7 +305,7 @@
                 <tbody>
                     ${filtered.map(claim => `
                         <tr>
-                            <td class="hiu-num"><b>${esc(claim.claim_number || claim.id)}</b></td>
+                            <td class="hiu-num"><b>${esc(claim.claim_number || claim.id)}</b>${claim.has_snapshot ? ' <span class="hiu-badge ok" title="محفوظ بها نسخة الطباعة الأولى — تُعاد طباعتها طبق الأصل">نسخة أصلية</span>' : ''}</td>
                             <td class="hiu-num">${esc(fd(claim.generated_at))}</td>
                             <td class="hiu-num">${(claim.claim_approvals || []).length}</td>
                             <td class="hiu-num">${fmt(claim.total_value)} ج.م</td>
@@ -303,6 +313,7 @@
                             <td><span class="hiu-badge ${statusTone[claim.status] || 'mute'}">${esc(statusLabel[claim.status] || claim.status)}</span></td>
                             <td>${esc(claim.generated_by_name)}</td>
                             <td style="white-space:nowrap">
+                                <button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="reprintClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-sm" title="${claim.has_snapshot ? 'إعادة الطباعة طبق الأصل من النسخة المحفوظة' : 'مطالبة بلا نسخة محفوظة — تُعاد من البيانات الحالية وقد تختلف عن الطباعة الأولى'}">🖨 إعادة طباعة${claim.has_snapshot ? '' : ' <small>(من البيانات الحالية)</small>'}</button>
                                 ${claim.status === 'claimed' && mayClose
                                     ? `<button data-claim-id="${esc(claim.id)}" data-claim-number="${esc(claim.claim_number || claim.id)}" onclick="closeClaim(this.dataset.claimId, this.dataset.claimNumber)" class="hiu-btn hiu-btn-ok hiu-btn-sm">إغلاق</button>`
                                     : ''}
@@ -467,6 +478,19 @@
         }
     }
 
+    // v8 — reprint a claim exactly as it was first printed. The printing code lives in hi-claims.js (same builders as the first print), which reads the frozen copy.
+    let _reprinting = false;
+    async function reprintClaim(id, claimNumber) {
+        if (_reprinting) return;
+        if (typeof window.reprintClaimSnapshot !== 'function') {
+            window.showToast('وحدة «المطالبات المالية» لم تُحمَّل بعد — افتح صفحة المطالبات المالية مرة واحدة ثم أعد المحاولة', 'error');
+            return;
+        }
+        _reprinting = true;
+        try { await window.reprintClaimSnapshot(id, claimNumber, { canFreeze: canVoidClaims() }); }
+        finally { _reprinting = false; }
+    }
+
     function init() {
         console.log('📊 Initializing Claims Reports Module...');
 
@@ -486,6 +510,7 @@
             window.generateClaimsReport = generateClaimsReport;
             window.closeClaim = closeClaim;
             window.voidClaim = voidClaim;
+            window.reprintClaim = reprintClaim;
 
             console.log('✅ Claims Reports Module ready');
             window.claimsReportsReady = true;

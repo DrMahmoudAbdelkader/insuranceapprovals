@@ -1,3 +1,10 @@
+/* v20 (Nov 2026) — EXACT REPRINT OF A CLAIMED CLAIM
+ *  • Creating a real claim now also stores a FROZEN PRINT COPY (table hi_claim_snapshots, sql/hi_claim_snapshots.sql): the approvals exactly as printed (patient data, branch, diagnosis, items, discount, serials, order),
+ *    the print options (type / report / signatures / main cover / covers only), the print date, the printing user, the discount % and the part size. It is written once and never changed.
+ *  • «إعادة طباعة» in the claims-reports page (and the name box here) rebuilds the claim from that copy only — no live approval / patient / price / catalogue data is read, and the print clock is pinned
+ *    to the first print (print date, main-cover date, the patient's age in the medical report) — so the reprint is the same document, in the same order and the same parts.
+ *  • A claim created BEFORE this version has no copy: it is rebuilt from the current database (best effort, clearly flagged) and the owner / admin may «حفظ كنسخة أصلية» once it has been checked against the paper print.
+ */
 /* v19 (Nov 2026) — CLAIM PRINTING OPTIONS
  *  • «طباعة الأغطية فقط» (checkbox claimCoversOnly): prints only the covers (law + branch) — no invoices, no medical reports. Works for the trial, a real claim and «إعادة طباعة».
  *  • «غطاء رئيسي للمطالبة» (checkbox claimMainCover): adds ONE portrait main cover as the first page — logo, claim name (the one typed / chosen while printing) + Index,
@@ -71,6 +78,8 @@
     // Every service category gets the discount EXCEPT medication and consumables.
     // >>> CONFIRM both values below against your service_types.type_name list <<<
     const DISCOUNT_PERCENT = 10;
+    // v20 — what the print builders use as «now» and as the discount %. Normally the live clock and DISCOUNT_PERCENT; buildClaimHtml pins them to the values of the FIRST print while a saved claim is reprinted (and always resets them)
+    let _printAt = null, _pct = DISCOUNT_PERCENT;
     const BRANCH_NAME = 'فرع القاهرة';             // main branch: its covers print first (spelling unified with the insurer's list: ة)
     // official branch names (as in the insurer's Excel) — every spelling variant stored in approvals.branch (ه/ة, ى/ي, extra spaces) prints with this one
     const KNOWN_BRANCHES = ['فرع القاهرة', 'فرع الجيزة', 'فرع القليوبية', 'رئاسة الهيئة', 'فرع الشرقية', 'فرع الفيوم', 'فرع بنى سويف', 'فرع المنيا', 'فرع المنوفية', 'فرع كفر الشيخ', 'فرع سوهاج', 'فرع البحيرة', 'فرع دمياط', 'فرع قنا', 'فرع الغربية'];
@@ -718,7 +727,8 @@
     }
 
     // exported at load time so tests / other modules (hi-statistics.js) can use the same rules lazily
-    window.HIClaims = { visitFeePlan: (p, o) => visitFeePlan(p, o), groupPurchases: (p, f, o) => groupPurchases(p, f, o), stdMedName: p => stdMedName(p), stdRoute, medRoute, buildApprovalReportHtml: (a, l, pv) => buildApprovalReportHtml(a, l, pv), makeCoverGroups: (l) => makeCoverGroups(l), planParts: (c, n) => planParts(c, n), ensureSigAssets: () => ensureSigAssets(), branchOf: (v) => branchOf(v), rules: { DISCOUNT_PERCENT, BRANCH_NAME, COVER_MAX_ROWS, isDiscountedService, applyDiscounts }, groupPurchases, buildClaimHtml, sortApprovals, applyAsOf, defaultAsOf, SORTS, _state: V };
+    window.HIClaims = { visitFeePlan: (p, o) => visitFeePlan(p, o), groupPurchases: (p, f, o) => groupPurchases(p, f, o), stdMedName: p => stdMedName(p), stdRoute, medRoute, buildApprovalReportHtml: (a, l, pv) => buildApprovalReportHtml(a, l, pv), makeCoverGroups: (l) => makeCoverGroups(l), planParts: (c, n) => planParts(c, n), ensureSigAssets: () => ensureSigAssets(), branchOf: (v) => branchOf(v), rules: { DISCOUNT_PERCENT, BRANCH_NAME, COVER_MAX_ROWS, isDiscountedService, applyDiscounts }, groupPurchases, buildClaimHtml, sortApprovals, applyAsOf, defaultAsOf, SORTS, _state: V,
+        partHtml: (c, p) => partHtml(c, p), snapshotOf, saveClaimSnapshot, loadClaimSnapshot, reprintClaim: reprintClaimById, rebuildClaimFromDb };   // v20
     window.searchApprovalsForClaim = searchApprovalsForClaim;
     window.selectAllApprovals = selectAllApprovals;
     window.deselectAllApprovals = deselectAllApprovals;
@@ -995,6 +1005,8 @@
     // up to the batch size (a single cover is never split, so a part can exceed the batch size by at most one cover).
     function planParts(ctx, size) {
         if (ctx.coversOnly) size = Math.max(size, 600);                 // v19: covers only → few, light pages per part
+        // v20: a claim that was first printed as ONE document (not in parts) is reprinted as one document in the same order — one part holding every approval
+        if (ctx.single && ctx.approvals.length) return [{ groups: makeCoverGroups(ctx.approvals), rows: [...ctx.approvals], from: 1, to: ctx.approvals.length }];
         const parts = []; let cur = null, n = 0;
         makeCoverGroups(ctx.approvals).forEach(g => {
             if (!cur || (cur.rows.length && cur.rows.length + g.rows.length > size)) { cur = { groups: [], rows: [], from: n + 1 }; parts.push(cur); }
@@ -1007,7 +1019,8 @@
         const withMain = !!ctx.mainCover && part.from === 1;
         return buildClaimHtml(part.rows, ctx.claimNumber, ctx.dateFrom, ctx.dateTo, ctx.totalValue, ctx.claimType,
             { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: part.groups, coverTotal: ctx.approvals.length, sign: ctx.sign,
-              onlyCovers: !!ctx.coversOnly, mainCover: withMain, mainTotals: withMain ? claimTotals(ctx.approvals) : null });
+              onlyCovers: !!ctx.coversOnly, mainCover: withMain, mainTotals: withMain ? claimTotals(ctx.approvals) : null,
+              printedAt: ctx.printedAt, supervisor: ctx.supervisor, discountPct: ctx.discountPct });
     }
     function partFileName(ctx, part, idx) { return `${String(ctx.claimNumber).replace(/[^\w\-]+/g, '_')}_part-${String(idx + 1).padStart(3, '0')}.html`; }
     function renderPrintCenter() {
@@ -1176,7 +1189,7 @@
         return r;
     }
     async function openPrintCenter(ctx) {
-        const size = getBatchSize();
+        const size = ctx.batchSize || getBatchSize();            // v20: a saved claim keeps the part size it was first printed with
         const sign = ctx.sign !== false ? await ensureSigAssets() : false;
         const parts = planParts(ctx, size);
         _pc = { ...ctx, sign, parts, done: new Set(), busy: null };
@@ -1187,6 +1200,8 @@
         ov.innerHTML = `<div dir="rtl" class="bg-white rounded-2xl shadow-xl w-full max-w-2xl max-h-full flex flex-col">
             <div class="p-4 border-b"><div class="flex items-start justify-between gap-3"><div><h3 class="text-lg font-extrabold">أجزاء الطباعة — المطالبة <span dir="ltr">${esc(ctx.claimNumber)}</span>${ctx.claimIndex != null ? ` <small dir="ltr" style="color:#64748b">(Index #${esc(ctx.claimIndex)})</small>` : ' <small style="color:#b45309">(تجربة — بلا رقم تسلسلي)</small>'}</h3>
                 <p class="text-xs text-gray-600 mt-1">${ctx.approvals.length} موافقة في ${parts.length} جزء. ${ctx.coversOnly ? '<b>طباعة الأغطية فقط</b> (بدون فواتير أو تقارير).' : 'كل جزء يحتوي فواتير وتقارير موافقاته <b>وأغطيتها</b>،'}${ctx.mainCover ? ' الغطاء الرئيسي في أول جزء.' : ''} والغطاء (قانون انتفاع + فرع، حتى ${COVER_MAX_ROWS} مريض) لا يُقسَّم بين جزئين.${sign ? ' التوقيعات والختم مُضافة.' : ' <b style="color:#b45309">بدون توقيع وختم.</b>'}</p>
+                ${ctx.snapshotInfo ? `<p class="text-xs mt-1" style="color:#047857"><b>✔ نسخة طبق الأصل من الطباعة الأولى</b> — محفوظة بتاريخ ${esc(fmtDateTime(ctx.snapshotInfo.savedAt))}. لا تتأثر بأي تعديل لاحق في الموافقات أو الأسعار أو بيانات المرضى.</p>` : ''}
+                ${ctx.reconstructed ? `<p class="text-xs mt-1" style="color:#b45309"><b>⚠ إعادة بناء من البيانات الحالية</b> — هذه المطالبة أُنشئت قبل تفعيل حفظ نسخة الطباعة، فقد تختلف عن الطباعة الأولى إذا تغيّرت بيانات الموافقات أو المرضى أو الأصناف بعدها.${ctx.canFreeze ? ` إذا طابقت الورق المطبوع فاعتمدها: <button type="button" data-pc="freeze" class="px-2 py-0.5 rounded border border-amber-600 text-amber-800 text-xs">حفظ كنسخة أصلية</button>` : ''}</p>` : ''}
                 <p class="text-xs text-gray-600 mt-1"><b>PDF واحد للمطالبة كلها:</b> اضغط «حفظ كل الأجزاء» ثم شغّل الأداة <span dir="ltr">claim_to_pdf.py</span> على مجلد التنزيلات فتدمجها في ملف PDF واحد باسم المطالبة. أو اختر «حفظ بصيغة PDF» في نافذة الطباعة لكل جزء.</p></div>
                 <button type="button" data-pc="close" class="px-3 py-1 rounded-lg border">إغلاق</button></div>
                 <div class="flex flex-wrap gap-2 mt-3"><button type="button" data-pc="printall" class="px-3 py-1 rounded-lg bg-emerald-700 text-white text-sm">🖨 طباعة / PDF لكل الأجزاء تباعًا</button>
@@ -1258,6 +1273,13 @@
             if (_pc.busy != null) return;
             _stop = false;
             try {
+                if (act === 'freeze') {
+                    if (!confirm('سيتم حفظ هذه النسخة كنسخة أصلية نهائية لهذه المطالبة، وكل إعادة طباعة بعد ذلك ستكون منها ولا يمكن تعديلها من الشاشة. هل طابقتها بالورق المطبوع؟')) return;
+                    const fr = await saveClaimSnapshot(_pc);
+                    if (fr.ok) { _pc.reconstructed = false; b.style.display = 'none'; window.showToast('تم حفظ النسخة الأصلية — ستُعاد طباعة المطالبة منها من الآن', 'success'); }
+                    else window.showToast(fr.message || 'تعذر حفظ النسخة', 'error');
+                    return;
+                }
                 if (act === 'pdfone') { await pdfOneFile(); return; }
                 if (act === 'print' || act === 'save' || act === 'pdf') await runPart(Number(b.dataset.i), act);
                 else if (act === 'printall' || act === 'saveall' || act === 'pdfall') {
@@ -1270,49 +1292,160 @@
     }
     window.openPrintCenter = openPrintCenter;
 
-    // rebuild the print parts of a claim that ALREADY exists (e.g. the printout failed after the claim was created) — read from the database, nothing is written
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v20 — FIRST-PRINT COPY («نسخة الطباعة الأولى») + REPRINT
+    //   A real claim stores, once, everything its printout was built from (hi_claim_snapshots, insert-only):
+    //   the approvals in printed order with their patient data / branch / diagnosis / items / discount / final-invoice serials, the print options,
+    //   the print date, the printing user, the discount % and the part size. A reprint reads ONLY that copy — it never touches live approvals, patients, prices or the catalogue.
+    // ═══════════════════════════════════════════════════════════════════════════
+    const SNAP_TABLE = 'hi_claim_snapshots', SNAP_VERSION = 1;
+    // every approval field the print builders read — nothing else is stored (fee_plan / purchase_ids / on-screen helpers are not needed to print)
+    const SNAP_AP_FIELDS = ['id', 'approval_number', 'issue_date', 'issue_raw', 'expiry_date', 'expiry_raw', 'patient_id', 'patient_name', 'patient_national_id', 'description', 'diagnosis',
+        'insurance_number', 'usufruct_law', 'branch', 'total_value', 'net_total', 'final_serial', 'purchases_by_type', 'purchases_count', 'isExpired', 'status', 'status_class'];
+    const SNAP_CTX_FIELDS = ['claimNumber', 'claimIndex', 'dateFrom', 'dateTo', 'totalValue', 'claimType', 'withReport', 'asOf', 'sign', 'coversOnly', 'mainCover',
+        'printedAt', 'supervisor', 'discountPct', 'batchSize', 'single'];
+    const fmtDateTime = v => { try { return new Date(v).toLocaleString('ar-EG'); } catch (_) { return String(v || ''); } };
+    function snapshotOf(ctx) {
+        const o = { v: SNAP_VERSION };
+        SNAP_CTX_FIELDS.forEach(k => { if (ctx[k] !== undefined) o[k] = ctx[k]; });
+        o.approvals = ctx.approvals.map(a => { const x = {}; SNAP_AP_FIELDS.forEach(k => { if (a[k] !== undefined) x[k] = a[k]; }); return x; });
+        return o;
+    }
+    // gzip + base64 keeps even a claim of thousands of approvals to a few MB; browsers without CompressionStream store plain JSON
+    const _b64 = bytes => { let t = ''; for (let i = 0; i < bytes.length; i += 0x8000) t += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(t); };
+    const _unb64 = b64 => { const t = atob(b64), u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return u; };
+    async function _gzip(text) { return new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); }
+    async function _gunzip(bytes) { return await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text(); }
+    const isNoSnapTable = e => e?.response?.status === 404 || /PGRST205|42P01|hi_claim_snapshots/i.test(String(e?.response?.data?.code || '') + ' ' + String(e?.response?.data?.message || ''));
+
+    // insert-only: if a copy already exists the FIRST one is kept (resolution=ignore-duplicates)
+    async function saveClaimSnapshot(ctx) {
+        if (!ctx || ctx.claimIndex == null || !Array.isArray(ctx.approvals) || !ctx.approvals.length) return { ok: false, skipped: true, message: '' };
+        try {
+            const json = JSON.stringify(snapshotOf(ctx));
+            let encoding = 'json', payload = json;
+            if (typeof CompressionStream === 'function') {
+                try { payload = _b64(await _gzip(json)); encoding = 'gzip-b64'; } catch (e) { console.warn('snapshot gzip failed — storing plain JSON', e); payload = json; encoding = 'json'; }
+            }
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            await axios.post(`${SUPABASE_URL}/rest/v1/${SNAP_TABLE}?on_conflict=claim_id`,
+                { claim_id: ctx.claimIndex, version: SNAP_VERSION, encoding, payload, approvals_count: ctx.approvals.length, size_bytes: json.length, printed_at: ctx.printedAt || null },
+                { headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=minimal' } });
+            return { ok: true };
+        } catch (e) {
+            console.error('claim snapshot not saved', e);
+            return { ok: false, message: isNoSnapTable(e) ? 'نفّذ ملف hi_claim_snapshots.sql في قاعدة البيانات أولًا.' : U.errMsg(e) };
+        }
+    }
+    // → { snap, created_at } | null (no copy, or the table is not installed yet)
+    async function loadClaimSnapshot(claimId) {
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        let row;
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/${SNAP_TABLE}?select=claim_id,version,encoding,payload,created_at&claim_id=eq.${encodeURIComponent(claimId)}&limit=1`, { headers });
+            row = (r.data || [])[0];
+        } catch (e) { if (isNoSnapTable(e)) return null; throw e; }
+        if (!row) return null;
+        const json = row.encoding === 'gzip-b64' ? await _gunzip(_unb64(row.payload)) : row.payload;
+        const snap = JSON.parse(json);
+        if (!snap || !Array.isArray(snap.approvals) || !snap.approvals.length) throw new Error('نسخة الطباعة المحفوظة تالفة أو فارغة');
+        return { snap, created_at: row.created_at };
+    }
+
+    const DEFAULT_PRINT_OPTIONS = { claimType: 'both', sign: true, coversOnly: false, mainCover: false, withReport: true };
+    // the options currently ticked in THIS module's screen (used only by the name box next to «إنشاء المطالبة», for claims that have no saved copy)
+    function uiPrintOptions() {
+        const claimType = $('claimType')?.value || 'both';
+        return { claimType, sign: wantSignFlag(), coversOnly: wantCoversOnly(), mainCover: wantMainCover(), withReport: !wantCoversOnly() && (claimType === 'report' || $('claimAttachReport')?.checked !== false) };
+    }
+
+    // A claim created BEFORE v20 has no frozen copy: rebuild it from the database (best effort). What the claim row still remembers is used — print date, printing user, period,
+    // the final-invoice serials (they were allocated in printed order, so they also give back the printed order). Everything else is today's data.
+    async function rebuildClaimFromDb(claimId, claimNumber, o) {
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        const cr = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=*&id=eq.${encodeURIComponent(claimId)}`, { headers });
+        const claim = (cr.data || [])[0];
+        if (!claim) throw new Error('المطالبة غير موجودة');
+        await loadDiscountRules();
+        const url = () => `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,notes,${sib()}&claim_id=eq.${encodeURIComponent(claimId)}&order=approval_id.asc,id.asc`;
+        const purchases = await fetchPurchasesRetry(url, headers);
+        if (!purchases.length) throw new Error('هذه المطالبة لا تحتوي مشتريات');
+        const byAp = {}; purchases.forEach(p => (byAp[p.approval_id] = byAp[p.approval_id] || []).push(p));
+        const ids = Object.keys(byAp);
+        const apRows = await fetchApprovalRows(ids);
+        const apMap = {}; apRows.forEach(a => { apMap[a.id] = a; });
+        const pIds = [...new Set(apRows.map(a => a.patient_id).filter(Boolean))];
+        const pMap = {}; (await U.fetchIn('patients', 'id', pIds, 'id,name,national_id,insurance_number,usufruct_law')).forEach(p => { pMap[p.id] = p; });
+        // final-invoice serials stored for this claim (column names guessed: the first serial-like column wins)
+        const serialByAp = {};
+        try {
+            const fr = await axios.get(`${SUPABASE_URL}/rest/v1/final_invoices?select=*&claim_id=eq.${encodeURIComponent(claimId)}&limit=10000`, { headers });
+            const col = ['serial', 'serial_number', 'invoice_serial', 'final_serial', 'invoice_number', 'number'].find(c => (fr.data || []).some(r => r[c] != null));
+            if (col) (fr.data || []).forEach(r => { serialByAp[r.approval_id] = r[col]; });
+        } catch (e) { console.warn('final_invoices read failed', e?.message); }
+        // who printed it, when and for which period — the claim row remembers
+        const printedAt = claim.generated_at || null;
+        let supervisor = '';
+        try {   // direct lookup: the shared fetchIn turns a uuid into a number (profiles?id=in.(9) → 400)
+            if (claim.generated_by) { const pr = await axios.get(`${SUPABASE_URL}/rest/v1/profiles?select=id,full_name&id=eq.${encodeURIComponent(claim.generated_by)}`, { headers }); supervisor = pr.data?.[0]?.full_name || ''; }
+        } catch (e) { console.warn('claim author not loaded', e?.message); }
+        const d10 = v => (v ? String(v).slice(0, 10) : '');
+        const dateFrom = d10(claim.date_from) !== OPEN_FROM_DATE ? d10(claim.date_from) : '', dateTo = d10(claim.date_to);
+        const genDay = printedAt ? U.localISODate(new Date(printedAt)) : U.localISODate();
+        const yest = addDaysISO(genDay, -1);
+        const asOf = (dateTo && dateTo < yest) ? dateTo : yest;             // same default the claim screen proposes on the day the claim was made
+        const list = ids.map(id => {
+            const ap = apMap[id] || {}, pt = pMap[ap.patient_id] || {};
+            const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
+            return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
+                patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
+                insurance_number: pt.insurance_number || '', usufruct_law: pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
+                purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, isExpired: false, status: '', status_class: '' };
+        });
+        applyAsOf(list, asOf);
+        const bySerial = list.every(a => a.final_serial != null && a.final_serial !== '');
+        const sorted = bySerial
+            ? [...list].sort((a, b) => (Number(a.final_serial) - Number(b.final_serial)) || String(a.final_serial).localeCompare(String(b.final_serial)))
+            : sortApprovals(list, 'expiry_date', 'asc');
+        if (!bySerial) window.showToast('تعذر قراءة أرقام الفواتير النهائية لبعض الموافقات — ستظهر "-" ولن يُعرف الترتيب الأصلي', 'error');
+        return { approvals: sorted, claimNumber: claim.claim_number || claimNumber, claimIndex: claim.id, dateFrom, dateTo, totalValue: U.round2(sorted.reduce((s, a) => s + a.total_value, 0)),
+            claimType: o.claimType, withReport: o.withReport, asOf, sign: o.sign, coversOnly: o.coversOnly, mainCover: o.mainCover, single: false, batchSize: getBatchSize(),
+            printedAt, supervisor: supervisor || undefined, discountPct: DISCOUNT_PERCENT, reconstructed: true };
+    }
+
+    // Reprint a real claim: the frozen copy when there is one (exact), otherwise the flagged rebuild. Always through the print center (no pop-up window).
+    // opt = { canFreeze: bool (show «حفظ كنسخة أصلية» on a rebuilt claim), options: print options for a rebuild }
+    async function reprintClaimById(claimId, claimNumber, opt) {
+        opt = opt || {};
+        if (claimId == null || claimId === '') { window.showToast('معرّف المطالبة غير معروف', 'error'); return; }
+        window.showToast('جاري تحميل المطالبة...', 'info');
+        try {
+            const saved = await loadClaimSnapshot(claimId);
+            if (saved) {
+                const ctx = { ...saved.snap, claimIndex: saved.snap.claimIndex != null ? saved.snap.claimIndex : claimId };
+                delete ctx.v;
+                ctx.snapshotInfo = { savedAt: saved.created_at };
+                await openPrintCenter(ctx);
+                return;
+            }
+            if (!confirm(`المطالبة ${claimNumber || ''} أُنشئت قبل تفعيل حفظ نسخة الطباعة، فلا توجد منها نسخة طبق الأصل.\n\nسيتم إعادة بنائها من البيانات الحالية (تاريخ الطباعة والمستخدم والفترة وترتيب الفواتير مأخوذة من سجل المطالبة)، وقد تختلف عن الطباعة الأولى إذا تغيّرت البيانات بعدها.\n\nهل تريد المتابعة؟`)) return;
+            const ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS, ...(opt.options || {}) });
+            ctx.canFreeze = !!opt.canFreeze;
+            await openPrintCenter(ctx);
+        } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
+    }
+    window.reprintClaimSnapshot = reprintClaimById;
+
+    // the name box of the claims screen — same behaviour, found by claim name
     async function reprintExistingClaim() {
         const no = String($('reprintClaimNo')?.value || '').trim();
         if (!no) { window.showToast('اكتب اسم المطالبة (مثال: NOV-2026)', 'error'); return; }
         const headers = window.getHeaders ? window.getHeaders() : {};
-        window.showToast('جاري تحميل المطالبة...', 'info');
         try {
             const cr = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=id,claim_number&claim_number=eq.${encodeURIComponent(no)}`, { headers });
             if (!(cr.data || []).length) { window.showToast('لا توجد مطالبة بهذا الاسم', 'error'); return; }
             if (cr.data.length > 1) { window.showToast('يوجد أكثر من مطالبة بهذا الاسم — اكتب الاسم الكامل (مثال NOV-2026-2)', 'error'); return; }
-            const claimId = cr.data[0].id, claimNumber = cr.data[0].claim_number;
-            await loadDiscountRules();
-            const url = () => `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,notes,${sib()}&claim_id=eq.${encodeURIComponent(claimId)}&order=approval_id.asc,id.asc`;
-            const purchases = await fetchPurchasesRetry(url, headers);
-            if (!purchases.length) { window.showToast('هذه المطالبة لا تحتوي مشتريات', 'error'); return; }
-            const byAp = {}; purchases.forEach(p => (byAp[p.approval_id] = byAp[p.approval_id] || []).push(p));
-            const ids = Object.keys(byAp);
-            const apRows = await fetchApprovalRows(ids);
-            const apMap = {}; apRows.forEach(a => { apMap[a.id] = a; });
-            const pIds = [...new Set(apRows.map(a => a.patient_id).filter(Boolean))];
-            const pMap = {}; (await U.fetchIn('patients', 'id', pIds, 'id,name,national_id,insurance_number,usufruct_law')).forEach(p => { pMap[p.id] = p; });
-            // final-invoice serials stored for this claim (column names guessed: the first serial-like column wins)
-            const serialByAp = {};
-            try {
-                const fr = await axios.get(`${SUPABASE_URL}/rest/v1/final_invoices?select=*&claim_id=eq.${encodeURIComponent(claimId)}&limit=10000`, { headers });
-                const col = ['serial', 'serial_number', 'invoice_serial', 'final_serial', 'invoice_number', 'number'].find(c => (fr.data || []).some(r => r[c] != null));
-                if (col) (fr.data || []).forEach(r => { serialByAp[r.approval_id] = r[col]; });
-            } catch (e) { console.warn('final_invoices read failed', e?.message); }
-            const asOf = claimUpper() || defaultAsOf($('claimDateTo')?.value);
-            const list = ids.map(id => {
-                const ap = apMap[id] || {}, pt = pMap[ap.patient_id] || {};
-                const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
-                return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
-                    patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
-                    insurance_number: pt.insurance_number || '', usufruct_law: pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
-                    purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, purchase_ids: byAp[id].map(p => p.id), isExpired: false, status: '', status_class: '' };
-            });
-            applyAsOf(list, asOf);
-            const sorted = sortApprovals(list, 'expiry_date', 'asc');
-            if (sorted.some(a => a.final_serial == null)) window.showToast('تعذر قراءة أرقام الفواتير النهائية لبعض الموافقات — ستظهر "-" في الفاتورة والغطاء', 'error');
-            const claimType = $('claimType')?.value || 'both';
-            await openPrintCenter({ sign: wantSignFlag(), approvals: sorted, claimNumber, claimIndex: claimId, dateFrom: $('claimDateFrom')?.value || '', dateTo: $('claimDateTo')?.value || '', totalValue: U.round2(sorted.reduce((s, a) => s + a.total_value, 0)),
-                claimType, withReport: !wantCoversOnly() && (claimType === 'report' || $('claimAttachReport')?.checked !== false), asOf, coversOnly: wantCoversOnly(), mainCover: wantMainCover() });
+            await reprintClaimById(cr.data[0].id, cr.data[0].claim_number, { options: uiPrintOptions() });
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
     }
     window.reprintExistingClaim = reprintExistingClaim;
@@ -1518,7 +1651,7 @@
             const totalValue = U.round2(r.gross);
             currentClaimId = r.claim_id; const claimIndex = r.claim_id;
             // From here on the claim EXISTS. The code below only prepares the printout from what the database really claimed.
-            let html = null, bigCtx = null;
+            let html = null, bigCtx = null, snapCtx = null, snapP = null;
             try {
                 const purchases = await window.fetchAllPages(
                     `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,notes,` +
@@ -1537,14 +1670,25 @@
                     if (frozen && Math.abs(U.num(frozen.net) - a.net_total) > 0.01) drift.push(a.approval_number);
                 }
                 if (drift.length) window.showToast('تنبيه: اختلاف في حساب الخصم بين الطباعة وما سُجّل في المطالبة للموافقات: ' + drift.slice(0, 5).join('، ') + ' — راجع قاعدة الخصم (is_discountable)', 'error');
-                if (isBig) bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover };
-                else html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: await signFlag(), onlyCovers: coversOnly, mainCover });
+                // v20 — the print clock, the printing user, the discount % and the part size are fixed NOW; the first print uses them and they are stored with the frozen copy,
+                // so a reprint from the reports page is the same document (same date, same age in the medical report, same order, same parts)
+                const frozen = { printedAt: new Date().toISOString(), supervisor: U.userDisplayName(), discountPct: DISCOUNT_PERCENT };
+                if (isBig) {
+                    bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover, single: false, batchSize, ...frozen };
+                    snapCtx = bigCtx;
+                } else {
+                    const signUsed = await signFlag();
+                    html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: signUsed, onlyCovers: coversOnly, mainCover, ...frozen });
+                    snapCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: signUsed, coversOnly, mainCover, single: true, batchSize, ...frozen };
+                }
+                snapP = saveClaimSnapshot(snapCtx);          // stored once, never changed (insert-only table)
             } catch (pe) {
                 console.error('claim print preparation failed', pe);
                 window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} لكن تعذر تجهيز الطباعة: ${U.errMsg(pe)}`, 'error');
             }
             if (html && printWindow) U.writeAndPrint(printWindow, html);
             else if (printWindow && !printWindow.closed) printWindow.close();
+            if (snapP) { const sr = await snapP; if (!sr.ok) window.showToast(`المطالبة ${esc(claimNumber)} أُنشئت لكن تعذر حفظ نسخة الطباعة — لن تكون إعادة طباعتها طبق الأصل. ${sr.message || ''}`, 'error'); }
             if (html) window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} بنجاح`, 'success');
             if (bigCtx) { window.showToast(`تم إنشاء المطالبة ${esc(claimNumber)} — اطبع الأجزاء من نافذة الطباعة`, 'success'); await openPrintCenter(bigCtx); }
             return finishClaim();
@@ -1657,7 +1801,7 @@
         for (const typeId of serviceTypes) {
             const typeData = approval.purchases_by_type[typeId];
             const hasDiscount = typeData.isDiscounted;
-            const discountPercent = hasDiscount ? DISCOUNT_PERCENT : 0;
+            const discountPercent = hasDiscount ? _pct : 0;
             const typeSubtotal = typeData.subtotal;
             const discountValue = typeData.discount_value || 0;
             const typeTotalAfterDiscount = U.round2(typeSubtotal - discountValue);
@@ -2319,7 +2463,7 @@
         const stayCase = inpatient || hasOR;                  // v10: inpatient / ICU / O.R. → written report
         const dates = [...enc.keys()].sort();
         if (!inpatient) dates.reverse();                      // outpatient: newest first · inpatient: oldest first
-        const pid = parseNationalId(approval.patient_national_id);
+        const pid = parseNationalId(approval.patient_national_id, _printAt);      // v20: the age is the age AT THE FIRST PRINT, not at the reprint
         const warn = preview ? reportIssues(approval) : [];
         const dx = cleanName(approval.diagnosis);              // a real diagnosis — never the approval's treatment text
         const idRow = (k, v) => `<td class="k">${k}</td><td>${esc(v || '—')}</td>`;
@@ -2584,7 +2728,7 @@
             .main-cover .mc-foot { margin-top: auto; padding-bottom: 14px; display: flex; justify-content: center; }`;
     function buildMainCoverHtml(claimNumber, logoUrl, t, o) {
         o = o || {};
-        const d = new Date(), pd = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+        const d = _printAt || new Date(), pd = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
         const seed = Number(_claimIndex) || 0, TS = 170, H = 180;
         const R = _signOn ? stampReach(TS, H, -12) : { above: 0, below: 0 };
         const stamp = _signOn
@@ -2598,7 +2742,7 @@
             <div class="mc-name"><div class="lb">اسم المطالبة · Claim Name</div><div class="v">${esc(claimNumber)}</div>${_claimIndex != null ? `<div class="ix">Index #${esc(_claimIndex)}</div>` : ''}</div>
             <table class="mc-vals">
                 <tr><td>إجمالي القيمة قبل الخصم<small>Total before discount</small></td><td class="n">${fmt(t.gross)} ج.م</td></tr>
-                <tr><td>قيمة الخصم<small>Discount (${DISCOUNT_PERCENT}% على الفئات الخاضعة للخصم)</small></td><td class="n">${fmt(t.disc)} ج.م</td></tr>
+                <tr><td>قيمة الخصم<small>Discount (${_pct}% على الفئات الخاضعة للخصم)</small></td><td class="n">${fmt(t.disc)} ج.م</td></tr>
                 <tr class="mc-net"><td>إجمالي القيمة بعد الخصم<small>Total after discount</small></td><td class="n">${fmt(t.net)} ج.م</td></tr>
             </table>
             <div class="mc-meta">
@@ -2612,13 +2756,22 @@
         </div></div>`;
     }
 
+    // v20 — opts.printedAt (ISO) / opts.supervisor / opts.discountPct come from the frozen copy of a saved claim; without them the live values are used (trial print, first print of a new claim before it is frozen)
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
+        opts = opts || {};
+        const pinned = opts.printedAt ? new Date(opts.printedAt) : null;
+        _printAt = pinned && !isNaN(pinned) ? pinned : null;
+        _pct = opts.discountPct != null && isFinite(Number(opts.discountPct)) ? Number(opts.discountPct) : DISCOUNT_PERCENT;
+        try { return buildClaimHtmlCore(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts); }
+        finally { _printAt = null; _pct = DISCOUNT_PERCENT; }
+    }
+    function buildClaimHtmlCore(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
         opts = opts || {};
         _claimIndex = opts.claimIndex != null ? opts.claimIndex : null;      // v16: the real claim's own id (financial_claims.id) is printed beside its name; a trial print has none
         _signOn = !!opts.sign && !!_SIGS;
         const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
-        const supervisorName = U.userDisplayName();
-        const now = new Date().toLocaleDateString('ar-EG');
+        const supervisorName = opts.supervisor || U.userDisplayName();
+        const now = (_printAt || new Date()).toLocaleDateString('ar-EG');
         
         let printContent = `<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><title>المطالبة المالية - ${esc(claimNumber)}</title>
         <style>
