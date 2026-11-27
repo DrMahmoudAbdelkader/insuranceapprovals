@@ -56,6 +56,7 @@
         admissions: false,
         pharmacyMapping: false,
         pharmacyDispensing: false,
+        labelPrinting: false,
         dispensingReconciliation: false,
         dataIngest: false,
         leakageMonitor: false,
@@ -453,6 +454,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'patientscleanup',  title: 'تصحيح بيانات المرضى',              icon: 'ri-shield-check-line',        allowedRoles: ['admin'] },
         { id: 'pharmacymapping',   title: 'ربط أكواد الصيدلية',            icon: 'ri-link',            allowedRoles: ['admin'] },
         { id: 'pharmacydispensing', title: 'رفع صرف الصيدلية',              icon: 'ri-capsule-line',    allowedRoles: ['admin','manager'] },
+        // Medication label printing (ex-standalone "Pharmacy Label Printing" app). Module: modules/label-printing.js.
+        // Drug/protocol editing is admin/manager only — enforced by the database (lbl_is_manager), not just by this list.
+        { id: 'labelprinting',     title: 'طباعة ملصقات الأدوية',          icon: 'ri-price-tag-3-line', allowedRoles: ['admin','manager','supervisor','staff'] },
         { id: 'dispensingreconciliation', title: 'تسوية الصرف الثلاثية',   icon: 'ri-scales-3-line',   allowedRoles: ['admin','manager'] },
         { id: 'dataingest',        title: 'Leakage · Data Upload (Lab · RIS · Pharmacy)', icon: 'ri-upload-cloud-2-line', allowedRoles: ['admin','manager'] },
         { id: 'leakagemonitor',    title: 'Leakage · Monitor', icon: 'ri-shield-flash-line', allowedRoles: ['admin','manager'] },
@@ -521,7 +525,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'pharmacy_group',
             label: 'الصيدلة',
             icon: 'ri-capsule-line',
-            ids: ['pharmacymapping','pharmacydispensing','dispensingreconciliation'],
+            ids: ['pharmacymapping','pharmacydispensing','dispensingreconciliation','labelprinting'],
         },
         {
             id: 'claims_group',
@@ -626,6 +630,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             patientscleanup:  'patientsCleanupSection',
             pharmacymapping:          'pharmacyMappingSection',
             pharmacydispensing:       'pharmacyDispensingSection',
+            labelprinting:            'labelPrintingSection',
             dispensingreconciliation: 'dispensingReconciliationSection',
             dataingest:               'dataIngestSection',
             leakagemonitor:           'leakageMonitorSection',
@@ -779,6 +784,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'economyadmissions' && window.loadEconomyAdmissions) window.loadEconomyAdmissions();
         if (id === 'pharmacymapping' && window.loadPharmacyMapping) window.loadPharmacyMapping();
         if (id === 'pharmacydispensing' && window.loadPharmacyDispensing) window.loadPharmacyDispensing();
+        if (id === 'labelprinting' && window.loadLabelPrinting) window.loadLabelPrinting();
         if (id === 'dispensingreconciliation' && window.loadDispensingReconciliation) window.loadDispensingReconciliation();
         if (id === 'dataingest' && window.loadDataIngest) window.loadDataIngest();
         if (id === 'leakagemonitor' && window.loadLeakageMonitor) window.loadLeakageMonitor();
@@ -1144,6 +1150,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['patientsDataCleanup',   'modules/patients-data-cleanup.js'],
             ['pharmacyMapping',            'modules/pharmacy-mapping.js'],
             ['pharmacyDispensing',         'modules/pharmacy-dispensing-upload.js'],
+            ['labelPrinting',              'modules/label-printing.js?v=20261127'],   // bump ?v= when you rebuild it
             ['dispensingReconciliation',   'modules/dispensing-reconciliation.js'],
             ['dataIngest',                 'modules/data-ingest.js'],
             ['leakageMonitor',             'modules/leakage-monitor.js'],
@@ -1230,6 +1237,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.economyAdmissionsReady)  ensureSection('economyAdmissionsSection',  'القسم الاقتصادي - تسجيل اليوم');
             if (window.pharmacyMappingReady)          ensureSection('pharmacyMappingSection',          'ربط أكواد الصيدلية');
             if (window.pharmacyDispensingReady)       ensureSection('pharmacyDispensingSection',       'رفع صرف الصيدلية');
+            if (window.labelPrintingReady)            ensureSection('labelPrintingSection',            'طباعة ملصقات الأدوية');
             if (window.dispensingReconciliationReady) ensureSection('dispensingReconciliationSection', 'تسوية الصرف الثلاثية');
             if (window.dataIngestReady)               ensureSection('dataIngestSection',               'رفع بيانات الأقسام');
             if (window.leakageMonitorReady)           ensureSection('leakageMonitorSection',           'مراقب التسرب المالي');
