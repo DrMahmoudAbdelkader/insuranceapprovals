@@ -40,12 +40,12 @@ This will remove all items and their settings (quantity, expiry dates).`)&&(u([]
                     <span>${z.InstructionText}</span>
                   </div>
                   <div class="label-footer">
-                    <div class="footer-line">
+                    <div class="footer-row">
                       <span class="expiry-info">Exp: ${it}</span>
-                      <span class="printed-by">By: ${t.fullName}</span>
+                      <span class="footer-date">${d}</span>
                     </div>
-                    <div class="footer-date">
-                      <span>${d}</span>
+                    <div class="footer-row">
+                      <span class="printed-by fit-text">By: ${t.fullName}</span>
                     </div>
                   </div>
                 </div>
@@ -57,286 +57,156 @@ This will remove all items and their settings (quantity, expiry dates).`)&&(u([]
             <title>Medication Labels</title>
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <style>
-              * {
-                margin: 0;
-                padding: 0;
-                box-sizing: border-box;
-              }
+              * { margin: 0; padding: 0; box-sizing: border-box; }
 
-              body {
+              html, body {
+                width: 50mm;
                 margin: 0 !important;
                 padding: 0 !important;
                 background: white;
                 font-family: "Arial Black", "Arial", sans-serif;
-                display: block !important;
               }
 
+              /* One label = exactly one 50x30mm page.
+                 Height is a hair under 30mm so rounding can never spill onto an extra page. */
               .label-container {
-                width: 50mm !important;
-                height: 30mm !important;
+                width: 50mm;
+                height: 29.8mm;
                 border: 1px solid #000;
-                padding: 0.2mm;
-                margin: 0 !important;
-                page-break-inside: avoid !important;
-                break-inside: avoid !important;
-                display: block !important;
+                padding: 0.3mm;
+                overflow: hidden;
                 background: white;
+                page-break-after: always;
+                break-after: page;
+                page-break-inside: avoid;
+                break-inside: avoid;
+              }
+              /* no page break after the LAST label -> no blank label */
+              .label-container:last-of-type {
+                page-break-after: auto;
+                break-after: auto;
               }
 
+              /* Fixed rows: header | name | drug | instructions (flexible) | footer */
               .label-content {
-                flex: 1;
-                display: flex;
-                flex-direction: column;
                 height: 100%;
+                display: grid;
+                grid-template-rows: 7mm 4mm 4mm minmax(0, 1fr) 6.4mm;
               }
 
               .label-header {
-                height: 0.7cm;
                 display: flex;
-                align-items: flex-start;
+                align-items: stretch;
                 justify-content: space-between;
-                padding-bottom: 0.2mm;
                 border-bottom: 1px solid #000;
+                overflow: hidden;
               }
-
               .logo-container {
                 flex: 0 0 45%;
                 display: flex;
                 align-items: center;
                 justify-content: flex-start;
-                height: 100%;
               }
-
-              .logo-image {
-                max-height: 0.5cm !important;
-                max-width: 100% !important;
-                width: auto;
-                object-fit: contain;
-              }
+              .logo-image { max-height: 5.5mm; max-width: 100%; width: auto; object-fit: contain; }
 
               .patient-info-header {
                 flex: 0 0 55%;
                 display: flex;
                 flex-direction: column;
                 align-items: flex-end;
+                justify-content: space-around;
                 text-align: right;
-                justify-content: space-between;
-                height: 100%;
-                padding: 0.1mm 0;
               }
-
-              .mrn-section {
+              .mrn-section, .national-id-section {
                 font-size: 5.5pt;
                 font-weight: bold;
                 line-height: 1.1;
-                margin-bottom: 0.5mm;
-              }
-
-              .header-separator {
-                width: 100%;
-                height: 0.3px;
-                background-color: #666;
-                margin: 0.5mm 0;
-              }
-
-              .national-id-section {
-                font-size: 5.5pt;
-                font-weight: bold;
-                line-height: 1.1;
-                display: flex;
-                gap: 3px;
-                margin-top: 0.5mm;
-              }
-
-              .national-id-label {
-                font-weight: bold;
-                color: #333;
-              }
-
-              .national-id-number {
-                font-weight: normal;
-                color: #000;
-              }
-
-              .patient-name {
-                height: 0.35cm;
-                text-align: center;
-                margin: 0.2mm 0;
-                padding: 0.2mm 0;
-                line-height: 1;
-                overflow: hidden;
-                border-bottom: 1px solid #000;
-                font-size: 7.5pt;
-                font-weight: 900;
-                font-family: "Arial Black", "Arial", sans-serif;
-              }
-
-              .patient-name strong {
-                display: block;
-                overflow: hidden;
-                text-overflow: ellipsis;
                 white-space: nowrap;
               }
+              .header-separator { display: none; }
+              .national-id-section { display: flex; gap: 3px; }
+              .national-id-label { font-weight: bold; color: #333; }
+              .national-id-number { font-weight: normal; color: #000; }
 
-              .drug-name {
-                height: 0.35cm;
+              .patient-name, .drug-name {
+                display: flex;
+                align-items: center;
+                justify-content: center;
                 text-align: center;
-                margin: 0.2mm 0;
-                padding: 0.2mm 0;
                 line-height: 1;
                 overflow: hidden;
                 border-bottom: 1px solid #000;
-                font-size: 7pt;
                 font-weight: 900;
                 font-family: "Arial Black", "Arial", sans-serif;
               }
-
-              .drug-name strong {
+              .patient-name { font-size: 7.5pt; }
+              .drug-name    { font-size: 7pt; }
+              .patient-name strong, .drug-name strong {
                 display: block;
+                max-width: 100%;
                 overflow: hidden;
                 text-overflow: ellipsis;
                 white-space: nowrap;
               }
 
               .instructions {
-                flex: 1;
-                min-height: 0.75cm;
-                margin: 0.2mm 0;
+                min-height: 0;
                 padding: 0.4mm;
-                line-height: 1.3;
                 overflow: hidden;
                 border-bottom: 1px solid #000;
                 font-size: 7pt;
                 font-weight: bold;
                 font-family: "Arial", sans-serif;
               }
-
               .instructions span {
                 display: block;
-                word-wrap: break-word;
-                line-height: 1.1;
                 height: 100%;
                 overflow: hidden;
+                word-wrap: break-word;
+                line-height: 1.1;
                 text-align: center;
                 direction: rtl;
                 font-weight: bold;
               }
 
+              /* Footer: row 1 = expiry (left) + date (right); row 2 = full-width "By: user" */
               .label-footer {
-                height: 0.45cm;
-                font-size: 5.25pt;
-                font-weight: bold;
-                display: flex;
-                flex-direction: column;
-                justify-content: space-between;
-                padding-top: 0.2mm;
+                display: grid;
+                grid-template-rows: 1fr 1fr;
+                padding-top: 0.3mm;
                 background: white;
+                overflow: hidden;
               }
-
-              .footer-line {
+              .footer-row {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                height: 0.25cm;
-                padding: 0.1mm 0;
+                min-width: 0;
+                overflow: hidden;
+                white-space: nowrap;
               }
-
-              .expiry-info, .printed-by {
+              .expiry-info, .printed-by, .footer-date {
                 font-weight: 900;
                 color: #000;
-                font-size: 4.50pt;
+                font-size: 5pt;
                 text-transform: uppercase;
                 letter-spacing: 0.1px;
+                white-space: nowrap;
               }
+              .printed-by { display: block; width: 100%; text-align: left; overflow: hidden; }
 
-              .expiry-info {
-                flex: 1;
-                text-align: left;
-              }
-
-              .printed-by {
-                flex: 1;
-                text-align: right;
-              }
-
-              .footer-date {
-                text-align: center;
-                font-weight: 900;
-                font-size: 3.50pt;
-                color: #000;
-                height: 0.2cm;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                padding: 0.1mm 0;
-              }
-
-              .footer-date span {
-                font-weight: 900;
-                text-transform: uppercase;
-              }
+              @page { size: 50mm 30mm; margin: 0; }
 
               @media print {
-                @page {
+                html, body {
                   margin: 0 !important;
                   padding: 0 !important;
-                  size: 50mm 30mm !important;
-                }
-
-                body {
-                  margin: 0 !important;
-                  padding: 0 !important;
-                  display: block !important;
                   -webkit-print-color-adjust: exact !important;
                   print-color-adjust: exact !important;
                 }
-
-                .label-container {
-                  width: 50mm !important;
-                  height: 30mm !important;
-                  margin: 0 !important;
-                  padding: 0.2mm !important;
-                  page-break-inside: avoid !important;
-                  break-inside: avoid !important;
-                  display: block !important;
-                  -webkit-print-color-adjust: exact !important;
-                  print-color-adjust: exact !important;
-                }
-
                 .label-container, .label-container * {
-                  visibility: visible;
                   color: black !important;
                   background: white !important;
-                }
-
-                body * {
-                  visibility: hidden;
-                }
-
-                .label-container {
-                  position: relative;
-                  left: 0;
-                  top: 0;
-                }
-
-                .expiry-info, .printed-by, .footer-date span {
-                  color: #000000 !important;
-                  -webkit-print-color-adjust: exact !important;
-                  print-color-adjust: exact !important;
-                }
-              }
-
-              @media print and (color) {
-                .label-container {
-                  -webkit-print-color-adjust: exact !important;
-                  print-color-adjust: exact !important;
-                  filter: contrast(120%) !important;
-                }
-
-                .patient-name strong,
-                .drug-name strong,
-                .instructions span {
-                  color: #000000 !important;
                 }
               }
             </style>
@@ -344,18 +214,29 @@ This will remove all items and their settings (quantity, expiry dates).`)&&(u([]
           <body>
             ${E}
             <script>
-              window.onload = function() {
-                setTimeout(function() {
-                  window.print();
-                  setTimeout(function() {
-                    window.close();
-                  }, 100);
-                }, 100);
+              // Shrink any text that is wider than its box (long user names etc.)
+              function fitAll() {
+                document.querySelectorAll('.fit-text').forEach(function(el) {
+                  var size = parseFloat(getComputedStyle(el).fontSize);
+                  var min = size * 0.55;
+                  while (el.scrollWidth > el.clientWidth && size > min) {
+                    size -= 0.25;
+                    el.style.fontSize = size + 'px';
+                  }
+                });
               }
 
-              window.onafterprint = function() {
-                window.close();
+              var printed = false;
+              window.onload = function() {
+                fitAll();
+                setTimeout(function() {
+                  if (printed) return;
+                  printed = true;
+                  window.print();
+                }, 150);
               };
+
+              window.onafterprint = function() { window.close(); };
             <\/script>
           </body>
           </html>
