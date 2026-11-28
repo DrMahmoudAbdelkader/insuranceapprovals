@@ -17,6 +17,8 @@
  *   UHIA           monthly cover letters (Excel import)                                        → claimed
  *   Months without letters   the closing ledger's per-payer claimed breakdown (monthly_revenue_claimed_breakdown)
  *
+ *   Waiting-list register   audit_waiting_claims (migration v4): per-patient claims of the waiting-list pathway, uploaded from the detail workbook,
+ *                           matched patient-by-patient with department-9 revenue entries (tab «قوائم الانتظار»)
  * Tables: run claims-audit-migration.sql once.   Loader id: 'claimsaudit' → window.loadClaimsAudit().
  */
 (function () {
@@ -466,6 +468,11 @@
             out.rows.push({ sub: s, amount: x.amount, note: x.note, source: x.source });
             if (s === 'waiting') { out.waiting = x.amount; out.hasWaiting = true; } else { out.bmt = x.amount; out.hasBmt = true; }
         });
+        // the waiting-list REGISTER (per-patient claims) feeds the waiting part when nothing was typed by hand for that month
+        if (!out.hasWaiting && (MV_ALLOWED.claimed[g] || []).includes('waiting')) {
+            const x = D.wlIdx && D.wlIdx[m] && D.wlIdx[m][g];
+            if (x && x.n) { out.rows.push({ sub: 'waiting', amount: x.value, note: `${x.n} مريض`, source: 'register', n: x.n }); out.waiting = x.value; out.hasWaiting = true; out.fromRegister = true; }
+        }
         out.total = r2(out.waiting + out.bmt); return out;
     }
     /** claimed figure of one month split by attribute and sub-attribute (null = nothing typed and no closing-ledger rows for that month).
@@ -749,12 +756,182 @@
         return { rows, bad };
     }
 
+    /* ── waiting-list claims REGISTER (table audit_waiting_claims) ─────────────────────────────────────────
+     *  One row per CASE (case_id) = one patient service of the waiting-list pathway, with the claim line it was put in (if any).
+     *  Uploading the detail workbook again UPSERTS by case_id: new cases are added, changed ones (value / status / month) updated,
+     *  unchanged ones left alone — nothing is ever deleted.  The register feeds «claimed · waiting list» per claim month, and is matched
+     *  patient-by-patient against the direct revenue entries of department 9 (العمليات). */
+    const WL_COLS = { case_id: /^case_id$/i, nid: /^national_id$/i, name: /^patient_name$/i, decree: /^decree_no$/i, account: /^account$/i, operation: /^operation$/i, sector: /^sector$/i, hospital: /^hospital$/i, sdate: /^service_date$/i, cmonth: /^claim_month$/i, cdate: /^claim_date$/i, cid: /^claim_id$/i, cdesc: /^claim_description$/i, cstatus: /^claim_status$/i, cvalue: /^claim_value$/i, casest: /^case_status$/i, final: /^final_status$/i, bucket: /^status_bucket$/i, ever: /^ever_refused_or_returned$/i, reason: /^refusal_reason$/i, lines: /^n_claim_lines$/i, flags: /^flags$/i };
+    /** fields whose change makes an existing case «changed» (flags are recomputed daily by the source, so they are stored but never trigger an update alone) */
+    const WL_TRACKED = ['claim_value', 'claim_month', 'claim_status', 'case_status', 'final_status', 'status_bucket', 'claim_id', 'patient_name', 'national_id', 'service_date', 'ever_refused', 'grp', 'refusal_reason'];
+    const WL_DB_FIELDS = ['case_id', 'national_id', 'patient_name', 'decree_no', 'account', 'operation', 'sector', 'grp', 'hospital', 'service_date', 'claim_month', 'claim_date', 'claim_id', 'claim_description', 'claim_status', 'claim_value', 'case_status', 'final_status', 'status_bucket', 'ever_refused', 'refusal_reason', 'n_claim_lines', 'flags'];
+    const arNorm = s => latinDigits(String(s == null ? '' : s)).replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/\s+/g, ' ').trim().toLowerCase();
+    /** sector text of the detail file → audit group */
+    function wlGroupOf(sector) { const s = arNorm(sector); return /نفقه/.test(s) ? 'SF' : /تامين\s*(ال)?صح|health|hio/.test(s) ? 'HIO' : ''; }
+    const digitsOf = v => latinDigits(String(v == null ? '' : v)).replace(/\D/g, '');
+    /** canonical text of a register field (comparison + display) */
+    function wlNorm(f, v) {
+        if (v == null || v === '') return '';
+        if (f === 'claim_value') return String(r2(v));
+        if (f === 'claim_month') return ym(v);
+        if (f === 'service_date' || f === 'claim_date') return dayOf(v);
+        if (f === 'ever_refused') return (v === true || v === 'true' || v === 'Yes' || v === 'yes') ? 'نعم' : 'لا';
+        if (f === 'national_id' || f === 'decree_no') return digitsOf(v);
+        return String(v).replace(/\s+/g, ' ').trim();
+    }
+    /** rows of the detail workbook (sheets = [{name, rows:[[cell…]]}]) → { rows (DB shape), bad:[messages], dupes, fileMonths } */
+    function parseWaitingSheets(sheets) {
+        const out = new Map(), bad = []; let dupes = 0, seenHeader = false;
+        for (const sh of sheets || []) {
+            const H = findHeader(sh.rows || [], WL_COLS, ['case_id', 'sector', 'sdate', 'name']);
+            if (!H) continue; seenHeader = true;
+            sh.rows.slice(H.at + 1).forEach((r, i) => {
+                if (!r || !r.some(c => c != null && c !== '')) return;
+                const at = `${sh.name} · صف ${H.at + i + 2}`, g = k => (H.col[k] == null ? null : r[H.col[k]]);
+                const cid = digitsOf(g('case_id')); if (!cid) return bad.push(`${at}: بلا case_id`);
+                const grp = wlGroupOf(g('sector')); if (!grp) return bad.push(`${at}: جهة غير معروفة «${String(g('sector') || '').trim()}» (case ${cid})`);
+                const sd = toISODate(g('sdate')); if (!sd) return bad.push(`${at}: تاريخ خدمة غير مفهوم (case ${cid})`);
+                const cvRaw = g('cvalue'), cv = (cvRaw == null || cvRaw === '' || !Number.isFinite(parseFloat(String(cvRaw).replace(/,/g, '')))) ? null : r2(cvRaw);
+                let cm = toISODate(g('cmonth')); if (cv != null && !cm) cm = toISODate(g('cdate'));
+                if (cv != null && !cm) return bad.push(`${at}: مطالبة بقيمة وبلا شهر مطالبة (case ${cid})`);
+                const t = k => { const v = g(k); return v == null || v === '' ? null : String(v).replace(/\s+/g, ' ').trim(); };
+                const ever = /^(yes|true|1|نعم)$/i.test(String(g('ever') == null ? '' : g('ever')).trim());
+                const nl = g('lines');
+                const row = { case_id: Number(cid), national_id: digitsOf(g('nid')) || null, patient_name: t('name'), decree_no: digitsOf(g('decree')) || null, account: t('account'), operation: t('operation'), sector: t('sector'), grp, hospital: t('hospital'), service_date: sd, claim_month: cv != null ? mStart(cm) : null, claim_date: toISODate(g('cdate')) || null, claim_id: digitsOf(g('cid')) || null, claim_description: t('cdesc'), claim_status: cv != null ? t('cstatus') : null, claim_value: cv, case_status: t('casest'), final_status: t('final'), status_bucket: t('bucket'), ever_refused: ever, refusal_reason: t('reason'), n_claim_lines: nl == null || nl === '' ? (cv != null ? 1 : 0) : Math.round(num(nl)), flags: t('flags') };
+                if (out.has(row.case_id)) dupes++; out.set(row.case_id, row);
+            });
+        }
+        const rows = [...out.values()];
+        return { rows, bad, dupes, noHeader: !seenHeader, months: [...new Set(rows.filter(r => r.claim_month).map(r => ym(r.claim_month)))].sort() };
+    }
+    /** new file rows vs the saved register → { fresh, changed:[{row, before, fields}], same, regress:[…] } (matched by case_id) */
+    function wlDiff(existing, rows) {
+        const ex = new Map((existing || []).map(r => [Number(r.case_id), r])), fresh = [], changed = [], regress = []; let same = 0;
+        (rows || []).forEach(row => {
+            const b = ex.get(row.case_id); if (!b) { fresh.push(row); return; }
+            const fields = WL_TRACKED.filter(f => wlNorm(f, b[f]) !== wlNorm(f, row[f]));
+            if (!fields.length) { same++; return; }
+            changed.push({ row, before: b, fields });
+            if (b.claim_value != null && (row.claim_value == null || row.claim_value < b.claim_value - 0.5)) regress.push({ row, before: b });
+        });
+        return { fresh, changed, same, regress };
+    }
+    /** register → { 'YYYY-MM': { SF:{n,value}, HIO:{n,value} } } of CLAIMED cases by claim month */
+    function wlIndex(rows) {
+        const o = {};
+        (rows || []).forEach(r => {
+            if (r.claim_value == null || !r.claim_month || (r.grp !== 'SF' && r.grp !== 'HIO')) return;
+            const m = ym(r.claim_month), x = (o[m] || (o[m] = {}))[r.grp] || (o[m][r.grp] = { n: 0, value: 0 });
+            x.n++; x.value = r2(x.value + num(r.claim_value));
+        });
+        return o;
+    }
+    /** before/after of the register per (claim month, payer) for the months a new file touches */
+    function wlPreviewMonths(existing, diff) {
+        const touched = new Set(), after = new Map((existing || []).map(r => [Number(r.case_id), r]));
+        diff.fresh.forEach(r => { if (r.claim_month) touched.add(ym(r.claim_month)); after.set(r.case_id, r); });
+        diff.changed.forEach(c => { if (c.row.claim_month) touched.add(ym(c.row.claim_month)); if (c.before.claim_month) touched.add(ym(c.before.claim_month)); after.set(c.row.case_id, c.row); });
+        const B = wlIndex(existing), A = wlIndex([...after.values()]), z = { n: 0, value: 0 }, out = [];
+        [...touched].sort().reverse().forEach(m => ['SF', 'HIO'].forEach(g => { const b = (B[m] && B[m][g]) || z, a = (A[m] && A[m][g]) || z; if (b.n || a.n) out.push({ m, g, b, a }); }));
+        return out;
+    }
+
+    /* ── revenue side of the match: direct entries of department 9 under state fund / HIO, with the patient ── */
+    function wlRevRows(raw) {
+        const out = [];
+        (raw || []).forEach(e => {
+            if (Number(e.department_id) !== DEPT_WAITING) return;
+            if (e.sub_department_id != null && Number(e.sub_department_id) !== Number(e.department_id)) return;   // cross-revenue twin
+            const grp = groupOf(e.financial_category_id); if (grp !== 'SF' && grp !== 'HIO') return;
+            const p = e.patients || {}, date = dayOf(e.revenue_date); if (!date) return;
+            out.push({ id: e.id, grp, date, value: r2(e.total_value), nid: digitsOf(p.national_id), name: String(p.name || '').trim(), nname: arNorm(p.name), decree: digitsOf(e.decree_number) });
+        });
+        return out.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.id > b.id ? 1 : -1));
+    }
+    const WL_BASIS_AR = { nid: 'الرقم القومي', decree: 'رقم القرار', name: 'الاسم' };
+    const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+    /**
+     * Patient-by-patient match of revenue entries ⇄ register cases.
+     *   same payer + same patient (national id, else decree number, else exact normalised name) + service date within ±days of the revenue date;
+     *   each entry and each case is used once (nearest date first, then nearest value). Three passes: claimed cases → cases not yet claimed → leftovers.
+     * Result lists: pairs (revenue ⇄ claim) · unclaimedPairs (revenue ⇄ known case with no claim yet) · revOnly · claimOnly · outside (claims of services before revenue coverage) · unclaimed (cases with neither).
+     */
+    function matchWaiting(rev, wl, opt) {
+        opt = opt || {}; const days = opt.days >= 0 ? opt.days : 14;
+        const first = (rev || []).reduce((m, r) => (!m || r.date < m) ? r.date : m, ''), from = opt.from || first;
+        const R = (rev || []).filter(r => !from || r.date >= from), used = new Set(), claimedC = [], openC = [], outside = [];
+        (wl || []).forEach(c => {
+            if (c.grp !== 'SF' && c.grp !== 'HIO') return;
+            const sd = dayOf(c.service_date), isClaim = c.claim_value != null && !!c.claim_month;
+            if (isClaim) { (from && sd < from ? outside : claimedC).push(c); } else if (!from || sd >= from) openC.push(c);
+        });
+        const keyOf = (t, o, isRev) => { const grp = o.grp; if (t === 'nid') { const v = isRev ? o.nid : digitsOf(o.national_id); return v.length === 14 ? `${grp}|${v}` : ''; } if (t === 'decree') { const v = isRev ? o.decree : digitsOf(o.decree_no); return v.length >= 5 ? `${grp}|${v}` : ''; } const v = isRev ? o.nname : arNorm(o.patient_name); return v.length >= 6 ? `${grp}|${v}` : ''; };
+        const pass = (cases, withValue) => {
+            const usedC = new Set(), pairs = [];
+            for (const t of ['nid', 'decree', 'name']) {
+                const ix = new Map(); cases.forEach(c => { if (usedC.has(c.case_id)) return; const k = keyOf(t, c, false); if (k) (ix.get(k) || ix.set(k, []).get(k)).push(c); });
+                const cand = [];
+                R.forEach(r => { if (used.has(r.id)) return; const k = keyOf(t, r, true); if (!k) return; (ix.get(k) || []).forEach(c => { const dd = daysBetween(r.date, dayOf(c.service_date)); if (Math.abs(dd) <= days) cand.push({ r, c, dd, vd: withValue ? Math.abs(r.value - num(c.claim_value)) : 0, t }); }); });
+                cand.sort((a, b) => Math.abs(a.dd) - Math.abs(b.dd) || a.vd - b.vd || (a.r.id > b.r.id ? 1 : -1));
+                cand.forEach(x => { if (used.has(x.r.id) || usedC.has(x.c.case_id)) return; used.add(x.r.id); usedC.add(x.c.case_id); pairs.push({ r: x.r, c: x.c, dd: x.dd, basis: x.t, diff: withValue ? r2(x.r.value - num(x.c.claim_value)) : null }); });
+            }
+            return { pairs, usedC };
+        };
+        const a = pass(claimedC, true), b = pass(openC, false);
+        const revOnly = R.filter(r => !used.has(r.id)), claimOnly = claimedC.filter(c => !a.usedC.has(c.case_id)), unclaimed = openC.filter(c => !b.usedC.has(c.case_id));
+        const res = { from, days, rev: R, pairs: a.pairs, unclaimedPairs: b.pairs, revOnly, claimOnly, outside, unclaimed };
+        res.byRev = new Map(); a.pairs.forEach(p => res.byRev.set(p.r.id, { p, kind: 'pair' })); b.pairs.forEach(p => res.byRev.set(p.r.id, { p, kind: 'uncl' }));
+        return res;
+    }
+    /** one display row per match element — used by every drill-down and the Excel export */
+    function wlRows(res, kind, g, m) {
+        const gOk = x => g === 'ALL' || !g || x === g, mOk = k => !m || m === 'all' || k === m;
+        const base = (r, c, basis, dd) => ({ name: (r && r.name) || (c && c.patient_name) || '', nid: (r && r.nid) || (c && c.national_id) || '', sdate: c ? dayOf(c.service_date) : '', rdate: r ? r.date : '', rev: r ? r.value : null, claim: c && c.claim_value != null ? num(c.claim_value) : null, diff: r && c && c.claim_value != null ? r2(r.value - num(c.claim_value)) : null, cmonth: c && c.claim_month ? ym(c.claim_month) : '', status: c ? (c.status_bucket || c.claim_status || '') : '', note: dd ? `فرق ${Math.abs(dd)} يوم بين الخدمة والإيراد` : '', basis: basis ? WL_BASIS_AR[basis] : '', grp: (r && r.grp) || (c && c.grp), rm: r ? ym(r.date) : '', sm: c ? ym(c.service_date) : '' });
+        const fromPair = p => base(p.r, p.c, p.basis, p.dd), out = [], push = (x, mk) => { if (gOk(x.grp) && mOk(x[mk])) out.push(x); };
+        if (kind === 'rev') res.rev.forEach(r => { const h = res.byRev.get(r.id); let x; if (h && h.kind === 'pair') x = fromPair(h.p); else if (h) { x = fromPair(h.p); x.note = 'حالة معروفة لم تُطالَب بعد'; x.claim = null; x.diff = null; } else { x = base(r, null); x.note = 'لا مطالبة'; } push(x, 'rm'); });
+        else if (kind === 'pair') res.pairs.forEach(p => push(fromPair(p), 'rm'));
+        else if (kind === 'diff') res.pairs.filter(p => Math.abs(p.diff) > 0.5).forEach(p => push(fromPair(p), 'rm'));
+        else if (kind === 'revonly') res.revOnly.forEach(r => push(base(r, null), 'rm'));
+        else if (kind === 'revuncl') res.unclaimedPairs.forEach(p => { const x = fromPair(p); x.status = p.c.final_status || p.c.case_status || ''; x.claim = null; x.diff = null; push(x, 'rm'); });
+        else if (kind === 'claim') { res.pairs.forEach(p => push(Object.assign(fromPair(p), {}), 'cmonth')); res.claimOnly.forEach(c => push(base(null, c), 'cmonth')); }
+        else if (kind === 'claimonly') res.claimOnly.forEach(c => push(base(null, c), 'cmonth'));
+        else if (kind === 'outside') res.outside.forEach(c => push(base(null, c), 'cmonth'));
+        else if (kind === 'unclaimed') res.unclaimed.forEach(c => { const x = base(null, c); x.status = c.final_status || c.case_status || ''; push(x, 'sm'); });
+        const key = x => (kind === 'diff' || kind === 'pair') ? -Math.abs(x.diff || 0) : 0;
+        return out.sort((a, b) => key(a) - key(b) || (a.rdate || a.sdate) .localeCompare(b.rdate || b.sdate) || a.name.localeCompare(b.name));
+    }
+    /** monthly roll-up of a match result: rev[month][payer] by REVENUE month · clm[month][payer] by CLAIM month */
+    function wlMonthly(res) {
+        const rev = {}, clm = {}, slot = (t, m, g, init) => ((t[m] || (t[m] = {}))[g] || (t[m][g] = init()));
+        const R = () => ({ value: 0, n: 0, pairN: 0, pairClaim: 0, diffN: 0, diff: 0, onlyValue: 0, onlyN: 0, unclValue: 0, unclN: 0 }), C = () => ({ value: 0, n: 0, onlyValue: 0, onlyN: 0 });
+        res.rev.forEach(r => { const o = slot(rev, ym(r.date), r.grp, R); o.value = r2(o.value + r.value); o.n++; });
+        res.pairs.forEach(p => { const o = slot(rev, ym(p.r.date), p.r.grp, R); o.pairN++; o.pairClaim = r2(o.pairClaim + num(p.c.claim_value)); if (Math.abs(p.diff) > 0.5) { o.diffN++; o.diff = r2(o.diff + p.diff); } const k = slot(clm, ym(p.c.claim_month), p.c.grp, C); k.value = r2(k.value + num(p.c.claim_value)); k.n++; });
+        res.revOnly.forEach(r => { const o = slot(rev, ym(r.date), r.grp, R); o.onlyValue = r2(o.onlyValue + r.value); o.onlyN++; });
+        res.unclaimedPairs.forEach(p => { const o = slot(rev, ym(p.r.date), p.r.grp, R); o.unclValue = r2(o.unclValue + p.r.value); o.unclN++; });
+        res.claimOnly.forEach(c => { const k = slot(clm, ym(c.claim_month), c.grp, C); k.value = r2(k.value + num(c.claim_value)); k.n++; k.onlyValue = r2(k.onlyValue + num(c.claim_value)); k.onlyN++; });
+        return { rev, clm };
+    }
+    /** register cases of the drill-downs: claimed in a month (opt.month) and/or one status bucket (opt.bucket) */
+    function wlCases(D, g, opt) {
+        opt = opt || {};
+        return (D.wl || []).filter(r => (g === 'ALL' || !g || r.grp === g) && (!opt.month || (r.claim_value != null && r.claim_month && ym(r.claim_month) === opt.month)) && (!opt.bucket || String(r.status_bucket || '') === opt.bucket))
+            .slice().sort((a, b) => dayOf(a.service_date).localeCompare(dayOf(b.service_date)) || String(a.patient_name || '').localeCompare(String(b.patient_name || '')));
+    }
+    /** register total of one claim month + payer next to what was typed by hand (typed «claimed» first, else the typed legacy figure) */
+    function wlVsTyped(D, m, g) {
+        const x = D.wlIdx && D.wlIdx[m] && D.wlIdx[m][g], mv = D.mv || {};
+        const tc = mv.claimed && mv.claimed[m] && mv.claimed[m][g] && mv.claimed[m][g].waiting, tl = mv.legacy && mv.legacy[m] && mv.legacy[m][g] && mv.legacy[m][g].waiting;
+        const typed = tc ? tc.amount : tl ? tl.amount : null, reg = x ? x.value : null;
+        return { reg, n: x ? x.n : 0, typed, typedKind: tc ? 'claimed' : tl ? 'legacy' : '', diff: reg != null && typed != null ? r2(reg - typed) : null };
+    }
+
     const core = {
         num, r2, dayOf, localToday, ym, addM, mStart, mEnd, monthsBetween, toISODate, grossOf, GROUPS, GROUP_AR,
         SMC_STAGES, parseSmcDashboardHtml, parseSmcSumPage, parseSmcHar, buildSnapshot, smcTotals, smcCollectorSource,
         parsePastedLines, parseUhiaSheets, parseHioCombined, batchCounts, batchTotal, batchChecks,
         groupOf, bucketClass, bucketGroup, ledgerBreakdown, LEDGER_GROUPS, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
         DEPT_WAITING, DEPT_BMT, CHUNKS, CHUNK_AR, MV_ALLOWED, chunkOf, subFold, foldChunks, revenueDetail, mvIndex, manualClaimedExtra, memo, projectRows, chunkSeries, parseMonthCell, parseMonthlyPaste,
+        WL_TRACKED, WL_DB_FIELDS, arNorm, wlGroupOf, wlNorm, parseWaitingSheets, wlDiff, wlIndex, wlPreviewMonths, wlRevRows, matchWaiting, wlRows, wlMonthly, wlCases, wlVsTyped,
     };
     
 
@@ -792,10 +969,11 @@
     async function refreshAudit() {
         const D = state.D, errs = {};
         const g = (n, p) => getAll(p).catch(e => { errs[n] = e; return null; });
-        const [st, sn, ba, li, bl, mvr] = await Promise.all([g('audit_settings', 'audit_settings?select=key,value&key=eq.main'), g('audit_smc_snapshots', 'audit_smc_snapshots?select=*&order=snapshot_date.asc'), g('audit_claim_batches', 'audit_claim_batches?select=*&order=claim_month.asc,id.asc'), g('audit_claim_lines', 'audit_claim_lines?select=batch_id,amount,flag&order=id.asc'), g('audit_manual_balances', 'audit_manual_balances?select=*&order=as_of.asc'), g('mv', 'audit_monthly_values?select=*&order=period_month.asc')]);
+        const [st, sn, ba, li, bl, mvr, wlr] = await Promise.all([g('audit_settings', 'audit_settings?select=key,value&key=eq.main'), g('audit_smc_snapshots', 'audit_smc_snapshots?select=*&order=snapshot_date.asc'), g('audit_claim_batches', 'audit_claim_batches?select=*&order=claim_month.asc,id.asc'), g('audit_claim_lines', 'audit_claim_lines?select=batch_id,amount,flag&order=id.asc'), g('audit_manual_balances', 'audit_manual_balances?select=*&order=as_of.asc'), g('mv', 'audit_monthly_values?select=*&order=period_month.asc'), g('wl', 'audit_waiting_claims?select=*&order=service_date.asc,case_id.asc')]);
         if (st) { D.rawSettings = (st[0] && st[0].value) || {}; D.settings = withCutoff(mergeSettings(D.rawSettings), D.claims); }
         if (sn) D.snaps = sn; if (bl) D.balances = bl; if (ba && li) D.batches = joinBatchLines(ba, li);
         if (mvr) { D.mvRows = mvr; D.mv = mvIndex(mvr); delete D.errors.mv; }
+        if (wlr) { D.wl = wlr; D.wlIdx = wlIndex(wlr); delete D.errors.wl; }
         Object.assign(D.errors, errs); D._memo = {}; cacheClear();
     }
     /* ── light-weight loading ──────────────────────────────────────────────────────────────────────────────
@@ -803,7 +981,7 @@
      *     and only a few thousand grouped rows travel. If the RPCs are not installed yet the old row-by-row path is used.
      *  2. the whole source bundle is cached in localStorage for 20 minutes (same day only): re-opening the module or reloading the page
      *     costs no request at all. «Refresh all sources» (or saving something) bypasses / clears the cache. */
-    const CACHE_KEY = 'claimsAudit.cache.v3', CACHE_TTL = 20 * 60 * 1000;
+    const CACHE_KEY = 'claimsAudit.cache.v4', CACHE_TTL = 20 * 60 * 1000;
     const cacheClear = () => { try { localStorage.removeItem(CACHE_KEY); } catch (_) { } };
     function cacheRead() { try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.today === localToday() && Date.now() - c.at < CACHE_TTL) return c; } catch (_) { } return null; }
     function cacheWrite(raw, R) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), today: localToday(), raw, R })); } catch (_) { cacheClear(); } }
@@ -833,6 +1011,8 @@
                 claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
                 pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
                 mv: () => getAll('audit_monthly_values?select=*&order=period_month.asc'),
+                wl: () => getAll('audit_waiting_claims?select=*&order=service_date.asc,case_id.asc'),
+                wlrev: () => getAll(`revenue_entries?select=id,revenue_date,total_value,department_id,sub_department_id,financial_category_id,decree_number,patients(name,national_id)&department_id=eq.${DEPT_WAITING}&financial_category_id=in.(1,4)&revenue_date=gte.${from}&revenue_date=lte.${today}&order=id.asc`),
                 depts: () => getAll('departments?select=id,name_ar').catch(() => []),
                 fcats: () => getAll('financial_categories?select=id,category_name').catch(() => []),
             };
@@ -846,6 +1026,7 @@
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
         D.mvRows = R.mv || []; D.mv = mvIndex(D.mvRows);
+        D.wl = R.wl || []; D.wlIdx = wlIndex(D.wl); D.wlRev = R.wlrev || [];
         D.depts = {}; (R.depts || []).forEach(x => { D.depts[x.id] = x.name_ar; }); D.fcats = {}; (R.fcats || []).forEach(x => { D.fcats[x.id] = String(x.category_name || '').trim(); });
         D.revenueByDay = aggregateRevenue(R.entries); D.revDetail = revenueDetail(R.entries); D.entryCount = (R.entries || []).reduce((s, r) => s + (Number(r.n) || 1), 0);
         D.legacyMonths = addLegacy(D.revenueByDay, R.periods, settings.min_revenue_days, ym(today));
@@ -876,6 +1057,11 @@
     }
 
     /** typed monthly values: upserts + deletes (an emptied cell deletes its row). ups: {m:'YYYY-MM', kind, g, s, amount} · dels: {m, kind, g, s} */
+    /** upsert register rows by case_id (new + changed only — the caller passes just those) */
+    async function saveWaitingRows(rows) {
+        const now = new Date().toISOString();
+        for (let i = 0; i < rows.length; i += 200) await write('post', 'audit_waiting_claims?on_conflict=case_id', rows.slice(i, i + 200).map(r => { const o = {}; WL_DB_FIELDS.forEach(f => { o[f] = r[f] === undefined ? null : r[f]; }); o.updated_at = now; return o; }), 'resolution=merge-duplicates,return=minimal');
+    }
     async function saveMonthlyValues(ups, dels) {
         const now = new Date().toISOString();
         for (let i = 0; i < ups.length; i += 200) await write('post', 'audit_monthly_values?on_conflict=period_month,kind,grp,sub', ups.slice(i, i + 200).map(u => ({ period_month: mStart(u.m), kind: u.kind, grp: u.g, sub: u.s, amount: u.amount, source: 'manual', updated_at: now })), 'resolution=merge-duplicates,return=minimal');
@@ -892,7 +1078,7 @@
     const monthAr = k => { const [y, m] = String(k).split('-'); return `${['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'][Number(m)] || m} ${y}`; };
     const toast = (m, t) => (window.showToast ? window.showToast(m, t || 'info') : console.log(m));
     const tone = (gap, base) => { if (gap == null) return 'mute'; const a = Math.abs(gap), tol = Math.max(5000, 0.02 * Math.abs(base || 0)); return a <= tol ? 'ok' : a <= 3 * tol ? 'warn' : 'bad'; };
-    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false } };
+    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false }, wl: { sub: 'match', payer: 'ALL', days: 14, cov: '', preview: null } };
 
     const CSS = `
     .cau-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
@@ -934,7 +1120,12 @@
     .cau-inp.dirty{background:#fef9c3!important;border-color:#f59e0b!important}
     .cau-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
     .cau-chips .lbl{font-size:11px;color:#64748b;margin-inline-end:2px}
-    .cau-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#475569;margin:2px 0 10px}`;
+    .cau-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#475569;margin:2px 0 10px}
+    .cau-wide{overflow-x:auto;max-width:100%}
+    .cau-bd:has(.cau-wide){max-width:min(1040px,92vw)}
+    .cau-bt th{padding:3px 6px;font-size:10.5px;color:#64748b;text-align:right;border-bottom:1px solid #cbd5e1;white-space:nowrap;font-weight:700}
+    .cau-bt td{padding:3px 6px}
+    .cau-ident{margin:8px 0;padding:8px 12px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;font-size:12.5px;line-height:2}`;
     function ensureCss() { try { if (window.HIUI && window.HIUI.ensureStyles) window.HIUI.ensureStyles(); } catch (_) { } if (document.getElementById('cauStyles')) return; const s = document.createElement('style'); s.id = 'cauStyles'; s.textContent = CSS; document.head.appendChild(s); }
     const root = () => document.getElementById('claimsAuditSection');
     const B = (text, t) => `<span class="hiu-badge ${t || 'mute'}">${esc(text)}</span>`;
@@ -942,19 +1133,19 @@
 
     function paint() {
         const el = root(); if (!el) return; const D = state.D;
-        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
+        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['wl', 'قوائم الانتظار (مريض بمريض)'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
         el.innerHTML = `<div class="hiu-page">
             <div class="hiu-head"><div><div class="hiu-title">مطابقة المطالبات بالإيرادات</div><div class="hiu-sub">Claims ⇄ Revenue audit — الإيراد = المطالب به + غير المطالب به (+ جهات الكاش)</div></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="hiu-btn hiu-btn-ghost" onclick="__ca.reload()" ${state.busy ? 'disabled' : ''}>↻ تحديث كل المصادر</button>${state.open.size ? `<button class="hiu-btn hiu-btn-ghost" onclick="__ca.drAll()">▴ إخفاء كل التفاصيل (${state.open.size})</button>` : ''}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.exportXlsx()" ${D ? '' : 'disabled'}>⬇ Excel</button></div></div>
             ${state.busy ? `<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">${esc(state.loadMsg || 'جاري التحميل...')}</div></div></div>` : D ? `
               ${migrationNotice(D)}${freshness(D)}
               <div class="cau-tabs">${tabs.map(([k, t]) => `<button class="hiu-chip ${state.tab === k ? 'active' : ''}" onclick="__ca.tab('${k}')">${t}</button>`).join('')}</div>
-              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
+              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'wl' ? viewWl(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
           </div>${state.linesModal ? linesModalHtml() : ''}`;
     }
     function migrationNotice(D) {
         const missing = ['audit_settings', 'audit_smc_snapshots', 'audit_claim_batches', 'audit_claim_lines', 'audit_manual_balances'].filter(t => D.errors[t] && isMissingTable(D.errors[t]));
-        const other = Object.keys(D.errors).filter(k => !missing.includes(k) && !(k === 'mv' && isMissingTable(D.errors.mv)));
+        const other = Object.keys(D.errors).filter(k => !missing.includes(k) && !(k === 'mv' && isMissingTable(D.errors.mv)) && !(k === 'wl' && isMissingTable(D.errors.wl)));
         return (missing.length ? notice(`الجداول التالية غير موجودة: <b dir="ltr">${missing.join(', ')}</b> — شغّل ملف <b dir="ltr">claims-audit-migration.sql</b> مرة واحدة في Supabase.`, 'bad') : '')
             + (other.length ? notice('تعذّر تحميل: ' + other.map(k => `<b dir="ltr">${esc(k)}</b> (${esc((D.errors[k].response && D.errors[k].response.status) || D.errors[k].message || '')})`).join('، ') + ' — النتائج التي تعتمد عليها ناقصة.', 'warn') : '');
     }
@@ -1285,6 +1476,9 @@
                 case 'cu': return drCum(D, p[1], p[2]);
                 case 'kp': return drKpi(D, p[1], p[2], p[3]);
                 case 'ch': return drChunk(D, p[1], p[2], p[3]);
+                case 'wm': return drWm(D, p[1], p[2], p[3]);
+                case 'wr': return drWr(D, p[1], p[2]);
+                case 'wb': return drWb(D, p[1], p[2]);
             }
         } catch (e) { console.error('[claims-audit] drill', key, e); return bd('تعذّر عرض التفاصيل', [], esc(e && e.message || e)); }
         return '';
@@ -1342,11 +1536,12 @@
             if (!MV_ALLOWED.claimed[g] || !MV_ALLOWED.claimed[g].includes(sub)) return bd(ttl, [], `ليس لـ${who} مسار «${CHUNK_AR[sub]}».`);
             const row = manualClaimedExtra(D, g, m).rows.find(x => x.sub === sub);
             if (!row) return bd(ttl, [], 'لم تُدخل قيمة لهذا الشهر — أدخلها من «التجزئة الشهرية ← إدخال مطالبات قوائم الانتظار / زرع النخاع».');
+            if (row.source === 'register') return bd(ttl, [{ l: 'من سجل مطالبات قوائم الانتظار', s: esc(row.note || ''), v: N(fmt(row.amount), `wr|${g}|${m}`) }], useEx ? 'مجموع مطالبات الشهر في السجل (جدول audit_waiting_claims) — تُضاف إلى مطالب الشهر. اضغط الرقم لترى المرضى. إدخال قيمة يدوية لهذا الشهر يتقدّم على السجل.' : 'لا تُضاف لمطالب هذا الشهر لأن مطالب HIO فيه هو الرقم المسجّل (يشمل هذه الأجزاء) — تجنّباً للعدّ المزدوج.');
             return bd(ttl, [{ l: 'قيمة مُدخلة يدوياً', s: esc(row.note || row.source || ''), v: fmt(row.amount) }], useEx ? 'تُضاف إلى مطالب الشهر.' : 'لا تُضاف لمطالب هذا الشهر لأن مطالب HIO فيه هو الرقم المسجّل (يشمل هذه الأجزاء) — تجنّباً للعدّ المزدوج.');
         }
         const reg = claimRegular(D, ctx, g, m), ex = useEx ? manualClaimedExtra(D, g, m) : null, rows = [];
         rows.push({ l: `<span class="cau-dot regular"></span>${CHUNK_AR.regular}`, s: 'من ملفات المطالبات', v: reg.value == null ? '—' : N(fmt(reg.value), `cl|${ctx}|${g}|regular|${m}`) });
-        (MV_ALLOWED.claimed[g] || []).forEach(s => rows.push({ l: `<span class="cau-dot ${s}"></span>${CHUNK_AR[s]}`, s: 'مُدخل يدوياً', v: ex && (s === 'waiting' ? ex.hasWaiting : ex.hasBmt) ? N(fmt(s === 'waiting' ? ex.waiting : ex.bmt), `cl|${ctx}|${g}|${s}|${m}`) : '—' }));
+        (MV_ALLOWED.claimed[g] || []).forEach(s => rows.push({ l: `<span class="cau-dot ${s}"></span>${CHUNK_AR[s]}`, s: s === 'waiting' && ex && ex.fromRegister ? 'من سجل المطالبات' : 'مُدخل يدوياً', v: ex && (s === 'waiting' ? ex.hasWaiting : ex.hasBmt) ? N(fmt(s === 'waiting' ? ex.waiting : ex.bmt), `cl|${ctx}|${g}|${s}|${m}`) : '—' }));
         rows.push({ l: 'الإجمالي', v: reg.value == null ? '—' : fmt(r2(reg.value + (ex ? ex.total : 0))), cls: 't' });
         return bd(ttl, rows, reg.value == null ? reg.note : (!useEx && g === 'HIO' ? 'مطالب هذا الشهر هو الرقم المسجّل: لا تُضاف إليه أجزاء مُدخلة (عدّ مزدوج).' : ''));
     }
@@ -1426,6 +1621,132 @@
         const val = x => metric === 'rev' ? x.rev : metric === 'clm' ? x.claimed : x.gap, txt = x => metric === 'gap' ? fmtS(val(x)) : fmt(val(x));
         const rows = ser.map(x => ({ l: monthAr(x.month), v: N(txt(x), key(x)), n: val(x) })); rows.push({ l: 'الإجمالي', v: metric === 'gap' ? fmtS(sumN(rows)) : fmt(sumN(rows)), cls: 't' });
         return bd(`${T} ${GROUP_AR[g]} — ${CHUNK_AR[sub]} (أشهر لها إيراد يومي)`, rows, metric === 'rev' ? RULE[g] : 'الأشهر التي لها إيراد يومي ومطالبة معاً فقط.');
+    }
+
+    /* ══ waiting-list tab: patient register · match with revenue · import ═══════════════════════════════════ */
+    const WL_BUCKETS = [['1 Paid', 'مسدّدة'], ['2 Claimed - not yet paid', 'مطالَب بها — لم تُسدَّد'], ['3 Refused', 'مرفوضة'], ['4 Not yet claimed', 'لم تُطالَب بعد']];
+    const WL_LIMIT = 120;
+    const wlRevN = D => memo(D, 'wlrev', () => wlRevRows(D.wlRev || []));
+    const wlRes = D => memo(D, `wlm|${state.wl.days}|${state.wl.cov}`, () => matchWaiting(wlRevN(D), D.wl || [], { days: state.wl.days, from: state.wl.cov ? state.wl.cov + '-01' : '' }));
+    const patCell = (name, nid) => `${esc(name || '—')}${nid ? `<span class="cau-sub" dir="ltr">${esc(nid)}</span>` : ''}`;
+    const bdW = (title, heads, rows, note) => `<div class="cau-bd-h"><b>${title}</b><button class="cau-x" onclick="__ca.drk(this.closest('.cau-bd').getAttribute('data-bk'))" title="إخفاء">✕</button></div>${rows.length ? `<div class="cau-wide"><table class="cau-bt"><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr class="${r.cls || ''}">${r.c.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : ''}${note ? `<div class="cau-bn">${note}</div>` : ''}`;
+    const WM_TITLE = { rev: 'كل قيود إيراد قوائم الانتظار', pair: 'قيود مطابَقة بمطالبة', diff: 'مطابَقة لكن بفرق في القيمة', revonly: 'إيراد بلا مطالبة ولا أثر في السجل', revuncl: 'إيراد لحالة معروفة لم تُطالَب بعد', claim: 'مطالبات الشهر', claimonly: 'مطالبات بلا قيد إيراد مقابل', outside: 'مطالبات عن خدمات قبل بداية تغطية الإيراد', unclaimed: 'حالات في السجل لم تُطالَب بعد' };
+    const WM_NOTE = {
+        rev: 'كل قيد = مريض في قسم العمليات (9) تحت هذه الجهة. «لا مطالبة» = لم يُعثر على مطالبته في السجل ضمن النافذة.',
+        pair: 'المطابقة: نفس الجهة + نفس المريض (رقم قومي أو رقم قرار؛ ثم الاسم) + تاريخ الخدمة ضمن النافذة من تاريخ الإيراد. كل قيد ومطالبة يُستعملان مرة واحدة.',
+        diff: 'الفرق = قيمة قيد الإيراد − قيمة المطالبة. موجب = الإيراد أكبر من المطالَب به.',
+        revonly: 'مريض سُجّل إيراده ولا مطالبة له ولا حالة في السجل: إمّا لم تُرفع مطالبته بعد في ملف التفصيل، أو أن بياناته (الرقم القومي/القرار/الاسم) تختلف بين النظامين.',
+        revuncl: 'الحالة موجودة في السجل (أُجريت) لكن لم تُطالَب بعد — فرق توقيت متوقع وليس خطأ.',
+        claim: 'مطالبات هذا الشهر كما في السجل، مع قيد الإيراد المطابِق لها إن وُجد.',
+        claimonly: 'مطالبة بلا قيد إيراد: راجع تسجيل الإيراد لهذا المريض (أو وسّع النافذة إن كان تاريخ الإيراد بعيداً عن تاريخ الخدمة).',
+        outside: 'تاريخ خدمتها قبل أول قيد إيراد تفصيلي — لا يمكن مقارنتها بعد (تُستبعد من المقارنة).',
+        unclaimed: 'حالات في السجل بلا مطالبة (لم تُفوتر، أو مرفوضة ماليًا).' };
+    /** drill: the patients behind a figure of the match view */
+    function drWm(D, kind, g, m) {
+        const res = wlRes(D), rows = wlRows(res, kind, g, m), sc = (a, k) => r2(a.reduce((s, x) => s + (x[k] || 0), 0));
+        const ttl = `${WM_TITLE[kind]} — ${g === 'ALL' ? 'الجهتان' : GROUP_AR[g]}${m === 'all' ? '' : ' · ' + monthAr(m)}`;
+        const show = rows.slice(0, WL_LIMIT), body = show.map(x => ({ c: [patCell(x.name, x.nid), dmy(x.sdate) || '—', dmy(x.rdate) || '—', x.rev == null ? '—' : fmt(x.rev), x.claim == null ? '—' : fmt(x.claim), x.diff == null ? '—' : `<span class="cau-gap ${Math.abs(x.diff) > 0.5 ? 'bad' : 'ok'}">${fmtS(x.diff)}</span>`, `${x.cmonth ? monthAr(x.cmonth) : '—'}${x.status ? `<span class="cau-sub">${esc(x.status)}</span>` : ''}${x.note ? `<span class="cau-sub">${esc(x.note)}</span>` : ''}`, esc(x.basis) || '—'] }));
+        if (rows.length) body.push({ cls: 't', c: [`الإجمالي (${rows.length})`, '', '', fmt(sc(rows, 'rev')), fmt(sc(rows, 'claim')), kind === 'diff' || kind === 'pair' ? fmtS(sc(rows, 'diff')) : '', '', ''] });
+        return bdW(ttl, ['المريض', 'تاريخ الخدمة', 'تاريخ الإيراد', 'الإيراد', 'المطالبة', 'الفرق', 'شهر المطالبة / الحالة', 'أساس المطابقة'], body, `${WM_NOTE[kind]}${rows.length > WL_LIMIT ? `<br>عُرض أكبر ${WL_LIMIT} من ${rows.length} — الكل في ملف Excel («تصدير المطابقة»).` : ''}${rows.length ? '' : '<br>لا بنود.'}`);
+    }
+    /** drill: register rows — claimed in a month (m) or by status bucket */
+    function drWr(D, g, m) {
+        const rows = wlCases(D, g, { month: m }), s = r2(rows.reduce((a, r) => a + num(r.claim_value), 0)), show = rows.slice(0, WL_LIMIT);
+        const body = show.map(r => ({ c: [patCell(r.patient_name, r.national_id), dmy(r.service_date), fmt(r.claim_value), `${esc(r.status_bucket || r.claim_status || '—')}${r.ever_refused ? '<span class="cau-sub">رُفضت/أُعيدت سابقاً</span>' : ''}`, esc(r.operation || '—'), r.claim_id ? esc(r.claim_id) : '—'] }));
+        if (rows.length) body.push({ cls: 't', c: [`الإجمالي (${rows.length})`, '', fmt(s), '', '', ''] });
+        return bdW(`مطالبات ${g === 'ALL' ? 'الجهتين' : GROUP_AR[g]} — ${monthAr(m)}`, ['المريض', 'تاريخ الخدمة', 'المطالبة', 'الحالة', 'العملية', 'رقم المطالبة'], body, `من سجل المطالبات (جدول audit_waiting_claims) — مطالبات شهر ${monthAr(m)} بحسب «شهر المطالبة».${rows.length > WL_LIMIT ? `<br>عُرض أكبر ${WL_LIMIT} من ${rows.length}.` : ''}`);
+    }
+    function drWb(D, g, bucket) {
+        const rows = wlCases(D, g, { bucket }), s = r2(rows.reduce((a, r) => a + num(r.claim_value), 0)), show = rows.slice(0, WL_LIMIT), lab = (WL_BUCKETS.find(b => b[0] === bucket) || [0, bucket])[1];
+        const body = show.map(r => ({ c: [patCell(r.patient_name, r.national_id), dmy(r.service_date), r.claim_value == null ? '—' : fmt(r.claim_value), r.claim_month ? monthAr(ym(r.claim_month)) : '—', esc(r.final_status || r.case_status || '—'), esc(r.refusal_reason || r.flags || '')] }));
+        if (rows.length) body.push({ cls: 't', c: [`الإجمالي (${rows.length})`, '', fmt(s), '', '', ''] });
+        return bdW(`${lab} — ${g === 'ALL' ? 'الجهتان' : GROUP_AR[g]}`, ['المريض', 'تاريخ الخدمة', 'المطالبة', 'شهر المطالبة', 'الحالة النهائية', 'سبب / تنبيه'], body, rows.length > WL_LIMIT ? `عُرض أكبر ${WL_LIMIT} من ${rows.length}.` : '');
+    }
+
+    function viewWl(D) {
+        const W = state.wl, nav = [['match', 'المطابقة مع الإيراد (مريض بمريض)'], ['reg', 'سجل المطالبات الشهري'], ['imp', 'استيراد / تحديث السجل']].map(([k, t]) => `<button class="hiu-chip ${W.sub === k ? 'active' : ''}" onclick="__ca.wlSub('${k}')">${t}</button>`).join('');
+        const miss = D.errors && D.errors.wl && isMissingTable(D.errors.wl) ? notice('جدول <b dir="ltr">audit_waiting_claims</b> غير موجود — شغّل <b dir="ltr">claims-audit-migration-v4.sql</b> مرة واحدة في Supabase ثم حدّث الصفحة.', 'bad') : '';
+        return `${miss}<div class="hiu-card"><div class="cau-tabs" style="margin:0">${nav}</div></div>${W.sub === 'imp' ? wlImportView(D) : W.sub === 'reg' ? wlRegisterView(D) : wlMatchView(D)}`;
+    }
+    function wlRegisterView(D) {
+        const W = state.wl, rows = D.wl || [];
+        if (!rows.length) return `<div class="hiu-card">${notice('السجل فارغ — ارفع ملف تفصيل قوائم الانتظار من تبويب «استيراد / تحديث السجل».', 'info')}</div>`;
+        const claimed = rows.filter(r => r.claim_value != null), tot = r2(claimed.reduce((s, r) => s + num(r.claim_value), 0));
+        const bk = b => { const x = rows.filter(r => String(r.status_bucket || '') === b[0]); return { n: x.length, v: r2(x.reduce((s, r) => s + num(r.claim_value), 0)) }; };
+        const kp = (l, v, s2, c) => `<div class="hiu-kpi ${c || ''}"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
+        const kpis = `<div class="hiu-kpis">${kp('حالات في السجل', N(fmt(rows.length), 'wb|ALL|'), `${fmt(claimed.length)} مطالَب بها · ${fmt(rows.length - claimed.length)} بلا مطالبة`)}${kp('إجمالي المطالَب به', fmt(tot), `${Object.keys(D.wlIdx || {}).length} شهر مطالبة`, 'cau-k-waiting')}${WL_BUCKETS.map(b => { const x = bk(b); return kp(b[1], N(fmt(x.v), `wb|ALL|${b[0]}`), `${fmt(x.n)} حالة`); }).join('')}</div>`;
+        const months = new Set(Object.keys(D.wlIdx || {})); ['legacy', 'claimed'].forEach(k => Object.keys((D.mv && D.mv[k]) || {}).forEach(m => { const o = D.mv[k][m]; if ((o.SF && o.SF.waiting) || (o.HIO && o.HIO.waiting)) months.add(m); }));
+        const chk = (m, g) => {
+            const v = wlVsTyped(D, m, g), reg = v.reg == null ? '—' : N(fmt(v.reg), `wr|${g}|${m}`) + `<span class="cau-sub">${fmt(v.n)} مريض</span>`;
+            let note = '';
+            if (v.typed != null) note = v.diff == null ? `<span class="cau-sub">مُدخل (${v.typedKind === 'claimed' ? 'مطالبات' : 'مسجّل قديم'}): ${fmt(v.typed)} — لا سجل لهذا الشهر بعد</span>` : Math.abs(v.diff) < 1 ? `<span class="cau-sub" style="color:#15803d">✓ يطابق المُدخل (${fmt(v.typed)})</span>` : `<span class="cau-gap warn">Δ ${fmtS(v.diff)}</span><span class="cau-sub">السجل ${fmt(v.reg)} مقابل مُدخل ${v.typedKind === 'claimed' ? 'مطالبات' : 'قديم'} ${fmt(v.typed)}</span>`;
+            else if (v.reg != null) note = '<span class="cau-sub">لا مُدخل — يُعتمد السجل</span>';
+            return `<td class="hiu-num">${reg}${note}</td>`;
+        };
+        const body = [...months].sort().reverse().map(m => `<tr><td><b>${monthAr(m)}</b></td>${chk(m, 'SF')}${chk(m, 'HIO')}</tr>`).join('');
+        return `<div class="hiu-card"><div class="hiu-h">سجل مطالبات قوائم الانتظار</div>${kpis}
+          ${notice('أرقام السجل تغذّي «المطالب — قوائم الانتظار» تلقائياً لكل شهر. القيمة المُدخلة يدوياً (تبويب التجزئة الشهرية) تتقدّم عليها إن وُجدت، وتظهر هنا مقارنتها بالسجل لتكتشف أي اختلاف.', 'info')}
+          <div class="cau-grid-wrap"><table class="hiu-table"><thead><tr><th>شهر المطالبة</th><th class="cau-th-waiting">${GROUP_AR.SF} — قوائم الانتظار</th><th class="cau-th-waiting">${GROUP_AR.HIO} — قوائم الانتظار</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+    }
+    function wlMatchView(D) {
+        const W = state.wl, g = W.payer;
+        if (!(D.wl || []).length) return `<div class="hiu-card">${notice('لا يوجد سجل مطالبات بعد — ارفع الملف من تبويب «استيراد / تحديث السجل».', 'info')}</div>`;
+        const errs = D.errors && D.errors.wlrev ? notice('تعذّر تحميل قيود الإيراد التفصيلية (قسم العمليات): ' + esc(D.errors.wlrev.message || D.errors.wlrev), 'bad') : '';
+        const revN = wlRevN(D); if (!revN.length) return `<div class="hiu-card">${errs}${notice('لا توجد قيود إيراد مباشرة لقسم العمليات (9) تحت نفقة الدولة / التأمين الصحي في الفترة المحمّلة — لا مقارنة ممكنة بعد. سجل المطالبات محفوظ ويظهر في تبويب «سجل المطالبات الشهري».', 'warn')}</div>`;
+        const res = wlRes(D), mo = wlMonthly(res), G = x => g === 'ALL' || x === g, sel = (a, f) => a.filter(x => G(f(x))), sv = (a, f) => r2(a.reduce((s, x) => s + f(x), 0));
+        const pairs = sel(res.pairs, p => p.r.grp), rev = sel(res.rev, r => r.grp), ro = sel(res.revOnly, r => r.grp), ru = sel(res.unclaimedPairs, p => p.r.grp), co = sel(res.claimOnly, c => c.grp), out = sel(res.outside, c => c.grp), df = pairs.filter(p => Math.abs(p.diff) > 0.5);
+        const chipsG = [['ALL', 'الجهتان'], ['SF', 'نفقة الدولة'], ['HIO', 'التأمين الصحي']].map(([k, t]) => `<button class="hiu-chip ${g === k ? 'active' : ''}" onclick="__ca.wlPayer('${k}')">${t}</button>`).join('');
+        const chipsD = [7, 14, 30, 60].map(d => `<button class="hiu-chip ${W.days === d ? 'active' : ''}" onclick="__ca.wlDays(${d})">±${d} يوم</button>`).join('');
+        const K = (l, v, s2, c) => `<div class="hiu-kpi ${c || ''}"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
+        const kpis = `<div class="hiu-kpis">${K('قيود إيراد قوائم الانتظار', N(fmt(sv(rev, r => r.value)), `wm|rev|${g}|all`), `${fmt(rev.length)} قيد · من ${dmy(res.from)}`, 'cau-k-all')}
+          ${K('مطابَقة بمطالبة', N(fmt(pairs.length), `wm|pair|${g}|all`), `فرق القيمة الإجمالي ${fmtS(sv(pairs, p => p.diff))}`, 'cau-k-regular')}
+          ${K('مطابَقة بفرق قيمة', N(fmt(df.length), `wm|diff|${g}|all`), `مجموع الفروق ${fmtS(sv(df, p => p.diff))}`, df.length ? 'cau-k-waiting' : '')}
+          ${K('إيراد بلا مطالبة ولا حالة', N(fmt(sv(ro, r => r.value)), `wm|revonly|${g}|all`), `${fmt(ro.length)} قيد`, ro.length ? 'cau-k-bmt' : '')}
+          ${K('إيراد بانتظار المطالبة (معروف)', N(fmt(sv(ru, p => p.r.value)), `wm|revuncl|${g}|all`), `${fmt(ru.length)} مريض`)}
+          ${K('مطالبات بلا قيد إيراد', N(fmt(sv(co, c => num(c.claim_value))), `wm|claimonly|${g}|all`), `${fmt(co.length)} مطالبة`, co.length ? 'cau-k-bmt' : '')}</div>`;
+        const gapV = r2(sv(pairs, p => p.diff) + sv(ro, r => r.value) + sv(ru, p => p.r.value) - sv(co, c => num(c.claim_value)));
+        const ident = `<div class="cau-ident">الفجوة المقارَنة (إيراد − مطالَب) = <b>${fmtS(gapV)}</b> = فروق المطابَقات ${N(fmtS(sv(pairs, p => p.diff)), `wm|diff|${g}|all`)} + إيراد بلا مطالبة ${N(fmt(sv(ro, r => r.value)), `wm|revonly|${g}|all`)} + إيراد بانتظار المطالبة ${N(fmt(sv(ru, p => p.r.value)), `wm|revuncl|${g}|all`)} − مطالبات بلا إيراد ${N(fmt(sv(co, c => num(c.claim_value))), `wm|claimonly|${g}|all`)}</div>`;
+        const agg = (tbl, m, k) => ['SF', 'HIO'].filter(G).reduce((a, x) => { const o = tbl[m] && tbl[m][x]; return o ? { n: a.n + (o[k + 'N'] != null ? o[k + 'N'] : o.n), v: r2(a.v + (o[k + 'Value'] != null ? o[k + 'Value'] : o.value)) } : a; }, { n: 0, v: 0 });
+        const mset = [...new Set([...Object.keys(mo.rev), ...Object.keys(mo.clm)])].sort();
+        const sum2 = (tbl, m, f) => ['SF', 'HIO'].filter(G).reduce((a, x) => a + ((tbl[m] && tbl[m][x]) ? f(tbl[m][x]) : 0), 0);
+        const body = mset.map(m => {
+            const rv = sum2(mo.rev, m, o => o.value), rn = sum2(mo.rev, m, o => o.n), pn = sum2(mo.rev, m, o => o.pairN), pc = sum2(mo.rev, m, o => o.pairClaim), dN = sum2(mo.rev, m, o => o.diffN), dS = sum2(mo.rev, m, o => o.diff), oV = sum2(mo.rev, m, o => o.onlyValue), oN = sum2(mo.rev, m, o => o.onlyN), uV = sum2(mo.rev, m, o => o.unclValue), uN = sum2(mo.rev, m, o => o.unclN);
+            const cv = sum2(mo.clm, m, o => o.value), cn = sum2(mo.clm, m, o => o.n), kV = sum2(mo.clm, m, o => o.onlyValue), kN = sum2(mo.clm, m, o => o.onlyN);
+            const cell = (v, n, key, unit, tn) => n ? `${N(fmt(v), key)}<span class="cau-sub">${fmt(n)} ${unit}</span>` : '<span class="cau-gap mute">—</span>';
+            return `<tr><td><b>${monthAr(m)}</b></td>
+              <td class="hiu-num">${cell(rv, rn, `wm|rev|${g}|${m}`, 'قيد')}</td><td class="hiu-num">${cell(pc, pn, `wm|pair|${g}|${m}`, 'مطابَق')}</td>
+              <td class="hiu-num">${dN ? `${N(`<span class="cau-gap bad">${fmtS(r2(dS))}</span>`, `wm|diff|${g}|${m}`)}<span class="cau-sub">${fmt(dN)} مريض بفرق</span>` : (pn ? '<span class="cau-gap ok">0</span>' : '<span class="cau-gap mute">—</span>')}</td>
+              <td class="hiu-num">${cell(oV, oN, `wm|revonly|${g}|${m}`, 'بلا مطالبة')}${uN ? `<span class="cau-sub">+ بانتظار المطالبة ${N(fmt(uV), `wm|revuncl|${g}|${m}`)} (${fmt(uN)})</span>` : ''}</td>
+              <td class="hiu-num" style="border-right:2px solid #cbd5e1">${cell(cv, cn, `wm|claim|${g}|${m}`, 'مطالبة')}</td><td class="hiu-num">${cell(kV, kN, `wm|claimonly|${g}|${m}`, 'بلا قيد إيراد')}</td></tr>`;
+        }).join('');
+        const covIn = `<label style="font-size:12px;color:#475569">بداية التغطية <input type="month" class="hiu-in" style="width:auto;display:inline-block;padding:3px 6px" value="${esc(W.cov || ym(res.from))}" onchange="__ca.wlCov(this.value)"></label>${W.cov ? '<button class="hiu-btn hiu-btn-ghost" onclick="__ca.wlCov(\'\')">تلقائي</button>' : ''}`;
+        return `<div class="hiu-card"><div class="hiu-h">مطابقة قيود الإيراد بالمطالبات — مريض بمريض</div>${errs}
+          <div class="cau-chips" style="margin-bottom:8px"><span class="lbl">الجهة:</span>${chipsG}<span class="lbl" style="margin-inline-start:10px">نافذة التاريخ:</span>${chipsD}${covIn}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.wlExport()">⬇ تصدير المطابقة (Excel)</button></div>
+          ${notice('يُطابَق كل قيد إيراد في قسم العمليات (9) مع مطالبة نفس المريض (رقم قومي أو رقم قرار ثم الاسم) وتاريخ خدمتها ضمن النافذة. ما لا يطابق يُصنَّف: إيراد بلا مطالبة · إيراد لحالة معروفة لم تُطالَب بعد · مطالبة بلا إيراد. اضغط أي رقم لترى المرضى خلفه.', 'info')}
+          ${kpis}${ident}${out.length ? `<div class="hiu-sub" style="margin:6px 0">${N(fmt(out.length) + ' مطالبة', `wm|outside|${g}|all`)} (${fmt(sv(out, c => num(c.claim_value)))} ج.م) عن خدمات قبل ${dmy(res.from)} استُبعدت من المقارنة لعدم وجود إيراد تفصيلي يقابلها.</div>` : ''}
+          <div class="cau-grid-wrap"><table class="hiu-table"><thead><tr><th rowspan="2">الشهر</th><th colspan="4" style="text-align:center">حسب شهر الإيراد</th><th colspan="2" style="text-align:center;border-right:2px solid #cbd5e1">حسب شهر المطالبة</th></tr><tr><th>قيود الإيراد</th><th>مطابَق بمطالبة</th><th>فرق القيمة</th><th>إيراد بلا مطالبة</th><th style="border-right:2px solid #cbd5e1">المطالبات</th><th>مطالبات بلا إيراد</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+    }
+    function wlImportView(D) {
+        const W = state.wl, pv = W.preview, rows = D.wl || [];
+        const last = rows.reduce((m, r) => (r.updated_at && r.updated_at > m ? r.updated_at : m), '');
+        const up = `<div class="hiu-card"><div class="hiu-h">رفع ملف تفصيل قوائم الانتظار</div>
+          ${notice('ارفع ملف Excel بنفس أعمدة ملف التفصيل (case_id · sector · service_date · national_id · patient_name · claim_month · claim_value · …). السجل يُحدَّث بـ <b>case_id</b>: الجديد يُضاف، وما تغيّر (قيمة/حالة/شهر) يُحدَّث، وما لم يتغيّر يُترك. كرّر الرفع بعد كل دفعة مطالبات جديدة — لا يُحذف شيء أبداً.', 'info')}
+          <div class="hiu-toolbar"><input type="file" accept=".xlsx,.xls,.csv" onchange="__ca.wlFile(this.files[0]); this.value=''"></div>
+          <div class="hiu-sub" style="margin-top:8px">في السجل الآن: <b>${fmt(rows.length)}</b> حالة${rows.length ? ` · آخر تحديث ${esc(String(last).slice(0, 10)) || '—'}` : ''}.</div></div>`;
+        if (!pv) return up;
+        if (pv.error) return up + `<div class="hiu-card">${notice(esc(pv.error), 'bad')}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.wlCancel()">إغلاق</button></div>`;
+        const df = pv.diff, nSave = df.fresh.length + df.changed.length;
+        const kp = (l, v, c) => `<div class="hiu-kpi ${c || ''}"><div class="l">${l}</div><div class="v">${v}</div></div>`;
+        const mrows = pv.months.map(x => `<tr><td><b>${monthAr(x.m)}</b></td><td>${GROUP_AR[x.g]}</td><td class="hiu-num">${fmt(x.b.n)} · ${fmt(x.b.value)}</td><td class="hiu-num">${fmt(x.a.n)} · ${fmt(x.a.value)}</td><td class="hiu-num"><span class="cau-gap ${Math.abs(x.a.value - x.b.value) < 0.5 && x.a.n === x.b.n ? 'mute' : (x.a.value < x.b.value ? 'bad' : 'ok')}">${fmtS(r2(x.a.value - x.b.value))}</span></td></tr>`).join('');
+        const lab = { claim_value: 'القيمة', claim_month: 'شهر المطالبة', claim_status: 'حالة المطالبة', case_status: 'حالة الحالة', final_status: 'الحالة النهائية', status_bucket: 'الفئة', claim_id: 'رقم المطالبة', patient_name: 'الاسم', national_id: 'الرقم القومي', service_date: 'تاريخ الخدمة', ever_refused: 'رُفضت سابقاً', grp: 'الجهة' };
+        const chRows = df.changed.slice(0, 15).map(c => `<tr><td>${patCell(c.row.patient_name, c.row.national_id)}</td><td>${c.fields.map(f => `${lab[f] || f}: <span class="cau-sub" style="display:inline">${esc(wlNorm(f, c.before[f]) || '—')} ← ${esc(wlNorm(f, c.row[f]) || '—')}</span>`).join('<br>')}</td></tr>`).join('');
+        return up + `<div class="hiu-card"><div class="hiu-h">معاينة قبل الحفظ — ${esc(pv.fileName)}</div>
+          <div class="hiu-kpis">${kp('صفوف صالحة', fmt(pv.parsed.rows.length))}${kp('جديدة', fmt(df.fresh.length), 'cau-k-regular')}${kp('متغيّرة', fmt(df.changed.length), 'cau-k-waiting')}${kp('بلا تغيير', fmt(df.same))}${kp('مرفوضة', fmt(pv.parsed.bad.length), pv.parsed.bad.length ? 'cau-k-bmt' : '')}</div>
+          ${df.regress.length ? notice(`⚠ ${fmt(df.regress.length)} حالة كانت مطالَباً بها وأصبحت بلا مطالبة أو بقيمة أقل في الملف الجديد — تأكد أن الملف أحدث من السجل وليس أقدم.`, 'warn') : ''}${pv.parsed.dupes ? notice(`${fmt(pv.parsed.dupes)} صف مكرر لنفس case_id داخل الملف — اعتُمد الأخير.`, 'info') : ''}
+          ${mrows ? `<div class="cau-grid-wrap" style="max-height:38vh"><table class="hiu-table"><thead><tr><th>شهر المطالبة</th><th>الجهة</th><th>السجل الآن (عدد · قيمة)</th><th>بعد الحفظ</th><th>الفرق</th></tr></thead><tbody>${mrows}</tbody></table></div>` : ''}
+          ${chRows ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-weight:700;font-size:13px">أمثلة على الحالات المتغيّرة (${Math.min(15, df.changed.length)} من ${fmt(df.changed.length)})</summary><table class="hiu-table"><tbody>${chRows}</tbody></table></details>` : ''}
+          ${pv.parsed.bad.length ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-weight:700;font-size:13px;color:#b91c1c">صفوف مرفوضة (${fmt(pv.parsed.bad.length)})</summary><div class="cau-bn">${pv.parsed.bad.slice(0, 20).map(esc).join('<br>')}${pv.parsed.bad.length > 20 ? '<br>…' : ''}</div></details>` : ''}
+          <div class="hiu-toolbar" style="margin-top:12px"><button class="hiu-btn hiu-btn-ok" ${nSave ? '' : 'disabled'} onclick="__ca.wlSave()">💾 حفظ ${fmt(nSave)} حالة (${fmt(df.fresh.length)} جديدة + ${fmt(df.changed.length)} محدّثة)</button><button class="hiu-btn hiu-btn-ghost" onclick="__ca.wlCancel()">إلغاء</button></div></div>`;
     }
 
     /* ───────── TAB — chunks («التجزئة الشهرية»): revenue & claims split into regular / waiting list / BMT, plus the entry grids ───────── */
@@ -1679,6 +2000,38 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             await saveMonthlyValues(ups, dels); await afterWrite(); toast(`تم الحفظ: ${ups.length} قيمة${dels.length ? ' وحذف ' + dels.length : ''}`, 'success');
         }),
 
+        /* ── waiting-list tab ── */
+        wlSub: k => { state.wl.sub = k; paint(); },
+        wlPayer: p => { state.wl.payer = p; paint(); },
+        wlDays: d => { state.wl.days = Number(d) || 14; paint(); },
+        wlCov: v => { state.wl.cov = /^\d{4}-\d{2}$/.test(v || '') ? v : ''; paint(); },
+        wlFile: guard(async f => {
+            if (!f) return; const W = state.wl, D = state.D;
+            if (!(await ensureXLSX())) { W.preview = { error: 'مكتبة XLSX غير محمّلة (تعذّر تحميلها من cdnjs — تحقق من الاتصال)' }; return paint(); }
+            const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
+            const parsed = parseWaitingSheets(wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) })));
+            if (parsed.noHeader) W.preview = { error: 'لم أجد أعمدة ملف التفصيل — المطلوب على الأقل: case_id · sector · service_date · patient_name (الصف الأول عناوين).' };
+            else if (!parsed.rows.length) W.preview = { error: 'لا صفوف صالحة في الملف.' + (parsed.bad.length ? ' أول سبب: ' + parsed.bad[0] : '') };
+            else { const diff = wlDiff(D.wl, parsed.rows); W.preview = { fileName: f.name, parsed, diff, months: wlPreviewMonths(D.wl, diff) }; }
+            W.sub = 'imp'; paint();
+        }),
+        wlCancel: () => { state.wl.preview = null; paint(); },
+        wlSave: guard(async () => {
+            const pv = state.wl.preview; if (!pv || !pv.diff) return;
+            const rows = pv.diff.fresh.concat(pv.diff.changed.map(c => c.row)); if (!rows.length) return toast('لا شيء جديد للحفظ', 'info');
+            await saveWaitingRows(rows); state.wl.preview = null; await afterWrite();
+            toast(`تم حفظ سجل قوائم الانتظار: ${pv.diff.fresh.length} جديدة + ${pv.diff.changed.length} محدّثة`, 'success');
+        }),
+        wlExport: guard(async () => {
+            if (!(await ensureXLSX())) return toast('مكتبة XLSX غير محمّلة', 'error');
+            const D = state.D, res = wlRes(D), wb = XLSX.utils.book_new(), H = ['الجهة', 'المريض', 'الرقم القومي', 'تاريخ الخدمة', 'تاريخ الإيراد', 'الإيراد', 'المطالبة', 'الفرق', 'شهر المطالبة', 'الحالة', 'أساس المطابقة', 'ملاحظة'];
+            [['rev', 'AllRevenue'], ['pair', 'Matched'], ['diff', 'ValueDiff'], ['revonly', 'RevenueNoClaim'], ['revuncl', 'RevenueNotClaimedYet'], ['claimonly', 'ClaimNoRevenue'], ['outside', 'BeforeCoverage'], ['unclaimed', 'NotClaimedNoRevenue']].forEach(([k, name]) => {
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([H, ...wlRows(res, k, 'ALL', 'all').map(x => [GROUP_AR[x.grp], x.name, x.nid, x.sdate, x.rdate, x.rev, x.claim, x.diff, x.cmonth, x.status, x.basis, x.note])]), name);
+            });
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['case_id', 'الجهة', 'الاسم', 'الرقم القومي', 'تاريخ الخدمة', 'شهر المطالبة', 'القيمة', 'الفئة', 'الحالة النهائية', 'رقم المطالبة'], ...(D.wl || []).map(r => [r.case_id, r.grp, r.patient_name, r.national_id, dayOf(r.service_date), r.claim_month ? ym(r.claim_month) : '', r.claim_value, r.status_bucket, r.final_status, r.claim_id])]), 'Register');
+            XLSX.writeFile(wb, `waiting_list_match_${D.today}.xlsx`);
+        }),
+
         svcPayer: p => { state.svc.payer = p; paint(); },
         svcMonth: v => { state.svc.month = v; paint(); },
         exportXlsx: guard(async () => {
@@ -1711,6 +2064,6 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
         ensureCss(); ensureSection();
         if (!state.D || Date.now() - state.D.loadedAt > 30 * 60 * 1000) await reload(); else paint();
     };
-    window.ClaimsAudit = { core, state, _paint: paint, _ui: { drill, drillSafe, viewRecon, viewSvc, viewChunks, viewSettings, N } };
+    window.ClaimsAudit = { core, state, _paint: paint, _ui: { drill, drillSafe, viewRecon, viewSvc, viewChunks, viewWl, viewSettings, N } };
     window.claimsAuditReady = true;
 })();
