@@ -298,24 +298,57 @@
     }
 
     /* ── revenue ── */
-    /** (financial_category_id, department_id) → audit group. Same ids as revenue-cycle-closing.js classifyBucket:
-     *  4 = state fund, 1 = HIO, 6 = UHIA; department 9 (O.R) = waiting lists, which no claim cycle covers → OTHER. Everything else = OTHER. */
-    function groupOf(fc, dept) {
-        fc = Number(fc); dept = Number(dept);
-        if (fc === 4) return dept === 9 ? 'OTHER' : 'SF';
-        if (fc === 1) return dept === 9 ? 'OTHER' : 'HIO';
-        if (fc === 6) return 'UHIA';
-        return 'OTHER';
+    /* ── monthly CHUNKS ───────────────────────────────────────────────────────────────────────────────────
+     *  State fund and HIO revenue is split by the department the entry was submitted under (direct entries only):
+     *      department 9  (العمليات)     → «waiting list»  (own claiming pathway / own website — NOT inside the uploaded claims)
+     *      department 3  (زرع النخاع)   → «BMT»           (HIO only)
+     *      everything else              → «regular purchases»
+     *  UHIA is never split. The chunks always add up to the payer total (regular = total − waiting − bmt).      */
+    const DEPT_WAITING = 9, DEPT_BMT = 3;
+    const CHUNKS = { SF: ['regular', 'waiting'], HIO: ['regular', 'waiting', 'bmt'], UHIA: ['regular'] };
+    const CHUNK_AR = { all: 'الإجمالي', regular: 'مشتريات عادية', waiting: 'قوائم الانتظار', bmt: 'زرع النخاع' };
+    /** which (payer, sub-part) pairs may be typed by hand: legacy = the recorded old claimed figure · claimed = claims of the waiting-list / BMT pathway */
+    const MV_ALLOWED = { legacy: { SF: ['regular', 'waiting'], HIO: ['regular', 'waiting', 'bmt'], UHIA: ['regular'] }, claimed: { SF: ['waiting'], HIO: ['waiting', 'bmt'] } };
+
+    /** financial_category_id → audit group (same ids as revenue-cycle-closing.js: 4 = state fund, 1 = HIO, 6 = UHIA). Department does NOT change the group any more — it only picks the chunk. */
+    function groupOf(fc) {
+        fc = Number(fc);
+        return fc === 4 ? 'SF' : fc === 1 ? 'HIO' : fc === 6 ? 'UHIA' : 'OTHER';
     }
-    /** revenue_entries rows → { 'YYYY-MM-DD': {SF,HIO,UHIA,OTHER} }.  Cross-department rows (department ≠ sub-department) are the tracking-only twin of a direct row and are skipped (same rule as the closing ledger). */
+    /** (financial_category_id, department_id) → 'regular' | 'waiting' | 'bmt' */
+    function chunkOf(fc, dept) {
+        const g = groupOf(fc); dept = Number(dept);
+        if (g === 'SF') return dept === DEPT_WAITING ? 'waiting' : 'regular';
+        if (g === 'HIO') return dept === DEPT_WAITING ? 'waiting' : dept === DEPT_BMT ? 'bmt' : 'regular';
+        return 'regular';
+    }
+    /** revenue_entries rows → { 'YYYY-MM-DD': {SF,HIO,UHIA,OTHER, SF_waiting,HIO_waiting,HIO_bmt} }.
+     *  SF / HIO are the FULL payer totals (waiting list + BMT inside); the *_waiting / *_bmt keys are the parts of them.
+     *  Cross-department rows (department ≠ sub-department) are the tracking-only twin of a direct row and are skipped (same rule as the closing ledger). */
     function aggregateRevenue(entries) {
         const by = {};
         (entries || []).forEach(r => {
             if (r.department_id !== r.sub_department_id) return;
-            const d = dayOf(r.revenue_date); if (!d) return; const g = groupOf(r.financial_category_id, r.department_id);
-            const o = by[d] || (by[d] = { SF: 0, HIO: 0, UHIA: 0, OTHER: 0 }); o[g] = r2(o[g] + num(r.total_value));
+            const d = dayOf(r.revenue_date); if (!d) return;
+            const g = groupOf(r.financial_category_id), c = chunkOf(r.financial_category_id, r.department_id), v = num(r.total_value);
+            const o = by[d] || (by[d] = { SF: 0, HIO: 0, UHIA: 0, OTHER: 0, SF_waiting: 0, HIO_waiting: 0, HIO_bmt: 0 });
+            o[g] = r2(o[g] + v);
+            if (c === 'waiting' && (g === 'SF' || g === 'HIO')) o[g + '_waiting'] = r2(o[g + '_waiting'] + v);
+            if (c === 'bmt' && g === 'HIO') o.HIO_bmt = r2(o.HIO_bmt + v);
         });
         return by;
+    }
+    /** the same direct rows grouped month → (financial category | department): what a revenue figure is made of (drill-down) */
+    function revenueDetail(entries) {
+        const out = {};
+        (entries || []).forEach(r => {
+            if (r.department_id !== r.sub_department_id) return;
+            const m = ym(r.revenue_date); if (!m) return;
+            const k = `${Number(r.financial_category_id)}|${Number(r.department_id)}`, mo = out[m] || (out[m] = {});
+            const o = mo[k] || (mo[k] = { fc: Number(r.financial_category_id), dept: Number(r.department_id), value: 0, n: 0 });
+            o.value = r2(o.value + num(r.total_value)); o.n += Number(r.n) || 1;
+        });
+        return out;
     }
     /** months of the closing ledger that have no daily entries (the typed legacy months) enter as ONE undivided LEGACY figure on the 1st of the month */
     /** distinct revenue days per month (LEGACY pseudo-days excluded) */
@@ -333,10 +366,19 @@
         });
         return legacy.sort();
     }
+    /** revenue of a date range. SF / HIO / UHIA / OTHER / LEGACY are the headline numbers (total = their sum); `chunks` splits each payer into regular / waiting / bmt and always adds back to the payer total. */
     function sumRevenue(D, from, to) {
-        const o = { SF: 0, HIO: 0, UHIA: 0, OTHER: 0, LEGACY: 0 };
-        Object.keys(D.revenueByDay || {}).forEach(d => { if (d < from || d > to) return; const x = D.revenueByDay[d]; Object.keys(o).forEach(k => { o[k] += x[k] || 0; }); });
-        Object.keys(o).forEach(k => { o[k] = r2(o[k]); }); o.total = r2(o.SF + o.HIO + o.UHIA + o.OTHER + o.LEGACY); return o;
+        const o = { SF: 0, HIO: 0, UHIA: 0, OTHER: 0, LEGACY: 0 }, w = { SF: 0, HIO: 0, UHIA: 0 }, b = { SF: 0, HIO: 0, UHIA: 0 };
+        Object.keys(D.revenueByDay || {}).forEach(d => {
+            if (d < from || d > to) return; const x = D.revenueByDay[d];
+            Object.keys(o).forEach(k => { o[k] += x[k] || 0; });
+            w.SF += x.SF_waiting || 0; w.HIO += x.HIO_waiting || 0; b.HIO += x.HIO_bmt || 0;
+        });
+        Object.keys(o).forEach(k => { o[k] = r2(o[k]); });
+        o.total = r2(o.SF + o.HIO + o.UHIA + o.OTHER + o.LEGACY);
+        o.chunks = {};
+        GROUPS.forEach(g => { const waiting = r2(w[g]), bmt = r2(b[g]); o.chunks[g] = { regular: r2(o[g] - waiting - bmt), waiting, bmt }; });
+        return o;
     }
 
     /* ── evidence at a date ── */
@@ -381,27 +423,70 @@
      *  The attribute is decided by what the NAME mentions:
      *    UHIA                       → UHIA
      *    HIO                        → HIO  (HIO Out/InPatient = regular · HIO Waiting List · HIO BMT)
-     *    State Fund / SF            → SF   (State Fund = regular · SF Waiting List · BMT)
+     *    State Fund / SF            → SF   (State Fund = regular · SF Waiting List)
      *    Private Cash               → PRIVATE_CASH (one attribute)
      *    anything else              → PRIVATE_COMPANIES (MERSAL, contractors, Other Contractors … whatever the name) */
     function bucketClass(name) {
         const l = String(name == null ? '' : name).trim().toLowerCase();
         const sub = /waiting|انتظار/.test(l) ? 'waiting' : /bmt|زرع/.test(l) ? 'bmt' : 'regular';
         if (/uhia|تأمين\s*صحي\s*شامل|التأمين\s*الشامل/.test(l)) return { grp: 'UHIA', sub };
-        if (/(^|[^a-z])hio([^a-z]|$)|التأمين\s*الصحي/.test(l)) return { grp: 'HIO', sub };
-        /* State Fund: «State Fund», «SF Waiting List», «ICU SF», «INPATIENT SF», «INVOICES ON DASHBOARD» and a bare «BMT» (HIO BMT was caught above) */
-        if (/state\s*fund|(^|[^a-z])sf([^a-z]|$)|نفقة|invoices\s*on\s*dashboard|^bmt$/.test(l)) return { grp: 'SF', sub };
+        if (/(^|[^a-z])hio([^a-z]|$)|التأمين\s*الصحي|^bmt$/.test(l)) return { grp: 'HIO', sub };
+        /* State Fund: «State Fund», «SF Waiting List», «ICU SF», «INPATIENT SF», «INVOICES ON DASHBOARD» (a bare «BMT» is HIO's bone-marrow bucket, caught above) */
+        if (/state\s*fund|(^|[^a-z])sf([^a-z]|$)|نفقة|invoices\s*on\s*dashboard/.test(l)) return { grp: 'SF', sub };
         if (/private\s*cash|كاش|اقتصادي/.test(l)) return { grp: 'PRIVATE_CASH', sub: 'regular' };
         return { grp: 'PRIVATE_COMPANIES', sub: 'regular' };
     }
     const bucketGroup = n => { const g = bucketClass(n).grp; return (g === 'SF' || g === 'HIO' || g === 'UHIA') ? g : 'OTHER'; };
     const LEDGER_GROUPS = ['SF', 'HIO', 'UHIA', 'PRIVATE_CASH', 'PRIVATE_COMPANIES'];
-    /** closing-ledger claimed of one month split by attribute and sub-attribute (null = the ledger has no per-payer rows for that month) */
-    function ledgerBreakdown(D, m) {
-        const rows = (D.breakdown || []).filter(r => ym(r.period_month) === m); if (!rows.length) return null;
-        const o = { total: 0, buckets: {} }; LEDGER_GROUPS.forEach(g => { o[g] = { total: 0, regular: 0, waiting: 0, bmt: 0 }; });
-        rows.forEach(r => { const c = bucketClass(r.bucket_name), v = num(r.claimed_amount); o[c.grp].total += v; o[c.grp][c.sub] += v; o.total += v; o.buckets[r.bucket_name] = (o.buckets[r.bucket_name] || 0) + v; });
-        LEDGER_GROUPS.forEach(g => ['total', 'regular', 'waiting', 'bmt'].forEach(k => { o[g][k] = r2(o[g][k]); })); o.total = r2(o.total); return o;
+    /* ── manual monthly values (table audit_monthly_values) ───────────────────────────────────────────────
+     *  kind 'legacy'  = the recorded claimed figure of the OLD data, per payer + sub-part. For a payer that has typed values in a month they REPLACE
+     *                   the closing-ledger rows of that payer completely (no dependency on the closing module).
+     *  kind 'claimed' = claims of the waiting-list / BMT pathway that the uploaded claim files do not contain; they are ADDED to the month's claims. */
+    function mvIndex(rows) {
+        const o = { legacy: {}, claimed: {} };
+        (rows || []).forEach(r => {
+            const k = o[r.kind], m = ym(r.period_month); if (!k || !m || !r.grp || !r.sub) return;
+            if (!k[m]) k[m] = {}; if (!k[m][r.grp]) k[m][r.grp] = {};
+            k[m][r.grp][r.sub] = { amount: r2(r.amount), note: r.note || '', source: r.source || '', id: r.id };
+        });
+        return o;
+    }
+    /** a sub-part the payer cannot have is folded into «regular» (state fund has no BMT, UHIA / private have no sub-parts) */
+    function subFold(g, s) { return g === 'HIO' ? s : g === 'SF' ? (s === 'bmt' ? 'regular' : s) : 'regular'; }
+    function foldChunks(g, c) {
+        const o = { regular: 0, waiting: 0, bmt: 0 }; c = c || {};
+        ['regular', 'waiting', 'bmt'].forEach(s => { o[subFold(g, s)] += num(c[s]); });
+        o.regular = r2(o.regular); o.waiting = r2(o.waiting); o.bmt = r2(o.bmt); return o;
+    }
+    /** typed claims of the waiting-list / BMT pathway for one payer + month */
+    function manualClaimedExtra(D, g, m) {
+        const src = (D.mv && D.mv.claimed && D.mv.claimed[m] && D.mv.claimed[m][g]) || {}, out = { waiting: 0, bmt: 0, hasWaiting: false, hasBmt: false, rows: [] };
+        (MV_ALLOWED.claimed[g] || []).forEach(s => {
+            const x = src[s]; if (!x) return;
+            out.rows.push({ sub: s, amount: x.amount, note: x.note, source: x.source });
+            if (s === 'waiting') { out.waiting = x.amount; out.hasWaiting = true; } else { out.bmt = x.amount; out.hasBmt = true; }
+        });
+        out.total = r2(out.waiting + out.bmt); return out;
+    }
+    /** claimed figure of one month split by attribute and sub-attribute (null = nothing typed and no closing-ledger rows for that month).
+     *  Per attribute: typed legacy values (src 'manual') win over the closing-ledger rows (src 'closing').
+     *  opt.closingOnly → what the closing ledger alone holds (ignores typed values AND the «ignore closing ledger» setting). */
+    function ledgerBreakdown(D, m, opt) {
+        opt = opt || {};
+        const man = (!opt.closingOnly && D.mv && D.mv.legacy && D.mv.legacy[m]) || null;
+        const ignore = !opt.closingOnly && !!(D.settings && D.settings.ignore_closing_ledger);
+        const rows = ignore ? [] : (D.breakdown || []).filter(r => ym(r.period_month) === m);
+        const mg = man ? Object.keys(man).filter(g => GROUPS.includes(g) && Object.keys(man[g]).length) : [];
+        if (!rows.length && !mg.length) return null;
+        const o = { total: 0, buckets: {} }; LEDGER_GROUPS.forEach(g => { o[g] = { total: 0, regular: 0, waiting: 0, bmt: 0, src: '' }; });
+        rows.forEach(r => {
+            const c = bucketClass(r.bucket_name); if (mg.includes(c.grp)) return;
+            const v = num(r.claimed_amount), s = subFold(c.grp, c.sub);
+            o[c.grp].total += v; o[c.grp][s] += v; o[c.grp].src = 'closing'; o.buckets[r.bucket_name] = (o.buckets[r.bucket_name] || 0) + v;
+        });
+        mg.forEach(g => { Object.keys(man[g]).forEach(s => { const v = num(man[g][s].amount); o[g][subFold(g, s)] += v; o[g].total += v; }); o[g].src = 'manual'; });
+        LEDGER_GROUPS.forEach(g => { ['total', 'regular', 'waiting', 'bmt'].forEach(k => { o[g][k] = r2(o[g][k]); }); o.total += o[g].total; });
+        o.total = r2(o.total); return o;
     }
     /** closing-ledger claimed of one attribute in one month, ALL its sub-attributes included (null = no per-payer rows that month) */
     function ledgerClaimed(D, grp, m) { const b = ledgerBreakdown(D, m); return b ? (b[grp] ? b[grp].total : 0) : null; }
@@ -426,7 +511,7 @@
     function evalAt(D, asOf) {
         const S = D.settings || {}, from = S.window_start || '2025-06-01', cut = cutoffOf(D), incomplete = [];
         const revenue = sumRevenue(D, from, asOf), snap = snapAt(D, asOf), smc = snap ? smcTotals(snap) : null, man = manualAt(D, asOf);
-        const P = { hioLetters: 0, hioPending: 0, hioApp: 0, hioLedger: 0, uhiaLetters: 0, uhiaPending: 0, uhiaLedger: 0, pendingSF: pendingSF(D.pendingItems, asOf), manual: man };
+        const P = { hioLetters: 0, hioPending: 0, hioApp: 0, hioLedger: 0, uhiaLetters: 0, uhiaPending: 0, uhiaLedger: 0, sfWaiting: 0, hioWaiting: 0, hioBmt: 0, pendingSF: pendingSF(D.pendingItems, asOf), manual: man };
         const missing = { HIO: [], UHIA: [] };
         monthsBetween(from, asOf).forEach(m => {
             ['HIO', 'UHIA'].forEach(payer => {
@@ -435,9 +520,14 @@
                 if (lc.src === 'none') { const rv = sumRevenue(D, mStart(m), mEnd(m)); if (rv[payer] > 0 || rv.LEGACY > 0) missing[payer].push(m); }
             });
         });
+        /* claims of the waiting-list / BMT pathway (typed by hand): never added in a month whose HIO claim IS the typed legacy figure (it already contains them) */
+        monthsBetween(from, asOf).forEach(m => {
+            P.sfWaiting += manualClaimedExtra(D, 'SF', m).waiting;
+            if (letterClaimed(D, 'HIO', m).src !== 'ledger') { const xh = manualClaimedExtra(D, 'HIO', m); P.hioWaiting += xh.waiting; P.hioBmt += xh.bmt; }
+        });
         P.hioApp = appClaimedBetween(D, from, asOf);
-        ['hioLetters', 'hioPending', 'hioLedger', 'uhiaLetters', 'uhiaPending', 'uhiaLedger'].forEach(k => { P[k] = r2(P[k]); });
-        const claimed = { SF: smc ? smc.total : null, HIO: r2(P.hioLetters + P.hioPending + P.hioLedger + P.hioApp), UHIA: r2(P.uhiaLetters + P.uhiaPending + P.uhiaLedger) };
+        ['hioLetters', 'hioPending', 'hioLedger', 'uhiaLetters', 'uhiaPending', 'uhiaLedger', 'sfWaiting', 'hioWaiting', 'hioBmt'].forEach(k => { P[k] = r2(P[k]); });
+        const claimed = { SF: smc ? r2(smc.total + P.sfWaiting) : (P.sfWaiting > 0 ? P.sfWaiting : null), HIO: r2(P.hioLetters + P.hioPending + P.hioLedger + P.hioApp + P.hioWaiting + P.hioBmt), UHIA: r2(P.uhiaLetters + P.uhiaPending + P.uhiaLedger) };
         const open = { SF: r2(P.pendingSF.value + man.SF), HIO: r2(appUnclaimedAt(D, asOf) + man.HIO), UHIA: r2(man.UHIA) };
         const nonLegacy = revenue.SF + revenue.HIO + revenue.UHIA + revenue.OTHER;
         const manualShare = (S.other_share_pct !== '' && S.other_share_pct != null) ? num(S.other_share_pct) / 100 : null;
@@ -453,6 +543,10 @@
             if (snap.date_from && snap.date_from > from) incomplete.push(`لقطة SMC تبدأ من ${snap.date_from} بعد بداية الفترة ${from} — مطالبات ما قبلها غير مشمولة`);
             if (Math.round((new Date(asOf) - new Date(snap.snapshot_date)) / 86400000) > 35) incomplete.push(`أحدث لقطة SMC بتاريخ ${snap.snapshot_date} — قديمة بالنسبة لتاريخ المطابقة`);
         }
+        { const L = n => Math.round(n).toLocaleString('en-US'), ck = revenue.chunks;
+          if (ck.SF.waiting > 0 && !P.sfWaiting) incomplete.push(`نفقة الدولة — قوائم الانتظار: إيراد ${L(ck.SF.waiting)} ج.م بلا مطالبات مُدخلة (تبويب «التجزئة الشهرية») — يظهر ضمن الفجوة`);
+          if (ck.HIO.waiting > 0 && !P.hioWaiting) incomplete.push(`HIO — قوائم الانتظار: إيراد ${L(ck.HIO.waiting)} ج.م بلا مطالبات مُدخلة (تبويب «التجزئة الشهرية») — يظهر ضمن الفجوة`);
+          if (ck.HIO.bmt > 0 && !P.hioBmt) incomplete.push(`HIO — زرع النخاع: إيراد ${L(ck.HIO.bmt)} ج.م بلا مطالبات مُدخلة (تبويب «التجزئة الشهرية») — يظهر ضمن الفجوة`); }
         if (missing.HIO.length) incomplete.push('HIO: لا خطاب ولا قيمة في دفتر الإغلاق لـ ' + rng(missing.HIO));
         if (missing.UHIA.length) incomplete.push('UHIA: لا خطاب ولا قيمة في دفتر الإغلاق لـ ' + rng(missing.UHIA));
         if (D.lastRevenueDate && Math.round((new Date(asOf) - new Date(D.lastRevenueDate)) / 86400000) > 3) incomplete.push(`آخر قيد إيراد يومي ${D.lastRevenueDate} — قبل تاريخ المطابقة`);
@@ -470,16 +564,16 @@
                     if (!a) note = 'لا توجد لقطة SMC';
                     else if (!b) note = 'أول لقطة — لا يوجد أساس للمقارنة';
                     else if (a.snapshot_date === b.snapshot_date) note = 'لا توجد لقطة جديدة في هذا الشهر';
-                    else { claimed = r2(smcTotals(a).total - smcTotals(b).total); if (D.today && a.snapshot_date < e && e < D.today) note = 'آخر لقطة بتاريخ ' + a.snapshot_date; }
+                    else { claimed = r2(smcTotals(a).total - smcTotals(b).total + manualClaimedExtra(D, 'SF', m).waiting); if (D.today && a.snapshot_date < e && e < D.today) note = 'آخر لقطة بتاريخ ' + a.snapshot_date; }
                 } else if (g === 'HIO') {
-                    const lc = letterClaimed(D, 'HIO', m); claimed = r2(lc.total + appClaimedBetween(D, s, e));
+                    const lc = letterClaimed(D, 'HIO', m); claimed = r2(lc.total + appClaimedBetween(D, s, e) + (lc.src !== 'ledger' ? manualClaimedExtra(D, 'HIO', m).total : 0));
                     if (lc.src === 'none' && rv.HIO > 0 && !(cutoffOf(D) && m >= cutoffOf(D))) note = 'لا يوجد خطاب لهذا الشهر'; else if (lc.src === 'ledger') note = 'من دفتر الإغلاق';
                 } else {
                     const lc = letterClaimed(D, 'UHIA', m); claimed = lc.total;
                     if (lc.src === 'none' && rv.UHIA > 0) note = 'لا يوجد خطاب لهذا الشهر'; else if (lc.src === 'ledger') note = 'من دفتر الإغلاق';
                 }
                 const dOpen = r2(openAt(D, g, e) - openAt(D, g, pe));
-                groups[g] = { revenue: rv[g], claimed, dOpen, gap: claimed == null ? null : r2(rv[g] - claimed - dOpen), note };
+                groups[g] = { revenue: rv[g], revenueChunks: rv.chunks[g], claimed, dOpen, gap: claimed == null ? null : r2(rv[g] - claimed - dOpen), note };
             });
             return { month: m, groups, legacy: rv.LEGACY, other: rv.OTHER };
         });
@@ -513,7 +607,9 @@
     }
     const bestLag = scan => { const ok = scan.filter(s => s.r != null && s.n >= 4); return ok.length ? ok.reduce((b, s) => s.r > b.r ? s : b) : null; };
 
-    /** one row per calendar month of the audit window */
+    /** one row per calendar month of the audit window.
+     *  Per payer: revenue (+ revenueChunks) · ledgerRev / ledgerChunks (typed or closing-ledger figure, used as the revenue stand-in when the month has no daily revenue)
+     *  · claimedReg (what the claim FILES / service ledger say) · claimed (= claimedReg + typed waiting-list/BMT claims) · claimedChunks (null = nothing typed, never a fake zero). */
     function serviceMonthly(D) {
         const S = D.settings || {}, from = ym(S.window_start), cur = ym(D.today || localToday()), newM = ym(S.new_site_start || '2026-01-15');
         const sfm = {}, dq = { before: 0, future: 0 };
@@ -529,15 +625,22 @@
         const rows = monthsBetween(from, cur).map(m => {
             const rev = sumRevenue(D, mStart(m), mEnd(m)), hasDaily = daily.has(m), x = sfm[m];
             const lb = ledgerBreakdown(D, m);
-            /* months with no daily revenue: the revenue side is the closing ledger's claimed figure of the SAME attribute (its waiting-list / BMT sub-attributes included) */
-            const mk = (g, claimed, src, extra) => ({ revenue: hasDaily ? rev[g] : null, ledgerRev: (!hasDaily && lb) ? lb[g].total : null, ledgerSub: lb ? lb[g] : null, claimed, src, legacy: ledgerClaimed(D, g, m), ...(extra || {}) });
+            const mk = (g, claimedReg, src, useEx, extra) => {
+                const ex = useEx ? manualClaimedExtra(D, g, m) : null, cc = { regular: claimedReg, waiting: null, bmt: null };
+                if (ex) { if (ex.hasWaiting) cc.waiting = ex.waiting; if (ex.hasBmt) cc.bmt = ex.bmt; }
+                return {
+                    revenue: hasDaily ? rev[g] : null, revenueChunks: hasDaily ? rev.chunks[g] : null,
+                    ledgerRev: (!hasDaily && lb) ? lb[g].total : null, ledgerChunks: lb ? foldChunks(g, lb[g]) : null, ledgerSub: lb ? lb[g] : null,
+                    claimedReg, claimed: claimedReg == null ? null : r2(claimedReg + (ex ? ex.total : 0)), claimedChunks: cc, src, legacy: ledgerClaimed(D, g, m), ...(extra || {}),
+                };
+            };
             const lcH = letterClaimed(D, 'HIO', m), lcU = letterClaimed(D, 'UHIA', m);
             const hioClaim = lcH.src === 'letter' ? lcH.total : (lcH.src === 'app' ? appClaimedBetween(D, mStart(m), mEnd(m)) : null);
             return {
                 month: m, site: m < newM ? 'old' : m === newM ? 'mixed' : 'new', hasDaily, current: m === cur, legacyRevenue: rev.LEGACY || 0, other: hasDaily ? rev.OTHER : null, ledger: lb,
-                SF: mk('SF', hasSF && x ? r2(x.v) : null, 'service-ledger', x ? { low: r2(Math.min(x.v, x.main)), high: r2(Math.max(x.v, x.main)), drug: r2(x.drug), service: r2(x.service), receipts: x.receipts } : {}),
-                HIO: mk('HIO', hioClaim, lcH.src === 'letter' ? 'files' : lcH.src === 'app' ? 'app' : 'none', { dispensed: r2(appDisp[m] || 0) }),
-                UHIA: mk('UHIA', lcU.src === 'letter' ? lcU.total : null, lcU.src === 'letter' ? 'files' : 'none'),
+                SF: mk('SF', hasSF && x ? r2(x.v) : null, 'service-ledger', true, x ? { low: r2(Math.min(x.v, x.main)), high: r2(Math.max(x.v, x.main)), drug: r2(x.drug), service: r2(x.service), receipts: x.receipts } : {}),
+                HIO: mk('HIO', hioClaim, lcH.src === 'letter' ? 'files' : lcH.src === 'app' ? 'app' : 'none', lcH.src !== 'ledger', { dispensed: r2(appDisp[m] || 0) }),
+                UHIA: mk('UHIA', lcU.src === 'letter' ? lcU.total : null, lcU.src === 'letter' ? 'files' : 'none', false),
             };
         });
         rows.dq = dq; return rows;
@@ -569,7 +672,7 @@
     function sfDailySeries(D, from, to) {
         const led = {}; (D.sfDaily || []).forEach(r => { const d = dayOf(r.service_date); led[d] = (led[d] || 0) + num(r.value); });
         const days = []; for (let d = from; d <= to; d = addDay(d, 1)) days.push(d);
-        return days.map(d => ({ day: d, rev: (D.revenueByDay && D.revenueByDay[d] && D.revenueByDay[d].SF != null) ? D.revenueByDay[d].SF : null, led: r2(led[d] || 0), dow: new Date(d + 'T12:00:00Z').getUTCDay() }));
+        return days.map(d => ({ day: d, rev: (D.revenueByDay && D.revenueByDay[d] && D.revenueByDay[d].SF != null) ? r2(D.revenueByDay[d].SF - (D.revenueByDay[d].SF_waiting || 0)) : null, led: r2(led[d] || 0), dow: new Date(d + 'T12:00:00Z').getUTCDay() }));
     }
     /** revenue on day t against service on day t-k (revenue posted k days AFTER the service) */
     function dailyLag(series, maxLag) {
@@ -585,11 +688,73 @@
         return { snap, dash: t.total, ledgerTo: r2(a), ledgerAll: r2(b), diff: r2(a - t.total), pct: t.total ? (a - t.total) / t.total : null, from: ns, to };
     }
 
+    /* ── chunk views over the service-month rows ─────────────────────────────────────────────────────────── */
+    /** tiny per-dataset cache (cleared whenever D._memo is reset: after a reload or a save) */
+    function memo(D, key, fn) { const M = D._memo || (D._memo = {}); return Object.prototype.hasOwnProperty.call(M, key) ? M[key] : (M[key] = fn()); }
+    /** rows of serviceMonthly() seen through one chunk ('regular' | 'waiting' | 'bmt'; 'all' = unchanged). A payer without that chunk shows 0 revenue / 0 claimed, so «ALL payers» still adds up. */
+    function projectRows(rows, sub) {
+        if (!sub || sub === 'all') return rows;
+        const out = rows.map(r => {
+            const o = { ...r };
+            GROUPS.forEach(g => {
+                const P = r[g], ok = CHUNKS[g].includes(sub);
+                o[g] = { ...P,
+                    revenue: P.revenue == null ? null : (ok ? num(P.revenueChunks && P.revenueChunks[sub]) : 0),
+                    ledgerRev: P.ledgerRev == null ? null : (ok ? num(P.ledgerChunks && P.ledgerChunks[sub]) : 0),
+                    legacy: P.ledgerChunks ? (ok ? P.ledgerChunks[sub] : 0) : P.legacy,
+                    claimed: ok ? (P.claimedChunks ? P.claimedChunks[sub] : null) : 0 };
+            });
+            return o;
+        });
+        out.dq = rows.dq; return out;
+    }
+    /** month series of one payer + chunk: rev (daily revenue) · led (typed/closing stand-in when no daily revenue) · claimed · gap = (rev ?? led) − claimed */
+    function chunkSeries(rows, g, sub) {
+        return projectRows(rows, sub).map(r => {
+            const P = r[g], base = P.revenue != null ? P.revenue : P.ledgerRev, claimed = P.claimed;
+            return { month: r.month, current: r.current, hasDaily: r.hasDaily, rev: P.revenue, led: P.ledgerRev, claimed, gap: (base != null && claimed != null) ? r2(base - claimed) : null };
+        });
+    }
+
+    /* ── pasting monthly figures from Excel ──────────────────────────────────────────────────────────────── */
+    const latinDigits = s => String(s).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+    /** 2025-07 · 2025-07-15 · 07/2025 · 15/07/2025 · Jul 2025 · يوليو 2025 · Excel serial · Date → 'YYYY-MM' ('' when it is not a month) */
+    function parseMonthCell(v) {
+        if (v == null || v === '') return '';
+        if (v instanceof Date) { const s = toISODate(v); return s ? s.slice(0, 7) : ''; }
+        if (typeof v === 'number') { const s = toISODate(v); return s ? s.slice(0, 7) : ''; }
+        const s = latinDigits(String(v)).trim(), okM = x => x >= 1 && x <= 12;
+        let m = /^(\d{4})[-\/.](\d{1,2})(?:[-\/.]\d{1,2})?$/.exec(s); if (m) return okM(+m[2]) ? `${m[1]}-${pad(+m[2])}` : '';
+        m = /^(\d{1,2})[-\/.](\d{4})$/.exec(s); if (m) return okM(+m[1]) ? `${m[2]}-${pad(+m[1])}` : '';
+        m = /^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})$/.exec(s); if (m) return okM(+m[2]) ? `${m[3]}-${pad(+m[2])}` : '';
+        if (/^\d{5}(\.\d+)?$/.test(s)) { const t = toISODate(Number(s.split('.')[0])); return t ? t.slice(0, 7) : ''; }
+        const yr = /(20\d\d)/.exec(s), ms = monthsInLabel(s);
+        return (yr && ms.length) ? `${yr[1]}-${pad(ms[0])}` : '';
+    }
+    /** pasted lines "month ⇥ v1 ⇥ v2 …" → { rows:[{month, vals:[number|null × ncols]}], bad:[lines or cells that were not understood] }. Empty / «-» cells = null (left as they are). */
+    function parseMonthlyPaste(text, ncols) {
+        const rows = [], bad = [], last = {};
+        String(text == null ? '' : text).split(/\r?\n/).forEach(raw => {
+            if (!raw.trim()) return;
+            const cells = (/\t/.test(raw) ? raw.split('\t') : raw.split(';')).map(c => c.trim()), month = parseMonthCell(cells[0]);
+            if (!month) { bad.push(raw.trim()); return; }
+            const vals = [];
+            for (let i = 1; i <= ncols; i++) {
+                const c = cells[i]; if (c == null || c === '' || /^[-–—]+$/.test(c)) { vals.push(null); continue; }
+                const t = latinDigits(c).replace(/[,\s\u066C\u00A0]/g, '').replace(/\u066B/g, '.');
+                if (/^-?\d+(\.\d+)?$/.test(t)) vals.push(r2(Number(t))); else { vals.push(null); bad.push(`${month}: «${c}»`); }
+            }
+            if (last[month] != null) rows[last[month]] = { month, vals }; else { last[month] = rows.length; rows.push({ month, vals }); }
+        });
+        return { rows, bad };
+    }
+
     const core = {
         num, r2, dayOf, localToday, ym, addM, mStart, mEnd, monthsBetween, toISODate, grossOf, GROUPS, GROUP_AR,
         SMC_STAGES, parseSmcDashboardHtml, parseSmcSumPage, parseSmcHar, buildSnapshot, smcTotals, smcCollectorSource,
         parsePastedLines, parseUhiaSheets, parseHioCombined, batchCounts, batchTotal, batchChecks,
         groupOf, bucketClass, bucketGroup, ledgerBreakdown, LEDGER_GROUPS, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
+        DEPT_WAITING, DEPT_BMT, CHUNKS, CHUNK_AR, MV_ALLOWED, chunkOf, subFold, foldChunks, revenueDetail, mvIndex, manualClaimedExtra, memo, projectRows, chunkSeries, parseMonthCell, parseMonthlyPaste,
     };
     
 
@@ -597,7 +762,7 @@
      *  DATA LAYER
      * ═════════════════════════════════════════════════════════════════════════ */
     const hdrs = () => (window.getHeaders ? window.getHeaders() : {});
-    const DEFAULTS = { window_start: '2025-06-01', hi_app_cutoff: '', closed_through: '', other_share_pct: '', tolerance_pct: 2, min_revenue_days: 15, new_site_start: '2026-01-15', opening: { SF: 0, HIO: 0, UHIA: 0 }, accepted: null };
+    const DEFAULTS = { window_start: '2025-06-01', hi_app_cutoff: '', closed_through: '', other_share_pct: '', tolerance_pct: 2, min_revenue_days: 15, new_site_start: '2026-01-15', opening: { SF: 0, HIO: 0, UHIA: 0 }, accepted: null, ignore_closing_ledger: false };
     const isMissingTable = e => { const t = JSON.stringify(e && e.response && e.response.data || '') + String(e && e.message || ''); return (e && e.response && e.response.status === 404) || /PGRST205|42P01|Could not find the table|does not exist/i.test(t); };
 
     async function getAll(path, { pageSize = 1000, conc = 4 } = {}) {
@@ -627,17 +792,18 @@
     async function refreshAudit() {
         const D = state.D, errs = {};
         const g = (n, p) => getAll(p).catch(e => { errs[n] = e; return null; });
-        const [st, sn, ba, li, bl] = await Promise.all([g('audit_settings', 'audit_settings?select=key,value&key=eq.main'), g('audit_smc_snapshots', 'audit_smc_snapshots?select=*&order=snapshot_date.asc'), g('audit_claim_batches', 'audit_claim_batches?select=*&order=claim_month.asc,id.asc'), g('audit_claim_lines', 'audit_claim_lines?select=batch_id,amount,flag&order=id.asc'), g('audit_manual_balances', 'audit_manual_balances?select=*&order=as_of.asc')]);
+        const [st, sn, ba, li, bl, mvr] = await Promise.all([g('audit_settings', 'audit_settings?select=key,value&key=eq.main'), g('audit_smc_snapshots', 'audit_smc_snapshots?select=*&order=snapshot_date.asc'), g('audit_claim_batches', 'audit_claim_batches?select=*&order=claim_month.asc,id.asc'), g('audit_claim_lines', 'audit_claim_lines?select=batch_id,amount,flag&order=id.asc'), g('audit_manual_balances', 'audit_manual_balances?select=*&order=as_of.asc'), g('mv', 'audit_monthly_values?select=*&order=period_month.asc')]);
         if (st) { D.rawSettings = (st[0] && st[0].value) || {}; D.settings = withCutoff(mergeSettings(D.rawSettings), D.claims); }
         if (sn) D.snaps = sn; if (bl) D.balances = bl; if (ba && li) D.batches = joinBatchLines(ba, li);
-        Object.assign(D.errors, errs); cacheClear();
+        if (mvr) { D.mvRows = mvr; D.mv = mvIndex(mvr); delete D.errors.mv; }
+        Object.assign(D.errors, errs); D._memo = {}; cacheClear();
     }
     /* ── light-weight loading ──────────────────────────────────────────────────────────────────────────────
      *  1. revenue_entries and purchases are NOT downloaded row by row any more: the database sums them (RPCs of migration v5)
      *     and only a few thousand grouped rows travel. If the RPCs are not installed yet the old row-by-row path is used.
      *  2. the whole source bundle is cached in localStorage for 20 minutes (same day only): re-opening the module or reloading the page
      *     costs no request at all. «Refresh all sources» (or saving something) bypasses / clears the cache. */
-    const CACHE_KEY = 'claimsAudit.cache.v2', CACHE_TTL = 20 * 60 * 1000;
+    const CACHE_KEY = 'claimsAudit.cache.v3', CACHE_TTL = 20 * 60 * 1000;
     const cacheClear = () => { try { localStorage.removeItem(CACHE_KEY); } catch (_) { } };
     function cacheRead() { try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.today === localToday() && Date.now() - c.at < CACHE_TTL) return c; } catch (_) { } return null; }
     function cacheWrite(raw, R) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), today: localToday(), raw, R })); } catch (_) { cacheClear(); } }
@@ -666,6 +832,9 @@
                 sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
                 claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
                 pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
+                mv: () => getAll('audit_monthly_values?select=*&order=period_month.asc'),
+                depts: () => getAll('departments?select=id,name_ar').catch(() => []),
+                fcats: () => getAll('financial_categories?select=id,category_name').catch(() => []),
             };
             const names = Object.keys(jobs); let done = 0;
             const res = await Promise.allSettled(names.map(n => jobs[n]().then(v => { onProgress && onProgress(++done, names.length, n); return v; })));
@@ -676,7 +845,9 @@
         D.sfDaily = R.sfdaily || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
-        D.revenueByDay = aggregateRevenue(R.entries); D.entryCount = (R.entries || []).reduce((s, r) => s + (Number(r.n) || 1), 0);
+        D.mvRows = R.mv || []; D.mv = mvIndex(D.mvRows);
+        D.depts = {}; (R.depts || []).forEach(x => { D.depts[x.id] = x.name_ar; }); D.fcats = {}; (R.fcats || []).forEach(x => { D.fcats[x.id] = String(x.category_name || '').trim(); });
+        D.revenueByDay = aggregateRevenue(R.entries); D.revDetail = revenueDetail(R.entries); D.entryCount = (R.entries || []).reduce((s, r) => s + (Number(r.n) || 1), 0);
         D.legacyMonths = addLegacy(D.revenueByDay, R.periods, settings.min_revenue_days, ym(today));
         D.batches = joinBatchLines(R.batches, R.lines);
         D.pendingItems = []; R.pending.forEach(o => (o.items || []).forEach(it => D.pendingItems.push({ total_value: it.total_value, dispensing_date: it.dispensing_date, order_dispensing_date: o.dispensing_date, created_at: o.created_at, order_status: o.status, completed_at: o.completed_at, decree: o.decree_number })));
@@ -704,6 +875,13 @@
         return id;
     }
 
+    /** typed monthly values: upserts + deletes (an emptied cell deletes its row). ups: {m:'YYYY-MM', kind, g, s, amount} · dels: {m, kind, g, s} */
+    async function saveMonthlyValues(ups, dels) {
+        const now = new Date().toISOString();
+        for (let i = 0; i < ups.length; i += 200) await write('post', 'audit_monthly_values?on_conflict=period_month,kind,grp,sub', ups.slice(i, i + 200).map(u => ({ period_month: mStart(u.m), kind: u.kind, grp: u.g, sub: u.s, amount: u.amount, source: 'manual', updated_at: now })), 'resolution=merge-duplicates,return=minimal');
+        for (let i = 0; i < dels.length; i += 6) await Promise.all(dels.slice(i, i + 6).map(d => write('delete', `audit_monthly_values?period_month=eq.${mStart(d.m)}&kind=eq.${d.kind}&grp=eq.${d.g}&sub=eq.${d.s}`)));
+    }
+
     /* ═════════════════════════════════════════════════════════════════════════
      *  UI
      * ═════════════════════════════════════════════════════════════════════════ */
@@ -714,7 +892,7 @@
     const monthAr = k => { const [y, m] = String(k).split('-'); return `${['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'][Number(m)] || m} ${y}`; };
     const toast = (m, t) => (window.showToast ? window.showToast(m, t || 'info') : console.log(m));
     const tone = (gap, base) => { if (gap == null) return 'mute'; const a = Math.abs(gap), tol = Math.max(5000, 0.02 * Math.abs(base || 0)); return a <= tol ? 'ok' : a <= 3 * tol ? 'warn' : 'bad'; };
-    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '' } };
+    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false } };
 
     const CSS = `
     .cau-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
@@ -728,7 +906,35 @@
     .cau-ind{padding-right:22px!important;color:#334155}
     .cau-grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
     .cau-pre{direction:ltr;text-align:left;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;background:#0f172a;color:#e2e8f0;border-radius:10px;padding:10px;max-height:120px;overflow:auto;word-break:break-all}
-    textarea.hiu-in{min-height:90px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}`;
+    textarea.hiu-in{min-height:90px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+    .cau-n{cursor:pointer;border-bottom:1px dashed #94a3b8;border-radius:4px;padding:0 2px;transition:background .12s}
+    .cau-n:hover{background:#eef2ff;border-bottom-color:#6366f1}
+    .cau-n.on{background:#e0e7ff;color:#3730a3;border-bottom:1px solid #6366f1}
+    .cau-bd{display:block;margin:6px 0 4px;padding:8px 10px;background:#f8fafc;border:1px solid #c7d2fe;border-right:3px solid #6366f1;border-radius:10px;font-size:12px;font-weight:400;color:#334155;text-align:right;white-space:normal;min-width:260px;max-width:560px;line-height:1.55;box-shadow:0 2px 8px rgba(15,23,42,.06);animation:cauIn .14s ease-out}
+    @keyframes cauIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+    .cau-bd-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;color:#3730a3;font-size:12px}
+    .cau-x{border:0;background:#e2e8f0;border-radius:6px;cursor:pointer;width:22px;height:22px;line-height:22px;font-size:11px;color:#475569;flex:none}.cau-x:hover{background:#fecaca;color:#991b1b}
+    .cau-bt{width:100%;border-collapse:collapse}
+    .cau-bt td{padding:3px 4px;border-bottom:1px dashed #e2e8f0;vertical-align:top}
+    .cau-bt tr.t td{font-weight:800;border-top:1px solid #94a3b8;background:#eef2ff}
+    .cau-bt tr.c td{color:#475569;background:#f1f5f9}
+    .cau-bn{margin-top:6px;color:#64748b;line-height:1.7;font-size:11.5px}
+    .cau-bd .cau-sub{font-size:10.5px}
+    .cau-mini{font-size:11px;color:#64748b;margin-top:2px;line-height:1.7}
+    .cau-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-inline-end:6px;vertical-align:middle;background:#94a3b8}
+    .cau-dot.regular{background:#3b82f6}.cau-dot.waiting{background:#f59e0b}.cau-dot.bmt{background:#8b5cf6}.cau-dot.all{background:#0f172a}
+    .cau-chunk td{font-size:12px;color:#475569}
+    .cau-k-regular{border-top:3px solid #3b82f6}.cau-k-waiting{border-top:3px solid #f59e0b}.cau-k-bmt{border-top:3px solid #8b5cf6}.cau-k-all{border-top:3px solid #0f172a}
+    .cau-th-regular{box-shadow:inset 0 -3px 0 #3b82f6}.cau-th-waiting{box-shadow:inset 0 -3px 0 #f59e0b}.cau-th-bmt{box-shadow:inset 0 -3px 0 #8b5cf6}.cau-th-all{box-shadow:inset 0 -3px 0 #0f172a}
+    .cau-trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 8px;font-size:12px;min-width:250px}
+    .cau-trio>div{display:flex;flex-direction:column}.cau-trio i{font-style:normal;font-size:10px;color:#94a3b8}.cau-trio .cau-bd{grid-column:1/-1}
+    .cau-grid-wrap{overflow-x:auto;max-height:70vh;border:1px solid #e2e8f0;border-radius:12px}
+    .cau-grid-wrap thead th{position:sticky;top:0;z-index:2;background:#f8fafc}
+    .cau-inp{width:118px;min-width:96px;text-align:left;direction:ltr;padding:5px 7px!important}
+    .cau-inp.dirty{background:#fef9c3!important;border-color:#f59e0b!important}
+    .cau-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+    .cau-chips .lbl{font-size:11px;color:#64748b;margin-inline-end:2px}
+    .cau-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#475569;margin:2px 0 10px}`;
     function ensureCss() { try { if (window.HIUI && window.HIUI.ensureStyles) window.HIUI.ensureStyles(); } catch (_) { } if (document.getElementById('cauStyles')) return; const s = document.createElement('style'); s.id = 'cauStyles'; s.textContent = CSS; document.head.appendChild(s); }
     const root = () => document.getElementById('claimsAuditSection');
     const B = (text, t) => `<span class="hiu-badge ${t || 'mute'}">${esc(text)}</span>`;
@@ -736,19 +942,19 @@
 
     function paint() {
         const el = root(); if (!el) return; const D = state.D;
-        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
+        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
         el.innerHTML = `<div class="hiu-page">
             <div class="hiu-head"><div><div class="hiu-title">مطابقة المطالبات بالإيرادات</div><div class="hiu-sub">Claims ⇄ Revenue audit — الإيراد = المطالب به + غير المطالب به (+ جهات الكاش)</div></div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="hiu-btn hiu-btn-ghost" onclick="__ca.reload()" ${state.busy ? 'disabled' : ''}>↻ تحديث كل المصادر</button><button class="hiu-btn hiu-btn-ghost" onclick="__ca.exportXlsx()" ${D ? '' : 'disabled'}>⬇ Excel</button></div></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="hiu-btn hiu-btn-ghost" onclick="__ca.reload()" ${state.busy ? 'disabled' : ''}>↻ تحديث كل المصادر</button>${state.open.size ? `<button class="hiu-btn hiu-btn-ghost" onclick="__ca.drAll()">▴ إخفاء كل التفاصيل (${state.open.size})</button>` : ''}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.exportXlsx()" ${D ? '' : 'disabled'}>⬇ Excel</button></div></div>
             ${state.busy ? `<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">${esc(state.loadMsg || 'جاري التحميل...')}</div></div></div>` : D ? `
               ${migrationNotice(D)}${freshness(D)}
               <div class="cau-tabs">${tabs.map(([k, t]) => `<button class="hiu-chip ${state.tab === k ? 'active' : ''}" onclick="__ca.tab('${k}')">${t}</button>`).join('')}</div>
-              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
+              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
           </div>${state.linesModal ? linesModalHtml() : ''}`;
     }
     function migrationNotice(D) {
         const missing = ['audit_settings', 'audit_smc_snapshots', 'audit_claim_batches', 'audit_claim_lines', 'audit_manual_balances'].filter(t => D.errors[t] && isMissingTable(D.errors[t]));
-        const other = Object.keys(D.errors).filter(k => !missing.includes(k));
+        const other = Object.keys(D.errors).filter(k => !missing.includes(k) && !(k === 'mv' && isMissingTable(D.errors.mv)));
         return (missing.length ? notice(`الجداول التالية غير موجودة: <b dir="ltr">${missing.join(', ')}</b> — شغّل ملف <b dir="ltr">claims-audit-migration.sql</b> مرة واحدة في Supabase.`, 'bad') : '')
             + (other.length ? notice('تعذّر تحميل: ' + other.map(k => `<b dir="ltr">${esc(k)}</b> (${esc((D.errors[k].response && D.errors[k].response.status) || D.errors[k].message || '')})`).join('، ') + ' — النتائج التي تعتمد عليها ناقصة.', 'warn') : '');
     }
@@ -773,8 +979,9 @@
     /* ───────── TAB 1 — reconciliation ───────── */
     function viewRecon(D) {
         const S = D.settings, asOf = state.asOf || D.today, E = evalAt(D, asOf);
-        const tr = (label, val, sub, cls) => `<tr class="${cls || ''}"><td class="${cls ? '' : 'cau-ind'}">${label}${sub ? `<span class="cau-sub">${sub}</span>` : ''}</td><td class="hiu-num" style="text-align:left">${val == null ? '<span class="cau-gap mute">لا يوجد مصدر</span>' : fmt(val)}</td></tr>`;
+        const tr = (label, val, sub, cls, key) => `<tr class="${cls || ''}"><td class="${cls ? '' : 'cau-ind'}">${label}${sub ? `<span class="cau-sub">${sub}</span>` : ''}</td><td class="hiu-num" style="text-align:left">${val == null ? '<span class="cau-gap mute">لا يوجد مصدر</span>' : (key ? N(fmt(val), key) : fmt(val))}</td></tr>`;
         const sm = E.smc, P = E.parts;
+        const trc = (g, c) => `<tr class="cau-chunk"><td class="cau-ind"><span class="cau-dot ${c}"></span>${CHUNK_AR[c]}</td><td class="hiu-num" style="text-align:left">${N(fmt(E.revenue.chunks[g][c]), 'cu|revc|' + g + '.' + c)}</td></tr>`;
         const explain = E.gap > 0 ? `إيراد مسجّل بقيمة <b>${fmt(E.gap)}</b> لا تقابله مطالبة ولا رصيد مفتوح: خدمات لم تُفوتر/تُسجَّل في مصدرها، أو مطالبات غير مدخلة في الوحدة.`
             : E.gap < 0 ? `المطالبات والأرصدة المفتوحة تزيد عن الإيراد بقيمة <b>${fmt(-E.gap)}</b>: مطالبات تخص خدمات قبل بداية الفترة، أو مكررة، أو إيراد غير مسجّل.` : 'لا فرق.';
         const closed = S.closed_through, acc = S.accepted;
@@ -786,26 +993,30 @@
             <div class="hiu-field" style="min-width:auto"><label class="hiu-lbl">&nbsp;</label><button class="hiu-btn hiu-btn-primary" onclick="__ca.acceptClose()">✔ اعتماد هذا الإغلاق</button></div></div>
           ${acc ? notice(`<b>الإغلاق معتمد حتى ${monthAr(S.closed_through)}</b> — فرق مقبول ${fmtS(acc.gap)} ج.م (${dmy(acc.at)}). ${esc(acc.note || '')}`, 'ok') : notice('لم يُعتمد إغلاق للماضي بعد. راجع الجدول، فسّر الفرق، ثم اعتمده — بعدها تُطابَق الأشهر الجديدة شهراً بشهر.', 'info')}
           ${E.incomplete.map(m => notice('⚠ ' + esc(m), 'warn')).join('')}
-          <div class="hiu-kpis"><div class="hiu-kpi"><div class="l">إجمالي الإيراد</div><div class="v">${fmt(E.revenue.total)}</div><div class="s">${dmy(S.window_start)} ← ${dmy(asOf)}</div></div>
-            <div class="hiu-kpi"><div class="l">إجمالي المفسَّر بالمصادر</div><div class="v">${fmt(E.evidence)}</div><div class="s">مطالب + مفتوح + جهات أخرى</div></div>
-            <div class="hiu-kpi"><div class="l">الفجوة</div><div class="v cau-gap ${E.status}">${fmtS(E.gap)}</div><div class="s">${(E.gapPct * 100).toFixed(2)}% من الإيراد</div></div>
+          <div class="hiu-kpis"><div class="hiu-kpi"><div class="l">إجمالي الإيراد</div><div class="v">${N(fmt(E.revenue.total), 'cu|rev|total')}</div><div class="s">${dmy(S.window_start)} ← ${dmy(asOf)}</div></div>
+            <div class="hiu-kpi"><div class="l">إجمالي المفسَّر بالمصادر</div><div class="v">${N(fmt(E.evidence), 'cu|ev')}</div><div class="s">مطالب + مفتوح + جهات أخرى</div></div>
+            <div class="hiu-kpi"><div class="l">الفجوة</div><div class="v cau-gap ${E.status}">${N(fmtS(E.gap), 'cu|gap')}</div><div class="s">${(E.gapPct * 100).toFixed(2)}% من الإيراد</div></div>
             <div class="hiu-kpi"><div class="l">تغطية الجهات المُطالَب بها</div><div class="v">${E.revenue.total ? ((E.revenue.SF + E.revenue.HIO + E.revenue.UHIA) / (E.revenue.total - E.revenue.LEGACY || 1) * 100).toFixed(1) : '—'}%</div><div class="s">نفقة + HIO + UHIA من الأشهر الموزّعة</div></div></div>
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><tbody>
-            <tr class="cau-sec"><td colspan="2">الإيراد (النظام)</td></tr>
-            ${tr('نفقة الدولة', E.revenue.SF)}${tr('التأمين الصحي HIO', E.revenue.HIO)}${tr('التأمين الشامل UHIA', E.revenue.UHIA)}${tr('جهات أخرى (كاش/متعاقدين)', E.revenue.OTHER)}
-            ${E.revenue.LEGACY ? tr('إجماليات الأشهر القديمة (دفتر الإغلاق — بدون توزيع)', E.revenue.LEGACY, D.legacyMonths.length + ' شهر بلا قيود يومية') : ''}
-            ${tr('إجمالي الإيراد', E.revenue.total, '', 'cau-total')}
+            <tr class="cau-sec"><td colspan="2">الإيراد (النظام) — قيود مباشرة فقط · اضغط أي رقم لترى مصدره</td></tr>
+            ${tr('نفقة الدولة', E.revenue.SF, 'مجزّأ حسب القسم: قوائم الانتظار = العمليات (9)', '', 'cu|rev|SF')}${trc('SF', 'waiting')}${trc('SF', 'regular')}
+            ${tr('التأمين الصحي HIO', E.revenue.HIO, 'قوائم الانتظار = العمليات (9) · زرع النخاع = (3)', '', 'cu|rev|HIO')}${trc('HIO', 'waiting')}${trc('HIO', 'bmt')}${trc('HIO', 'regular')}
+            ${tr('التأمين الشامل UHIA', E.revenue.UHIA, '', '', 'cu|rev|UHIA')}${tr('جهات أخرى (كاش/متعاقدين)', E.revenue.OTHER, '', '', 'cu|rev|OTHER')}
+            ${E.revenue.LEGACY ? tr('إجماليات الأشهر القديمة (دفتر الإغلاق — بدون توزيع)', E.revenue.LEGACY, D.legacyMonths.length + ' شهر بلا قيود يومية', '', 'cu|rev|LEGACY') : ''}
+            ${tr('إجمالي الإيراد', E.revenue.total, '', 'cau-total', 'cu|rev|total')}
             <tr class="cau-sec"><td colspan="2">المطالب به — دليل مستقل</td></tr>
-            ${tr('نفقة الدولة — قيد المراجعة', sm && sm.review, sm ? 'لقطة SMC ' + dmy(E.snap.snapshot_date) : 'لا توجد لقطة')}${tr('نفقة الدولة — بالحسابات (تم الصرف، غير مسدد)', sm && sm.accounts)}${tr('نفقة الدولة — لم تُرسل بعد', sm && sm.unsent)}${tr('نفقة الدولة — مرتجعة للمستشفى', sm && sm.returned, 'تحتاج تصحيح وإعادة إرسال')}${tr('نفقة الدولة — مسدّدة', sm && sm.paid)}
-            ${tr('التأمين الصحي — خطابات (قبل التطبيق)', P.hioLetters, 'قبل ' + (S.hi_app_cutoff ? monthAr(S.hi_app_cutoff) : '—'))}${tr('التأمين الصحي — مطالبات يدوية بانتظار التسليم', P.hioPending)}${tr('التأمين الصحي — مطالبات التطبيق (إجمالي قبل الخصم)', P.hioApp)}
-            ${tr('التأمين الشامل — خطابات', P.uhiaLetters)}${P.hioLedger || P.uhiaLedger ? tr('HIO + UHIA — أشهر بلا خطابات (من دفتر الإغلاق)', P.hioLedger + P.uhiaLedger, 'HIO ' + fmt(P.hioLedger) + ' · UHIA ' + fmt(P.uhiaLedger) + ' — من monthly_revenue_claimed_breakdown') : ''}${P.uhiaPending ? tr('التأمين الشامل — بانتظار التسليم', P.uhiaPending) : ''}
+            ${tr('نفقة الدولة — قيد المراجعة', sm && sm.review, sm ? 'لقطة SMC ' + dmy(E.snap.snapshot_date) : 'لا توجد لقطة', '', sm ? 'cu|smc|review' : '')}${tr('نفقة الدولة — بالحسابات (تم الصرف، غير مسدد)', sm && sm.accounts, '', '', sm ? 'cu|smc|accounts' : '')}${tr('نفقة الدولة — لم تُرسل بعد', sm && sm.unsent, '', '', sm ? 'cu|smc|unsent' : '')}${tr('نفقة الدولة — مرتجعة للمستشفى', sm && sm.returned, 'تحتاج تصحيح وإعادة إرسال', '', sm ? 'cu|smc|returned' : '')}${tr('نفقة الدولة — مسدّدة', sm && sm.paid, '', '', sm ? 'cu|smc|paid' : '')}
+            ${tr('نفقة الدولة — قوائم الانتظار (مُدخلة)', P.sfWaiting, 'مسار مطالبة مستقل — غير موجود في لقطات SMC', '', 'cu|clw|SF.waiting')}
+            ${tr('التأمين الصحي — خطابات (قبل التطبيق)', P.hioLetters, 'قبل ' + (S.hi_app_cutoff ? monthAr(S.hi_app_cutoff) : '—'), '', 'cu|hioL')}${tr('التأمين الصحي — مطالبات يدوية بانتظار التسليم', P.hioPending, '', '', 'cu|hioP')}${tr('التأمين الصحي — مطالبات التطبيق (إجمالي قبل الخصم)', P.hioApp, '', '', 'cu|hioApp')}
+            ${tr('التأمين الصحي — قوائم الانتظار (مُدخلة)', P.hioWaiting, 'مسار مطالبة مستقل', '', 'cu|clw|HIO.waiting')}${tr('التأمين الصحي — زرع النخاع (مُدخلة)', P.hioBmt, 'مسار مطالبة مستقل', '', 'cu|clw|HIO.bmt')}
+            ${tr('التأمين الشامل — خطابات', P.uhiaLetters, '', '', 'cu|uhiaL')}${P.hioLedger || P.uhiaLedger ? tr('HIO + UHIA — أشهر بلا خطابات (الرقم المسجّل)', P.hioLedger + P.uhiaLedger, 'HIO ' + fmt(P.hioLedger) + ' · UHIA ' + fmt(P.uhiaLedger) + ' — قيم مُدخلة يدوياً أو من دفتر الإغلاق', '', 'cu|led|both') : ''}${P.uhiaPending ? tr('التأمين الشامل — بانتظار التسليم', P.uhiaPending, '', '', 'cu|uhiaP') : ''}
             ${tr('إجمالي المطالب به', (E.claimed.SF || 0) + E.claimed.HIO + E.claimed.UHIA, '', 'cau-total')}
             <tr class="cau-sec"><td colspan="2">غير المطالب به بعد</td></tr>
-            ${tr('نفقة الدولة — خدمات بقرارات معلقة', P.pendingSF.value, P.pendingSF.count + ' بند (وحدة المتابعة)')}${tr('التأمين الصحي — صرف بلا مطالبة (التطبيق)', E.open.HIO - P.manual.HIO)}${tr('أرصدة يدوية', P.manual.SF + P.manual.HIO + P.manual.UHIA, 'من تبويب الإعدادات')}
+            ${tr('نفقة الدولة — خدمات بقرارات معلقة', P.pendingSF.value, P.pendingSF.count + ' بند (وحدة المتابعة)', '', 'cu|pend')}${tr('التأمين الصحي — صرف بلا مطالبة (التطبيق)', E.open.HIO - P.manual.HIO)}${tr('أرصدة يدوية', P.manual.SF + P.manual.HIO + P.manual.UHIA, 'من تبويب الإعدادات', '', 'cu|man')}
             <tr class="cau-sec"><td colspan="2">تسويات</td></tr>
-            ${tr('جهات أخرى متوقعة (نسبة ' + (E.otherShare * 100).toFixed(1) + '% من الإيراد)', E.expectedOther, 'تسوّى فوراً ولا تدخل دورة المطالبات')}${E.openingAdj ? tr('خصم: مطالبات عن خدمات قبل الفترة', -E.openingAdj, 'رصيد افتتاحي من الإعدادات') : ''}
-            ${tr('إجمالي المفسَّر', E.evidence, '', 'cau-total')}
-            <tr class="cau-total"><td>الفجوة (إيراد − مفسَّر) ${B(E.status === 'ok' ? 'متطابق' : E.status === 'warn' ? 'يحتاج مراجعة' : 'فجوة كبيرة', E.status)}<span class="cau-sub">${explain}</span></td><td class="hiu-num cau-gap ${E.status}" style="text-align:left">${fmtS(E.gap)}</td></tr>
+            ${tr('جهات أخرى متوقعة (نسبة ' + (E.otherShare * 100).toFixed(1) + '% من الإيراد)', E.expectedOther, 'تسوّى فوراً ولا تدخل دورة المطالبات', '', 'cu|oth')}${E.openingAdj ? tr('خصم: مطالبات عن خدمات قبل الفترة', -E.openingAdj, 'رصيد افتتاحي من الإعدادات') : ''}
+            ${tr('إجمالي المفسَّر', E.evidence, '', 'cau-total', 'cu|ev')}
+            <tr class="cau-total"><td>الفجوة (إيراد − مفسَّر) ${B(E.status === 'ok' ? 'متطابق' : E.status === 'warn' ? 'يحتاج مراجعة' : 'فجوة كبيرة', E.status)}<span class="cau-sub">${explain}</span></td><td class="hiu-num cau-gap ${E.status}" style="text-align:left">${N(fmtS(E.gap), 'cu|gap')}</td></tr>
           </tbody></table></div>${sm && sm.warnings.length ? sm.warnings.map(w => notice('SMC: ' + esc(w), 'warn')).join('') : ''}
         </div>
         <div class="hiu-card"><div class="hiu-h">٢) الأشهر المفتوحة — شهر بشهر ${closed ? '' : B('اعتمد الإغلاق أولاً — معروض آخر 6 أشهر', 'warn')}</div>
@@ -819,7 +1030,8 @@
         const body = rows.map(r => {
             let tot = 0, any = false;
             const cells = GROUPS.map(g => { const x = r.groups[g]; if (x.gap != null) { cum[g] += x.gap; tot += x.gap; any = true; }
-                return `<td class="hiu-num"><span class="cau-gap ${tone(x.gap, x.revenue)}">${x.gap == null ? '—' : fmtS(x.gap)}</span><span class="cau-sub">إيراد ${fmt(x.revenue)} · مطالب ${x.claimed == null ? '—' : fmt(x.claimed)} · Δمفتوح ${fmtS(x.dOpen)}${x.note ? '<br>' + esc(x.note) : ''}</span></td>`; }).join('');
+                const chs = x.revenueChunks && CHUNKS[g].length > 1 ? `<div class="cau-mini">${CHUNKS[g].map(c => `<span class="cau-dot ${c}"></span>${CHUNK_AR[c]} ${fmt(x.revenueChunks[c])}`).join(' · ')}</div>` : '';
+                return `<td class="hiu-num">${x.gap == null ? '<span class="cau-gap mute">—</span>' : N(`<span class="cau-gap ${tone(x.gap, x.revenue)}">${fmtS(x.gap)}</span>`, `gp|mo|${g}|all|${r.month}`)}<div class="cau-mini">إيراد ${N(fmt(x.revenue), `rv|${g}|all|${r.month}`)} · مطالب ${x.claimed == null ? '—' : N(fmt(x.claimed), `cl|mo|${g}|all|${r.month}`)} · Δمفتوح ${N(fmtS(x.dOpen), `op|${g}|${r.month}`)}</div>${chs}${x.note ? `<div class="cau-mini">${esc(x.note)}</div>` : ''}</td>`; }).join('');
             const cumTot = cum.SF + cum.HIO + cum.UHIA;
             return `<tr><td class="hiu-num"><b>${monthAr(r.month)}</b>${r.month === curM ? '<span class="cau-sub">جارٍ — غير مكتمل</span>' : ''}${r.legacy ? '<span class="cau-sub">إجمالي قديم بلا توزيع</span>' : ''}</td>${cells}<td class="hiu-num"><span class="cau-gap ${any ? tone(tot, 1e6) : 'mute'}">${any ? fmtS(tot) : '—'}</span></td><td class="hiu-num"><span class="cau-gap ${tone(cumTot, 1e6)}">${fmtS(cumTot)}</span><span class="cau-sub">SF ${fmtS(cum.SF)} · HIO ${fmtS(cum.HIO)} · UHIA ${fmtS(cum.UHIA)}</span></td></tr>`;
         }).join('');
@@ -846,10 +1058,12 @@
         return `<div class="hiu-card"><div class="hiu-h">مطالب دفتر الإغلاق حسب الجهة</div><div class="hiu-sub" style="margin-bottom:8px">كل بند في الدفتر يُنسب بحسب اسمه: ما يذكر نفقة الدولة ← نفقة الدولة، التأمين الصحي ← HIO، التأمين الشامل ← UHIA، الكاش الخاص ← كاش خاص، وأي بند آخر (مثل MERSAL) ← شركات خاصة. ملاحظة: الكاش الخاص والشركات الخاصة غير مغطّين بالمطالبات في هذه الوحدة حالياً (للعرض فقط). قائمة الانتظار وزرع النخاع تظهر كتفصيل تحت الجهة.</div><div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th>${LEDGER_GROUPS.map(g => `<th>${ATTR_AR[g]}</th>`).join('')}<th>الإجمالي</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
     }
     function viewSvc(D) {
-        const V = state.svc, g = V.payer, tolPct = num(D.settings.tolerance_pct) || 2, rows = serviceMonthly(D), an = payerAnalysis(rows, g, tolPct), S = an.stats, meta = D.sfMeta;
+        const V = state.svc, g = V.payer, ch = V.chunk || 'all', tolPct = num(D.settings.tolerance_pct) || 2, rows = projectRows(svcRows(D), ch), an = payerAnalysis(rows, g, tolPct), S = an.stats, meta = D.sfMeta;
         const pct = (x, d) => x == null ? '—' : (x * 100).toFixed(d == null ? 1 : d) + '%', f2 = x => x == null ? '—' : x.toFixed(2);
         const cls = a => a ? a.status : 'mute';
         const chips = [['SF', 'نفقة الدولة'], ['HIO', 'التأمين الصحي'], ['UHIA', 'التأمين الشامل'], ['ALL', 'الثلاثة معاً']].map(([k, t]) => `<button class="hiu-chip ${g === k ? 'active' : ''}" onclick="__ca.svcPayer('${k}')">${t}</button>`).join('');
+        const chunkChips = [['all', 'الإجمالي'], ['regular', 'مشتريات عادية'], ['waiting', 'قوائم الانتظار'], ['bmt', 'زرع النخاع']].map(([k, t]) => `<button class="hiu-chip ${ch === k ? 'active' : ''}" onclick="__ca.svcChunk('${k}')"><span class="cau-dot ${k}"></span>${t}</button>`).join('');
+        const chNote = ch === 'waiting' || ch === 'bmt' ? notice(`جزء «${CHUNK_AR[ch]}»: الإيراد من قيود القسم المقابل، والمطالب = القيم المُدخلة يدوياً لهذا المسار (تبويب «التجزئة الشهرية»). «لا مصدر» = لم تُدخل بعد. نفقة الدولة بلا زرع نخاع، والتأمين الشامل بلا أجزاء.`, 'info') : ch === 'regular' ? notice('جزء «مشتريات عادية»: الإيراد بعد استبعاد قوائم الانتظار وزرع النخاع، مقابل ملفات المطالبات / دفتر الخدمة.', 'info') : '';
         const missing = D.errors.sfdaily && isMissingTable(D.errors.sfdaily);
         const notes = (missing ? notice('جدول <b dir="ltr">audit_sf_service_daily</b> غير موجود — شغّل <b dir="ltr">claims-audit-migration-v2.sql</b> ثم <b dir="ltr">sf_service_ledger.py --push</b>.', 'bad')
             : !(D.sfDaily || []).length ? notice('لا توجد بيانات دفتر الخدمة بعد — شغّل <b dir="ltr">python sf_service_ledger.py part1.xlsb part2.xlsb Part3.xlsb --push</b> على جهازك (يحتاج SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY).', 'warn')
@@ -857,24 +1071,24 @@
             + (rows.dq && (rows.dq.future > 0 || rows.dq.before > 0) ? notice(`جودة البيانات: ${fmt(rows.dq.future)} ج.م بتواريخ خدمة بعد اليوم و${fmt(rows.dq.before)} ج.م قبل بداية فترة المراجعة — مستبعدة من الجدول (راجع ورقة Data_quality في ملف المراجعة).`, 'warn') : '');
         const kpi = (l, v, s2) => `<div class="hiu-kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
         const kpis = `<div class="hiu-kpis">
-            ${kpi('أشهر المقارنة', fmt(S.n), 'أشهر لها إيراد يومي ومطالبة (دون الشهر الجاري)')}
-            ${kpi('نسبة المطالب ÷ الإيراد', pct(S.mean), `وسيط ${pct(S.median)} · انحراف ${pct(S.sd)} · تباين ${pct(S.cv)}`)}
-            ${kpi('الارتباط (الشهر نفسه)', f2(S.r), an.best ? `أفضل تأخير: ${an.best.lag} شهر (r=${f2(an.best.r)})` : 'بيانات قليلة')}
-            ${kpi('الانحياز التراكمي', pct(S.bias), `خطأ مطلق متوسط ${pct(S.mape)} · الفرق التراكمي ${fmtS(S.cum)}`)}
-            ${kpi('أشهر شاذة', fmt(S.outliers), 'z المتين > 2.5 عن نمط النسبة')}
-            ${kpi('ميل الفرق / شهر', fmtS(S.slope == null ? null : Math.round(S.slope)), 'اتجاه الفجوة عبر الأشهر')}</div>`;
-        const isSF = g === 'SF', hdrClaim = isSF ? 'خدمات منفَّذة (دفتر تاريخ الخدمة)' : g === 'ALL' ? 'مطالب (الثلاثة)' : 'مطالب (ملفات التفصيل — شهر المطالبة)';
+            ${kpi('أشهر المقارنة', N(fmt(S.n), 'kp|' + g + '|' + ch + '|n'), 'أشهر لها إيراد يومي ومطالبة (دون الشهر الجاري)')}
+            ${kpi('نسبة المطالب ÷ الإيراد', N(pct(S.mean), 'kp|' + g + '|' + ch + '|mean'), `وسيط ${pct(S.median)} · انحراف ${pct(S.sd)} · تباين ${pct(S.cv)}`)}
+            ${kpi('الارتباط (الشهر نفسه)', N(f2(S.r), 'kp|' + g + '|' + ch + '|r'), an.best ? `أفضل تأخير: ${an.best.lag} شهر (r=${f2(an.best.r)})` : 'بيانات قليلة')}
+            ${kpi('الانحياز التراكمي', N(pct(S.bias), 'kp|' + g + '|' + ch + '|bias'), `خطأ مطلق متوسط ${pct(S.mape)} · الفرق التراكمي ${fmtS(S.cum)}`)}
+            ${kpi('أشهر شاذة', N(fmt(S.outliers), 'kp|' + g + '|' + ch + '|out'), 'z المتين > 2.5 عن نمط النسبة')}
+            ${kpi('ميل الفرق / شهر', N(fmtS(S.slope == null ? null : Math.round(S.slope)), 'kp|' + g + '|' + ch + '|slope'), 'اتجاه الفجوة عبر الأشهر')}</div>`;
+        const isSF = g === 'SF', hdrClaim = (ch === 'waiting' || ch === 'bmt') ? 'مطالبات مُدخلة — ' + CHUNK_AR[ch] : isSF ? 'خدمات منفَّذة (دفتر تاريخ الخدمة)' : g === 'ALL' ? 'مطالب (الثلاثة)' : 'مطالب (ملفات التفصيل — شهر المطالبة)';
         const body = rows.slice().reverse().map(r => {
             const a = an.by[r.month], aL = an.byL[r.month], rev = an.val(r, 'revenue'), cl = an.val(r, 'claimed'), P = r[g], lrev = an.val(r, 'ledgerRev');
             const attrName = g === 'ALL' ? 'الثلاثة معاً' : ATTR_AR[g], subTxt = (g !== 'ALL' && P && P.ledgerSub) ? subLine(P.ledgerSub) : '';
             const leg = g === 'ALL' ? (['SF', 'HIO', 'UHIA'].every(p => r[p].legacy != null) ? ['SF', 'HIO', 'UHIA'].reduce((s, p) => s + r[p].legacy, 0) : null) : (P ? P.legacy : null);
-            const band = isSF && P && P.low != null ? `<span class="cau-sub">نطاق ${fmt(P.low)} – ${fmt(P.high)} · أدوية ${fmt(P.drug)} · خدمات ${fmt(P.service)}</span>` : (g === 'HIO' && P ? `<span class="cau-sub">صرف التطبيق ${fmt(P.dispensed)}</span>` : '');
+            const band = isSF && (ch === 'all' || ch === 'regular') && P && P.low != null ? `<span class="cau-sub">نطاق ${fmt(P.low)} – ${fmt(P.high)} · أدوية ${fmt(P.drug)} · خدمات ${fmt(P.service)}</span>` : (g === 'HIO' && P ? `<span class="cau-sub">صرف التطبيق ${fmt(P.dispensed)}</span>` : '');
             const flags = [r.current ? B('جارٍ', 'mute') : '', r.site === 'old' ? B('موقع قديم', 'mute') : r.site === 'mixed' ? B('قديم+جديد', 'info') : '', a && a.outlier ? B('شاذ', 'bad') : '', !r.hasDaily && !r.current ? B(lrev != null ? 'مقابل دفتر الإغلاق' : 'إيراد قديم', lrev != null ? 'info' : 'mute') : ''].join(' ');
-            const legTxt = leg == null ? '—' : fmt(leg), dl = (leg != null && cl != null) ? cl - leg : null;
+            const legTxt = leg == null ? '—' : N(fmt(leg), 'lg|' + g + '|' + ch + '|' + r.month), dl = (leg != null && cl != null) ? cl - leg : null;
             return `<tr><td class="hiu-num"><b>${monthAr(r.month)}</b></td><td>${flags}</td>
-              <td class="hiu-num">${rev != null ? fmt(rev) : (lrev != null ? `${fmt(lrev)}<span class="cau-sub">مطالب دفتر الإغلاق — ${esc(attrName)}</span>${subTxt}` : '<span class="cau-gap mute">—</span>')}${!r.hasDaily && r.legacyRevenue && lrev == null ? `<span class="cau-sub">إجمالي الإغلاق ${fmt(r.legacyRevenue)} (بلا توزيع — لا تفصيل للجهات)</span>` : ''}</td>
-              <td class="hiu-num">${cl == null ? '<span class="cau-gap mute">لا مصدر</span>' : fmt(cl)}${band}</td>
-              <td class="hiu-num"><span class="cau-gap ${a ? cls(a) : (aL ? aL.status : 'mute')}">${a ? fmtS(a.gap) : (aL ? fmtS(aL.gap) : '—')}</span>${!a && aL ? '<span class="cau-sub">مقابل دفتر الإغلاق</span>' : ''}</td>
+              <td class="hiu-num">${rev != null ? N(fmt(rev), 'rv|' + g + '|' + ch + '|' + r.month) : (lrev != null ? `${N(fmt(lrev), 'lg|' + g + '|' + ch + '|' + r.month)}<span class="cau-sub">الرقم المسجّل (قديم) — ${esc(attrName)}</span>${subTxt}` : '<span class="cau-gap mute">—</span>')}${!r.hasDaily && r.legacyRevenue && lrev == null ? `<span class="cau-sub">إجمالي الإغلاق ${fmt(r.legacyRevenue)} (بلا توزيع — لا تفصيل للجهات)</span>` : ''}</td>
+              <td class="hiu-num">${cl == null ? '<span class="cau-gap mute">لا مصدر</span>' : N(fmt(cl), 'cl|svc|' + g + '|' + ch + '|' + r.month)}${band}</td>
+              <td class="hiu-num">${(a || aL) ? N(`<span class="cau-gap ${a ? cls(a) : aL.status}">${a ? fmtS(a.gap) : fmtS(aL.gap)}</span>`, 'gp|svc|' + g + '|' + ch + '|' + r.month) : '<span class="cau-gap mute">—</span>'}${!a && aL ? '<span class="cau-sub">مقابل دفتر الإغلاق</span>' : ''}</td>
               <td class="hiu-num">${a ? pct(a.ratio) : (aL ? pct(aL.ratio) : '—')}</td><td class="hiu-num">${a ? f2(a.rz) : '—'}</td><td class="hiu-num">${a ? fmtS(a.cum) : '—'}</td>
               <td class="hiu-num">${legTxt}<span class="cau-sub">رقم دفتر الإغلاق (قديم)</span></td><td class="hiu-num">${dl == null ? '—' : `<span class="cau-gap ${Math.abs(dl) <= 0.02 * Math.max(1, cl) ? 'ok' : 'warn'}">${fmtS(dl)}</span>`}</td></tr>`;
         }).join('');
@@ -888,20 +1102,20 @@
                 const mSel = V.month || ym(addDay(today, -1)), days = ser.filter(x => ym(x.day) === mSel); let cu = 0;
                 const dr = days.map(x => { const df = x.rev == null ? null : r2(x.rev - x.led); if (df != null) cu = r2(cu + df); return `<tr><td class="hiu-num">${dmy(x.day)}</td><td>${['أحد', 'اثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'][x.dow]}</td><td class="hiu-num">${x.rev == null ? '—' : fmt(x.rev)}</td><td class="hiu-num">${fmt(x.led)}</td><td class="hiu-num"><span class="cau-gap ${df == null ? 'mute' : Math.abs(df) <= 0.05 * Math.max(1, x.rev) ? 'ok' : 'warn'}">${df == null ? '—' : fmtS(df)}</span></td><td class="hiu-num">${df == null ? '—' : fmtS(cu)}</td></tr>`; }).join('');
                 sfExtra = `<div class="hiu-card"><div class="hiu-h">نفقة الدولة — تأخير تسجيل الإيراد بالأيام وأنماط أيام الأسبوع</div>
-                  <div class="hiu-sub" style="margin-bottom:8px">إيراد اليوم t مقابل خدمات اليوم t−k (من ${dmy(first)}). ${bl ? `أعلى ارتباط عند k=${bl.lag} يوم (r=${f2(bl.r)})` : ''}</div>
+                  <div class="hiu-sub" style="margin-bottom:8px">إيراد اليوم t (مشتريات عادية — بدون قوائم الانتظار) مقابل خدمات اليوم t−k (من ${dmy(first)}). ${bl ? `أعلى ارتباط عند k=${bl.lag} يوم (r=${f2(bl.r)})` : ''}</div>
                   <div class="cau-grid2"><div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>تأخير (يوم)</th><th>عدد الأيام</th><th>الارتباط r</th></tr></thead><tbody>${dl.map(x => `<tr><td>${x.lag}</td><td class="hiu-num">${x.n}</td><td class="hiu-num">${f2(x.r)}</td></tr>`).join('')}</tbody></table></div>
                   <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>اليوم</th><th>أيام</th><th>متوسط الإيراد</th><th>متوسط الخدمات</th><th>خدمات ÷ إيراد</th></tr></thead><tbody>${dow}</tbody></table></div></div></div>
                 <div class="hiu-card"><div class="hiu-h">تفصيل يومي لشهر</div><div class="hiu-toolbar" style="margin-bottom:8px"><div class="hiu-field"><label class="hiu-lbl">الشهر</label><input type="month" class="hiu-in" value="${esc(mSel)}" onchange="__ca.svcMonth(this.value)"></div></div>
-                  ${days.length ? `<div class="hiu-twrap" style="max-height:420px"><table class="hiu-table"><thead><tr><th>اليوم</th><th></th><th>إيراد نفقة الدولة</th><th>خدمات منفَّذة (دفتر)</th><th>الفرق</th><th>تراكمي</th></tr></thead><tbody>${dr}</tbody></table></div>` : '<div class="hiu-empty">لا أيام في هذا الشهر</div>'}</div>`;
+                  ${days.length ? `<div class="hiu-twrap" style="max-height:420px"><table class="hiu-table"><thead><tr><th>اليوم</th><th></th><th>إيراد نفقة الدولة (بدون قوائم الانتظار)</th><th>خدمات منفَّذة (دفتر)</th><th>الفرق</th><th>تراكمي</th></tr></thead><tbody>${dr}</tbody></table></div>` : '<div class="hiu-empty">لا أيام في هذا الشهر</div>'}</div>`;
             }
             const ck = sfDashboardCheck(D);
             if (ck) sfExtra += `<div class="hiu-card"><div class="hiu-h">مطابقة الدفتر مع لوحة SMC (الموقع الجديد من ${dmy(ck.from)})</div>
               <div class="hiu-kpis">${kpi('إجمالي لوحة SMC', fmt(ck.dash), 'لقطة ' + dmy(ck.snap.snapshot_date))}${kpi('دفتر الخدمة حتى ' + dmy(ck.to), fmt(ck.ledgerTo), 'خدمات بتاريخ ≥ ' + dmy(ck.from))}${kpi('الفرق', fmtS(ck.diff), pct(ck.pct) + ' من اللوحة')}${kpi('الدفتر حتى اليوم', fmt(ck.ledgerAll), 'يشمل ما بعد تاريخ البحث')}</div>
               <div class="hiu-sub" style="margin-top:6px">فرق موجب = خدمات صُرفت ولم تظهر بعد في اللوحة (لم تُرسل/تُسجَّل أو خارج نطاق البحث)؛ فرق سالب = فواتير في اللوحة بلا أسطر صرف في الملفات. ملاحظة: لقطة اللوحة تضم أيضاً الفواتير المدفوعة (قد تكون كل الفترات) فقارنها بحذر.</div></div>`;
         }
-        return `${notes}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات</div>
+        return `${notes}<div class="hiu-card"><div class="hiu-h">تحليل شهر الخدمة — الإيراد مقابل المطالبات${ch !== 'all' ? ' · ' + CHUNK_AR[ch] : ''}</div>
           <div class="hiu-sub" style="margin-bottom:8px">الأشهر تتداخل (الخدمة تُطالَب لاحقاً)، لذلك التراكمي والارتباط مع التأخير أهم من فرق الشهر منفرداً. الأعمدة «قديم» هي رقم دفتر الإغلاق المسجّل سابقاً.</div>
-          <div class="cau-tabs" style="margin-bottom:10px">${chips}</div>${kpis}
+          <div class="cau-tabs" style="margin-bottom:6px">${chips}</div><div class="cau-chips" style="margin-bottom:10px"><span class="lbl">الجزء:</span>${chunkChips}</div>${chNote}${kpis}
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>الشهر</th><th></th><th>الإيراد (نظام الإيرادات)</th><th>${hdrClaim}</th><th>الفرق</th><th>مطالب ÷ إيراد</th><th>z متين</th><th>تراكمي</th><th>مطالب في دفتر الإغلاق (قديم)</th><th>جديد − قديم</th></tr></thead><tbody>${body}</tbody></table></div></div>
         ${ledgerAttrCard(rows)}<div class="hiu-card"><div class="hiu-h">أثر التأخير بين الإيراد والمطالبة (شهرياً)</div><div class="hiu-sub" style="margin-bottom:8px">إيراد الشهر t مقابل مطالبات الشهر t+k. أعلى ارتباط/تغطية يدل على متوسط تأخير المطالبة.</div>
           <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>التأخير</th><th>أزواج</th><th>الارتباط r</th><th>مطالب ÷ إيراد</th></tr></thead><tbody>${lagRows}</tbody></table></div></div>${sfExtra}`;
@@ -1018,10 +1232,258 @@
           <div class="hiu-sub" style="margin:10px 0 4px">رصيد افتتاحي: مطالبات داخل لقطة SMC/الخطابات تخص خدمات <b>قبل</b> بداية الفترة (تُخصم من الدليل). اتركه صفراً إن لم يوجد.</div>
           <div class="hiu-toolbar">${f('op_SF', 'نفقة الدولة', S.opening.SF, 'number')}${f('op_HIO', 'التأمين الصحي', S.opening.HIO, 'number')}${f('op_UHIA', 'التأمين الشامل', S.opening.UHIA, 'number')}</div>
           <div class="hiu-toolbar" style="margin-top:12px"><button class="hiu-btn hiu-btn-primary" onclick="__ca.saveSettingsForm()">حفظ الإعدادات</button>${S.closed_through ? `<button class="hiu-btn hiu-btn-danger" onclick="__ca.reopenClose()">إلغاء اعتماد الإغلاق (${monthAr(S.closed_through)})</button>` : ''}</div></div>
+        <div class="hiu-card"><div class="hiu-h">التجزئة الشهرية — قوائم الانتظار / زرع النخاع</div><div class="hiu-sub" style="margin-bottom:8px">يُجزَّأ إيراد نفقة الدولة و HIO تلقائياً من قيود الإيراد <b>المباشرة</b>: قسم <b>العمليات (${DEPT_WAITING})</b> = قوائم الانتظار، وفي HIO قسم <b>زرع النخاع (${DEPT_BMT})</b> = زرع النخاع، والباقي مشتريات عادية. القيم المسجّلة ومطالبات المسارين تُدخل من تبويب «التجزئة الشهرية».</div>
+          <label style="font-size:13px"><input type="checkbox" ${S.ignore_closing_ledger ? 'checked' : ''} onchange="__ca.toggleIgnoreLedger(this.checked)"> تجاهل بيانات دفتر الإغلاق كلياً — اعتماد القيم المُدخلة يدوياً فقط</label></div>
         <div class="hiu-card"><div class="hiu-h">أرصدة يدوية «غير مطالب بها»</div><div class="hiu-sub" style="margin-bottom:8px">لأي جهة لا يوجد لها مصدر في النظام (مثلاً UHIA غير المطالب به، أو قوائم الانتظار). يُستخدم أحدث رصيد حتى تاريخ المطابقة.</div>
           <div class="hiu-toolbar"><div class="hiu-field"><label class="hiu-lbl">الجهة</label><select class="hiu-in" id="cauM_grp"><option value="SF">نفقة الدولة</option><option value="HIO">التأمين الصحي</option><option value="UHIA">التأمين الشامل</option></select></div>${f('M_as', 'بتاريخ', localToday(), 'date').replace('cauS_', 'cauM_')}${f('M_amt', 'القيمة', '', 'number').replace('cauS_', 'cauM_')}${f('M_lbl', 'البيان', '').replace('cauS_', 'cauM_')}<button class="hiu-btn hiu-btn-ok" onclick="__ca.addBal()">إضافة</button></div>
           ${bal ? `<div class="hiu-twrap" style="margin-top:10px"><table class="hiu-table"><thead><tr><th>الجهة</th><th>بتاريخ</th><th>القيمة</th><th>البيان</th><th></th></tr></thead><tbody>${bal}</tbody></table></div>` : ''}</div>`;
     }
+
+    const dirtyN = () => document.querySelectorAll('.cau-inp.dirty').length;
+    const okLeave = () => !dirtyN() || confirm('توجد قيم مُدخلة لم تُحفظ بعد — تجاهلها؟');
+    let drillDepth = 0;
+    /** nested breakdowns are allowed 5 levels deep (a guard against any accidental cycle) */
+    const drillSafe = key => { if (drillDepth > 5) return ''; drillDepth++; try { return drill(key); } finally { drillDepth--; } };
+    /* ───────── drill-down: every number is clickable and unfolds what it is made of ───────── */
+    const pct = (x, d) => x == null ? '—' : (x * 100).toFixed(d == null ? 1 : d) + '%', f2 = x => x == null ? '—' : x.toFixed(2);
+    const nameOfDept = id => (state.D && state.D.depts && state.D.depts[id]) || (Number(id) === DEPT_WAITING ? 'العمليات' : Number(id) === DEPT_BMT ? 'زرع النخاع' : 'قسم #' + id);
+    const nameOfFc = id => (state.D && state.D.fcats && state.D.fcats[id]) || ({ 1: 'التأمين الصحي', 4: 'نفقة الدولة', 6: 'التأمين الشامل' })[Number(id)] || 'فئة #' + id;
+    /** a clickable number: click → its breakdown opens right under it (in place, no repaint), click again → hidden. Open boxes survive tab switches. */
+    const N = (txt, key, cls) => !key ? txt : `<span class="cau-n ${cls || ''} ${state.open.has(key) ? 'on' : ''}" data-k="${esc(key)}" onclick="__ca.dr(this)" title="اضغط لعرض مصدر الرقم">${txt}</span>${state.open.has(key) ? `<div class="cau-bd" data-bk="${esc(key)}">${drillSafe(key)}</div>` : ''}`;
+    const bd = (title, rows, note) => `<div class="cau-bd-h"><b>${title}</b><button class="cau-x" onclick="__ca.drk(this.closest('.cau-bd').getAttribute('data-bk'))" title="إخفاء">✕</button></div>${rows.length ? `<table class="cau-bt"><tbody>${rows.map(r => `<tr class="${r.cls || ''}"><td>${r.l}${r.s ? `<span class="cau-sub">${r.s}</span>` : ''}</td><td class="hiu-num" style="text-align:left;white-space:nowrap">${r.v}</td></tr>`).join('')}</tbody></table>` : ''}${note ? `<div class="cau-bn">${note}</div>` : ''}`;
+    const RULE = {
+        SF: 'قيود إيراد <b>مباشرة</b> فقط (المتقاطعة مستبعدة) بفئة «نفقة الدولة». <b>قوائم الانتظار</b> = ما سُجّل تحت قسم <b>العمليات (9)</b> — والباقي مشتريات عادية.',
+        HIO: 'قيود إيراد <b>مباشرة</b> فقط (المتقاطعة مستبعدة) بفئة «التأمين الصحي». <b>قوائم الانتظار</b> = قسم <b>العمليات (9)</b> · <b>زرع النخاع</b> = قسم <b>(3)</b> · الباقي مشتريات عادية.',
+        UHIA: 'قيود إيراد <b>مباشرة</b> فقط بفئة «التأمين الشامل» كاملةً.',
+    };
+    const svcRows = D => memo(D, 'svc', () => serviceMonthly(D));
+    const svcVals = (D, m, g, sub) => { const r = svcRows(D).find(x => x.month === m); return r ? { r, P: projectRows([r], sub)[0][g] } : null; };
+    const sumN = rows => r2(rows.reduce((s, r) => s + (r.n || 0), 0));
+    /** the three payers side by side for one month — what every «ALL» figure is made of */
+    function allRows(D, m, sub, kind) {
+        return GROUPS.map(p => {
+            const v = svcVals(D, m, p, sub), P = v && v.P; let x = null, key = '';
+            if (P) {
+                if (kind === 'rv') { x = P.revenue; key = `rv|${p}|${sub}|${m}`; }
+                else if (kind === 'lg') { x = P.ledgerRev != null ? P.ledgerRev : P.legacy; key = `lg|${p}|${sub}|${m}`; }
+                else if (kind === 'cl') { x = P.claimed; key = `cl|svc|${p}|${sub}|${m}`; }
+                else { const b = P.revenue != null ? P.revenue : P.ledgerRev; x = (b != null && P.claimed != null) ? r2(b - P.claimed) : null; key = `gp|svc|${p}|${sub}|${m}`; }
+            }
+            return { l: GROUP_AR[p], v: x == null ? '—' : N(kind === 'gp' ? fmtS(x) : fmt(x), key), n: x };
+        });
+    }
+
+    function drill(key) {
+        const D = state.D, p = key.split('|');
+        try {
+            switch (p[0]) {
+                case 'rv': return drRev(D, p[1], p[2], p[3]);
+                case 'lg': return drLegacy(D, p[1], p[2], p[3]);
+                case 'cl': return drClaim(D, p[1], p[2], p[3], p[4]);
+                case 'gp': return drGap(D, p[1], p[2], p[3], p[4]);
+                case 'op': return drOpen(D, p[1], p[2]);
+                case 'cu': return drCum(D, p[1], p[2]);
+                case 'kp': return drKpi(D, p[1], p[2], p[3]);
+                case 'ch': return drChunk(D, p[1], p[2], p[3]);
+            }
+        } catch (e) { console.error('[claims-audit] drill', key, e); return bd('تعذّر عرض التفاصيل', [], esc(e && e.message || e)); }
+        return '';
+    }
+    /** revenue of one payer/chunk/month = the direct entries behind it, grouped by financial category ← department */
+    function drRev(D, g, sub, m) {
+        const ttl = `إيراد ${g === 'ALL' ? 'الثلاثة' : GROUP_AR[g]} · ${CHUNK_AR[sub]} — ${monthAr(m)}`;
+        if (g === 'ALL') { const rows = allRows(D, m, sub, 'rv'); rows.push({ l: 'الإجمالي', v: fmt(sumN(rows)), cls: 't' }); return bd(ttl, rows, 'مجموع الجهات الثلاث (الإيراد اليومي المباشر).'); }
+        const det = (D.revDetail && D.revDetail[m]) || {};
+        const items = Object.values(det).filter(x => groupOf(x.fc) === g && (sub === 'all' || chunkOf(x.fc, x.dept) === sub)).sort((a, b) => b.value - a.value);
+        if (!items.length) return bd(ttl, [], 'لا قيود إيراد يومية مباشرة لهذا الجزء في هذا الشهر (إمّا شهر بلا إيراد يومي — فيُقارَن بالقيمة المسجّلة — أو الجزء صفر).');
+        const rows = items.map(x => ({ l: `${esc(nameOfFc(x.fc))} ← ${esc(nameOfDept(x.dept))}`, s: `${fmt(x.n)} قيد · ${CHUNK_AR[chunkOf(x.fc, x.dept)]}`, v: fmt(x.value) }));
+        if (sub === 'all' && CHUNKS[g].length > 1) CHUNKS[g].forEach(c => rows.push({ l: `<span class="cau-dot ${c}"></span>${CHUNK_AR[c]}`, v: fmt(r2(items.filter(x => chunkOf(x.fc, x.dept) === c).reduce((s, x) => s + x.value, 0))), cls: 'c' }));
+        rows.push({ l: 'الإجمالي', v: fmt(r2(items.reduce((s, x) => s + x.value, 0))), cls: 't' });
+        return bd(ttl, rows, RULE[g]);
+    }
+    /** the legacy («recorded») figure: typed by hand, or taken from the closing ledger */
+    function drLegacy(D, g, sub, m) {
+        const ttl = `الرقم المسجّل (قديم) — ${g === 'ALL' ? 'الثلاثة' : GROUP_AR[g]} · ${CHUNK_AR[sub]} — ${monthAr(m)}`;
+        if (g === 'ALL') { const rows = allRows(D, m, sub, 'lg'); rows.push({ l: 'الإجمالي', v: fmt(sumN(rows)), cls: 't' }); return bd(ttl, rows, ''); }
+        const lb = ledgerBreakdown(D, m);
+        if (!lb || !lb[g] || (!lb[g].total && !lb[g].src)) return bd(ttl, [], 'لا يوجد رقم مسجّل لهذا الشهر — أدخله من «التجزئة الشهرية ← إدخال القيم المسجّلة».');
+        const man = D.mv && D.mv.legacy && D.mv.legacy[m] && D.mv.legacy[m][g], rows = [];
+        if (man) Object.keys(man).forEach(s => { if (sub !== 'all' && subFold(g, s) !== sub) return; rows.push({ l: CHUNK_AR[s], s: 'مُدخل يدوياً' + (man[s].note ? ' — ' + esc(man[s].note) : ''), v: fmt(man[s].amount), n: man[s].amount }); });
+        else (D.breakdown || []).filter(r => ym(r.period_month) === m && bucketClass(r.bucket_name).grp === g && (sub === 'all' || subFold(g, bucketClass(r.bucket_name).sub) === sub)).forEach(r => rows.push({ l: esc(r.bucket_name), s: 'دفتر الإغلاق', v: fmt(r.claimed_amount), n: num(r.claimed_amount) }));
+        rows.push({ l: 'الإجمالي', v: fmt(sumN(rows)), cls: 't' });
+        return bd(ttl, rows, man ? 'قيمة مُدخلة يدوياً — تحلّ محل بيانات دفتر الإغلاق لهذه الجهة.' : 'من دفتر الإغلاق (monthly_revenue_claimed_breakdown). يمكنك إدخال قيمة يدوية بدلاً منها.');
+    }
+    /** the file-based («regular») claim of one payer/month and the rows it is made of */
+    function claimRegular(D, ctx, g, m) {
+        if (g === 'SF') {
+            if (ctx === 'mo') {
+                const e = mEnd(m), pe = mEnd(addM(m, -1)), a = snapAt(D, e), b = snapAt(D, pe);
+                if (!a || !b || a.snapshot_date === b.snapshot_date) return { rows: [], value: null, note: 'لا توجد لقطتا SMC مختلفتان لحساب ما أُرسل خلال الشهر.' };
+                const ta = smcTotals(a).total, tb = smcTotals(b).total;
+                return { rows: [{ l: `لقطة SMC ${dmy(a.snapshot_date)}`, s: 'أحدث لقطة حتى نهاية الشهر', v: fmt(ta), n: ta }, { l: `− لقطة SMC ${dmy(b.snapshot_date)}`, s: 'أحدث لقطة حتى نهاية الشهر السابق', v: fmt(tb), n: -tb }], value: r2(ta - tb), note: 'الزيادة بين لقطتين = ما أُرسل إلى SMC خلال الشهر.' };
+            }
+            const rw = svcRows(D).find(x => x.month === m), P = rw && rw.SF;
+            if (!P || P.claimedReg == null) return { rows: [], value: null, note: 'لا يوجد دفتر خدمة لهذا الشهر.' };
+            return { rows: [{ l: 'أدوية', v: fmt(P.drug), n: P.drug }, { l: 'خدمات أخرى', v: fmt(P.service), n: P.service }], value: P.claimedReg, note: `دفتر خدمة نفقة الدولة (بتاريخ الصرف الفعلي) · ${fmt(P.receipts)} إيصال · نطاق ${fmt(P.low)} – ${fmt(P.high)}. يقابل «المشتريات العادية» — قوائم الانتظار لها مسار مطالبة آخر.` };
+        }
+        const lc = letterClaimed(D, g, m), list = batchesIn(D, g, m, true), app = g === 'HIO' ? appClaimedBetween(D, mStart(m), mEnd(m)) : 0;
+        const rows = list.map(b => ({ l: esc(b.label), s: `${b.status === 'pending_delivery' ? 'بانتظار التسليم' : 'سُلّم'} · ${b.lines_count ? fmt(b.lines_count) + ' مريض' : 'إجمالي فقط'}`, v: fmt(batchTotal(b)), n: batchTotal(b) }));
+        if (ctx === 'mo' && lc.src === 'ledger') rows.push({ l: 'الرقم المسجّل (لا خطاب لهذا الشهر)', s: 'مُدخل يدوياً أو من دفتر الإغلاق', v: fmt(lc.total), n: lc.total });
+        if (g === 'HIO' && app && (ctx === 'mo' || lc.src === 'app')) rows.push({ l: 'مطالبات التطبيق (إجمالي قبل الخصم)', v: fmt(app), n: app });
+        const value = ctx === 'svc' ? (lc.src === 'letter' ? lc.total : lc.src === 'app' ? app : null) : r2(lc.total + app);
+        return { rows, value, note: value == null ? 'لا خطاب ولا مطالبات تطبيق لهذا الشهر.' : '' };
+    }
+    function drClaim(D, ctx, g, sub, m) {
+        const who = g === 'ALL' ? 'الثلاثة' : GROUP_AR[g], ttl = `مطالب ${who} · ${CHUNK_AR[sub]} — ${monthAr(m)}`;
+        if (g === 'ALL') { const rows = allRows(D, m, sub, 'cl'); rows.push({ l: 'الإجمالي', v: fmt(sumN(rows)), cls: 't' }); return bd(ttl, rows, '«—» = جهة بلا مصدر مطالبات لهذا الشهر.'); }
+        const useEx = g !== 'UHIA' && !(g === 'HIO' && letterClaimed(D, 'HIO', m).src === 'ledger');
+        if (sub === 'regular') { const r = claimRegular(D, ctx, g, m); return bd(ttl + ' (من الملفات)', r.rows.concat(r.value == null ? [] : [{ l: 'الإجمالي', v: fmt(r.value), cls: 't' }]), r.note); }
+        if (sub === 'waiting' || sub === 'bmt') {
+            if (!MV_ALLOWED.claimed[g] || !MV_ALLOWED.claimed[g].includes(sub)) return bd(ttl, [], `ليس لـ${who} مسار «${CHUNK_AR[sub]}».`);
+            const row = manualClaimedExtra(D, g, m).rows.find(x => x.sub === sub);
+            if (!row) return bd(ttl, [], 'لم تُدخل قيمة لهذا الشهر — أدخلها من «التجزئة الشهرية ← إدخال مطالبات قوائم الانتظار / زرع النخاع».');
+            return bd(ttl, [{ l: 'قيمة مُدخلة يدوياً', s: esc(row.note || row.source || ''), v: fmt(row.amount) }], useEx ? 'تُضاف إلى مطالب الشهر.' : 'لا تُضاف لمطالب هذا الشهر لأن مطالب HIO فيه هو الرقم المسجّل (يشمل هذه الأجزاء) — تجنّباً للعدّ المزدوج.');
+        }
+        const reg = claimRegular(D, ctx, g, m), ex = useEx ? manualClaimedExtra(D, g, m) : null, rows = [];
+        rows.push({ l: `<span class="cau-dot regular"></span>${CHUNK_AR.regular}`, s: 'من ملفات المطالبات', v: reg.value == null ? '—' : N(fmt(reg.value), `cl|${ctx}|${g}|regular|${m}`) });
+        (MV_ALLOWED.claimed[g] || []).forEach(s => rows.push({ l: `<span class="cau-dot ${s}"></span>${CHUNK_AR[s]}`, s: 'مُدخل يدوياً', v: ex && (s === 'waiting' ? ex.hasWaiting : ex.hasBmt) ? N(fmt(s === 'waiting' ? ex.waiting : ex.bmt), `cl|${ctx}|${g}|${s}|${m}`) : '—' }));
+        rows.push({ l: 'الإجمالي', v: reg.value == null ? '—' : fmt(r2(reg.value + (ex ? ex.total : 0))), cls: 't' });
+        return bd(ttl, rows, reg.value == null ? reg.note : (!useEx && g === 'HIO' ? 'مطالب هذا الشهر هو الرقم المسجّل: لا تُضاف إليه أجزاء مُدخلة (عدّ مزدوج).' : ''));
+    }
+    function drGap(D, ctx, g, sub, m) {
+        const who = g === 'ALL' ? 'الثلاثة' : GROUP_AR[g], ttl = `الفرق ${who} · ${CHUNK_AR[sub]} — ${monthAr(m)}`;
+        if (ctx === 'mo') {
+            const x = monthlyRows(D, m, m)[0].groups[g];
+            return bd(ttl, [{ l: 'الإيراد (نظام الإيرادات)', s: CHUNKS[g].length > 1 ? CHUNKS[g].map(c => `${CHUNK_AR[c]} ${fmt(x.revenueChunks[c])}`).join(' · ') : '', v: N(fmt(x.revenue), `rv|${g}|all|${m}`) },
+                { l: '− المطالب خلال الشهر', v: x.claimed == null ? '—' : N(fmt(x.claimed), `cl|mo|${g}|all|${m}`) }, { l: '− تغيّر الرصيد المفتوح', v: N(fmtS(x.dOpen), `op|${g}|${m}`) }, { l: 'الفرق', v: x.gap == null ? '—' : fmtS(x.gap), cls: 't' }],
+                x.note ? esc(x.note) : 'فرق موجب = إيراد لم تقابله مطالبة بعد. المطالبات تتأخر عن الخدمات فراقب التراكمي.');
+        }
+        if (g === 'ALL') { const rows = allRows(D, m, sub, 'gp'); rows.push({ l: 'الإجمالي', v: fmtS(sumN(rows)), cls: 't' }); return bd(ttl, rows, ''); }
+        const v = svcVals(D, m, g, sub); if (!v) return bd(ttl, [], '');
+        const P = v.P, daily = v.r.hasDaily, base = P.revenue != null ? P.revenue : P.ledgerRev;
+        return bd(ttl, [{ l: daily ? 'الإيراد (نظام الإيرادات)' : 'الرقم المسجّل (قديم) — بديل الإيراد', v: base == null ? '—' : N(fmt(base), daily ? `rv|${g}|${sub}|${m}` : `lg|${g}|${sub}|${m}`) },
+            { l: '− المطالب', v: P.claimed == null ? '—' : N(fmt(P.claimed), `cl|svc|${g}|${sub}|${m}`) }, { l: 'الفرق', v: (base != null && P.claimed != null) ? fmtS(r2(base - P.claimed)) : '—', cls: 't' }],
+            'فرق موجب = إيراد بلا مطالبة مقابلة بعد · سالب = مطالبات أكبر من إيراد الشهر (طبيعي مع تأخر المطالبة).');
+    }
+    function drOpen(D, g, m) {
+        const e = mEnd(m), pe = mEnd(addM(m, -1)), man1 = manualAt(D, e), man0 = manualAt(D, pe), rows = [];
+        if (g === 'SF') { const a = pendingSF(D.pendingItems, e), b = pendingSF(D.pendingItems, pe); rows.push({ l: 'قرارات معلقة — نهاية الشهر', s: `${fmt(a.count)} بند`, v: fmt(a.value) }, { l: 'قرارات معلقة — نهاية الشهر السابق', s: `${fmt(b.count)} بند`, v: fmt(b.value) }); }
+        else if (g === 'HIO') rows.push({ l: 'صرف التطبيق بلا مطالبة — نهاية الشهر', v: fmt(appUnclaimedAt(D, e)) }, { l: 'صرف التطبيق بلا مطالبة — نهاية الشهر السابق', v: fmt(appUnclaimedAt(D, pe)) });
+        rows.push({ l: 'رصيد يدوي — نهاية الشهر', v: fmt(man1[g]) }, { l: 'رصيد يدوي — الشهر السابق', v: fmt(man0[g]) }, { l: 'التغيّر (آخر − أول)', v: fmtS(r2(openAt(D, g, e) - openAt(D, g, pe))), cls: 't' });
+        return bd(`تغيّر الرصيد المفتوح — ${GROUP_AR[g]} — ${monthAr(m)}`, rows, 'الرصيد المفتوح = خدمات غير مطالَب بها بعد؛ زيادته تُخصم من فجوة الشهر.');
+    }
+    /** cumulative reconciliation lines */
+    function drCum(D, name, arg) {
+        const asOf = state.asOf || D.today, E = memo(D, 'ev|' + asOf, () => evalAt(D, asOf)), S = D.settings, from = S.window_start, ms = monthsBetween(from, asOf);
+        const lo = m => mStart(m) < from ? from : mStart(m), hi = m => mEnd(m) > asOf ? asOf : mEnd(m);
+        const per = (ttl, fn, note) => { const rows = []; let t = 0; ms.forEach(m => { const x = fn(m); if (x == null) return; const v = typeof x === 'number' ? x : x.v; if (!v) return; t += v; rows.push({ l: monthAr(m), s: (typeof x === 'object' && x.s) || '', v: typeof x === 'object' && x.k ? N(fmt(v), x.k) : fmt(v) }); }); rows.push({ l: 'الإجمالي', v: fmt(r2(t)), cls: 't' }); return bd(ttl, rows, note); };
+        const letters = (payer, pend) => m => { const list = batchesIn(D, payer, m, true).filter(b => (b.status === 'pending_delivery') === pend), v = r2(list.reduce((s, b) => s + batchTotal(b), 0)); return v ? { v, s: list.map(b => esc(b.label)).join('، ') } : null; };
+        switch (name) {
+            case 'rev':
+                if (arg === 'total') return bd('إجمالي الإيراد', ['SF', 'HIO', 'UHIA', 'OTHER', 'LEGACY'].filter(k => E.revenue[k]).map(k => ({ l: k === 'LEGACY' ? 'إجماليات الأشهر القديمة (بلا توزيع)' : k === 'OTHER' ? 'جهات أخرى' : GROUP_AR[k], v: N(fmt(E.revenue[k]), `cu|rev|${k}`) })).concat([{ l: 'الإجمالي', v: fmt(E.revenue.total), cls: 't' }]), 'مجموع قيود الإيراد <b>المباشرة</b> من بداية الفترة حتى تاريخ المطابقة + إجماليات الأشهر القديمة التي لا قيود يومية لها.');
+                return per(`إيراد ${arg === 'LEGACY' ? 'الأشهر القديمة' : arg === 'OTHER' ? 'جهات أخرى' : GROUP_AR[arg]} — شهراً بشهر`, m => { const rv = sumRevenue(D, lo(m), hi(m)), v = rv[arg]; return v ? { v, k: CHUNKS[arg] ? `rv|${arg}|all|${m}` : '', s: CHUNKS[arg] && CHUNKS[arg].length > 1 ? CHUNKS[arg].map(c => `${CHUNK_AR[c]} ${fmt(rv.chunks[arg][c])}`).join(' · ') : '' } : null; }, RULE[arg] || '');
+            case 'revc': { const [g, c] = arg.split('.'); return per(`إيراد ${GROUP_AR[g]} — ${CHUNK_AR[c]} — شهراً بشهر`, m => { const v = sumRevenue(D, lo(m), hi(m)).chunks[g][c]; return v ? { v, k: `rv|${g}|${c}|${m}` } : null; }, RULE[g]); }
+            case 'smc': {
+                const sn = E.snap; if (!sn) return bd('لقطة SMC', [], 'لا توجد لقطة حتى هذا التاريخ.');
+                const st = sn.stages || {}, T = { review: 'قيد المراجعة', accounts: 'بالحسابات (تم الصرف، غير مسدد)', unsent: 'لم تُرسل بعد', returned: 'مرتجعة للمستشفى', paid: 'مسدّدة' }[arg];
+                const stg = k => ({ l: SMC_STAGES[k].ar, s: `${fmt(st[k] ? st[k].count : 0)} فاتورة (${k})`, v: st[k] && st[k].value != null ? fmt(st[k].value) : '—' });
+                const rows = arg === 'review' ? ['A01', 'A02', 'A0'].map(stg) : arg === 'unsent' ? [stg('P')] : arg === 'returned' ? [stg('R01')] : arg === 'paid' ? [{ l: 'إجمالي قيمة الفواتير المسددة (اللوحة)', s: `${fmt(sn.paid_count)} فاتورة`, v: fmt(sn.paid_value) }] : (st.PAID && st.PAID.value != null ? [stg('PAID')] : [{ l: 'الفواتير غير المسددة (اللوحة)', s: `${fmt(sn.unpaid_count)} فاتورة`, v: fmt(sn.unpaid_value) }]);
+                return bd(`نفقة الدولة — ${T}`, rows, `لقطة ${dmy(sn.snapshot_date)} (المصدر: ${esc(sn.source || '—')}) — تراكمية منذ ${sn.date_from ? dmy(sn.date_from) : 'بداية الفترة'}.`);
+            }
+            case 'hioL': return per('التأمين الصحي — خطابات (قبل التطبيق)', letters('HIO', false), 'خطابات مسلّمة لأشهر ما قبل مطالبات التطبيق؛ بعدها يحلّ التطبيق محلها.');
+            case 'hioP': return per('التأمين الصحي — مطالبات بانتظار التسليم', letters('HIO', true));
+            case 'uhiaL': return per('التأمين الشامل — خطابات', letters('UHIA', false));
+            case 'uhiaP': return per('التأمين الشامل — بانتظار التسليم', letters('UHIA', true));
+            case 'hioApp': return per('التأمين الصحي — مطالبات التطبيق (حسب شهر توليد المطالبة)', m => { const v = appClaimedBetween(D, lo(m), hi(m)); return v ? { v } : null; }, 'إجمالي بنود المشتريات داخل مطالبات ولّدها التطبيق قبل أي خصم.');
+            case 'led': { const gs = arg === 'both' ? ['HIO', 'UHIA'] : [arg]; return per('أشهر بلا خطابات — الرقم المسجّل', m => { let v = 0; const s = []; gs.forEach(p => { const lc = letterClaimed(D, p, m); if (lc.src === 'ledger') { const b = ledgerBreakdown(D, m); v += lc.ledger; s.push(`${GROUP_AR[p]} ${fmt(lc.ledger)} (${b && b[p].src === 'manual' ? 'مُدخل' : 'دفتر الإغلاق'})`); } }); return v ? { v, s: s.join(' · ') } : null; }, 'للأشهر التي لا خطاب لها: الرقم المُدخل في «التجزئة الشهرية» أولاً ثم دفتر الإغلاق.'); }
+            case 'pend': {
+                const byM = {}, rows = [];
+                (D.pendingItems || []).forEach(i => { const d = dayOf(i.dispensing_date || i.order_dispensing_date || i.created_at); if (!d || d > asOf) return; if (i.order_status === 'completed' && (!i.completed_at || dayOf(i.completed_at) <= asOf)) return; const o = byM[ym(d)] || (byM[ym(d)] = { n: 0, v: 0 }); o.n++; o.v += num(i.total_value); });
+                Object.keys(byM).sort().forEach(k => rows.push({ l: monthAr(k), s: `${fmt(byM[k].n)} بند`, v: fmt(r2(byM[k].v)) })); rows.push({ l: 'الإجمالي', v: fmt(E.parts.pendingSF.value), cls: 't' });
+                return bd('قرارات معلقة — حسب شهر الصرف', rows, 'من وحدة متابعة القرارات المغلقة: بنود لم تكتمل بعد.');
+            }
+            case 'man': { const rows = GROUPS.map(g => { const b = (D.balances || []).filter(x => x.grp === g && x.as_of <= asOf).sort((a, c) => c.as_of.localeCompare(a.as_of))[0]; return b ? { l: GROUP_AR[g], s: `${dmy(b.as_of)} ${esc(b.label || '')}`, v: fmt(b.amount) } : null; }).filter(Boolean); rows.push({ l: 'الإجمالي', v: fmt(E.parts.manual.SF + E.parts.manual.HIO + E.parts.manual.UHIA), cls: 't' }); return bd('أرصدة يدوية «غير مطالب بها»', rows, 'أحدث رصيد لكل جهة حتى تاريخ المطابقة (تبويب الإعدادات).'); }
+            case 'clw': { const [g, s] = arg.split('.'); return per(`${GROUP_AR[g]} — مطالبات ${CHUNK_AR[s]} (مُدخلة يدوياً)`, m => { if (g === 'HIO' && letterClaimed(D, 'HIO', m).src === 'ledger') return null; const ex = manualClaimedExtra(D, g, m), v = s === 'waiting' ? ex.waiting : ex.bmt; return v ? { v, k: `cl|svc|${g}|${s}|${m}` } : null; }, 'مسار مطالبة مستقل لا تحويه ملفات المطالبات المرفوعة؛ يُدخل شهرياً من «التجزئة الشهرية».'); }
+            case 'oth': return bd('جهات أخرى متوقعة', [{ l: 'إيراد جهات أخرى (كاش/متعاقدين) مسجّل', v: fmt(E.revenue.OTHER) }, { l: `× النسبة ${(E.otherShare * 100).toFixed(2)}%`, s: S.other_share_pct !== '' && S.other_share_pct != null ? 'نسبة مُدخلة في الإعدادات' : 'محسوبة: إيراد الجهات الأخرى ÷ الأشهر الموزّعة', v: '' }, { l: 'على إجمالي الإيراد', v: N(fmt(E.revenue.total), 'cu|rev|total') }, { l: 'المتوقع', v: fmt(E.expectedOther), cls: 't' }], 'إيراد يُحصَّل فوراً ولا يدخل دورة المطالبات. قوائم الانتظار وزرع النخاع <b>ليست</b> منه — لها مسار مطالبة خاص.');
+            case 'ev': return bd('إجمالي المفسَّر', [{ l: 'مطالب — نفقة الدولة', v: fmt(E.claimed.SF || 0) }, { l: 'مطالب — التأمين الصحي', v: fmt(E.claimed.HIO) }, { l: 'مطالب — التأمين الشامل', v: fmt(E.claimed.UHIA) }, { l: 'مفتوح — نفقة الدولة', v: fmt(E.open.SF) }, { l: 'مفتوح — التأمين الصحي', v: fmt(E.open.HIO) }, { l: 'مفتوح — التأمين الشامل', v: fmt(E.open.UHIA) }, { l: 'جهات أخرى متوقعة', v: N(fmt(E.expectedOther), 'cu|oth') }].concat(E.openingAdj ? [{ l: '− رصيد افتتاحي', v: fmt(-E.openingAdj) }] : [], [{ l: 'الإجمالي', v: fmt(E.evidence), cls: 't' }]));
+            case 'gap': return bd('الفجوة', [{ l: 'إجمالي الإيراد', v: N(fmt(E.revenue.total), 'cu|rev|total') }, { l: '− إجمالي المفسَّر', v: N(fmt(E.evidence), 'cu|ev') }, { l: 'الفجوة', v: fmtS(E.gap), cls: 't' }], `${(E.gapPct * 100).toFixed(2)}% من الإيراد · التسامح ${num(S.tolerance_pct)}%`);
+        }
+        return '';
+    }
+    /** KPI cards of the service-month analysis */
+    function drKpi(D, g, chunk, name) {
+        const an = payerAnalysis(projectRows(svcRows(D), chunk), g, num(D.settings.tolerance_pct) || 2), pts = an.pts;
+        const T = { n: 'أشهر المقارنة', mean: 'نسبة المطالب ÷ الإيراد', r: 'الارتباط (الشهر نفسه)', bias: 'الانحياز التراكمي', out: 'أشهر شاذة', slope: 'ميل الفرق / شهر' }[name];
+        const F = { n: 'كل شهر مكتمل له إيراد يومي وقيمة مطالبة يدخل المقارنة.', mean: 'متوسط (مطالب ÷ إيراد) عبر الأشهر.', r: 'معامل بيرسون بين إيراد الشهر ومطالبه (4 أشهر على الأقل).', bias: 'مجموع الفروق ÷ مجموع الإيراد — موجب = إيراد أكبر من المطالب.', out: 'شهر تبعد نسبته عن وسيط النسب بأكثر من 2.5 انحراف متين (MAD).', slope: 'ميل خط الانحدار للفرق الشهري عبر الأشهر.' }[name];
+        const ttl = `${T} — ${CHUNK_AR[chunk]} · ${g === 'ALL' ? 'الثلاثة' : GROUP_AR[g]}`;
+        if (!pts.length) return bd(ttl, [], 'لا أشهر مقارنة بعد.');
+        return bd(ttl, pts.map(r => { const a = an.by[r.month], rev = an.val(r, 'revenue'), cl = an.val(r, 'claimed'); return { l: monthAr(r.month), s: name === 'r' || name === 'n' ? `إيراد ${fmt(rev)} · مطالب ${fmt(cl)}` : '', v: name === 'n' ? '✓' : name === 'mean' ? pct(a.ratio) : name === 'r' ? '' : name === 'bias' ? `${fmtS(a.gap)}<span class="cau-sub">تراكمي ${fmtS(a.cum)}</span>` : name === 'out' ? (a.outlier ? '<b style="color:#b91c1c">شاذ</b> ' : '') + f2(a.rz) : fmtS(a.gap) }; }), F);
+    }
+    /** chunk KPI cards: the months a total is made of */
+    function drChunk(D, g, sub, metric) {
+        const ser = chunkSeries(svcRows(D), g, sub).filter(x => !x.current && x.rev != null && (metric === 'rev' || x.claimed != null));
+        const T = { rev: 'إيراد', clm: 'مطالب', gap: 'فرق' }[metric], key = x => metric === 'rev' ? `rv|${g}|${sub}|${x.month}` : metric === 'clm' ? `cl|svc|${g}|${sub}|${x.month}` : `gp|svc|${g}|${sub}|${x.month}`;
+        const val = x => metric === 'rev' ? x.rev : metric === 'clm' ? x.claimed : x.gap, txt = x => metric === 'gap' ? fmtS(val(x)) : fmt(val(x));
+        const rows = ser.map(x => ({ l: monthAr(x.month), v: N(txt(x), key(x)), n: val(x) })); rows.push({ l: 'الإجمالي', v: metric === 'gap' ? fmtS(sumN(rows)) : fmt(sumN(rows)), cls: 't' });
+        return bd(`${T} ${GROUP_AR[g]} — ${CHUNK_AR[sub]} (أشهر لها إيراد يومي)`, rows, metric === 'rev' ? RULE[g] : 'الأشهر التي لها إيراد يومي ومطالبة معاً فقط.');
+    }
+
+    /* ───────── TAB — chunks («التجزئة الشهرية»): revenue & claims split into regular / waiting list / BMT, plus the entry grids ───────── */
+    const ENTRY_COLS = { legacy: [['SF', 'regular'], ['SF', 'waiting'], ['HIO', 'regular'], ['HIO', 'waiting'], ['HIO', 'bmt'], ['UHIA', 'regular']], claimed: [['SF', 'waiting'], ['HIO', 'waiting'], ['HIO', 'bmt']] };
+    function viewChunks(D) {
+        const sub = state.ch.sub, nav = [['cmp', 'المقارنة بالتجزئة'], ['legacy', 'إدخال القيم المسجّلة (أشهر بلا إيراد)'], ['claimed', 'إدخال مطالبات قوائم الانتظار / زرع النخاع']].map(([k, t]) => `<button class="hiu-chip ${sub === k ? 'active' : ''}" onclick="__ca.chSub('${k}')">${t}</button>`).join('');
+        const miss = D.errors && D.errors.mv && isMissingTable(D.errors.mv) ? notice('جدول <b dir="ltr">audit_monthly_values</b> غير موجود — شغّل <b dir="ltr">claims-audit-migration-v3.sql</b> مرة واحدة في Supabase ثم حدّث الصفحة.', 'bad') : '';
+        return `${miss}<div class="hiu-card"><div class="cau-tabs" style="margin:0">${nav}</div></div>${sub === 'cmp' ? chunkCompare(D) : entryGrid(D, sub)}`;
+    }
+    function chunkCompare(D) {
+        const g = state.ch.payer, all = svcRows(D), chunks = CHUNKS[g], keys = ['all'].concat(chunks), series = {}, ix = {};
+        keys.forEach(c => { series[c] = chunkSeries(all, g, c); ix[c] = {}; series[c].forEach(x => { ix[c][x.month] = x; }); });
+        const chips = [['SF', 'نفقة الدولة'], ['HIO', 'التأمين الصحي']].map(([k, t]) => `<button class="hiu-chip ${g === k ? 'active' : ''}" onclick="__ca.chPayer('${k}')">${t}</button>`).join('');
+        const totRev = r2(series.all.filter(x => !x.current && x.rev != null).reduce((a, x) => a + x.rev, 0));
+        const kcard = c => {
+            const s = series[c].filter(x => !x.current && x.rev != null), rev = r2(s.reduce((a, x) => a + x.rev, 0)), pr = s.filter(x => x.claimed != null), cl = r2(pr.reduce((a, x) => a + x.claimed, 0)), gp = r2(pr.reduce((a, x) => a + x.gap, 0));
+            return `<div class="hiu-kpi cau-k-${c}"><div class="l">${c === 'all' ? 'إجمالي ' + GROUP_AR[g] : CHUNK_AR[c]}</div><div class="v">${N(fmt(rev), `ch|${g}|${c}|rev`)}</div><div class="s">${c === 'all' ? `${s.length} شهر بإيراد يومي` : `${totRev ? (rev / totRev * 100).toFixed(1) : '—'}% من إيراد ${GROUP_AR[g]}`}<br>مطالب (${pr.length} شهر) ${N(fmt(cl), `ch|${g}|${c}|clm`)} · فرق ${N(fmtS(gp), `ch|${g}|${c}|gap`)}</div></div>`;
+        };
+        const noClaim = c => c === 'regular' ? 0 : all.filter(r => r.hasDaily && !r.current && r[g].revenueChunks && r[g].revenueChunks[c] > 0 && r[g].claimedReg != null && r[g].claimedChunks[c] == null).length;
+        const warns = chunks.filter(c => c !== 'regular').map(c => ({ c, n: noClaim(c) })).filter(x => x.n).map(x => notice(`مطالبات «${CHUNK_AR[x.c]}» غير مُدخلة لـ <b>${x.n}</b> شهر له إيراد في هذا الجزء — فرق الإجمالي (وفرق هذا الجزء) يتضمّن إيراداً لم تُسجَّل مطالبته بعد. أدخلها من «إدخال مطالبات قوائم الانتظار / زرع النخاع».`, 'warn')).join('');
+        const th = keys.map(c => `<th class="cau-th-${c}">${CHUNK_AR[c]}</th>`).join('');
+        const cell = (c, m) => {
+            const x = ix[c][m]; if (!x) return '<span class="cau-gap mute">—</span>'; const base = x.rev != null ? x.rev : x.led;
+            if ((base == null || base === 0) && x.claimed == null) return '<span class="cau-gap mute">—</span>';
+            return `<div class="cau-trio"><div><i>${x.rev != null ? 'إيراد' : 'مسجّل'}</i><span>${base == null ? '—' : N(fmt(base), x.rev != null ? `rv|${g}|${c}|${m}` : `lg|${g}|${c}|${m}`)}</span></div>
+              <div><i>مطالب</i><span>${x.claimed == null ? '<span class="cau-gap mute">لا مصدر</span>' : N(fmt(x.claimed), `cl|svc|${g}|${c}|${m}`)}</span></div>
+              <div><i>فرق</i><span>${x.gap == null ? '—' : N(`<span class="cau-gap ${tone(x.gap, base)}">${fmtS(x.gap)}</span>`, `gp|svc|${g}|${c}|${m}`)}</span></div></div>`;
+        };
+        const body = all.slice().reverse().map(r => `<tr><td class="hiu-num"><b>${monthAr(r.month)}</b>${r.current ? '<span class="cau-sub">جارٍ — غير مكتمل</span>' : ''}${!r.hasDaily && !r.current ? '<span class="cau-sub">بلا إيراد يومي — قيمة مسجّلة</span>' : ''}</td>${keys.map(c => `<td>${cell(c, r.month)}</td>`).join('')}</tr>`).join('');
+        return `<div class="hiu-card"><div class="hiu-h">إيراد ومطالبات ${GROUP_AR[g]} بالتجزئة</div>
+          <div class="hiu-sub" style="margin-bottom:8px">الإيراد يُجزَّأ تلقائياً من قيود الإيراد <b>المباشرة</b> حسب القسم: <b>العمليات (9)</b> = قوائم الانتظار${g === 'HIO' ? '، <b>زرع النخاع (3)</b> = زرع النخاع،' : '،'} والباقي مشتريات عادية. للأشهر بلا إيراد يومي يُستعمل الرقم المسجّل. <b>اضغط أي رقم</b> لترى من أين جاء، واضغطه ثانيةً لإخفائه.</div>
+          <div class="cau-tabs" style="margin-bottom:10px">${chips}</div>${warns}
+          <div class="hiu-kpis">${keys.map(kcard).join('')}</div>
+          <div class="cau-grid-wrap"><table class="hiu-table"><thead><tr><th>الشهر</th>${th}</tr></thead><tbody>${body}</tbody></table></div></div>`;
+    }
+    function entryGrid(D, kind) {
+        const cols = ENTRY_COLS[kind], V = state.ch, all = svcRows(D);
+        const months = all.filter(r => kind === 'claimed' || V.allMonths || (!r.hasDaily && !r.current)).slice().reverse();
+        const cur = (m, g, s) => { const x = D.mv && D.mv[kind] && D.mv[kind][m] && D.mv[kind][m][g] && D.mv[kind][m][g][s]; return x ? x.amount : null; };
+        const closing = (m, g, s) => { if (kind !== 'legacy') return null; const lb = ledgerBreakdown(D, m, { closingOnly: true }); if (!lb || !lb[g]) return null; return foldChunks(g, lb[g])[s] || null; };
+        const gh = []; cols.forEach(([g]) => { if (gh.length && gh[gh.length - 1].g === g) gh[gh.length - 1].n++; else gh.push({ g, n: 1 }); });
+        const head = `<tr><th rowspan="2">الشهر</th>${gh.map(x => `<th colspan="${x.n}" style="text-align:center">${GROUP_AR[x.g]}</th>`).join('')}<th rowspan="2">إجمالي المحفوظ</th></tr><tr>${cols.map(([g, s]) => `<th class="cau-th-${s}">${CHUNK_AR[s]}</th>`).join('')}</tr>`;
+        const body = months.map(r => {
+            const m = r.month; let tot = 0;
+            const tds = cols.map(([g, s]) => { const v = cur(m, g, s), c = closing(m, g, s); if (v != null) tot += v; return `<td><input class="hiu-in cau-inp" type="number" step="0.01" id="cauV_${kind}_${m}_${g}_${s}" data-mv="${kind}" data-m="${m}" data-g="${g}" data-s="${s}" data-o="${v == null ? '' : v}" data-c="${c == null ? '' : c}" value="${v == null ? '' : v}" placeholder="${c ? fmt(c) : ''}" oninput="__ca.mvInput(this)"></td>`; }).join('');
+            return `<tr><td class="hiu-num"><b>${monthAr(m)}</b>${r.current ? '<span class="cau-sub">جارٍ</span>' : ''}${kind === 'legacy' && r.hasDaily ? '<span class="cau-sub">له إيراد يومي — القيمة للمقارنة فقط</span>' : ''}</td>${tds}<td class="hiu-num"><b>${tot ? fmt(r2(tot)) : '—'}</b></td></tr>`;
+        }).join('');
+        const intro = kind === 'legacy'
+            ? 'القيم هنا هي <b>المطالب المسجّل في بياناتك القديمة</b> لكل جهة وجزء (عادي / قوائم انتظار / زرع نخاع). تُستعمل بديلاً للإيراد في الأشهر التي لا إيراد يومي لها، وتحلّ محل أرقام دفتر الإغلاق للجهة التي تُدخل لها قيماً — فلا اعتماد على وحدة الإغلاق. الأرقام الرمادية داخل الخانات هي ما في دفتر الإغلاق (للاسترشاد).'
+            : 'مطالبات مسار قوائم الانتظار / زرع النخاع <b>غير الموجودة</b> في ملفات المطالبات المرفوعة (لقطات SMC وخطابات HIO). تُضاف إلى «المطالب» الشهري. لا تُضاف في شهر مطالب HIO فيه هو الرقم المسجّل (فهو يشملها) تجنّباً للعدّ المزدوج. لاحقاً سيكتب سكربت الموقع اليومي نفس هذه القيم تلقائياً.';
+        const ignore = kind === 'legacy' ? `<label style="font-size:13px"><input type="checkbox" ${D.settings.ignore_closing_ledger ? 'checked' : ''} onchange="__ca.toggleIgnoreLedger(this.checked)"> تجاهل بيانات دفتر الإغلاق كلياً (اعتماد المُدخل هنا فقط)</label><label style="font-size:13px"><input type="checkbox" ${V.allMonths ? 'checked' : ''} onchange="__ca.chMonths(this.checked)"> عرض كل الأشهر</label>` : '';
+        return `<div class="hiu-card"><div class="hiu-h">${kind === 'legacy' ? 'إدخال القيم المسجّلة — أشهر بلا إيراد يومي' : 'إدخال مطالبات قوائم الانتظار / زرع النخاع'}</div>${notice(intro, 'info')}
+          <div class="hiu-toolbar" style="margin-bottom:10px"><button class="hiu-btn hiu-btn-ok" onclick="__ca.mvSave('${kind}')">💾 حفظ التغييرات <span id="cauDirty"></span></button>${kind === 'legacy' ? '<button class="hiu-btn hiu-btn-ghost" onclick="__ca.mvFillClosing()">نسخ أرقام دفتر الإغلاق للخانات الفارغة</button>' : ''}${ignore}</div>
+          ${months.length ? `<div class="cau-grid-wrap"><table class="hiu-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="hiu-empty">لا أشهر بلا إيراد يومي — فعّل «عرض كل الأشهر» لإدخال قيم للمقارنة.</div>'}
+          <details style="margin-top:12px"><summary style="cursor:pointer;font-weight:700;font-size:13px">لصق من Excel</summary><div class="hiu-sub" style="margin:6px 0">الصق أسطراً: <b>الشهر</b> ⇥ ${cols.map(([g, s]) => `${GROUP_AR[g]} ${CHUNK_AR[s]}`).join(' ⇥ ')} (الشهر مثل 2025-07 أو 07/2025 أو Jul 2025؛ الخانة الفارغة أو «-» تُترك كما هي). تُعبّأ الخانات للمراجعة ولا يُحفظ شيء قبل الضغط على «حفظ».</div>
+            <textarea class="hiu-in" id="cauV_paste_${kind}" placeholder="2025-07&#9;800000&#9;120000&#9;..."></textarea><button class="hiu-btn hiu-btn-ghost" style="margin-top:6px" onclick="__ca.mvPaste('${kind}')">تعبئة الجدول من اللصق</button></details></div>`;
+    }
+
 
     /* ═════════════════════════════════════════════════════════════════════════
      *  ACTIONS (wired to inline handlers as window.__ca.*)
@@ -1046,7 +1508,7 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
     }
 
     const A = {
-        tab: k => { state.tab = k; paint(); },
+        tab: k => { if (!okLeave()) return; state.tab = k; paint(); },
         reload: guard(() => reload(true)),
         setAsOf: v => { state.asOf = v; paint(); },
         payer: p => { state.letters.payer = p; state.letters.uhiaPreview = null; state.letters.hioPreview = null; paint(); },
@@ -1165,12 +1627,64 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             state.letters.hioPreview = null; await afterWrite(); toast(`تم حفظ ${done} دفعة HIO${skipped ? ` وتخطي ${skipped} موجودة` : ''}`, 'success');
         }),
 
+        /* ── drill-down: click a number → its breakdown opens under it; click again (or ✕) → hidden ── */
+        dr: el => {
+            const k = el && el.getAttribute('data-k'); if (!k) return;
+            if (state.open.has(k)) {
+                state.open.delete(k); el.classList.remove('on');
+                const nx = el.nextElementSibling; if (nx && nx.classList.contains('cau-bd') && nx.getAttribute('data-bk') === k) nx.remove();
+            } else {
+                state.open.add(k); el.classList.add('on');
+                const box = document.createElement('div'); box.className = 'cau-bd'; box.setAttribute('data-bk', k); box.innerHTML = drillSafe(k);
+                el.insertAdjacentElement('afterend', box);
+            }
+        },
+        drk: k => {
+            if (!k) return; state.open.delete(k);
+            document.querySelectorAll('.cau-bd').forEach(e => { if (e.getAttribute('data-bk') === k) e.remove(); });
+            document.querySelectorAll('.cau-n').forEach(e => { if (e.getAttribute('data-k') === k) e.classList.remove('on'); });
+        },
+        drAll: () => { state.open.clear(); paint(); },
+
+        /* ── monthly chunks tab ── */
+        chSub: k => { if (!okLeave()) return; state.ch.sub = k; paint(); },
+        chPayer: p => { state.ch.payer = p; paint(); },
+        chMonths: v => { if (!okLeave()) return; state.ch.allMonths = !!v; paint(); },
+        svcChunk: c => { state.svc.chunk = c; paint(); },
+        toggleIgnoreLedger: guard(async v => { await saveSettings({ ignore_closing_ledger: !!v }); await afterWrite(); toast(v ? 'سيُهمل دفتر الإغلاق — يُعتمد المُدخل يدوياً فقط' : 'عاد استخدام دفتر الإغلاق للأشهر التي لا قيم مُدخلة لها', 'success'); }),
+        mvInput: el => {
+            const o = el.getAttribute('data-o'), c = el.value.trim(), same = c === o || (c !== '' && o !== '' && Number(c) === Number(o));
+            el.classList.toggle('dirty', !same); const n = dirtyN(), b = document.getElementById('cauDirty'); if (b) b.textContent = n ? `(${n})` : '';
+        },
+        mvFillClosing: () => {
+            let n = 0; document.querySelectorAll('input[data-mv="legacy"]').forEach(i => { if (i.value.trim() === '' && i.getAttribute('data-c') !== '') { i.value = i.getAttribute('data-c'); A.mvInput(i); n++; } });
+            toast(n ? `عُبّئت ${n} خانة من دفتر الإغلاق — راجعها ثم اضغط «حفظ»` : 'لا خانات فارغة لها رقم في دفتر الإغلاق', n ? 'success' : 'info');
+        },
+        mvPaste: kind => {
+            const cols = ENTRY_COLS[kind], pr = parseMonthlyPaste(val('cauV_paste_' + kind), cols.length); let set = 0; const absent = [];
+            pr.rows.forEach(r => r.vals.forEach((v, i) => {
+                if (v == null) return; const el = document.getElementById(`cauV_${kind}_${r.month}_${cols[i][0]}_${cols[i][1]}`);
+                if (!el) { if (!absent.includes(r.month)) absent.push(r.month); return; } el.value = v; A.mvInput(el); set++;
+            }));
+            toast(`عُبّئت ${set} خانة${absent.length ? ' — أشهر غير ظاهرة في الجدول: ' + absent.join('، ') + (kind === 'legacy' ? ' (فعّل «عرض كل الأشهر»)' : '') : ''}${pr.bad.length ? ' — لم يُفهم: ' + pr.bad.slice(0, 3).join(' | ') + (pr.bad.length > 3 ? ' …' : '') : ''}`, pr.bad.length || absent.length ? 'warning' : 'success');
+        },
+        mvSave: guard(async kind => {
+            const ups = [], dels = [];
+            document.querySelectorAll(`input[data-mv="${kind}"]`).forEach(i => {
+                const c = i.value.trim(), o = i.getAttribute('data-o'); if (c === o || (c !== '' && o !== '' && Number(c) === Number(o))) return;
+                const it = { m: i.getAttribute('data-m'), kind, g: i.getAttribute('data-g'), s: i.getAttribute('data-s') };
+                if (c === '') dels.push(it); else if (Number.isFinite(Number(c))) ups.push({ ...it, amount: r2(Number(c)) });
+            });
+            if (!ups.length && !dels.length) return toast('لا توجد تغييرات للحفظ', 'info');
+            await saveMonthlyValues(ups, dels); await afterWrite(); toast(`تم الحفظ: ${ups.length} قيمة${dels.length ? ' وحذف ' + dels.length : ''}`, 'success');
+        }),
+
         svcPayer: p => { state.svc.payer = p; paint(); },
         svcMonth: v => { state.svc.month = v; paint(); },
         exportXlsx: guard(async () => {
             if (!(await ensureXLSX())) return toast('مكتبة XLSX غير محمّلة', 'error');
             const D = state.D, asOf = state.asOf || D.today, E = evalAt(D, asOf), S = D.settings, wb = XLSX.utils.book_new();
-            const T = [['البند', 'القيمة'], ['حتى تاريخ', asOf], ['إيراد نفقة الدولة', E.revenue.SF], ['إيراد HIO', E.revenue.HIO], ['إيراد UHIA', E.revenue.UHIA], ['إيراد جهات أخرى', E.revenue.OTHER], ['إيراد قديم (إجماليات)', E.revenue.LEGACY], ['إجمالي الإيراد', E.revenue.total],
+            const T = [['البند', 'القيمة'], ['حتى تاريخ', asOf], ['إيراد نفقة الدولة', E.revenue.SF], ['إيراد HIO', E.revenue.HIO], ['— نفقة الدولة: قوائم الانتظار', E.revenue.chunks.SF.waiting], ['— نفقة الدولة: مشتريات عادية', E.revenue.chunks.SF.regular], ['— HIO: قوائم الانتظار', E.revenue.chunks.HIO.waiting], ['— HIO: زرع النخاع', E.revenue.chunks.HIO.bmt], ['— HIO: مشتريات عادية', E.revenue.chunks.HIO.regular], ['إيراد UHIA', E.revenue.UHIA], ['إيراد جهات أخرى', E.revenue.OTHER], ['إيراد قديم (إجماليات)', E.revenue.LEGACY], ['إجمالي الإيراد', E.revenue.total],
                 ['مطالب — نفقة الدولة (SMC)', E.claimed.SF], ['مطالب — HIO', E.claimed.HIO], ['مطالب — UHIA', E.claimed.UHIA], ['مفتوح — نفقة الدولة', E.open.SF], ['مفتوح — HIO', E.open.HIO], ['مفتوح — UHIA', E.open.UHIA], ['جهات أخرى متوقعة', E.expectedOther], ['رصيد افتتاحي مخصوم', E.openingAdj], ['إجمالي المفسَّر', E.evidence], ['الفجوة', E.gap], ['نسبة الفجوة', E.gapPct]];
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(T), 'Total');
             const start = S.closed_through ? addM(S.closed_through, 1) : addM(ym(D.today), -5), M = [['الشهر', ...GROUPS.flatMap(g => [g + ' إيراد', g + ' مطالب', g + ' Δمفتوح', g + ' فجوة'])]];
@@ -1178,6 +1692,10 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(M), 'Monthly');
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['تاريخ', 'مراجعة', 'حسابات', 'لم تُرسل', 'مرتجعة', 'مسدّدة', 'الإجمالي'], ...(D.snaps || []).map(s => { const t = smcTotals(s); return [s.snapshot_date, t.review, t.accounts, t.unsent, t.returned, t.paid, t.total]; })]), 'SMC');
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['الجهة', 'الدفعة', 'الشهر', 'الحالة', 'المصدر', 'إجمالي الخطاب', 'مجموع المرضى', 'المحتسب'], ...(D.batches || []).map(b => [b.payer, b.label, ym(b.claim_month), b.status, b.source, b.declared_total, b.lines_total, batchTotal(b)])]), 'Letters');
+            { const svc = svcRows(D), C = [['الشهر', 'الجهة', 'الجزء', 'إيراد', 'رقم مسجّل (بديل الإيراد)', 'مطالب', 'فرق']];
+              ['SF', 'HIO'].forEach(g => ['all', ...CHUNKS[g]].forEach(c => chunkSeries(svc, g, c).forEach(x => C.push([x.month, g, c, x.rev, x.led, x.claimed, x.gap]))));
+              XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(C), 'Chunks');
+              XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['الشهر', 'النوع', 'الجهة', 'الجزء', 'القيمة', 'المصدر', 'ملاحظة'], ...(D.mvRows || []).map(r => [ym(r.period_month), r.kind, r.grp, r.sub, r.amount, r.source, r.note])]), 'MonthlyValues'); }
             XLSX.writeFile(wb, `claims_audit_${asOf}.xlsx`);
         }),
     };
@@ -1193,6 +1711,6 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
         ensureCss(); ensureSection();
         if (!state.D || Date.now() - state.D.loadedAt > 30 * 60 * 1000) await reload(); else paint();
     };
-    window.ClaimsAudit = { core, state, _paint: paint };
+    window.ClaimsAudit = { core, state, _paint: paint, _ui: { drill, drillSafe, viewRecon, viewSvc, viewChunks, viewSettings, N } };
     window.claimsAuditReady = true;
 })();
