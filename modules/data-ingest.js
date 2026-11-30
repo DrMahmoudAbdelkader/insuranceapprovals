@@ -32,6 +32,24 @@
  *                        The pharmacy is CHOSEN BY YOU in the dropdown (pre-selected from
  *                        the file name / store name in the title, never trusted blindly).
  *
+ *   PHARMACY STORE EXPORT (.xls straight from the system): the export writes every Arabic letter as "?",
+ *   so headers and the title carry no text. The file is then read BY COLUMN POSITION (0 bill no, 2 patient
+ *   code, 3 name, 4 date, 5 items, 9 net value). Names that are only "?" are stored empty.
+ *   PATIENT CODE → NATIONAL ID: the store export has no national ID. Load a code→national ID workbook
+ *   (any sheet with a code column and a national ID column; kept in this browser for next time). Each bill
+ *   takes the ID of its code. A code that is itself a 14-digit national ID is used as is. Codes with no ID
+ *   are counted in the preview and downloadable as a sheet to fill in and load back.
+ *   Bills with net value 0 are refunds: ignored (listed in the rejected-rows download, never saved).
+ *   RIS: Patient Code may be blank (portal conversion): the EMR number (EMR-0000xxxx) from Comments is used.
+ *
+ * HIS SCAN FILE (radiology-portal-results-*.xlsx, "Patient results release → Radiology" export of the new HIS):
+ *   Ready (UTC) | Patient | File number (EMR code) | Visit | Test | Type | On portal | ...
+ *   Read as RIS rows (source RIS, so the leakage engine needs no change): order_id = HIS|visit|ready, order date = Ready in
+ *   Cairo time, modality derived from the test name. The national ID comes from the EMR code through the
+ *   "H.I.S -APEXIS- System IDS" table (his_apexis_system_ids → patients.national_id), then the loaded patients file; rows are
+ *   then linked to the patient by ext_autolink exactly like every other RIS row. Service names the catalog has never seen are
+ *   counted and downloadable before saving; they are added to the catalog on save and priced in "Price lists".
+ *
  * DUPLICATES ARE REJECTED, NOT UPDATED. For every source a row is a duplicate when it is
  * already in the file OR already in the database:
  *   pharmacy   patient code + bill date/time + net value (+ the pharmacy)
@@ -200,27 +218,74 @@
         return { visits, tests, skipped, issues, noVisitDept, hasVisitDeptCol };
     }
 
-    function parseRis(rows) {
-        const lines = [], seen = new Set(), dupRows = []; let skipped = 0, dupInFile = 0;
+    // ── HIS (ApexisEMR) scan results ─────────────────────────────────────────
+    // The HIS "Patient results release → Radiology" export has: Ready (UTC) | Patient | File number (EMR code) |
+    // Visit | Test | Type | On portal | ... It has no order id, no national ID and no modality, so:
+    //   order_id   = HIS|<visit>|<ready UTC>   (unless the file has an Order ID column)
+    //   order_ts   = Ready converted to Cairo wall-clock time (Intl, so the PC's time zone never matters)
+    //   national ID = looked up from the EMR code in the "H.I.S -APEXIS- System IDS" table / loaded patients file
+    //   modality   = derived from the service name (same keyword rules as Extract_HIS_Radiology_Scans.py)
+    const HIS_MODALITY_RULES = [
+        [/breast.*(ultra|sono)|(ultra|sono).*breast|سونار.*(ثدي|الثدي)|موجات.*ثدى/, 'US-Breast-GRI'],
+        [/mammo|ماموجراف/, 'Mammo-GRI'],
+        [/\bct\b|computed|مقطعي/, 'CT-GRI'],
+        [/\bmri\b|\bmra\b|\bmr\b|رنين/, 'MRI-GRI'],
+        [/echo|ايكو|إيكو/, 'Echo-GRI'],
+        [/ultra\s*sound|sonar|\busg?\b|doppler|دوبلر|سونار|موجات/, 'US-GRI'],
+        [/x-?ray|radiograph|chest pa|اشعه عاديه|أشعة عادية/, 'XRAY-GRI'],
+    ];
+    function deriveModality(service) { const s = String(service || '').toLowerCase(); const m = HIS_MODALITY_RULES.find(([re]) => re.test(s)); return m ? m[1] : null; }
+    /** "2026-11-30 14:10 UTC" → "2026-11-30T14:10:00Z" (the HIS always shows UTC), or null. */
+    function readyUtcIso(v) {
+        const m = String(v ?? '').trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+        return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}Z` : null;
+    }
+    const _cairoFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    function cairoTs(iso) {
+        if (!iso) return null;
+        const p = {}; _cairoFmt.formatToParts(new Date(iso)).forEach(x => { p[x.type] = x.value; });
+        return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
+    }
+
+    function parseRis(rows, codeMap) {
+        const lines = [], seen = new Set(), dupRows = [], missing = new Map(); let skipped = 0, dupInFile = 0, viaMap = 0, portalRows = 0;
         for (const r of rows) {
-            const orderId = clean(pick(r, ['Order ID', 'OrderID']));
-            const service = clean(pick(r, ['Service']));
-            const ts = toTs(pick(r, ['Order Date', 'OrderDate']));
-            const code = clean(pick(r, ['Patient Code', 'PatientCode']));
+            const isPortal = pick(r, ['Ready']) !== undefined && pick(r, ['File number', 'FileNumber']) !== undefined;
+            const visitNo = isPortal ? clean(pick(r, ['Visit'])) : '';
+            const readyIso = isPortal ? readyUtcIso(pick(r, ['Ready'])) : null;
+            let orderId = clean(pick(r, ['Order ID', 'OrderID']));
+            if (isPortal && !orderId && visitNo && readyIso) orderId = `HIS|${visitNo}|${readyIso}`;
+            const service = clean(pick(r, ['Service', 'Test']));
+            const ts = isPortal ? cairoTs(readyIso) : toTs(pick(r, ['Order Date', 'OrderDate']));
+            let code = clean(pick(r, ['Patient Code', 'PatientCode', 'File number', 'FileNumber']));
+            if (!code) {   // portal conversion has no RIS code: use the EMR number kept in Comments ("portal | EMR-00003862 | visit")
+                const m = String(pick(r, ['Comments']) || '').match(/\bEMR-\d+\b/i);
+                if (m) code = m[0].toUpperCase();
+            }
             if (!orderId || !service || !ts || !code) { skipped++; continue; }
             const key = orderId + '|' + service;
-            if (seen.has(key)) { dupInFile++; dupRows.push({ order_id: orderId, service, ris_patient_code: code, patient_name: clean(pick(r, ['Patient Name'])) || null, order_ts: ts }); continue; }
+            if (seen.has(key)) { dupInFile++; dupRows.push({ order_id: orderId, service, ris_patient_code: code, patient_name: clean(pick(r, ['Patient Name', 'Patient'])) || null, order_ts: ts }); continue; }
             seen.add(key);
             const idType = clean(pick(r, ['Identity Type']));
+            const pname = clean(pick(r, ['Patient Name', 'Patient'])) || null;
+            // National ID: the file's own column, else the EMR-code → national ID map (HIS table / loaded patients file).
+            let nid = cleanNid(pick(r, ['National ID Number', 'National ID']));
+            if (!nid && codeMap && codeMap.has(code)) { nid = codeMap.get(code); viaMap++; }
+            if (!nid) {
+                const m = missing.get(code) || { code, name: pname || '', bills: 0, value: 0, first: ts, last: ts };
+                m.bills++; if (ts < m.first) m.first = ts; if (ts > m.last) m.last = ts;
+                missing.set(code, m);
+            }
+            if (isPortal) portalRows++;
             lines.push({
-                order_id: orderId, service, order_code: clean(pick(r, ['Order Code'])) || null,
+                order_id: orderId, service, order_code: clean(pick(r, ['Order Code'])) || visitNo || null,
                 order_ts: ts, ris_patient_code: code,
-                patient_name: clean(pick(r, ['Patient Name'])) || null,
-                national_id_raw: cleanNid(pick(r, ['National ID Number', 'National ID'])),
+                patient_name: pname,
+                national_id_raw: nid,
                 identity_type: /باسبورد|passport/i.test(idType) ? 'PASSPORT' : 'NID',
                 patient_class: toNum(pick(r, ['Patient Class'])),
                 status_code: toNum(pick(r, ['Status'])),
-                modality: clean(pick(r, ['Modality'])) || null,
+                modality: clean(pick(r, ['Modality'])) || (isPortal ? deriveModality(service) : null),
                 payer: clean(pick(r, ['Provider / Payer', 'Provider Payer'])) || null,
                 performing_physician: clean(pick(r, ['Performing Physician'])) || null,
                 referring_physician: clean(pick(r, ['Referring Physician'])) || null,
@@ -230,7 +295,7 @@
                 cancellation_reason: clean(pick(r, ['Cancellation Reason'])) || null,
             });
         }
-        return { lines, skipped, dupInFile, dupRows };
+        return { lines, skipped, dupInFile, dupRows, viaMap, portalRows, missing: [...missing.values()].sort((a, b) => b.bills - a.bills) };
     }
 
     /**
@@ -238,8 +303,12 @@
      * combination inside the file are removed (dupRows); bills with no patient code cannot be
      * linked to anyone, so they are not saved but are LISTED (noCodeRows) with their value.
      */
-    function parsePharmacy(rows, pharmacy, title) {
-        const bills = [], seen = new Set(), dupRows = [], noCodeRows = [];
+    /** Name from the export: the system writes Arabic as "?", so a name made only of ? . * is no name. */
+    function cleanName(v) { const n = clean(v); return !n || /^[?\s.*]+$/.test(n) ? null : n; }
+
+    function parsePharmacy(rows, pharmacy, title, codeMap) {
+        const bills = [], seen = new Set(), dupRows = [], noCodeRows = [], zeroRows = [], missing = new Map();
+        let viaMap = 0, viaCode = 0;
         let skipped = 0, noCode = 0, noCodeValue = 0, dupInFile = 0, dupInFileValue = 0;
         const labels = new Map();
         // "فواتير المبيعات من .. إلى .. لمخزن CENTRAL CHEMO" → "CENTRAL CHEMO"
@@ -254,25 +323,37 @@
             const items = toNum(pick(r, ['number_of_items_in_the_bill', 'ع.أصناف']));
             const label = clean(pick(r, ['Pharamacy_Name', 'Pharmacy_Name'])) || titleLabel;
             const shaped = {
-                patient_code: code, patient_name: clean(pick(r, ['name', 'العميل'])) || null,
+                patient_code: code, patient_name: cleanName(pick(r, ['name', 'العميل'])),
                 bill_ts: ts, items: items ?? null, total_value: v2,
             };
+            // Value 0 = a refunded / cancelled bill in the pharmacy system: never saved (checked before the code, so it is not counted as "no code").
+            if (v2 === 0) { zeroRows.push(shaped); continue; }
             if (!code || /^0+$/.test(code)) { noCode++; noCodeValue += v2; noCodeRows.push({ ...shaped, patient_code: '' }); continue; }
             if (label) labels.set(label, (labels.get(label) || 0) + 1);
             const key = `${pharmacy}|${code}|${ts}|${v2.toFixed(2)}`;
             if (seen.has(key)) { dupInFile++; dupInFileValue += v2; dupRows.push(shaped); continue; }
             seen.add(key);
             const notes = pick(r, ['Notes', 'ملاحظات']);   // Excel turns notes like "13/9" into date serials: ignore those
+            // National ID: the file's own column, else the code→ID workbook, else the code itself when it is a national ID.
+            let nid = cleanNid(pick(r, ['National_ID_Number', 'National_ID']));
+            if (!nid && codeMap && codeMap.has(code)) { nid = codeMap.get(code); viaMap++; }
+            else if (!nid && /^[23]\d{13}$/.test(code)) { nid = code; viaCode++; }
+            if (!nid) {
+                const m = missing.get(code) || { code, name: shaped.patient_name || '', bills: 0, value: 0, first: ts, last: ts };
+                m.bills++; m.value += v2; if (ts < m.first) m.first = ts; if (ts > m.last) m.last = ts;
+                if (!m.name && shaped.patient_name) m.name = shaped.patient_name;
+                missing.set(code, m);
+            }
             bills.push({
                 bill_key: key, pharmacy, patient_code: code,
                 patient_name: shaped.patient_name,
-                national_id_raw: cleanNid(pick(r, ['National_ID_Number', 'National_ID'])),   // absent in the store export
+                national_id_raw: nid,   // absent in the store export: filled from the code→ID workbook
                 bill_ts: ts, items: shaped.items, total_value: v2,
                 notes: typeof notes === 'number' ? null : (clean(notes) || null),
                 file_pharmacy_label: label || null,
             });
         }
-        return { bills, skipped: skipped + noCode, noCode, noCodeValue, noCodeRows, dupInFile, dupInFileValue, dupRows, labels: Object.fromEntries(labels) };
+        return { bills, viaMap, viaCode, missing: [...missing.values()].sort((a, b) => b.value - a.value), skipped: skipped + noCode, noCode, noCodeValue, noCodeRows, zeroRows, dupInFile, dupInFileValue, dupRows, labels: Object.fromEntries(labels) };
     }
 
     // ── Summaries shown before anything is written ──────────────────────────
@@ -291,14 +372,20 @@
             out.rows = parsed.lines.length;
             out.detail = `${fmt(new Set(parsed.lines.map(l => l.order_id)).size)} orders, ${parsed.lines.filter(l => l.status_code === 20).length} cancelled`;
             out.noId = parsed.lines.filter(v => !v.national_id_raw).length;
+            out.viaMap = parsed.viaMap || 0; out.portalRows = parsed.portalRows || 0;
+            out.missingCodes = (parsed.missing || []).length;
         } else {
             parsed.bills.forEach(v => dates.push(dateOf(v.bill_ts)));
             out.rows = parsed.bills.length;
             out.total = parsed.bills.reduce((s, b) => s + b.total_value, 0);
             out.detail = `${fmt(new Set(parsed.bills.map(b => b.patient_code)).size)} patients`;
             out.noId = parsed.bills.filter(v => !v.national_id_raw).length;
+            out.viaMap = parsed.viaMap || 0; out.viaCode = parsed.viaCode || 0;
+            out.missingCodes = (parsed.missing || []).length;
+            out.missingBills = out.noId; out.missingValue = (parsed.missing || []).reduce((t, m) => t + m.value, 0);
             out.labels = parsed.labels;
             out.noCode = parsed.noCode || 0; out.noCodeValue = parsed.noCodeValue || 0;
+            out.zeroRefunds = (parsed.zeroRows || []).length;
             out.dupValue = parsed.dupInFileValue || 0;
         }
         dates.sort();
@@ -311,6 +398,8 @@
     // ── State ───────────────────────────────────────────────────────────────
     let _tab = 'upload', _busy = false, _msg = null;
     let _source = 'LAB', _pharmacy = null, _pharmacyPicked = false, _fileName = '', _title = '', _parsed = null, _summary = null;
+    const CODEMAP_KEY = 'ingest_code_map_v1';
+    let _codeMap = loadCodeMap(), _codeMapInfo = null;
     let _check = null, _chkTok = 0;     // result of the "already in the database?" check for the file in the preview
     let _unlinked = null, _batches = null, _cats = null, _priceMsg = null;
     let _missing = null, _missLoading = false, _missLimit = 100, _missFilter = { type: 'ALL', q: '', only: 'incomplete' }, _prices = null;
@@ -327,13 +416,15 @@
     // Headers any of the supported exports contain; used only to find the header row.
     const KNOWN_HEADERS = new Set(['Request ID', 'RequestID', 'Analysis Name', 'Analyses', 'RegistrationTime', 'Request Date',
         'Order ID', 'Service', 'Order Code', 'Patient Code', 'Patient ID', 'id', 'date', 'name', 'total_Bll_Value', 'total_Bill_Value',
-        'الرقم', 'الكود', 'العميل', 'التاريخ', 'ق.الصافى', 'ق.الفاتورة', 'ع.أصناف'].map(normHeader));
+        'الرقم', 'الكود', 'العميل', 'التاريخ', 'ق.الصافى', 'ق.الفاتورة', 'ع.أصناف',
+        'Ready', 'File number', 'Visit', 'Test'].map(normHeader));    // HIS "Patient results release" export
 
     /**
      * First sheet → { rows: [{header: value}], title }. The header row is FOUND, not assumed to be
      * row 1: the store export has a title line ("فواتير المبيعات من … لمخزن …") above the headers.
      * Duplicate header names get _1, _2 (the export has two columns called "النوع").
      */
+    const STORE_POS = { 0: 'الرقم', 2: 'الكود', 3: 'العميل', 4: 'التاريخ', 5: 'ع.أصناف', 9: 'ق.الصافى' };
     function sheetRows(wb, name) {
         const grid = XLSX.utils.sheet_to_json(wb.Sheets[name || wb.SheetNames[0]], { header: 1, defval: '', raw: true });
         let hi = 0, best = 0;
@@ -341,11 +432,19 @@
             const hits = grid[i].reduce((n, c) => n + (c !== '' && KNOWN_HEADERS.has(normHeader(c)) ? 1 : 0), 0);
             if (hits > best) { best = hits; hi = i; }
         }
+        // Store export saved with "?" for every Arabic letter: no header text is left. Find the first data row
+        // (date serial in column 5, number in column 10) and read the columns by position.
+        let positional = false;
+        if (best < 2) {
+            const isData = (r) => r && r.length >= 20 && typeof r[4] === 'number' && r[4] > 40000 && typeof r[9] === 'number';
+            const di = grid.findIndex((r, i) => i > 0 && i < 20 && isData(r));
+            if (di > 0) { positional = true; hi = di - 1; }
+        }
         let title = '';
         for (let i = 0; i < hi && !title; i++) title = clean((grid[i] || []).find(c => clean(c)));
         const seen = new Map();
         const head = (grid[hi] || []).map((c, i) => {
-            const h = clean(c) || `__col${i}`, n = seen.get(h) || 0; seen.set(h, n + 1);
+            const h = positional ? (STORE_POS[i] || `__col${i}`) : (clean(c) || `__col${i}`), n = seen.get(h) || 0; seen.set(h, n + 1);
             return n ? `${h}_${n}` : h;
         });
         const rows = [];
@@ -355,11 +454,11 @@
             const o = {}; head.forEach((h, j) => { o[h] = r[j] === undefined ? '' : r[j]; });
             rows.push(o);
         }
-        return { rows, title };
+        return { rows, title, positional };
     }
 
     function guessSource(name) {
-        if (/^ris|ris_orders/i.test(name)) return 'RIS';
+        if (/^ris|ris_orders|radiology|portal-results|his_scan/i.test(name)) return 'RIS';
         if (/lab_visits|lab visits|glab|lab_analyses/i.test(name)) return 'LAB';
         if (/sales bills|daycare|outpatient|inpatient|pharm|صيدل|chemo|(^|[^a-z])out([^a-z]|$)/i.test(name)) return 'PHARM';
         return null;
@@ -368,7 +467,7 @@
     function sniffSource(rows) {
         const h = new Set(Object.keys(rows[0] || {}).map(normHeader));
         if (h.has('analysisname') || h.has('requestid')) return 'LAB';
-        if (h.has('orderid') && h.has('service')) return 'RIS';
+        if ((h.has('orderid') && h.has('service')) || (h.has('filenumber') && h.has('ready') && h.has('test'))) return 'RIS';
         if (h.has('totalbllvalue') || h.has('totalbillvalue') || (h.has('الكود') && h.has('قالصافي'))) return 'PHARM';
         return null;
     }
@@ -388,21 +487,112 @@
             if (_source === 'PHARM' && !_pharmacyPicked) _pharmacy = guessPharmacy(file.name) || guessPharmacy(title) || null;
             _pharmacyPicked = false;
             if (_source === 'LAB') _parsed = parseLab(rows);
-            else if (_source === 'RIS') _parsed = parseRis(rows);
-            else { _parsed = _pharmacy ? parsePharmacy(rows, _pharmacy, title) : { pending: true }; _parsed._rows = rows; }
+            else if (_source === 'RIS') { await ensureHisMap(); _parsed = parseRis(rows, scanCodeMap()); _parsed._rows = rows; }
+            else { _parsed = _pharmacy ? parsePharmacy(rows, _pharmacy, title, _codeMap) : { pending: true }; _parsed._rows = rows; }
             if (!_parsed.pending) _summary = summarize(_source, _parsed);
         } catch (e) { _msg = { type: 'error', text: 'Could not read the file: ' + (e.message || e) }; }
         _busy = false; render();
         if (_summary) await dbCheck();
     }
 
+    // ── EMR code → national ID for HIS scan files ─────────────────────────────
+    // Master list: the "H.I.S -APEXIS- System IDS" table (his_apexis_system_ids: EMR code → patients.id). The loaded
+    // patients file (same box as the pharmacy codes) fills in whatever the table does not know yet.
+    let _hisMap = null, _hisMapInfo = '';
+    async function ensureHisMap(force) {
+        if (_hisMap && !force) return;
+        try {
+            const rows = await fetchAll('his_apexis_system_ids?select=emr_code,patients(national_id)&order=emr_code.asc');
+            _hisMap = new Map();
+            rows.forEach(r => { const n = cleanNid(r.patients && r.patients.national_id); if (n && r.emr_code) _hisMap.set(clean(r.emr_code).toUpperCase(), n); });
+            _hisMapInfo = `${fmt(_hisMap.size)} EMR codes read from the H.I.S -APEXIS- System IDS table.`;
+        } catch (e) {
+            _hisMap = new Map();
+            const d = e.response && e.response.data;
+            _hisMapInfo = `The H.I.S -APEXIS- System IDS table could not be read (${(d && (d.message || d.hint)) || e.message}); only the loaded patients file is used.`;
+        }
+    }
+    function scanCodeMap() { const m = new Map(); (_codeMap || new Map()).forEach((v, k) => m.set(String(k).toUpperCase(), v)); (_hisMap || new Map()).forEach((v, k) => m.set(k, v)); return m; }
+
     function reparsePharmacy() {
+        if (_source === 'RIS' && _parsed && _parsed._rows) {
+            const rows = _parsed._rows;
+            _parsed = parseRis(rows, scanCodeMap()); _parsed._rows = rows;
+            _summary = summarize('RIS', _parsed); _check = null; dbCheck();
+            return;
+        }
         if (_source !== 'PHARM' || !_parsed || !_parsed._rows || !_pharmacy) return;
         const rows = _parsed._rows;
-        _parsed = parsePharmacy(rows, _pharmacy, _title); _parsed._rows = rows;
+        _parsed = parsePharmacy(rows, _pharmacy, _title, _codeMap); _parsed._rows = rows;
         _summary = summarize('PHARM', _parsed); _check = null;
         dbCheck();
     }
+
+    // ── Pharmacy code → national ID workbook ─────────────────────────────────
+    function loadCodeMap() {
+        try { const a = JSON.parse(localStorage.getItem(CODEMAP_KEY) || '[]'); return new Map(a); } catch (e) { return new Map(); }
+    }
+    function saveCodeMap() { try { localStorage.setItem(CODEMAP_KEY, JSON.stringify([...(_codeMap || new Map())])); } catch (e) { /* storage full or blocked: map lives for this session only */ } }
+    const codeText = (v) => typeof v === 'number' ? String(Math.round(v)) : clean(v);
+    /** Any sheet with a patient-code column and a national-ID column (found by header, else by content). */
+    function parseCodeMap(wb) {
+        const found = new Map(); let rowsRead = 0, conflicts = 0, noId = 0;
+        for (const sn of wb.SheetNames) {
+            const grid = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '', raw: true });
+            if (grid.length < 2) continue;
+            const head = (grid[0] || []).map(normHeader);
+            let ni = head.findIndex(h => /^(nationalid|nationalidnumber|nationalidno|nid|الرقمالقومي|رقمقومي|الرقمالقومى)$/.test(h));
+            let ci = head.findIndex(h => /^(code|patientcode|pharmacycode|bconnectcode|bconnect|pharmacy|mrn|emrcode|emr|filenumber|الكود|كودالمريض|كود)$/.test(h));
+            const body = grid.slice(1, 400), width = Math.max(...grid.slice(0, 50).map(r => r.length));
+            if (ni < 0) {   // by content: the column where most filled cells are 14 digits
+                let bestN = 0;
+                for (let c = 0; c < width; c++) {
+                    const vals = body.map(r => codeText(r[c])).filter(Boolean);
+                    const n = vals.filter(v => /^\d{14}$/.test(v)).length;
+                    if (vals.length && n / vals.length > 0.5 && n > bestN) { bestN = n; ni = c; }
+                }
+            }
+            if (ni < 0) continue;
+            if (ci < 0) ci = [...Array(width).keys()].find(c => c !== ni && body.some(r => codeText(r[c]))) ?? -1;
+            if (ci < 0) continue;
+            for (const r of grid.slice(1)) {
+                const code = codeText(r[ci]); if (!code) continue;
+                rowsRead++;
+                const nid = cleanNid(r[ni]); if (!nid) { noId++; continue; }
+                if (found.has(code) && found.get(code) !== nid) { conflicts++; continue; }
+                found.set(code, nid);
+            }
+        }
+        return { map: found, rowsRead, conflicts, noId };
+    }
+    window._ingCodeMapFile = async function (file) {
+        if (!file) return;
+        try {
+            const wb = await readWorkbook(file);
+            const r = parseCodeMap(wb);
+            if (!r.map.size) { _msg = { type: 'error', text: 'No code + national ID columns found in ' + file.name + '. The sheet needs one column with the pharmacy patient code and one with the national ID (header "Code" and "National ID" works best).' }; return render(); }
+            let added = 0; r.map.forEach((v, k) => { if (_codeMap.get(k) !== v) { _codeMap.set(k, v); added++; } });
+            saveCodeMap();
+            _codeMapInfo = `${file.name}: ${fmt(r.map.size)} codes read, ${fmt(added)} new or changed.` + (r.conflicts ? ` ${fmt(r.conflicts)} codes had two different IDs (first kept).` : '') + (r.noId ? ` ${fmt(r.noId)} rows without ID ignored.` : '');
+            _msg = null;
+            reparsePharmacy();
+        } catch (e) { _msg = { type: 'error', text: 'Could not read the mapping file: ' + (e.message || e) }; }
+        render();
+    };
+    window._ingCodeMapClear = function () { _codeMap = new Map(); _codeMapInfo = null; saveCodeMap(); reparsePharmacy(); render(); };
+    window._ingMissingCodesExport = function () {
+        const list = (_parsed && _parsed.missing) || []; if (!list.length) return;
+        const scan = _source === 'RIS';
+        const rows = list.map(m => ({ Code: m.code, 'Name in file': m.name, [scan ? 'Rows' : 'Bills']: m.bills, 'Value EGP': Math.round(m.value * 100) / 100, [scan ? 'First scan' : 'First bill']: m.first.slice(0, 10), [scan ? 'Last scan' : 'Last bill']: m.last.slice(0, 10), 'National ID': '' }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Codes without ID');
+        XLSX.writeFile(wb, (scan ? 'scan_codes_without_national_id' : 'pharmacy_codes_without_national_id_' + (_pharmacy || '')) + '.xlsx');
+    };
+    window._ingNewServicesExport = function () {
+        const list = (_check && _check.ok && _check.newServices) || []; if (!list.length) return;
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(list.map(s => ({ 'Service name (new to catalog)': s.name, 'Times in this file': s.n, 'Modality (derived)': deriveModality(s.name) || '' }))), 'New services');
+        XLSX.writeFile(wb, 'new_scan_services_' + (_fileName || 'upload').replace(/\.[^.]+$/, '') + '.xlsx');
+    };
 
     // ── Duplicate check against the database ────────────────────────────────
     async function fetchAll(path) {
@@ -438,6 +628,14 @@
             } else if (src === 'RIS') {
                 const have = new Set((await fetchAll(`ris_order_lines?select=order_id,service&${rng('order_ts')}&order=order_id.asc,service.asc`)).map(x => x.order_id + '|' + x.service));
                 res = { fresh: parsed.lines.filter(l => !have.has(l.order_id + '|' + l.service)), dups: parsed.lines.filter(l => have.has(l.order_id + '|' + l.service)) };
+                // Service names the catalog has never seen (the HIS names services differently from the old RIS): they get added
+                // to the catalog on save and then need a price per financial category (Price lists tab).
+                try {
+                    const known = new Set((await fetchAll(`service_catalog?select=service_name&service_type=eq.SCAN&order=id.asc`)).map(x => clean(x.service_name).toLowerCase()));
+                    const cnt = new Map();
+                    parsed.lines.forEach(l => { const k = l.service; if (!known.has(k.toLowerCase())) cnt.set(k, (cnt.get(k) || 0) + 1); });
+                    res.newServices = [...cnt.entries()].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n);
+                } catch (e) { res.newServices = null; }
             } else {
                 const ex = await fetchAll(`pharmacy_bills?select=patient_code,bill_ts,total_value&pharmacy=eq.${encodeURIComponent(pharmacy)}&${rng('bill_ts')}&order=bill_key.asc`);
                 const have = new Set(ex.map(x => pharmDbKey(clean(x.patient_code), toTs(x.bill_ts), x.total_value)));
@@ -561,6 +759,7 @@
         _check.dups.forEach(r => out.push(shape('Already in database', r)));
         (_parsed.dupRows || []).forEach(r => out.push(shape('Repeated inside the file', r)));
         (_parsed.noCodeRows || []).forEach(r => out.push(shape('No patient code (not saved)', r)));
+        (_parsed.zeroRows || []).forEach(r => out.push(shape('Value 0 = refunded bill (not saved)', r)));
         return out;
     }
     window._ingRejectedExport = function () {
@@ -712,8 +911,10 @@
         Object.keys(sheets).forEach(t => {
             const items = cat.filter(c => c.service_type === t);
             if (t === 'MED' && !items.length) return;
-            const aoa = [['Service name', ..._cats.map(c => c.category_name)]];
-            items.forEach(c => aoa.push([c.service_name, ..._cats.map(k => latest.get(c.id + '|' + k.id) ?? '')]));
+            // 'Missing in' lists every financial category with no price (blank or 0) for the service: filter it to see what
+            // still needs a price. It is an info column: importing the sheet back ignores it.
+            const aoa = [['Service name', 'Missing in', ..._cats.map(c => c.category_name)]];
+            items.forEach(c => aoa.push([c.service_name, _cats.filter(k => !(latest.get(c.id + '|' + k.id) > 0)).map(k => k.category_name).join(', '), ..._cats.map(k => latest.get(c.id + '|' + k.id) ?? '')]));
             XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), sheets[t]);
         });
         XLSX.writeFile(wb, 'price_list_template.xlsx');
@@ -748,7 +949,7 @@
                     const cid = idByKey.get(type + '|' + clean(r[0]));
                     if (!cid) { if (clean(r[0])) unknownSvc++; continue; }
                     for (let c = 1; c < head.length; c++) {
-                        if (/^(times used|main modality)/i.test(clean(head[c]))) continue;   // info columns in the starter sheet
+                        if (/^(times used|main modality|missing in)/i.test(clean(head[c]))) continue;   // info columns in the starter / review sheet
                         const catId = catByName.get(clean(head[c]).toLowerCase());
                         if (!catId) { unknownHdr.add(clean(head[c])); continue; }
                         const p = toNum(r[c]); if (p == null || r[c] === '') { blank++; continue; }
@@ -885,7 +1086,7 @@
 
     const card = (label, value, sub) => `<div class="rounded-xl border border-gray-100 shadow-sm p-4 bg-white"><div class="text-xs text-gray-500">${label}</div><div class="text-xl font-bold">${value}</div>${sub ? `<div class="text-xs text-gray-500 mt-0.5">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="rounded-lg px-4 py-3 text-sm mb-4 ${m.type === 'ok' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : m.type === 'warn' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-red-50 text-red-700 border border-red-200'}">${esc(m.text)}</div>`;
-    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS)', PHARM: 'Pharmacy bills' };
+    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
 
     function uploadView() {
         const tabs = ['LAB', 'RIS', 'PHARM'].map(s => `<button class="px-3 py-1.5 rounded-lg text-sm ${_source === s ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-700'}" onclick="_ingSource('${s}')">${SRC_LABEL[s]}</button>`).join(' ');
@@ -894,6 +1095,14 @@
             <select class="border rounded-lg px-3 py-2 text-sm ml-2" onchange="_ingPharmacy(this.value)">
                 <option value="">Choose…</option>${PHARMACIES.map(p => `<option value="${p.key}" ${_pharmacy === p.key ? 'selected' : ''}>${p.label}</option>`).join('')}
             </select></div>`;
+        const mapBox = _source === 'LAB' ? '' : `
+            <div class="mt-3 text-sm bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2 flex gap-3 items-center flex-wrap">
+                <span class="text-gray-700">${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID) for EMR codes the H.I.S -APEXIS- System IDS table does not know yet' : 'Pharmacy code → national ID file'} (kept in this browser, load again only when it changes):</span>
+                <input type="file" accept=".xlsx,.xls" onchange="_ingCodeMapFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}>
+                <span class="text-xs text-gray-600">${_codeMap.size ? fmt(_codeMap.size) + ' codes loaded' : 'none loaded'}</span>
+                ${_codeMap.size ? '<button class="px-2 py-1 rounded bg-gray-100 text-xs" onclick="_ingCodeMapClear()">Clear</button>' : ''}
+                ${_codeMapInfo ? `<div class="text-xs text-gray-600 w-full">${esc(_codeMapInfo)}</div>` : ''}
+            </div>`;
         const drop = `<div class="mt-3"><input type="file" accept=".xlsx,.xls" class="text-sm" onchange="_ingFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}></div>`;
         let preview = '';
         if (_summary) {
@@ -910,7 +1119,7 @@
             const newVal = ck && ck.ok && s.total != null ? ck.fresh.reduce((t, b) => t + b.total_value, 0) : null;
             const dbVal = ck && ck.ok && s.total != null ? ck.dups.reduce((t, b) => t + b.total_value, 0) : null;
             const checking = !ck ? 'checking database…' : '';
-            const rejN = (ck && ck.ok ? ck.dups.length : 0) + s.dupInFile + (s.noCode || 0);
+            const rejN = (ck && ck.ok ? ck.dups.length : 0) + s.dupInFile + (s.noCode || 0) + (s.zeroRefunds || 0);
             preview = `${warn}
             <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
                 ${card('New rows to save', newN == null ? '…' : fmt(newN), newN == null ? checking : esc(s.detail) + (newVal != null ? ` · EGP ${fmt2(newVal)}` : ''))}
@@ -918,8 +1127,11 @@
                 ${card('Repeated inside file', fmt(s.dupInFile), 'removed' + (s.total != null ? ` · EGP ${fmt2(s.dupValue)}` : ''))}
                 ${card('Period', s.from ? s.from + ' → ' + s.to : '—', `${fmt(s.rows)} rows after removing repeats`)}
             </div>
+            ${s.zeroRefunds ? `<div class="text-xs text-gray-600 mt-3">${fmt(s.zeroRefunds)} bills with value 0 are refunds and were ignored (listed in the download below).</div>` : ''}
+            ${s.source === 'RIS' && s.portalRows ? `<div class="text-xs mt-3 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">HIS scan file: ${fmt(s.portalRows)} rows. National ID found for <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} (EMR code → patient). ${_hisMapInfo ? esc(_hisMapInfo) : ''}${s.noId ? ` <b>${fmt(s.missingCodes)}</b> EMR codes have no national ID in the mapping: <button class="underline" onclick="_ingMissingCodesExport()">download them</button>, run the mapping SQL (or load the HIS patients file above) and upload again.` : ''}</div>` : ''}
+            ${s.source === 'RIS' && ck && ck.ok && ck.newServices && ck.newServices.length ? `<div class="text-xs text-indigo-700 mt-2"><b>${fmt(ck.newServices.length)}</b> service names are new to the catalog (e.g. ${ck.newServices.slice(0, 3).map(x => esc(x.name)).join(' · ')}). They are added on save and need prices in <b>Price lists</b>. <button class="underline" onclick="_ingNewServicesExport()">Download the list</button></div>` : ''}
             ${s.noCode ? `<div class="text-xs text-amber-700 mt-3">${fmt(s.noCode)} bills have no patient code (cash walk-ins) and cannot be linked to a patient, so they are not saved: EGP ${fmt2(s.noCodeValue)} in total. They are listed in the download below.</div>` : ''}
-            ${s.source === 'PHARM' && s.noId === s.rows && s.rows ? `<div class="text-xs text-gray-600 mt-2">This export has no national ID column: bills link to patients only through codes already linked by earlier uploads. Unknown codes will wait in <b>Review</b>.</div>` : ''}
+            ${s.source === 'PHARM' && s.rows ? `<div class="text-xs mt-2 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">National ID: <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} bills got one (${fmt(s.viaMap)} from the code→ID file, ${fmt(s.viaCode)} because the code is itself a national ID).${s.noId ? ` <b>${fmt(s.missingCodes)}</b> patient codes (${fmt(s.noId)} bills, EGP ${fmt2(s.missingValue)}) have no national ID: codes already linked by earlier uploads still link, the rest wait in <b>Review</b>. <button class="underline" onclick="_ingMissingCodesExport()">Download these codes</button>, fill the National ID column and load the sheet back above.` : ''}</div>` : ''}
             ${s.byDept ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
             ${s.noVisitDept ? `<div class="text-xs text-amber-700 mt-1">${fmt(s.noVisitDept)} lab visits have a blank Department(VisitDoctor); they are treated as inpatient (matched against any department with service type Lab).</div>` : ''}
             ${s.skipped - (s.noCode || 0) > 0 ? `<div class="text-xs text-gray-500 mt-1">${fmt(s.skipped - (s.noCode || 0))} blank or unreadable rows skipped.</div>` : ''}
@@ -935,7 +1147,7 @@
         return `<div class="bg-white rounded-xl shadow p-5">
             <div class="flex gap-2 flex-wrap">${tabs}</div>
             <p class="text-xs text-gray-500 mt-2">Uploading the same period again is safe: rows already in the database (same id, date and value) are rejected as duplicates, only new rows are added, and patient links are kept.</p>
-            ${phSel}${drop}${_busy && !_summary ? '<div class="text-sm text-gray-500 mt-3">Reading file…</div>' : ''}${preview}</div>`;
+            ${phSel}${mapBox}${drop}${_busy && !_summary ? '<div class="text-sm text-gray-500 mt-3">Reading file…</div>' : ''}${preview}</div>`;
     }
 
     const REASONS = {
@@ -995,7 +1207,7 @@
             ${banner(_priceMsg)}
             <p class="text-sm text-gray-600">Every lab test, pathology test and scan service that appears in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category, and upload it back. Columns are matched by the exact category name in your financial categories table. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services in the catalog when uploaded.</p>
             <div class="mt-3 flex gap-3 items-center flex-wrap">
-                <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingPriceTemplate()">Download price sheet</button>
+                <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingPriceTemplate()" title="Every service, every financial category, priced or not, with a 'Missing in' column">Download full price review sheet</button>
                 <input type="file" accept=".xlsx" class="text-sm" onchange="_ingPriceFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}>
                 <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingAddIr()" ${_busy || !canWrite() ? 'disabled' : ''}>Add the 9 interventional radiology services</button>
             </div>
@@ -1016,6 +1228,6 @@
 
     window.loadDataIngest = async function () { render(); };
     window.dataIngestReady = true;
-    window.DataIngest = { _t: { toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey } };
+    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey } };
     console.log('✅ data-ingest.js loaded');
 })();
