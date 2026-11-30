@@ -316,7 +316,7 @@
         let skipped = 0, noCode = 0, noCodeValue = 0, dupInFile = 0, dupInFileValue = 0;
         const labels = new Map();
         // "فواتير المبيعات من .. إلى .. لمخزن CENTRAL CHEMO" → "CENTRAL CHEMO"
-        const titleLabel = clean(title).replace(/^.*?لمخزن\s*/, '');
+        const titleLabel = /[A-Za-z\u0600-\u06FF]/.test(title || '') ? clean(title).replace(/^.*?لمخزن\s*/, '') : '';
         for (const r of rows) {
             const code = clean(pick(r, ['id', 'Patient_Code', 'PatientCode', 'الكود']));
             const ts = toTs(pick(r, ['date', 'التاريخ']));
@@ -428,6 +428,21 @@
      * row 1: the store export has a title line ("فواتير المبيعات من … لمخزن …") above the headers.
      * Duplicate header names get _1, _2 (the export has two columns called "النوع").
      */
+    /**
+     * Native pharmacy store export (.xls): row 1 is a merged title, row 2 the headers (Arabic is lost and shows as "?"),
+     * data starts at row 3. The file is read by POSITION, ignoring every other column:
+     *   column C = patient (B-Connect) code · column E = date ("2026-11-01 10:35" text, or an Excel date number) · column J = net value.
+     * Returns the index of the first data row, or -1 when the sheet does not look like this export.
+     */
+    function findStoreDataRow(grid) {
+        const isNum = (v) => typeof v === 'number' ? Number.isFinite(v) : (typeof v === 'string' && /^-?[\d,]+(\.\d+)?$/.test(v.trim()));
+        const isDate = (v) => typeof v === 'number' ? (v > 40000 && v < 80000) : (typeof v === 'string' && toTs(v) != null);
+        for (let i = 1; i < Math.min(grid.length, 25); i++) {
+            const r = grid[i];
+            if (r && r.length > 9 && isDate(r[4]) && isNum(r[9])) return i;
+        }
+        return -1;
+    }
     const STORE_POS = { 0: 'الرقم', 2: 'الكود', 3: 'العميل', 4: 'التاريخ', 5: 'ع.أصناف', 9: 'ق.الصافى' };
     function sheetRows(wb, name) {
         const grid = XLSX.utils.sheet_to_json(wb.Sheets[name || wb.SheetNames[0]], { header: 1, defval: '', raw: true });
@@ -440,8 +455,7 @@
         // (date serial in column 5, number in column 10) and read the columns by position.
         let positional = false;
         if (best < 2) {
-            const isData = (r) => r && r.length >= 20 && typeof r[4] === 'number' && r[4] > 40000 && typeof r[9] === 'number';
-            const di = grid.findIndex((r, i) => i > 0 && i < 20 && isData(r));
+            const di = findStoreDataRow(grid);
             if (di > 0) { positional = true; hi = di - 1; }
         }
         let title = '';
@@ -574,6 +588,16 @@
         try {
             const wb = await readWorkbook(file);
             const r = parseCodeMap(wb);
+            if (!r.map.size) {
+                const g0 = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '', raw: true });
+                if (findStoreDataRow(g0) > 0) {
+                    // This is the pharmacy bills export, not a code → national ID file: read it as bills instead of failing.
+                    _source = 'PHARM'; _tab = 'upload'; _pharmacyPicked = false;
+                    await onFile(file);
+                    if (!_msg) _msg = { type: 'ok', text: file.name + ' is a pharmacy bills export, not a code → national ID file, so it was read as bills (code from column C, date from E, value from J). Check the preview and save.' };
+                    return render();
+                }
+            }
             if (!r.map.size) { _msg = { type: 'error', text: 'No code + national ID columns found in ' + file.name + '. The sheet needs one column with the pharmacy patient code and one with the national ID (header "Code" and "National ID" works best).' }; return render(); }
             let added = 0; r.map.forEach((v, k) => { if (_codeMap.get(k) !== v) { _codeMap.set(k, v); added++; } });
             saveCodeMap();
@@ -1370,7 +1394,7 @@
                 <option value="">Choose…</option>${PHARMACIES.map(p => `<option value="${p.key}" ${_pharmacy === p.key ? 'selected' : ''}>${p.label}</option>`).join('')}
             </select></div></div>`;
         const mapBox = _source === 'LAB' ? '' : `
-            <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Gives each bill its patient.'} Kept in this browser, load it again only when it changes.</div></div>
+            <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Optional: pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Not needed for codes already mapped in the Review tab: after saving, each bill is linked to its patient through those saved mappings. Use it only to add new codes. This box is not for the bills file.'} Kept in this browser.</div></div>
                 <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
                 ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
             </div>`;
@@ -1417,7 +1441,7 @@
         }
         return `<div class="ing-card">
             <div class="ing-card-h"><div><div class="ing-title">Upload a department file</div><p class="ing-sub">Uploading the same period again is safe: rows already in the database (same id, date and value) are rejected as duplicates, only new rows are added, and patient links are kept.</p></div></div>
-            <div class="ing-tiles">${tabs}</div>${phSel}${mapBox}${drop}${_busy && !_summary ? '<div class="ing-lead" style="margin-top:12px">Reading file…</div>' : ''}${preview}</div>`;
+            <div class="ing-tiles">${tabs}</div>${phSel}${mapBox}${_source === 'PHARM' ? `<div class="ing-note" style="margin:0 0 14px"><b>Bills file:</b> drop the pharmacy export below as it comes out of the system, <b>.xls</b> with Arabic shown as ?. It is read by position: patient code from <b>column C</b>, date from <b>column E</b>, value from <b>column J</b>, data from row 3. Every other column is ignored.</div>` : ''}${drop}${_busy && !_summary ? '<div class="ing-lead" style="margin-top:12px">Reading file…</div>' : ''}${preview}</div>`;
     }
 
     const REASONS = {
