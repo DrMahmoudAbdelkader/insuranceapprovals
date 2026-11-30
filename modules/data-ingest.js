@@ -797,8 +797,9 @@
     };
 
     async function loadUnlinked() {
-        const r = await axios.get(`${SUPABASE_URL}/rest/v1/v_external_id_review?select=*&order=n_rows.desc&limit=1000`, { headers: headers() });
-        _unlinked = r.data || [];
+        // Paged: the server returns at most 1000 rows per request, so one call silently cut the list at 1000 codes.
+        // The order ends in source + code so pages never overlap or skip rows.
+        _unlinked = await fetchAll('v_external_id_review?select=*&order=n_rows.desc,source.asc,code.asc');
     }
     async function loadBatches() {
         const r = await axios.get(`${SUPABASE_URL}/rest/v1/ingest_batches?select=*&order=uploaded_at.desc&limit=40`, { headers: headers() });
