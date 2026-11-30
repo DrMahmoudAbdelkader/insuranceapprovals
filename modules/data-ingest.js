@@ -4,6 +4,10 @@
  * Stop-gap until the repo extraction scripts exist, and permanent for pharmacy
  * dispensing (no automatic extraction yet). Requires ingest_schema.sql and 03_patient_identifiers.sql.
  *
+ * REVIEW TAB → BULK LINK: upload any workbook with a Code column plus a National ID and/or Patient ID column
+ *   (sheet name or a System column says RIS / GLAB / BCONNECT). Every row is checked against the patients table
+ *   first; nothing is saved until the check is confirmed. Results are downloadable.
+ *
  * Needs on the page: axios, XLSX (SheetJS), window.getHeaders(), an element
  * with id="dataIngestSection". Entry point: window.loadDataIngest().
  *
@@ -802,73 +806,199 @@
         _busy = false; render();
     };
 
-    // ── Import of the patient-id mapping workbook ───────────────────────────
-    // One sheet per source (RIS, G-LAB, B-Connect); the patients-table id sits in the LAST column of each sheet.
-    // Each pair (code, patient id) is linked through the existing ext_link_code_by_nid RPC using that patient's
-    // own national ID, so the same rules/uniqueness checks as a manual link apply.
-    const MAP_SRC = (n) => { const k = String(n || '').toUpperCase().replace(/[^A-Z]/g, ''); return k === 'GLAB' ? 'GLAB' : k === 'RIS' ? 'RIS' : (k === 'BCONNECT' || k === 'BCONN') ? 'BCONNECT' : null; };
-    let _mapReport = null;
+    // ── Bulk link: code → patient workbook ──────────────────────────────────
+    // Reads ANY layout. Per sheet the columns are found by header (English or Arabic, any order):
+    //   Code (required) · National ID and/or Patient ID (patients.id) · System (optional) · Name (optional)
+    // The system comes from a System column, else from the sheet name (RIS / GLAB / BCONNECT and common
+    // aliases), else from the choice made in the preview. A row is resolved by its patient id, or by its
+    // national ID, and linked through ext_link_code_by_nid, so the same uniqueness rules as a manual link apply.
+    const MAP_SRC = (n) => {
+        const k = String(n || '').toUpperCase().replace(/[^A-Z]/g, '');
+        if (/^(GLAB|GLABS|LAB|LABS|LABORATORY|PATHOLOGY|PA)$/.test(k)) return 'GLAB';
+        if (/^(RIS|SCAN|SCANS|RADIOLOGY|HIS)$/.test(k)) return 'RIS';
+        if (/^(BCONNECT|BCONN|PHARMACY|PHARM|PHARMACIES)$/.test(k)) return 'BCONNECT';
+        return null;
+    };
+    const MAP_SYS_LABEL = { GLAB: 'Lab + Pathology', RIS: 'Scan (RIS)', BCONNECT: 'Pharmacy' };
+    const MAP_COLS = {
+        code:   /^(code|patientcode|pcode|externalcode|extcode|الكود|كود|كودالمريض)$/,
+        system: /^(system|source|sys|النظام|المصدر)$/,
+        name:   /^(name|patientname|nameinfile|الاسم|اسمالمريض|العميل)$/,
+        nid:    /^(nationalid|nationalidinfile|nationalidnumber|nationalidno|correct(national)?id|natid|nid|idnumber|الرقمالقومي|رقمقومي|رقمالقومي)$/,
+        pid:    /^(patientid|patientsid|patientno|patientidpatientstable|pid|dbid|id)$/,
+    };
+    const latinDigits = (v) => String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+    const MAP_STATUS = {
+        ready:      ['Ready to link', 'ok'],
+        noMatch:    ['National ID matches no patient', 'warn'],
+        noPatient:  ['Patient id not in patients table', 'bad'],
+        noNid:      ['Patient has no national ID, link by hand', 'bad'],
+        linked:     ['Linked', 'ok'],
+        redirected: ['Linked to another patient (duplicate national ID)', 'warn'],
+        error:      ['Failed', 'bad'],
+        skipped:    ['Skipped', 'mute'],
+    };
+    let _mapRaw = null, _mapLookup = null, _mapPlan = null, _mapReport = null, _mapRun = null;
+    let _mapDefault = '', _mapSkipMissing = true;
+
+    /** Workbook → { rows: [{sheet, line, src, code, name, nid, pid}], sheets: [{name, rows, cols, ignored}] } */
+    function parseMapWorkbook(wb) {
+        const rows = [], sheets = [];
+        for (const sn of wb.SheetNames) {
+            const grid = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '', raw: true });
+            if (grid.length < 2) { sheets.push({ name: sn, rows: 0, ignored: 'empty' }); continue; }
+            let hi = 0, best = -1;
+            for (let i = 0; i < Math.min(grid.length, 10); i++) {
+                const hits = (grid[i] || []).reduce((n, c) => n + (Object.values(MAP_COLS).some(re => re.test(normHeader(c))) ? 1 : 0), 0);
+                if (hits > best) { best = hits; hi = i; }
+            }
+            const sheetSrc = MAP_SRC(sn);
+            if (best <= 0 && !sheetSrc) { sheets.push({ name: sn, rows: 0, ignored: 'no recognisable columns' }); continue; }
+            const head = (grid[hi] || []).map(normHeader);
+            const at = (re) => head.findIndex(h => re.test(h));
+            let cCode = at(MAP_COLS.code), cSys = at(MAP_COLS.system), cName = at(MAP_COLS.name), cNid = at(MAP_COLS.nid), cPid = at(MAP_COLS.pid);
+            if (cPid < 0 && cNid < 0) cPid = head.length - 1;                       // old layout: patient id in the last column
+            if (cCode < 0) cCode = [1, 0, 2, 3].find(i => i < head.length && ![cSys, cName, cNid, cPid].includes(i)) ?? 0;
+            if (cName < 0) cName = [2, 1].find(i => i < head.length && ![cCode, cSys, cNid, cPid].includes(i)) ?? -1;
+            let n = 0;
+            for (let i = hi + 1; i < grid.length; i++) {
+                const r = grid[i] || [];
+                if (!r.some(c => clean(c) !== '')) continue;
+                const code = clean(latinDigits(r[cCode])).replace(/\.0+$/, '');
+                let nid = cNid >= 0 ? cleanNid(latinDigits(r[cNid])) : null, pid = null;
+                if (cPid >= 0) {
+                    const s = clean(latinDigits(r[cPid])).replace(/\.0+$/, '');
+                    if (/^\d{1,9}$/.test(s) && Number(s) > 0) pid = Number(s);
+                    else if (s && !nid && /^[A-Za-z0-9-]{6,}$/.test(s)) nid = cleanNid(s);   // a national ID typed in the patient-id column
+                }
+                const src = (cSys >= 0 ? MAP_SRC(r[cSys]) : null) || sheetSrc;
+                rows.push({ sheet: sn, line: i + 1, src, code, name: cName >= 0 ? clean(r[cName]) : '', nid, pid });
+                n++;
+            }
+            sheets.push({ name: sn, rows: n, src: sheetSrc, cols: { code: cCode >= 0, nid: cNid >= 0, pid: cPid >= 0, system: cSys >= 0 } });
+        }
+        return { rows, sheets };
+    }
+
+    /** Which patients exist: by id and by national ID. Used for the preview and to skip dead rows. */
+    async function mapLookupPatients(raw) {
+        const pids = [...new Set(raw.rows.map(r => r.pid).filter(x => x != null))];
+        const nids = [...new Set(raw.rows.map(r => r.nid).filter(Boolean))];
+        const out = { byId: new Map(), byNid: new Map(), nidChecked: true };
+        for (let i = 0; i < pids.length; i += 200) {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,national_id&id=in.(${pids.slice(i, i + 200).join(',')})`, { headers: headers() });
+            (r.data || []).forEach(x => out.byId.set(Number(x.id), cleanNid(x.national_id)));
+        }
+        try {
+            for (let i = 0; i < nids.length; i += 60) {
+                const list = nids.slice(i, i + 60).map(n => '"' + n.replace(/"/g, '') + '"').join(',');
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,national_id&national_id=in.(${encodeURIComponent(list)})`, { headers: headers() });
+                (r.data || []).forEach(x => { const k = cleanNid(x.national_id); if (k && !out.byNid.has(k)) out.byNid.set(k, Number(x.id)); });
+            }
+        } catch (e) { out.nidChecked = false; }      // can't pre-check: let the database decide at link time
+        return out;
+    }
+
+    /** Raw rows + lookup + chosen default system → the list of links with a status each. */
+    function planMap(raw, lookup, defaultSrc) {
+        const links = [], seen = new Map();
+        const p = { links, noSrc: 0, noCode: 0, noId: 0, dup: 0, conflict: 0, unassigned: [] };
+        for (const r of raw.rows) {
+            const source = r.src || defaultSrc || null;
+            if (!source) { p.noSrc++; continue; }
+            if (r.pid == null && !r.nid) { p.noId++; continue; }
+            if (!r.code) { p.noCode++; continue; }
+            const key = source + '|' + r.code;
+            const l = { source, code: r.code, name: r.name, nid: r.nid, pid: r.pid, sheet: r.sheet, line: r.line, use: null, via: '', status: 'ready', detail: '' };
+            if (seen.has(key)) { const f = seen.get(key); if ((f.pid || f.nid) !== (l.pid || l.nid)) p.conflict++; else p.dup++; continue; }
+            seen.set(key, l);
+            if (l.pid != null && lookup.byId.has(l.pid)) {
+                const n = lookup.byId.get(l.pid);
+                if (n) { l.use = n; l.via = 'Patient #' + l.pid; } else if (l.nid) { l.use = l.nid; l.via = 'National ID'; } else l.status = 'noNid';
+            } else if (l.nid) {
+                l.use = l.nid; l.via = 'National ID';
+                if (lookup.nidChecked && !lookup.byNid.has(l.nid)) l.status = 'noMatch';
+            } else l.status = 'noPatient';
+            links.push(l);
+        }
+        p.counts = {}; links.forEach(l => { p.counts[l.status] = (p.counts[l.status] || 0) + 1; });
+        p.bySrc = {}; links.forEach(l => { p.bySrc[l.source] = (p.bySrc[l.source] || 0) + 1; });
+        return p;
+    }
+    function replanMap() { _mapPlan = _mapRaw && _mapLookup ? planMap(_mapRaw, _mapLookup, _mapDefault) : null; }
+
     window._ingMapFile = async function (file) {
         if (!file) return;
         if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can link codes.' }; return render(); }
-        _busy = true; _msg = null; _mapReport = null; render();
+        _busy = true; _msg = null; _mapReport = null; _mapRaw = null; _mapPlan = null; _mapLookup = null; _mapRun = null; _mapDefault = ''; render();
         try {
             const wb = await readWorkbook(file);
-            const links = []; const seen = new Set(); let noId = 0, badSheet = [];
-            for (const sn of wb.SheetNames) {
-                const src = MAP_SRC(sn); if (!src) { badSheet.push(sn); continue; }
-                const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' });
-                if (rows.length < 2) continue;
-                const head = rows[0].map(h => clean(h).toLowerCase());
-                const codeCol = Math.max(head.indexOf('code'), 0) || 1;
-                const idCol = rows[0].length - 1;
-                for (const r of rows.slice(1)) {
-                    const code = clean(r[codeCol]); const pid = toNum(r[idCol]);
-                    if (!code) continue;
-                    if (pid == null || pid <= 0) { noId++; continue; }
-                    const k = src + '|' + code; if (seen.has(k)) continue; seen.add(k);
-                    links.push({ source: src, code, patient_id: Math.round(pid), name: clean(r[2]) });
-                }
-            }
-            const ids = [...new Set(links.map(l => l.patient_id))];
-            const nidById = new Map();
-            for (let i = 0; i < ids.length; i += 200) {
-                const part = ids.slice(i, i + 200);
-                const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,national_id&id=in.(${part.join(',')})`, { headers: headers() });
-                (r.data || []).forEach(x => nidById.set(x.id, x.national_id));
-            }
-            const rep = { ok: 0, rows: 0, noPatient: [], noNid: [], failed: [], noId, badSheet };
-            const todo = links.filter(l => {
-                if (!nidById.has(l.patient_id)) { rep.noPatient.push(l); return false; }
-                if (!nidById.get(l.patient_id)) { rep.noNid.push(l); return false; }
-                return true;
-            });
-            for (let i = 0; i < todo.length; i += 8) {
-                await Promise.all(todo.slice(i, i + 8).map(async (l) => {
-                    try {
-                        const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_link_code_by_nid`,
-                            { p_source: l.source, p_code: l.code, p_national_id: String(nidById.get(l.patient_id)) }, { headers: headers({ 'Content-Type': 'application/json' }) });
-                        rep.ok++; rep.rows += Number(r.data && r.data.rows_linked) || 0;
-                        if (r.data && r.data.patient_id && Number(r.data.patient_id) !== l.patient_id) l.warn = `linked to patient #${r.data.patient_id} instead of #${l.patient_id} (duplicate national ID)`;
-                        if (l.warn) rep.failed.push(l);
-                    } catch (e) { const d = e.response && e.response.data; l.err = (d && d.message) || e.message; rep.failed.push(l); }
-                }));
-            }
-            _mapReport = rep;
-            _msg = { type: rep.failed.length || rep.noPatient.length || rep.noNid.length ? 'warn' : 'ok',
-                text: `Mapping file: ${fmt(rep.ok)} of ${fmt(links.length)} codes linked (${fmt(rep.rows)} data rows). Problems: ${fmt(rep.failed.length)} failed/redirected, ${fmt(rep.noPatient.length)} patient ids not found, ${fmt(rep.noNid.length)} patients without a national ID, ${fmt(noId)} rows with no id.` + (badSheet.length ? ` Sheets ignored: ${badSheet.join(', ')}.` : '') };
-            await loadUnlinked();
-        } catch (e) { _msg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; }
+            const raw = parseMapWorkbook(wb); raw.fileName = file.name;
+            if (!raw.rows.length) throw new Error(`No rows found in ${file.name}. The sheet needs a "Code" column and a "National ID" or "Patient ID" column.`);
+            _mapLookup = await mapLookupPatients(raw);
+            _mapRaw = raw; replanMap();
+            if (!_mapPlan.links.length && !_mapPlan.noSrc) _msg = { type: 'warn', text: `Nothing to link in ${file.name}: ${fmt(_mapPlan.noId)} rows have neither a national ID nor a patient id.` };
+        } catch (e) { _msg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message || String(e) }; }
         _busy = false; render();
     };
+    window._ingMapDefault = (v) => { _mapDefault = v || ''; replanMap(); render(); };
+    window._ingMapSkip = (v) => { _mapSkipMissing = !!v; render(); };
+    window._ingMapCancel = () => { _mapRaw = null; _mapPlan = null; _mapLookup = null; _mapRun = null; _mapReport = null; _mapDefault = ''; render(); };
+
+    window._ingMapRun = async function () {
+        if (!_mapPlan || _busy) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can link codes.' }; return render(); }
+        const todo = _mapPlan.links.filter(l => l.status === 'ready' || (l.status === 'noMatch' && !_mapSkipMissing));
+        if (!todo.length) { _msg = { type: 'warn', text: 'No row is ready to link.' }; return render(); }
+        const plan = _mapPlan, raw = _mapRaw;
+        _busy = true; _msg = null; _mapRun = { done: 0, total: todo.length, ok: 0, rows: 0 }; render();
+        for (let i = 0; i < todo.length; i += 8) {
+            await Promise.all(todo.slice(i, i + 8).map(async (l) => {
+                try {
+                    const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_link_code_by_nid`,
+                        { p_source: l.source, p_code: l.code, p_national_id: String(l.use) }, { headers: headers({ 'Content-Type': 'application/json' }) });
+                    const d = r.data || {};
+                    l.status = 'linked'; l.rows = Number(d.rows_linked) || 0; _mapRun.ok++; _mapRun.rows += l.rows;
+                    const expect = l.pid != null ? l.pid : (_mapLookup.byNid.get(l.nid) || null);
+                    if (d.patient_id && expect && Number(d.patient_id) !== Number(expect)) { l.status = 'redirected'; l.detail = `linked to patient #${d.patient_id} instead of #${expect}`; }
+                } catch (e) { const d = e.response && e.response.data; l.status = 'error'; l.detail = (d && d.message) || e.message; }
+                _mapRun.done++;
+            }));
+            render();
+        }
+        const links = plan.links;
+        links.forEach(l => { if (l.status === 'ready' || l.status === 'noMatch') { l.detail = l.status === 'noMatch' ? 'skipped: no patient has this national ID' : ''; l.status = 'skipped'; } });
+        const c = (s) => links.filter(l => l.status === s).length;
+        _mapReport = { file: raw.fileName, links, linked: c('linked'), redirected: c('redirected'), error: c('error'), skipped: c('skipped'), noPatient: c('noPatient'), noNid: c('noNid'), rows: _mapRun.rows, blank: plan.noId, noSrc: plan.noSrc };
+        const bad = _mapReport.redirected + _mapReport.error + _mapReport.noPatient + _mapReport.noNid + _mapReport.skipped;
+        _msg = { type: bad ? 'warn' : 'ok', text: `${fmt(_mapReport.linked)} of ${fmt(links.length)} codes linked, ${fmt(_mapReport.rows)} data rows attached to patients.` + (bad ? ` ${fmt(bad)} need a look: download the results sheet.` : '') };
+        _mapRaw = null; _mapPlan = null; _mapLookup = null; _mapRun = null; _busy = false; render();
+        try { await loadUnlinked(); } catch (e) { /* list refreshes next time the tab opens */ } render();
+    };
+
+    // One workbook with every row and what happened to it (works before the run as a dry-run check, and after).
     window._ingMapReport = function () {
-        if (!_mapReport) return;
-        const out = [];
-        _mapReport.failed.forEach(l => out.push({ Problem: l.err || l.warn, System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
-        _mapReport.noPatient.forEach(l => out.push({ Problem: 'patient id not in patients table', System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
-        _mapReport.noNid.forEach(l => out.push({ Problem: 'patient has no national ID, link by hand', System: l.source, Code: l.code, 'Patient id': l.patient_id, Name: l.name }));
-        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), 'Problems');
-        XLSX.writeFile(wb, 'mapping_problems.xlsx');
+        const links = (_mapReport && _mapReport.links) || (_mapPlan && _mapPlan.links); if (!links) return;
+        const all = links.map(l => ({ Status: (MAP_STATUS[l.status] || [l.status])[0], System: l.source, Code: l.code, Name: l.name || '', 'National ID': l.nid || '', 'Patient ID': l.pid ?? '', 'Matched on': l.via, 'Rows linked': l.rows ?? '', Detail: l.detail || '', 'Sheet / line': `${l.sheet} / ${l.line}` }));
+        const bad = all.filter(r => !/^(Linked|Ready to link)$/.test(r.Status));
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(all), 'All rows');
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(bad.length ? bad : [{ Status: 'No problems' }]), 'Needs attention');
+        XLSX.writeFile(wb, _mapReport ? 'mapping_results.xlsx' : 'mapping_check.xlsx');
+    };
+
+    // A fill-in workbook that this importer reads back: one sheet per system, prefilled from the Review list.
+    window._ingMapTemplate = function () {
+        const wb = XLSX.utils.book_new();
+        ['RIS', 'GLAB', 'BCONNECT'].forEach(s => {
+            const rows = (_unlinked || []).filter(u => u.source === s).map(u => ({ Code: u.code, Name: u.patient_name || '', 'National ID': u.national_id || '', 'Patient ID': '' }));
+            const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{ Code: '', Name: '', 'National ID': '', 'Patient ID': '' }], { header: ['Code', 'Name', 'National ID', 'Patient ID'] });
+            ws['!cols'] = [{ wch: 14 }, { wch: 34 }, { wch: 20 }, { wch: 12 }];
+            XLSX.utils.book_append_sheet(wb, ws, s);
+        });
+        const help = [['How to fill this workbook'], ['One sheet per system: RIS, GLAB, BCONNECT (extra sheets are ignored).'], ['Code is required. Fill National ID, or Patient ID (the id in the patients table). One of the two is enough.'], ['Column order does not matter; extra columns are ignored. Rows with neither ID are skipped.']];
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(help), 'Read me');
+        XLSX.writeFile(wb, 'code_mapping_template.xlsx');
     };
 
     // ── Price lists ─────────────────────────────────────────────────────────
@@ -1084,26 +1214,167 @@
     window._ingCommit = commit;
     window._ingCancel = () => { _parsed = null; _summary = null; _check = null; _chkTok++; _fileName = ''; _pharmacy = null; _pharmacyPicked = false; render(); };
 
-    const card = (label, value, sub) => `<div class="rounded-xl border border-gray-100 shadow-sm p-4 bg-white"><div class="text-xs text-gray-500">${label}</div><div class="text-xl font-bold">${value}</div>${sub ? `<div class="text-xs text-gray-500 mt-0.5">${sub}</div>` : ''}</div>`;
-    const banner = (m) => !m ? '' : `<div class="rounded-lg px-4 py-3 text-sm mb-4 ${m.type === 'ok' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : m.type === 'warn' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-red-50 text-red-700 border border-red-200'}">${esc(m.text)}</div>`;
+    // ── Look & feel ─────────────────────────────────────────────────────────
+    // Self-contained stylesheet (scoped under .ing) so the page looks the same whatever CSS the host loads.
+    const ING_CSS = `
+.ing{--ink:#0f172a;--mute:#64748b;--soft:#94a3b8;--line:#e5e7f0;--bg:#f5f6fb;--card:#fff;--acc:#4f46e5;--acc2:#7c3aed;--accbg:#eef0ff;--ok:#059669;--okbg:#ecfdf5;--warn:#b45309;--warnbg:#fffbeb;--bad:#dc2626;--badbg:#fef2f2;
+ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Tahoma,"Noto Sans Arabic",sans-serif;color:var(--ink);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.ing,.ing *{box-sizing:border-box}
+.ing h2,.ing h3,.ing p{margin:0}
+.ing svg{flex:none}
+.ing-hero{display:flex;gap:20px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;padding:26px 28px;border-radius:20px;color:#fff;margin-bottom:18px;
+ background:radial-gradient(900px 260px at 95% -30%,rgba(255,255,255,.22),transparent 60%),radial-gradient(500px 200px at 0% 120%,rgba(236,72,153,.25),transparent 60%),linear-gradient(120deg,#312e81 0%,#4f46e5 55%,#7c3aed 100%);
+ box-shadow:0 14px 34px -14px rgba(79,70,229,.6)}
+.ing-hero h2{font-size:25px;font-weight:700;letter-spacing:-.015em;margin:3px 0 5px}
+.ing-hero p{opacity:.82;max-width:540px;font-size:13.5px}
+.ing-eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:10.5px;font-weight:700;opacity:.7}
+.ing-pills{display:flex;gap:10px;flex-wrap:wrap}
+.ing-pill{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.24);backdrop-filter:blur(8px);padding:9px 16px;border-radius:14px;font-size:11.5px;min-width:96px}
+.ing-pill b{display:block;font-size:20px;line-height:1.15;font-weight:700}
+.ing-tabs{display:inline-flex;gap:4px;padding:4px;background:#e8eaf5;border-radius:14px;margin-bottom:18px;flex-wrap:wrap}
+.ing-tab{display:inline-flex;align-items:center;gap:8px;padding:9px 16px;border-radius:10px;font:inherit;font-weight:600;color:var(--mute);border:0;background:transparent;cursor:pointer;transition:all .15s}
+.ing-tab:hover{color:var(--ink)}
+.ing-tab.on{background:#fff;color:var(--acc);box-shadow:0 1px 2px rgba(15,23,42,.08),0 6px 14px -6px rgba(15,23,42,.18)}
+.ing-count{background:var(--acc);color:#fff;border-radius:99px;font-size:11px;padding:0 8px;line-height:18px;font-weight:700}
+.ing-card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 1px 2px rgba(15,23,42,.04),0 12px 30px -20px rgba(15,23,42,.25);margin-bottom:18px}
+.ing-card-h{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.ing-title{font-size:16px;font-weight:700;letter-spacing:-.01em}
+.ing-sub{color:var(--mute);font-size:13px;max-width:640px;margin-top:3px}
+.ing-lead{color:var(--mute);font-size:13px;margin:2px 0 14px;max-width:760px}
+.ing-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.ing-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:9px 15px;border-radius:11px;border:1px solid transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s;white-space:nowrap;text-decoration:none}
+.ing-btn:disabled,.ing-btn.is-disabled{opacity:.5;cursor:not-allowed}
+.ing-btn-primary{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;box-shadow:0 6px 16px -8px rgba(79,70,229,.8)}
+.ing-btn-primary:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-1px)}
+.ing-btn-ok{background:var(--ok);color:#fff;box-shadow:0 6px 16px -8px rgba(5,150,105,.8)}
+.ing-btn-ok:hover:not(:disabled){filter:brightness(1.07);transform:translateY(-1px)}
+.ing-btn-ghost{background:#fff;border-color:var(--line);color:var(--ink)}
+.ing-btn-ghost:hover:not(:disabled){border-color:#c7cbe0;background:#fafbff}
+.ing-btn-sm{padding:6px 11px;font-size:12px;border-radius:9px}
+.ing-filebtn input{display:none}
+.ing-input,.ing-select{font:inherit;font-size:13px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:10px;padding:8px 11px;outline:none;transition:all .15s;min-width:0}
+.ing-input:focus,.ing-select:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(79,70,229,.15)}
+.ing-search{position:relative;display:inline-flex;align-items:center}
+.ing-search svg{position:absolute;left:10px;color:var(--soft);pointer-events:none}
+.ing-search .ing-input{padding-left:32px;width:250px}
+.ing-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px}
+.ing-tile{text-align:left;border:1.5px solid var(--line);background:#fff;border-radius:14px;padding:14px 16px;cursor:pointer;font:inherit;color:inherit;display:flex;gap:12px;align-items:flex-start;transition:all .15s}
+.ing-tile:hover{border-color:#c7cbe0;transform:translateY(-1px)}
+.ing-tile.on{border-color:var(--acc);background:var(--accbg);box-shadow:0 0 0 3px rgba(79,70,229,.1)}
+.ing-tile-ico{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:#f0f1f8;color:var(--mute)}
+.ing-tile.on .ing-tile-ico{background:var(--acc);color:#fff}
+.ing-tile b{display:block;font-size:14px}.ing-tile span span{display:block;color:var(--mute);font-size:12px;margin-top:1px}
+.ing-drop{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;padding:30px 20px;border:2px dashed #cdd1e6;border-radius:16px;background:linear-gradient(180deg,#fafbff,#f3f4fc);transition:all .18s;cursor:pointer}
+.ing-drop:hover,.ing-drop.is-over,.ing-drop:focus-within{border-color:var(--acc);background:var(--accbg);transform:translateY(-1px)}
+.ing-drop input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.ing-drop.is-disabled{opacity:.55;pointer-events:none}
+.ing-drop-ico{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:#fff;color:var(--acc);box-shadow:0 4px 14px -6px rgba(79,70,229,.5);margin-bottom:6px}
+.ing-drop-t{font-weight:700;font-size:14.5px}.ing-drop-h{color:var(--mute);font-size:12.5px}
+.ing-drop.compact{padding:16px;flex-direction:row;gap:12px;text-align:left;justify-content:flex-start}.ing-drop.compact .ing-drop-ico{margin:0;width:38px;height:38px}
+.ing-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:16px}
+.ing-stat{position:relative;border:1px solid var(--line);border-radius:14px;padding:14px 16px 13px;background:#fff;overflow:hidden}
+.ing-stat:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--soft)}
+.ing-stat.ok:before{background:var(--ok)}.ing-stat.warn:before{background:#f59e0b}.ing-stat.bad:before{background:var(--bad)}.ing-stat.acc:before{background:var(--acc)}
+.ing-stat-l{font-size:11.5px;font-weight:600;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.ing-stat-v{font-size:25px;font-weight:700;letter-spacing:-.02em;line-height:1.2;margin-top:2px}
+.ing-stat-s{font-size:12px;color:var(--mute);margin-top:2px}
+.ing-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:99px;font-size:11.5px;font-weight:600;line-height:18px;white-space:nowrap}
+.ing-badge.ok{background:var(--okbg);color:#047857}.ing-badge.warn{background:var(--warnbg);color:var(--warn)}.ing-badge.bad{background:var(--badbg);color:#b91c1c}.ing-badge.mute{background:#f1f2f8;color:var(--mute)}.ing-badge.acc{background:var(--accbg);color:var(--acc)}
+.ing-chips{display:flex;gap:8px;flex-wrap:wrap}
+.ing-chip{border:1px solid var(--line);background:#fff;border-radius:99px;padding:6px 13px;font:inherit;font-size:12.5px;font-weight:600;color:var(--mute);cursor:pointer;transition:all .15s;display:inline-flex;gap:7px;align-items:center}
+.ing-chip:hover{border-color:#c7cbe0;color:var(--ink)}.ing-chip.on{background:var(--ink);border-color:var(--ink);color:#fff}
+.ing-chip i{font-style:normal;opacity:.65;font-weight:700}
+.ing-banner{display:flex;gap:11px;align-items:flex-start;padding:13px 16px;border-radius:13px;font-size:13.5px;margin-bottom:16px;border:1px solid}
+.ing-banner.ok{background:var(--okbg);border-color:#a7f3d0;color:#065f46}.ing-banner.warn{background:var(--warnbg);border-color:#fde68a;color:#92400e}.ing-banner.error{background:var(--badbg);border-color:#fecaca;color:#991b1b}
+.ing-banner svg{margin-top:2px}
+.ing-note{background:#f8f9fe;border:1px solid var(--line);border-radius:14px;padding:14px 16px;font-size:13px;color:var(--mute);margin-top:14px}
+.ing-note b{color:var(--ink)}
+.ing-tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px}
+.ing-table{width:100%;border-collapse:collapse;font-size:13px}
+.ing-table th{position:sticky;top:0;background:#f8f9fd;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--mute);font-weight:700;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+.ing-table td{padding:10px 12px;border-bottom:1px solid #eef0f7;vertical-align:middle}
+.ing-table tr:last-child td{border-bottom:0}
+.ing-table tbody tr:hover td{background:#fafbff}
+.ing-table .r{text-align:right}.ing-table .c{text-align:center}
+.ing-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:var(--mute)}
+.ing-name{font-weight:600}
+.ing-dim{color:var(--soft);font-size:12px}
+.ing-sys{display:flex;align-items:center;gap:10px;margin:22px 0 10px}
+.ing-sys:first-of-type{margin-top:6px}
+.ing-dot{width:10px;height:10px;border-radius:50%}
+.ing-steps{display:flex;gap:6px;align-items:center;margin-bottom:18px;flex-wrap:wrap}
+.ing-step{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--soft)}
+.ing-step i{font-style:normal;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:#eceef7;color:var(--mute);font-size:12px}
+.ing-step.on{color:var(--ink)}.ing-step.on i{background:var(--acc);color:#fff}.ing-step.done i{background:var(--ok);color:#fff}
+.ing-step-line{width:34px;height:2px;background:#e3e5f1;border-radius:2px}
+.ing-progress{height:12px;border-radius:99px;background:#e8eaf5;overflow:hidden}
+.ing-progress>div{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .25s}
+.ing-bar{display:inline-block;width:90px;height:7px;border-radius:99px;background:#fde2e2;overflow:hidden;vertical-align:middle}
+.ing-bar>i{display:block;height:100%;background:var(--ok)}
+.ing-check{display:flex;gap:9px;align-items:center;font-size:13px;cursor:pointer}
+.ing-check input{width:16px;height:16px;accent-color:var(--acc)}
+.ing-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:14px}
+.ing-col{border:1px solid var(--line);border-radius:12px;padding:11px 13px;background:#fff}
+.ing-col b{display:flex;gap:7px;align-items:center;font-size:13px}.ing-col span{display:block;color:var(--mute);font-size:12px;margin-top:2px}
+.ing-empty{text-align:center;padding:30px;color:var(--mute)}
+.ing-empty svg{color:var(--ok);margin-bottom:6px}
+@media(max-width:640px){.ing-hero{padding:20px}.ing-search .ing-input{width:100%}.ing-tab{padding:8px 11px}}
+/* Older blocks that still use utility classes pick up the same look. */
+.ing button.bg-emerald-600{background:var(--ok)!important;border-radius:11px!important;font-weight:600!important;border:0;cursor:pointer}
+.ing button.bg-indigo-600{background:linear-gradient(135deg,var(--acc),var(--acc2))!important;border-radius:11px!important;font-weight:600!important;border:0;cursor:pointer;color:#fff}
+.ing button.bg-gray-100{background:#fff!important;border:1px solid var(--line)!important;border-radius:11px!important;font-weight:600!important;cursor:pointer;color:var(--ink)}
+.ing button.bg-gray-100:hover{border-color:#c7cbe0!important}
+.ing button:disabled{opacity:.5;cursor:not-allowed}
+.ing select,.ing input:not([type=file]):not([type=checkbox]){font:inherit;border-radius:10px!important;border:1px solid var(--line)!important;outline:none}
+.ing input[type=file]{font-size:12.5px;color:var(--mute)}
+.ing input[type=file]::file-selector-button{font:inherit;font-weight:600;border:1px solid var(--line);background:#fff;border-radius:10px;padding:7px 13px;margin-right:10px;cursor:pointer}
+.ing table th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700}
+.ing .border-t{border-color:#eef0f7}
+`;
+    function ensureStyles() {
+        if (document.getElementById('ingStyles')) return;
+        const st = document.createElement('style'); st.id = 'ingStyles'; st.textContent = ING_CSS; document.head.appendChild(st);
+    }
+    const ICON = {
+        upload: 'M12 16V4m0 0L8 8m4-4l4 4M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3',
+        link: 'M10 14a4 4 0 005.66 0l3-3a4 4 0 00-5.66-5.66l-1 1M14 10a4 4 0 00-5.66 0l-3 3a4 4 0 005.66 5.66l1-1',
+        review: 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z',
+        history: 'M12 8v4l3 2m6-2a9 9 0 11-18 0 9 9 0 0118 0z',
+        tag: 'M7 7h.01M3 11V5a2 2 0 012-2h6l9 9a2 2 0 010 2.8l-5.2 5.2a2 2 0 01-2.8 0L3 11z',
+        download: 'M12 4v12m0 0l-4-4m4 4l4-4M4 20h16',
+        file: 'M7 3h7l5 5v13a1 1 0 01-1 1H7a1 1 0 01-1-1V4a1 1 0 011-1zM14 3v5h5',
+        check: 'M5 13l4 4L19 7',
+        alert: 'M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z',
+        info: 'M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
+        search: 'M21 21l-4.3-4.3M10.5 18a7.5 7.5 0 110-15 7.5 7.5 0 010 15z',
+        refresh: 'M4 4v6h6M20 20v-6h-6M5.6 15A8 8 0 0018 17.3M18.4 9A8 8 0 006 6.7',
+        flask: 'M9 3h6M10 3v6L4.5 19a1.5 1.5 0 001.3 2.2h12.4a1.5 1.5 0 001.3-2.2L14 9V3',
+        scan: 'M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3M4 12h16',
+        pill: 'M10.5 20.5a5 5 0 01-7-7l10-10a5 5 0 017 7zM8.5 8.5l7 7',
+        x: 'M6 6l12 12M18 6L6 18',
+    };
+    const ico = (n, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ''}"/></svg>`;
+    const dropzone = (kind, title, hint, accept, disabled, icon, compact) => `<label class="ing-drop${compact ? ' compact' : ''}${disabled ? ' is-disabled' : ''}" ondragenter="this.classList.add('is-over')" ondragleave="this.classList.remove('is-over')" ondrop="this.classList.remove('is-over')"><input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"><span class="ing-drop-ico">${ico(icon || 'upload', 22)}</span><span><span class="ing-drop-t">${title}</span><br><span class="ing-drop-h">${hint}</span></span></label>`;
+    const fileBtn = (kind, label, accept, disabled) => `<label class="ing-btn ing-btn-ghost ing-btn-sm ing-filebtn${disabled ? ' is-disabled' : ''}">${ico('file', 14)} ${label}<input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"></label>`;
+    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, price: window._ingPriceFile }[kind]; if (fn) fn(f); };
+    const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
+    const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
     const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
 
     function uploadView() {
-        const tabs = ['LAB', 'RIS', 'PHARM'].map(s => `<button class="px-3 py-1.5 rounded-lg text-sm ${_source === s ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-700'}" onclick="_ingSource('${s}')">${SRC_LABEL[s]}</button>`).join(' ');
+        const TILE = { LAB: ['flask', 'Lab + Pathology', 'G-Lab analysis export'], RIS: ['scan', 'Scan (RIS / HIS)', 'Orders or results release'], PHARM: ['pill', 'Pharmacy bills', 'Store sales bills'] };
+        const tabs = ['LAB', 'RIS', 'PHARM'].map(s => `<button class="ing-tile ${_source === s ? 'on' : ''}" onclick="_ingSource('${s}')"><span class="ing-tile-ico">${ico(TILE[s][0], 18)}</span><span><b>${TILE[s][1]}</b><span>${TILE[s][2]}</span></span></button>`).join('');
         const phSel = _source !== 'PHARM' ? '' : `
-            <div class="mt-3"><label class="text-sm text-gray-600">Which pharmacy is this file from?</label>
-            <select class="border rounded-lg px-3 py-2 text-sm ml-2" onchange="_ingPharmacy(this.value)">
+            <div class="ing-note" style="margin:0 0 14px"><div class="ing-row"><b>Which pharmacy is this file from?</b>
+            <select class="ing-select" onchange="_ingPharmacy(this.value)">
                 <option value="">Choose…</option>${PHARMACIES.map(p => `<option value="${p.key}" ${_pharmacy === p.key ? 'selected' : ''}>${p.label}</option>`).join('')}
-            </select></div>`;
+            </select></div></div>`;
         const mapBox = _source === 'LAB' ? '' : `
-            <div class="mt-3 text-sm bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2 flex gap-3 items-center flex-wrap">
-                <span class="text-gray-700">${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID) for EMR codes the H.I.S -APEXIS- System IDS table does not know yet' : 'Pharmacy code → national ID file'} (kept in this browser, load again only when it changes):</span>
-                <input type="file" accept=".xlsx,.xls" onchange="_ingCodeMapFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}>
-                <span class="text-xs text-gray-600">${_codeMap.size ? fmt(_codeMap.size) + ' codes loaded' : 'none loaded'}</span>
-                ${_codeMap.size ? '<button class="px-2 py-1 rounded bg-gray-100 text-xs" onclick="_ingCodeMapClear()">Clear</button>' : ''}
-                ${_codeMapInfo ? `<div class="text-xs text-gray-600 w-full">${esc(_codeMapInfo)}</div>` : ''}
+            <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Gives each bill its patient.'} Kept in this browser, load it again only when it changes.</div></div>
+                <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
+                ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
             </div>`;
-        const drop = `<div class="mt-3"><input type="file" accept=".xlsx,.xls" class="text-sm" onchange="_ingFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}></div>`;
+        const drop = dropzone('upload', 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
         let preview = '';
         if (_summary) {
             const s = _summary, ck = _check;
@@ -1121,7 +1392,7 @@
             const checking = !ck ? 'checking database…' : '';
             const rejN = (ck && ck.ok ? ck.dups.length : 0) + s.dupInFile + (s.noCode || 0) + (s.zeroRefunds || 0);
             preview = `${warn}
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
+            <div class="ing-grid">
                 ${card('New rows to save', newN == null ? '…' : fmt(newN), newN == null ? checking : esc(s.detail) + (newVal != null ? ` · EGP ${fmt2(newVal)}` : ''))}
                 ${card('Already in database', dbN == null ? '…' : fmt(dbN), dbN == null ? checking : 'rejected as duplicates' + (dbVal != null ? ` · EGP ${fmt2(dbVal)}` : ''))}
                 ${card('Repeated inside file', fmt(s.dupInFile), 'removed' + (s.total != null ? ` · EGP ${fmt2(s.dupValue)}` : ''))}
@@ -1144,10 +1415,9 @@
         } else if (_parsed && _parsed.pending) {
             preview = `<div class="text-sm text-gray-600 mt-4">Choose the pharmacy above to see the preview.</div>`;
         }
-        return `<div class="bg-white rounded-xl shadow p-5">
-            <div class="flex gap-2 flex-wrap">${tabs}</div>
-            <p class="text-xs text-gray-500 mt-2">Uploading the same period again is safe: rows already in the database (same id, date and value) are rejected as duplicates, only new rows are added, and patient links are kept.</p>
-            ${phSel}${mapBox}${drop}${_busy && !_summary ? '<div class="text-sm text-gray-500 mt-3">Reading file…</div>' : ''}${preview}</div>`;
+        return `<div class="ing-card">
+            <div class="ing-card-h"><div><div class="ing-title">Upload a department file</div><p class="ing-sub">Uploading the same period again is safe: rows already in the database (same id, date and value) are rejected as duplicates, only new rows are added, and patient links are kept.</p></div></div>
+            <div class="ing-tiles">${tabs}</div>${phSel}${mapBox}${drop}${_busy && !_summary ? '<div class="ing-lead" style="margin-top:12px">Reading file…</div>' : ''}${preview}</div>`;
     }
 
     const REASONS = {
@@ -1168,66 +1438,142 @@
         const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Review');
         XLSX.writeFile(wb, 'ids_to_review.xlsx');
     };
+    // ── Bulk-link panel (Review tab) ────────────────────────────────────────
+    const SYS_COLOR = { GLAB: '#4f46e5', RIS: '#0891b2', BCONNECT: '#d97706' };
+    function mapPanel() {
+        const can = canWrite() && !_busy;
+        const stage = _mapRun ? 3 : (_mapRaw ? 2 : 1);
+        const stp = (n, l) => `<div class="ing-step ${stage === n ? 'on' : stage > n ? 'done' : ''}"><i>${stage > n ? '✓' : n}</i>${l}</div>`;
+        const steps = `<div class="ing-steps">${stp(1, 'Choose file')}<div class="ing-step-line"></div>${stp(2, 'Check')}<div class="ing-step-line"></div>${stp(3, 'Link')}</div>`;
+        let body = '';
+        if (_mapRun) {
+            const pct = Math.round(_mapRun.done / _mapRun.total * 100);
+            body = `<div class="ing-row" style="justify-content:space-between;margin-bottom:8px"><b>Linking codes…</b><span class="ing-dim">${fmt(_mapRun.done)} of ${fmt(_mapRun.total)} · ${pct}%</span></div>
+                <div class="ing-progress"><div style="width:${pct}%"></div></div>
+                <div class="ing-lead" style="margin-top:10px">${fmt(_mapRun.ok)} linked so far, ${fmt(_mapRun.rows)} data rows attached. Keep this page open.</div>`;
+        } else if (_mapRaw && _mapPlan) {
+            const p = _mapPlan, c = p.counts, ready = c.ready || 0, miss = c.noMatch || 0, dead = (c.noPatient || 0) + (c.noNid || 0);
+            const willLink = ready + (_mapSkipMissing ? 0 : miss);
+            const sevOrder = { noPatient: 0, noNid: 0, noMatch: 1, ready: 2 };
+            const sample = p.links.slice().sort((a, b) => (sevOrder[a.status] ?? 3) - (sevOrder[b.status] ?? 3)).slice(0, 10);
+            const sheets = _mapRaw.sheets.map(s => s.ignored ? `<span class="ing-badge mute">${esc(s.name)} · ignored (${s.ignored})</span>` : `<span class="ing-badge acc">${esc(s.name)} · ${fmt(s.rows)} rows</span>`).join(' ');
+            const sysBadges = Object.keys(p.bySrc).map(k => `<span class="ing-badge" style="background:${SYS_COLOR[k]}18;color:${SYS_COLOR[k]}">${MAP_SYS_LABEL[k]} · ${fmt(p.bySrc[k])}</span>`).join(' ');
+            const sysPick = !p.noSrc ? '' : `<div class="ing-banner warn">${ico('alert', 18)}<div><b>${fmt(p.noSrc)} rows have no system.</b> There is no System column and the sheet name is not RIS, GLAB or BCONNECT. Treat them as:
+                <select class="ing-select" style="margin-left:8px" onchange="_ingMapDefault(this.value)"><option value="">Choose a system…</option>${Object.keys(MAP_SYS_LABEL).map(k => `<option value="${k}" ${_mapDefault === k ? 'selected' : ''}>${MAP_SYS_LABEL[k]}</option>`).join('')}</select></div></div>`;
+            body = `<div class="ing-row" style="margin-bottom:6px">${ico('file', 18)}<b>${esc(_mapRaw.fileName)}</b></div>
+                <div class="ing-chips" style="margin-bottom:4px">${sheets} ${sysBadges}</div>
+                <div class="ing-grid">
+                    ${card('Ready to link', fmt(ready), 'patient found', 'ok')}
+                    ${card('ID matches no patient', fmt(miss), _mapSkipMissing ? 'will be skipped' : 'will be tried anyway', miss ? 'warn' : '')}
+                    ${card('Cannot use', fmt(dead), 'patient id missing or without national ID', dead ? 'bad' : '')}
+                    ${card('Blank rows', fmt(p.noId + p.noCode), 'no ID or no code, nothing to link', '')}
+                </div>
+                <div style="margin-top:14px">${sysPick}</div>
+                ${miss ? `<label class="ing-check" style="margin:2px 0 14px"><input type="checkbox" ${_mapSkipMissing ? 'checked' : ''} onchange="_ingMapSkip(this.checked)"><span><b>Skip national IDs that match no patient</b> <span class="ing-dim">(recommended: add those patients first, then press Re-link all)</span></span></label>` : ''}
+                ${p.dup || p.conflict ? `<div class="ing-dim" style="margin-bottom:10px">${fmt(p.dup)} repeated codes merged${p.conflict ? `, ${fmt(p.conflict)} codes listed with two different IDs (first one kept)` : ''}.</div>` : ''}
+                <div class="ing-tablewrap"><table class="ing-table"><thead><tr><th>Status</th><th>System</th><th>Code</th><th>Name</th><th>Matched on</th></tr></thead><tbody>
+                ${sample.map(l => { const st = MAP_STATUS[l.status] || [l.status, 'mute']; return `<tr><td><span class="ing-badge ${st[1]}">${esc(st[0])}</span></td><td>${MAP_SYS_LABEL[l.source]}</td><td class="ing-mono">${esc(l.code)}</td><td class="ing-name">${esc(l.name || '—')}</td><td class="ing-mono">${esc(l.via || '—')}${l.use ? ' · ' + esc(l.use) : ''}</td></tr>`; }).join('') || '<tr><td colspan="5" class="ing-dim">Nothing to show.</td></tr>'}
+                </tbody></table></div>
+                <div class="ing-dim" style="margin:8px 2px 14px">Showing problems first, ${fmt(Math.min(10, p.links.length))} of ${fmt(p.links.length)} rows. The full list is in the check sheet.</div>
+                <div class="ing-row"><button class="ing-btn ing-btn-primary" onclick="_ingMapRun()" ${can && willLink ? '' : 'disabled'}>${ico('link', 15)} Link ${fmt(willLink)} codes</button>
+                <button class="ing-btn ing-btn-ghost" onclick="_ingMapReport()">${ico('download', 15)} Download check sheet</button>
+                <button class="ing-btn ing-btn-ghost" onclick="_ingMapCancel()">Cancel</button></div>`;
+        } else {
+            const r = _mapReport;
+            const done = !r ? '' : `<div class="ing-grid" style="margin:0 0 14px">
+                    ${card('Linked', fmt(r.linked), fmt(r.rows) + ' data rows attached', 'ok')}
+                    ${card('Linked to another patient', fmt(r.redirected), 'duplicate national ID', r.redirected ? 'warn' : '')}
+                    ${card('Failed or unusable', fmt(r.error + r.noPatient + r.noNid), 'see the results sheet', (r.error + r.noPatient + r.noNid) ? 'bad' : '')}
+                    ${card('Skipped', fmt(r.skipped), 'ID matches no patient', '')}
+                </div>
+                <div class="ing-row" style="margin-bottom:18px"><button class="ing-btn ing-btn-ghost" onclick="_ingMapReport()">${ico('download', 15)} Download results sheet</button><button class="ing-btn ing-btn-ghost" onclick="_ingMapCancel()">Dismiss</button></div>`;
+            body = `${done}${dropzone('map', 'Drop a mapping workbook here', 'or click to browse · .xlsx, .xls or .csv · any column order', '.xlsx,.xls,.csv', !can, 'upload')}
+                <div class="ing-cols">
+                    <div class="ing-col"><b>${ico('check', 14)} Code</b><span>The patient code in the system. Required.</span></div>
+                    <div class="ing-col"><b>${ico('check', 14)} National ID <span class="ing-dim">or</span> Patient ID</b><span>Either one is enough. Patient ID is the id in the patients table.</span></div>
+                    <div class="ing-col"><b>${ico('info', 14)} System <span class="ing-dim">optional</span></b><span>A column, or name the sheet RIS, GLAB or BCONNECT. Otherwise you choose in the check step.</span></div>
+                    <div class="ing-col"><b>${ico('info', 14)} Anything else</b><span>Name and other columns are ignored. Arabic or English headers both work.</span></div>
+                </div>
+                <div class="ing-row" style="margin-top:14px"><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingMapTemplate()">${ico('download', 14)} Download a template${_unlinked && _unlinked.length ? ' filled with the codes below' : ''}</button></div>`;
+        }
+        return `<div class="ing-card"><div class="ing-card-h"><div><div class="ing-title">Link codes in bulk</div><p class="ing-sub">Upload a sheet with each patient code and the patient's national ID (or patient id). You see a check of every row before anything is saved.</p></div>${steps}</div>${body}</div>`;
+    }
+
+    // ── Review tab ──────────────────────────────────────────────────────────
+    let _revQ = '', _revShow = {}, _revT = null;
+    const REASON_SHORT = { no_national_id: 'No national ID', multiple_national_ids: 'Several IDs', nid_not_in_patients: 'ID not in patients', pending_relink: 'Ready to re-link' };
+    window._ingRevFilter = function (v) { _revFilter = v; _revShow = {}; render(); };
+    window._ingRevSearch = function (el) { clearTimeout(_revT); _revT = setTimeout(() => { _revQ = el.value; _revShow = {}; render(); }, 220); };
+    window._ingRevMore = function (s) { _revShow[s] = (_revShow[s] || 40) + 80; render(); };
+
     function unlinkedView() {
-        if (!_unlinked) return `<div class="bg-white rounded-xl shadow p-5 text-sm text-gray-500">Loading…</div>`;
+        if (!_unlinked) return mapPanel() + `<div class="ing-card"><div class="ing-empty">Loading…</div></div>`;
         const SYS = { GLAB: 'Lab + Pathology (G-Lab)', RIS: 'Scan (RIS)', BCONNECT: 'Pharmacy (B-Connect)' };
-        const list = _unlinked.filter(u => _revFilter === 'ALL' || u.reason === _revFilter);
-        const rowHtml = (u) => { const i = _unlinked.indexOf(u); const rs = REASONS[u.reason] || [u.reason, ''];
-            return `<tr class="border-t">
-            <td class="px-2 py-1.5">${esc(u.patient_name || '—')}<div class="text-xs text-gray-400">code ${esc(u.code)}</div></td>
-            <td class="px-2 py-1.5 text-xs">${esc(u.national_id || '—')}</td>
-            <td class="px-2 py-1.5 text-xs ${rs[1]}">${esc(rs[0])}${u.cand_name ? `<div class="text-gray-500">Patient with this ID: ${esc(u.cand_name)}</div>` : ''}</td>
-            <td class="px-2 py-1.5 text-center">${fmt(u.n_rows)}</td>
-            <td class="px-2 py-1.5 text-right">${u.total_value != null ? fmt(u.total_value) : ''}</td>
-            <td class="px-2 py-1.5"><input id="ingNid${i}" class="border rounded px-2 py-1 text-xs w-40" placeholder="Correct national ID"> <button class="px-2 py-1 rounded bg-indigo-600 text-white text-xs" onclick="_ingLink(${i})" ${canWrite() ? '' : 'disabled'}>Link</button></td></tr>`; };
-        const block = (s) => { const rows = list.filter(u => u.source === s);
-            return `<div class="mb-6"><div class="font-semibold mb-2">${SYS[s]} <span class="text-gray-400 font-normal">· ${fmt(rows.length)} codes</span></div>
-            ${rows.length ? `<div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-xs text-gray-500 text-left"><tr><th class="px-2 py-1">Patient (as in file)</th><th class="px-2 py-1">National ID in file</th><th class="px-2 py-1">Why it waits</th><th class="px-2 py-1 text-center">Rows</th><th class="px-2 py-1 text-right">EGP</th><th class="px-2 py-1">Link by national ID</th></tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table></div>` : '<div class="text-sm text-emerald-700">Nothing to review.</div>'}</div>`; };
-        const opt = (v, l) => `<option value="${v}" ${_revFilter === v ? 'selected' : ''}>${l}</option>`;
-        return `<div class="bg-white rounded-xl shadow p-5">
-            <div class="flex items-start justify-between mb-3 gap-3 flex-wrap"><div class="text-sm text-gray-600 max-w-2xl">Codes are linked automatically only when the national ID in the file is identical to a patient's. Everything else waits here. Add the missing patient or correct the typo in the patients table, then press <b>Re-link all</b>; or type the correct national ID of an existing patient and press Link.</div>
-            <div class="flex gap-2 items-center"><select class="border rounded px-2 py-1.5 text-sm" onchange="_ingRevFilter(this.value)">${opt('ALL', 'All reasons')}${Object.keys(REASONS).map(k => opt(k, REASONS[k][0])).join('')}</select>
-            <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRevExport()">Download Excel</button>
-            <button class="px-3 py-1.5 rounded-lg bg-gray-100 text-sm" onclick="_ingRelink()" ${_busy || !canWrite() ? 'disabled' : ''}>Re-link all</button></div></div>
-            <div class="flex gap-3 items-center flex-wrap mb-4 text-sm bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2"><span class="text-gray-700">Upload the mapping workbook (patient id in the last column of each sheet):</span>
-            <input type="file" accept=".xlsx" onchange="_ingMapFile(this.files[0]); this.value=''" ${_busy || !canWrite() ? 'disabled' : ''}>
-            ${_mapReport && (_mapReport.failed.length + _mapReport.noPatient.length + _mapReport.noNid.length) ? '<button class="px-3 py-1.5 rounded-lg bg-gray-100 text-xs" onclick="_ingMapReport()">Download problems</button>' : ''}</div>
-            ${block('BCONNECT')}${block('GLAB')}${block('RIS')}</div>`;
+        const q = _revQ.trim().toLowerCase();
+        const list = _unlinked.filter(u => (_revFilter === 'ALL' || u.reason === _revFilter) && (!q || [u.patient_name, u.code, u.national_id, u.cand_name].some(x => String(x ?? '').toLowerCase().includes(q))));
+        const counts = {}; _unlinked.forEach(u => { counts[u.reason] = (counts[u.reason] || 0) + 1; });
+        const tone = (rs) => /red/.test(rs[1]) ? 'bad' : /amber/.test(rs[1]) ? 'warn' : 'ok';
+        const chip = (v, l, n) => `<button class="ing-chip ${_revFilter === v ? 'on' : ''}" onclick="_ingRevFilter('${v}')">${l}<i>${fmt(n)}</i></button>`;
+        const rowHtml = (u) => { const i = _unlinked.indexOf(u); const rs = REASONS[u.reason] || [u.reason, '']; return `<tr>
+            <td><div class="ing-name">${esc(u.patient_name || '—')}</div><div class="ing-mono">code ${esc(u.code)}</div></td>
+            <td class="ing-mono">${esc(u.national_id || '—')}</td>
+            <td><span class="ing-badge ${tone(rs)}" title="${esc(rs[0])}">${esc(REASON_SHORT[u.reason] || rs[0])}</span>${u.cand_name ? `<div class="ing-dim" style="margin-top:3px">Patient with this ID: ${esc(u.cand_name)}</div>` : ''}</td>
+            <td class="c">${fmt(u.n_rows)}</td><td class="r">${u.total_value != null ? fmt(u.total_value) : ''}</td>
+            <td><div class="ing-row" style="flex-wrap:nowrap"><input id="ingNid${i}" class="ing-input" style="width:170px" placeholder="Correct national ID" onkeydown="if(event.key==='Enter')_ingLink(${i})"><button class="ing-btn ing-btn-primary ing-btn-sm" onclick="_ingLink(${i})" ${canWrite() ? '' : 'disabled'}>Link</button></div></td></tr>`; };
+        const block = (s) => { const all = list.filter(u => u.source === s), shown = _revShow[s] || 40, rows = all.slice(0, shown);
+            if (!all.length && (_revFilter !== 'ALL' || q)) return '';
+            return `<div class="ing-sys"><span class="ing-dot" style="background:${SYS_COLOR[s]}"></span><b>${SYS[s]}</b><span class="ing-badge mute">${fmt(all.length)} ${all.length === 1 ? 'code' : 'codes'}</span></div>
+            ${all.length ? `<div class="ing-tablewrap"><table class="ing-table"><thead><tr><th>Patient (as in file)</th><th>National ID in file</th><th>Why it waits</th><th class="c">Rows</th><th class="r">EGP</th><th>Link by national ID</th></tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table></div>
+            ${all.length > shown ? `<div style="margin-top:10px"><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingRevMore('${s}')">Show more (${fmt(all.length - shown)} left)</button></div>` : ''}` : `<div class="ing-empty">${ico('check', 26)}<div>Nothing to review here.</div></div>`}`; };
+        const none = !list.length ? `<div class="ing-empty">${ico(_unlinked.length ? 'search' : 'check', 28)}<div>${_unlinked.length ? 'No code matches this filter.' : 'Every code is linked to a patient.'}</div></div>` : '';
+        return `${mapPanel()}<div class="ing-card">
+            <div class="ing-card-h"><div><div class="ing-title">Codes waiting for a patient</div><p class="ing-sub">Codes link automatically only when the national ID in the file is identical to a patient's. Add the missing patient or fix the typo in the patients table and press <b>Re-link all</b>, or type the correct national ID of an existing patient and press Link.</p></div>
+            <div class="ing-row"><button class="ing-btn ing-btn-ghost" onclick="_ingRevExport()">${ico('download', 15)} Excel</button><button class="ing-btn ing-btn-ghost" onclick="_ingRelink()" ${_busy || !canWrite() ? 'disabled' : ''}>${ico('refresh', 15)} Re-link all</button></div></div>
+            <div class="ing-row" style="justify-content:space-between;margin-bottom:4px"><div class="ing-chips">${chip('ALL', 'All', _unlinked.length)}${Object.keys(REASONS).filter(k => counts[k]).map(k => chip(k, REASON_SHORT[k] || REASONS[k][0], counts[k])).join('')}</div>
+            <div class="ing-search">${ico('search', 15)}<input id="ingRevQ" data-keep="1" class="ing-input" placeholder="Search name, code or ID" value="${esc(_revQ)}" oninput="_ingRevSearch(this)"></div></div>
+            ${none}${block('BCONNECT')}${block('GLAB')}${block('RIS')}</div>`;
     }
 
+    // ── History tab ─────────────────────────────────────────────────────────
     function historyView() {
-        if (!_batches) return `<div class="bg-white rounded-xl shadow p-5 text-sm text-gray-500">Loading…</div>`;
-        return `<div class="bg-white rounded-xl shadow p-5 overflow-x-auto"><table class="w-full text-sm"><thead class="text-xs text-gray-500 text-left"><tr><th class="px-2 py-1">Uploaded</th><th class="px-2 py-1">Source</th><th class="px-2 py-1">File</th><th class="px-2 py-1">Period</th><th class="px-2 py-1 text-right">Rows</th><th class="px-2 py-1 text-right">Unlinked</th><th class="px-2 py-1 text-right">EGP</th></tr></thead><tbody>
-            ${_batches.map(b => `<tr class="border-t"><td class="px-2 py-1.5">${esc((b.uploaded_at || '').slice(0, 16).replace('T', ' '))}</td><td class="px-2 py-1.5">${esc(b.source)}${b.pharmacy ? ' · ' + esc(b.pharmacy) : ''}</td><td class="px-2 py-1.5">${esc(b.file_name)}</td><td class="px-2 py-1.5">${esc(b.period_from || '')} → ${esc(b.period_to || '')}</td><td class="px-2 py-1.5 text-right">${fmt(b.rows_in_file)}</td><td class="px-2 py-1.5 text-right">${b.rows_unlinked == null ? '' : fmt(b.rows_unlinked)}</td><td class="px-2 py-1.5 text-right">${b.total_value != null ? fmt(b.total_value) : ''}</td></tr>`).join('') || '<tr><td class="px-2 py-3 text-gray-500" colspan="7">No uploads yet.</td></tr>'}
-            </tbody></table></div>`;
+        if (!_batches) return `<div class="ing-card"><div class="ing-empty">Loading…</div></div>`;
+        const rows = _batches.map(b => { const tot = Number(b.rows_in_file) || 0, un = Number(b.rows_unlinked) || 0, pct = tot ? Math.round((tot - un) / tot * 100) : null;
+            return `<tr><td>${esc((b.uploaded_at || '').slice(0, 16).replace('T', ' '))}</td><td><span class="ing-badge acc">${esc(b.source)}${b.pharmacy ? ' · ' + esc(b.pharmacy) : ''}</span></td><td class="ing-name">${esc(b.file_name)}</td><td class="ing-mono">${esc(b.period_from || '')} → ${esc(b.period_to || '')}</td><td class="r">${fmt(tot)}</td>
+            <td class="r">${b.rows_unlinked == null ? '' : `${fmt(un)} <span class="ing-bar" title="${pct}% linked"><i style="width:${pct}%"></i></span>`}</td><td class="r">${b.total_value != null ? fmt(b.total_value) : ''}</td></tr>`; }).join('');
+        return `<div class="ing-card"><div class="ing-card-h"><div><div class="ing-title">Upload history</div><p class="ing-sub">The last ${fmt(_batches.length)} uploads. The bar shows how much of each file is linked to patients.</p></div></div>
+            <div class="ing-tablewrap"><table class="ing-table"><thead><tr><th>Uploaded</th><th>Source</th><th>File</th><th>Period</th><th class="r">Rows</th><th class="r">Unlinked</th><th class="r">EGP</th></tr></thead><tbody>${rows || '<tr><td colspan="7" class="ing-empty">No uploads yet.</td></tr>'}</tbody></table></div></div>`;
     }
 
+    // ── Price lists tab ─────────────────────────────────────────────────────
     function pricesView() {
-        return `<div class="bg-white rounded-xl shadow p-5">
-            ${banner(_priceMsg)}
-            <p class="text-sm text-gray-600">Every lab test, pathology test and scan service that appears in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category, and upload it back. Columns are matched by the exact category name in your financial categories table. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services in the catalog when uploaded.</p>
-            <div class="mt-3 flex gap-3 items-center flex-wrap">
-                <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingPriceTemplate()" title="Every service, every financial category, priced or not, with a 'Missing in' column">Download full price review sheet</button>
-                <input type="file" accept=".xlsx" class="text-sm" onchange="_ingPriceFile(this.files[0]); this.value=''" ${_busy ? 'disabled' : ''}>
-                <button class="px-3 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingAddIr()" ${_busy || !canWrite() ? 'disabled' : ''}>Add the 9 interventional radiology services</button>
-            </div>
+        return `<div class="ing-card">${banner(_priceMsg)}
+            <div class="ing-card-h"><div><div class="ing-title">Price lists</div><p class="ing-sub">Every lab test, pathology test and scan service in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category and upload it back. Columns match the exact category name in your financial categories table. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services when uploaded.</p></div></div>
+            <div class="ing-row"><button class="ing-btn ing-btn-ghost" onclick="_ingPriceTemplate()" title="Every service, every financial category, priced or not, with a 'Missing in' column">${ico('download', 15)} Full price review sheet</button>
+            <button class="ing-btn ing-btn-ghost" onclick="_ingAddIr()" ${_busy || !canWrite() ? 'disabled' : ''}>Add the 9 interventional radiology services</button></div>
+            <div style="margin-top:14px">${dropzone('price', 'Upload a filled price sheet', 'or click to browse · .xlsx', '.xlsx', _busy, 'tag', true)}</div>
             ${missingView()}</div>`;
     }
 
+    // ── Upload tab pieces + page shell ──────────────────────────────────────
     function render() {
         const el = document.getElementById('dataIngestSection'); if (!el) return;
-        const tab = (k, l) => `<button class="px-3 py-2 text-sm border-b-2 ${_tab === k ? 'border-indigo-600 text-indigo-700 font-semibold' : 'border-transparent text-gray-500'}" onclick="_ingTab('${k}')">${l}</button>`;
+        ensureStyles();
+        const ae = document.activeElement;
+        const keep = ae && el.contains(ae) && ae.dataset && ae.dataset.keep ? { id: ae.id, s: ae.selectionStart } : null;
+        const tab = (k, l, i, n) => `<button class="ing-tab ${_tab === k ? 'on' : ''}" onclick="_ingTab('${k}')">${ico(i, 16)}${l}${n ? `<span class="ing-count">${fmt(n)}</span>` : ''}</button>`;
         const body = _tab === 'upload' ? uploadView() : _tab === 'unlinked' ? unlinkedView() : _tab === 'history' ? historyView() : pricesView();
-        el.innerHTML = `<div dir="ltr" class="max-w-6xl mx-auto">
-            <div class="mb-3"><div class="text-lg font-bold">Department data uploads</div>
-            <div class="text-sm text-gray-500">Lab and pathology, scan and pharmacy files go into the database here, linked to patients by ID.</div></div>
-            ${canWrite() ? '' : '<div class="rounded-lg px-4 py-3 text-sm mb-4 bg-amber-50 text-amber-800 border border-amber-200">You can view this page, but only admin, manager or owner can upload.</div>'}
-            <div class="flex gap-1 border-b mb-4">${tab('upload', 'Upload')}${tab('unlinked', 'Review')}${tab('history', 'History')}${tab('prices', 'Price lists')}</div>
+        const pill = (l, v) => `<div class="ing-pill"><b>${v}</b>${l}</div>`;
+        el.innerHTML = `<div dir="ltr" class="ing max-w-6xl mx-auto" style="max-width:1152px;margin:0 auto">
+            <div class="ing-hero"><div><div class="ing-eyebrow">Data operations</div><h2>Department data uploads</h2><p>Lab and pathology, scan and pharmacy files go into the database here, each linked to a patient by ID.</p></div>
+            <div class="ing-pills">${_unlinked ? pill('Codes waiting', fmt(_unlinked.length)) : ''}${_codeMap && _codeMap.size ? pill('Codes in saved map', fmt(_codeMap.size)) : ''}${pill('Your access', canWrite() ? 'Can upload' : 'View only')}</div></div>
+            ${canWrite() ? '' : `<div class="ing-banner warn">${ico('alert', 18)}<div>You can view this page, but only admin, manager or owner can upload.</div></div>`}
+            <div class="ing-tabs">${tab('upload', 'Upload', 'upload')}${tab('unlinked', 'Review', 'review', _unlinked ? _unlinked.length : 0)}${tab('history', 'History', 'history')}${tab('prices', 'Price lists', 'tag')}</div>
             ${_tab !== 'prices' ? banner(_msg) : ''}${body}</div>`;
+        if (keep) { const n = document.getElementById(keep.id); if (n) { n.focus(); try { n.setSelectionRange(keep.s, keep.s); } catch (e) { /* not a text input */ } } }
     }
 
-    window.loadDataIngest = async function () { render(); };
+    window.loadDataIngest = async function () { render(); try { await loadUnlinked(); render(); } catch (e) { /* the Review tab retries and shows the error */ } };
     window.dataIngestReady = true;
-    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey } };
+    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey, parseMapWorkbook, planMap } };
     console.log('✅ data-ingest.js loaded');
 })();
