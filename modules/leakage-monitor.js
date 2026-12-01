@@ -726,21 +726,63 @@
     }
 
     // ── Export ───────────────────────────────────────────────────────────
-    function exportRows(rows, name) {
+    // "Services received" column: what the UPLOADED department data says the patient received (lab tests, scan
+    // services, pharmacy bills, other services found near the date). It is read from the engine's evidence JSON
+    // (leakage_findings.evidence) in bulk, so the Excel has it without opening each row.
+    const SVC_COL = 'Services received (uploaded dept data)';
+    const _svcCache = new Map();   // finding id -> text
+    const _asList = (v) => Array.isArray(v) ? v : (v == null || v === '' ? [] : [v]);
+    function servicesText(ev) {
+        if (!ev) return '';
+        const out = [];
+        const tests = _asList(ev.tests).map(t => typeof t === 'object' ? (t.name || t.test || t.service || JSON.stringify(t)) : String(t)).filter(Boolean);
+        if (tests.length) out.push(tests.join('، '));
+        const bills = _asList(ev.bill_list).map(b => `${String(b.bill || '').replace('PH:', '')} (${PHARMACY_LABELS[b.pharmacy] || b.pharmacy || ''}${b.value != null ? ' · ' + egp(num(b.value)) : ''})`);
+        if (bills.length) out.push('فواتير الصرف: ' + bills.join('، '));
+        if (!bills.length && ev.by_pharmacy && typeof ev.by_pharmacy === 'object') out.push('المنصرف: ' + Object.entries(ev.by_pharmacy).map(([k, v]) => `${PHARMACY_LABELS[k] || k}: ${egp(num(v))}`).join(' · '));
+        const nb = _asList(ev.nearby).map(x => `${String(x.date || '').slice(0, 10)} ${String(x.key || '').replace(/^(LAB|PH):/, '')}`.trim());
+        if (nb.length) out.push('خدمات قريبة: ' + nb.join('، '));
+        return out.join(' | ');
+    }
+    async function loadServicesFor(ids) {
+        const need = [...new Set(ids)].filter(id => !_svcCache.has(id));
+        const chunks = [];
+        for (let i = 0; i < need.length; i += 150) chunks.push(need.slice(i, i + 150));
+        let next = 0;
+        const worker = async () => {
+            while (next < chunks.length) {
+                const c = chunks[next++];
+                const rows = await apiGet(`leakage_findings?id=in.(${c.join(',')})&select=id,tests:evidence->tests,bill_list:evidence->bill_list,by_pharmacy:evidence->by_pharmacy,nearby:evidence->nearby_services`);
+                const seen = new Set();
+                (rows || []).forEach(r => { _svcCache.set(r.id, servicesText(r)); seen.add(r.id); });
+                c.forEach(id => { if (!seen.has(id)) _svcCache.set(id, ''); });
+            }
+        };
+        await Promise.all([worker(), worker(), worker(), worker()]);
+    }
+    let _exporting = false;
+    async function exportRows(rows, name) {
         if (typeof XLSX === 'undefined') { alert('مكتبة Excel غير محمّلة.'); return; }
-        const data = rows.map(f => ({
-            'Check': f.check_code, 'Check (AR)': (CHECKS[f.check_code] || {}).ar || '', 'Kind': (KINDS[f.kind] || {}).ar || f.kind,
-            'Severity': f.severity, 'Status': STATUS_AR[f.status] || f.status,
-            'Patient': f.patient_name || '', 'National ID': f.national_id || f.nid_ev || '', 'Patient ID': f.patient_id ?? '',
-            'Department': f.dept_name || '', 'Event date': f.event_date, 'Age (days)': ageDays(f.event_date) ?? '',
-            'Expected EGP': f.expected_egp ?? '', 'Recorded EGP': f.recorded_egp ?? '', 'Gap EGP': gapOf(f) ?? '',
-            'Price complete': f.pc === 'false' ? 'no' : (f.pc === 'true' ? 'yes' : ''),
-            'Financial category': catName(f.fin_cat_id), 'Revenue dept (revenue-only)': REV_ONLY_KINDS.has(f.kind) ? (f.ownd === 'true' ? 'own department' : `other: ${f.rdn || ''}`) : '',
-            'Summary': f.summary || '', 'Resolution': f.resolution || '', 'First seen': f.first_seen, 'Last seen': f.last_seen,
-        }));
-        const ws = XLSX.utils.json_to_sheet(data), wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, 'Leakage');
-        XLSX.writeFile(wb, `${name}_${todayStr()}.xlsx`);
+        if (_exporting) return; _exporting = true;
+        try {
+            try { await loadServicesFor(rows.map(f => f.id)); }
+            catch (e) { console.warn('services column: evidence load failed', e); alert('تعذّر تحميل الخدمات المسجَّلة — سيُصدَّر الملف وعمود الخدمات فارغ.\n' + errMsg(e)); }
+            const data = rows.map(f => ({
+                'Check': f.check_code, 'Check (AR)': (CHECKS[f.check_code] || {}).ar || '', 'Kind': (KINDS[f.kind] || {}).ar || f.kind,
+                'Severity': f.severity, 'Status': STATUS_AR[f.status] || f.status,
+                'Patient': f.patient_name || '', 'National ID': f.national_id || f.nid_ev || '', 'Patient ID': f.patient_id ?? '',
+                'Department': f.dept_name || '', 'Event date': f.event_date, [SVC_COL]: _svcCache.get(f.id) || '', 'Age (days)': ageDays(f.event_date) ?? '',
+                'Expected EGP': f.expected_egp ?? '', 'Recorded EGP': f.recorded_egp ?? '', 'Gap EGP': gapOf(f) ?? '',
+                'Price complete': f.pc === 'false' ? 'no' : (f.pc === 'true' ? 'yes' : ''),
+                'Financial category': catName(f.fin_cat_id), 'Revenue dept (revenue-only)': REV_ONLY_KINDS.has(f.kind) ? (f.ownd === 'true' ? 'own department' : `other: ${f.rdn || ''}`) : '',
+                'Summary': f.summary || '', 'Resolution': f.resolution || '', 'First seen': f.first_seen, 'Last seen': f.last_seen,
+            }));
+            const ws = XLSX.utils.json_to_sheet(data), wb = XLSX.utils.book_new();
+            const hdr = Object.keys(data[0] || {}), si = hdr.indexOf(SVC_COL);
+            if (si >= 0) { ws['!cols'] = hdr.map((h, i) => ({ wch: i === si ? 60 : 16 })); }
+            XLSX.utils.book_append_sheet(wb, ws, 'Leakage');
+            XLSX.writeFile(wb, `${name}_${todayStr()}.xlsx`);
+        } finally { _exporting = false; }
     }
 
     // ── Rendering ────────────────────────────────────────────────────────
@@ -941,6 +983,13 @@
         const m = S.matched[S.f.check]; if (!m || !m.rows) return [];
         const q = normAr(S.f.q);
         return m.rows.filter(r => inRange(r) && (!q || normAr(`${r.patient_name || ''} ${r.national_id || ''} ${r.summary || ''} ${r.dept_name || ''}`).includes(q)));
+    }
+    // Matched pairs come from v_leakage_matched_cat. Use a services column if the view exposes one,
+    // else the row's summary, which describes the uploaded service entry.
+    function matchedServices(r) {
+        const v = r.services ?? r.service_names ?? r.tests ?? null;
+        if (v != null && v !== '') return Array.isArray(v) ? v.join('، ') : String(v);
+        return r.summary || '';
     }
     function renderSubBar() {
         if (!subActive()) return '';
@@ -1420,7 +1469,7 @@
         side: (x) => { S.side = x; S.page = 1; render(); },
         exportMatched: () => {
             if (typeof XLSX === 'undefined') return;
-            const data = matchedRows().map(r => ({ Check: r.check_code, Department: r.dept_name || '', 'Event date': r.event_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '', 'Financial category': catName(r.fin_cat_id), Summary: r.summary || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '' }));
+            const data = matchedRows().map(r => ({ Check: r.check_code, Department: r.dept_name || '', 'Event date': r.event_date, Patient: r.patient_name || '', 'National ID': r.national_id || '', 'Patient ID': r.patient_id ?? '', [SVC_COL]: matchedServices(r), 'Financial category': catName(r.fin_cat_id), Summary: r.summary || '', 'Expected EGP': r.expected_egp ?? '', 'Recorded EGP': r.recorded_egp ?? '' }));
             const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Matched'); XLSX.writeFile(wb, `leakage_matched_${S.f.check}_${todayStr()}.xlsx`);
         },
         sort: (k) => { S.sort = { key: k, dir: S.sort.key === k && S.sort.dir === 'desc' ? 'asc' : 'desc' }; render(); },
