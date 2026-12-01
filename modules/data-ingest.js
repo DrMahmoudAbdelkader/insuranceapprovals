@@ -1074,51 +1074,102 @@
         });
         XLSX.writeFile(wb, 'price_list_template.xlsx');
     }
+    // Type names accepted in a "Type" column (and as sheet names): the labels the "Download list" export writes, plus aliases.
+    const PRICE_TYPES = Object.assign({}, PRICE_SHEETS, { 'interventional radiology': 'IR', pa: 'PA', med: 'MED' });
+    // Columns that hold information, not a price: never read as a financial category.
+    const PRICE_INFO_COL = /^(type|service name|times used|main modality|missing)/i;
+
+    /**
+     * Price workbook → { items: [{ type, name, cells: [[header, value], ...] }], ignored: [sheet names] }.
+     * Two layouts are read, on any sheet:
+     *   1. "Needs price" / "Download list" export: columns Type | Service name | Missing | <one column per category>.
+     *      The service type is taken from each row's Type column, so one sheet can mix Lab, Pathology, Scan...
+     *   2. Price review sheet / old template: one sheet per type (named Lab, Pathology, Scan, Intervention Radiology,
+     *      Medication), service name in column A, then the category columns.
+     * Columns are found by header, so their order does not matter. Info columns (Type, Service name, Missing...) are skipped.
+     */
+    function parsePriceWorkbook(wb) {
+        const items = [], ignored = [];
+        for (const sn of wb.SheetNames) {
+            const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' });
+            if (rows.length < 2) { ignored.push(sn); continue; }
+            const head = (rows[0] || []).map(clean), low = head.map(h => h.toLowerCase());
+            const sheetType = PRICE_TYPES[sn.trim().toLowerCase()] || null;
+            const typeCol = low.indexOf('type');
+            const nameCol = low.indexOf('service name') >= 0 ? low.indexOf('service name') : 0;
+            if (!sheetType && typeCol < 0) { ignored.push(sn); continue; }
+            for (const r of rows.slice(1)) {
+                const name = clean(r[nameCol]); if (!name) continue;
+                const type = (typeCol >= 0 && PRICE_TYPES[clean(r[typeCol]).toLowerCase()]) || sheetType;
+                if (!type) continue;
+                const cells = [];
+                for (let c = 0; c < head.length; c++) {
+                    if (c === nameCol || c === typeCol || !head[c] || PRICE_INFO_COL.test(head[c])) continue;
+                    cells.push([head[c], r[c]]);
+                }
+                items.push({ type, name, cells });
+            }
+        }
+        return { items, ignored };
+    }
+
     async function importPrices(file) {
         if (!file) return;
+        if (!canWrite()) { _priceMsg = { type: 'error', text: 'Only admin, manager or owner can save prices.' }; return render(); }
         _busy = true; _priceMsg = null; render();
         try {
             await loadCats();
             const wb = await readWorkbook(file);
             const catByName = new Map(_cats.map(c => [clean(c.category_name).toLowerCase(), c.id]));
-            // 1. create the services of the IR / Medication sheets that are not in the catalog yet
-            const toCreate = [];
-            for (const sn of wb.SheetNames) {
-                const type = PRICE_SHEETS[sn.trim().toLowerCase()];
-                if (!type || !CREATE_FROM_SHEET.has(type)) continue;
-                XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' }).slice(1).forEach(r => { const n = clean(r[0]); if (n) toCreate.push({ service_type: type, service_name: n }); });
-            }
+            const parsed = parsePriceWorkbook(wb);
+            if (!parsed.items.length) throw new Error(`No services found in ${file.name}. Use the "Download list" or "Full price review sheet" file: it needs a "Service name" column and either a "Type" column or sheets named Lab, Pathology, Scan, Intervention Radiology, Medication.`);
+            // 1. create the services of the IR / Medication rows that are not in the catalog yet
+            const toCreate = uniqueBy(parsed.items.filter(i => CREATE_FROM_SHEET.has(i.type)).map(i => ({ service_type: i.type, service_name: i.name })), r => r.service_type + '|' + r.service_name);
             if (toCreate.length) {
-                try { await upsert('service_catalog', 'service_type,service_name', uniqueBy(toCreate, r => r.service_type + '|' + r.service_name), true); }
+                try { await upsert('service_catalog', 'service_type,service_name', toCreate, true); }
                 catch (e) { throw new Error('Could not add Intervention Radiology / Medication services to the catalog (' + ((e.response && e.response.data && e.response.data.message) || e.message) + '). The service_catalog.service_type column may only allow LAB, PA and SCAN: widen that check first.'); }
             }
             const cat = await fetchAll(`service_catalog?select=id,service_type,service_name&order=id.asc`);
             const idByKey = new Map(cat.map(c => [c.service_type + '|' + clean(c.service_name), c.id]));
-            const existing = new Set((await fetchAll(`service_prices?select=catalog_id,financial_category_id&effective_from=eq.${thisYearStart()}`)).map(p => p.catalog_id + '|' + p.financial_category_id));
-            const out = []; const unknownHdr = new Set(); let unknownSvc = 0, blank = 0;
-            for (const sn of wb.SheetNames) {
-                const type = PRICE_SHEETS[sn.trim().toLowerCase()]; if (!type) continue;
-                const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '' });
-                const head = rows[0] || [];
-                for (const r of rows.slice(1)) {
-                    const cid = idByKey.get(type + '|' + clean(r[0]));
-                    if (!cid) { if (clean(r[0])) unknownSvc++; continue; }
-                    for (let c = 1; c < head.length; c++) {
-                        if (/^(times used|main modality|missing in)/i.test(clean(head[c]))) continue;   // info columns in the starter / review sheet
-                        const catId = catByName.get(clean(head[c]).toLowerCase());
-                        if (!catId) { unknownHdr.add(clean(head[c])); continue; }
-                        const p = toNum(r[c]); if (p == null || r[c] === '') { blank++; continue; }
-                        if (p < 0) continue;
-                        out.push({ catalog_id: cid, financial_category_id: catId, price: p, effective_from: thisYearStart() });
-                    }
+            // current price per service + category, so unchanged cells are not rewritten
+            const latest = new Map();
+            (await fetchAll(`service_prices?select=catalog_id,financial_category_id,price,effective_from&order=effective_from.desc,id.desc`))
+                .forEach(p => { const k = p.catalog_id + '|' + p.financial_category_id; if (!latest.has(k)) latest.set(k, p.price); });
+            const eff = thisYearStart(), contracts = _cats.filter(c => ![HIO_ID, SF_ID, UHIA_ID, ECO_ID].includes(c.id));
+            const out = [], queued = new Set(), unknownHdr = new Set(), unknownNames = [];
+            let blank = 0, unchanged = 0, viaEco = 0;
+            const push = (cid, catId, price) => { const k = cid + '|' + catId; if (queued.has(k)) return false; queued.add(k); out.push({ catalog_id: cid, financial_category_id: catId, price, effective_from: eff }); return true; };
+            for (const it of parsed.items) {
+                const cid = idByKey.get(it.type + '|' + it.name);
+                if (!cid) { unknownNames.push(it.name); continue; }
+                const given = new Map();
+                for (const [h, v] of it.cells) {
+                    const catId = catByName.get(clean(h).toLowerCase());
+                    if (!catId) { unknownHdr.add(h); continue; }
+                    const p = toNum(v); if (p == null || v === '') { blank++; continue; }
+                    if (p < 0) continue;
+                    if (p === 0) { blank++; continue; }   // 0 means "no price" in this app (see missingCats): never saved, never overwrites a real price
+                    given.set(catId, p);
                 }
+                let ecoChanged = false;
+                given.forEach((p, catId) => {
+                    const old = latest.get(cid + '|' + catId);
+                    if (old != null && Number(old) === p) unchanged++;
+                    else if (push(cid, catId, p) && catId === ECO_ID) ecoChanged = true;
+                });
+                // a new / changed Economy price also fills the contract categories, but never overwrites a price they already have or one given in the sheet
+                const eco = ecoChanged ? given.get(ECO_ID) : 0;
+                if (eco > 0) contracts.forEach(c => { if (!given.has(c.id) && latest.get(cid + '|' + c.id) == null && push(cid, c.id, eco)) viaEco++; });
             }
             if (out.length) await upsert('service_prices', 'catalog_id,financial_category_id,effective_from', out);
             _missing = null; _prices = null;
-            _priceMsg = { type: out.length ? 'ok' : 'error', text: `${fmt(out.length)} prices saved (effective ${thisYearStart()}; change effective_from in the table for mid-year changes). ` +
-                `${fmt(blank)} blank cells skipped. ` + (toCreate.length ? `${fmt(uniqueBy(toCreate, r => r.service_type + '|' + r.service_name).length)} IR/medication services ensured in the catalog. ` : '') +
+            _priceMsg = { type: out.length ? 'ok' : 'warn', text: `${fmt(out.length)} prices saved (effective ${eff}; change effective_from in the table for mid-year changes)` + (viaEco ? `, ${fmt(viaEco)} of them contract categories filled from Economy` : '') + '. ' +
+                (unchanged ? `${fmt(unchanged)} cells already had that price. ` : '') + `${fmt(blank)} blank cells skipped. ` +
+                (!out.length && !unchanged ? 'Type prices into the empty cells and upload again. ' : '') +
+                (toCreate.length ? `${fmt(toCreate.length)} IR/medication services ensured in the catalog. ` : '') +
                 (unknownHdr.size ? `Columns not matching any financial category: ${[...unknownHdr].join(', ')}. ` : '') +
-                (unknownSvc ? `${unknownSvc} service names not in the catalog were ignored.` : '') };
+                (unknownNames.length ? `${fmt(unknownNames.length)} service names not in the catalog were ignored (e.g. ${unknownNames.slice(0, 3).join(' · ')}). ` : '') +
+                (parsed.ignored.length ? `Sheets ignored: ${parsed.ignored.join(', ')}.` : '') };
         } catch (e) { _priceMsg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message }; }
         _busy = false; render();
         if (_tab === 'prices' && !_missing) loadMissing();
@@ -1700,7 +1751,7 @@
     // ── Price lists tab ─────────────────────────────────────────────────────
     function pricesView() {
         return `<div class="ing-card">${banner(_priceMsg)}
-            <div class="ing-card-h"><div><div class="ing-title">Price lists</div><p class="ing-sub">Every lab test, pathology test and scan service in an upload is added to the catalog automatically. Download the sheet, fill in one price per financial category and upload it back. Columns match the exact category name in your financial categories table. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services when uploaded.</p></div></div>
+            <div class="ing-card-h"><div><div class="ing-title">Price lists</div><p class="ing-sub">Every lab test, pathology test and scan service in an upload is added to the catalog automatically. <b>Quickest way:</b> press <b>Download list</b> under "Services that still need a price", type the missing prices into that file, and upload it here: only the prices you filled are saved. The <b>Full price review sheet</b> works the same way. Columns are matched by header (the exact category name), so keep the headers. Contract categories take the Economy price when a service has none. Sheets named <b>Intervention Radiology</b> and <b>Medication</b> create those services when uploaded.</p></div></div>
             <div class="ing-row"><button class="ing-btn ing-btn-ghost" onclick="_ingPriceTemplate()" title="Every service, every financial category, priced or not, with a 'Missing in' column">${ico('download', 15)} Full price review sheet</button>
             <button class="ing-btn ing-btn-ghost" onclick="_ingAddIr()" ${_busy || !canWrite() ? 'disabled' : ''}>Add the 9 interventional radiology services</button></div>
             <div style="margin-top:14px">${dropzone('price', 'Upload a filled price sheet', 'or click to browse · .xlsx', '.xlsx', _busy, 'tag', true)}</div>
@@ -1727,6 +1778,6 @@
 
     window.loadDataIngest = async function () { render(); try { await loadUnlinked(); render(); } catch (e) { /* the Review tab retries and shows the error */ } };
     window.dataIngestReady = true;
-    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey, parseMapWorkbook, planMap } };
+    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey, parseMapWorkbook, planMap, parsePriceWorkbook, importPrices } };
     console.log('✅ data-ingest.js loaded');
 })();
