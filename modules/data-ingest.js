@@ -1381,7 +1381,7 @@
     const ico = (n, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ''}"/></svg>`;
     const dropzone = (kind, title, hint, accept, disabled, icon, compact) => `<label class="ing-drop${compact ? ' compact' : ''}${disabled ? ' is-disabled' : ''}" ondragenter="this.classList.add('is-over')" ondragleave="this.classList.remove('is-over')" ondrop="this.classList.remove('is-over')"><input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"><span class="ing-drop-ico">${ico(icon || 'upload', 22)}</span><span><span class="ing-drop-t">${title}</span><br><span class="ing-drop-h">${hint}</span></span></label>`;
     const fileBtn = (kind, label, accept, disabled) => `<label class="ing-btn ing-btn-ghost ing-btn-sm ing-filebtn${disabled ? ' is-disabled' : ''}">${ico('file', 14)} ${label}<input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"></label>`;
-    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, price: window._ingPriceFile }[kind]; if (fn) fn(f); };
+    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
     const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
     const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
@@ -1551,12 +1551,140 @@
             ${all.length ? `<div class="ing-tablewrap"><table class="ing-table"><thead><tr><th>Patient (as in file)</th><th>National ID in file</th><th>Why it waits</th><th class="c">Rows</th><th class="r">EGP</th><th>Link by national ID</th></tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table></div>
             ${all.length > shown ? `<div style="margin-top:10px"><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingRevMore('${s}')">Show more (${fmt(all.length - shown)} left)</button></div>` : ''}` : `<div class="ing-empty">${ico('check', 26)}<div>Nothing to review here.</div></div>`}`; };
         const none = !list.length ? `<div class="ing-empty">${ico(_unlinked.length ? 'search' : 'check', 28)}<div>${_unlinked.length ? 'No code matches this filter.' : 'Every code is linked to a patient.'}</div></div>` : '';
-        return `${mapPanel()}<div class="ing-card">
+        return `${mapPanel()}${newPatPanel()}<div class="ing-card">
             <div class="ing-card-h"><div><div class="ing-title">Codes waiting for a patient</div><p class="ing-sub">Codes link automatically only when the national ID in the file is identical to a patient's. Add the missing patient or fix the typo in the patients table and press <b>Re-link all</b>, or type the correct national ID of an existing patient and press Link.</p></div>
             <div class="ing-row"><button class="ing-btn ing-btn-ghost" onclick="_ingRevExport()">${ico('download', 15)} Excel</button><button class="ing-btn ing-btn-ghost" onclick="_ingRelink()" ${_busy || !canWrite() ? 'disabled' : ''}>${ico('refresh', 15)} Re-link all</button></div></div>
             <div class="ing-row" style="justify-content:space-between;margin-bottom:4px"><div class="ing-chips">${chip('ALL', 'All', _unlinked.length)}${Object.keys(REASONS).filter(k => counts[k]).map(k => chip(k, REASON_SHORT[k] || REASONS[k][0], counts[k])).join('')}</div>
             <div class="ing-search">${ico('search', 15)}<input id="ingRevQ" data-keep="1" class="ing-input" placeholder="Search name, code or ID" value="${esc(_revQ)}" oninput="_ingRevSearch(this)"></div></div>
             ${none}${block('BCONNECT')}${block('GLAB')}${block('RIS')}</div>`;
+    }
+
+    // ── Create missing patients (Review tab) ────────────────────────────────
+    // Codes whose file carries a VALID national ID (14 digits, or a passport number) that is not in the patients table yet.
+    // Flow: download the list → fill "Financial category" → upload it back → the patients are created (name + national ID +
+    // category) and every waiting code with that ID is linked through ext_autolink.
+    // !! If your patients table uses other column names, change them here (the only place that writes to patients). !!
+    const PATIENT_COLS = { name: 'name', nid: 'national_id', cat: 'financial_category_id' };
+    const isValidNid = (s) => /^[23]\d{13}$/.test(s) || (/^[A-Z0-9]{6,15}$/.test(s) && /[A-Z]/.test(s) && /\d/.test(s));
+    let _newPat = null, _newPatRun = null;
+
+    /** One entry per distinct valid ID among the waiting codes whose ID matches no patient. */
+    function patCandidates() {
+        const m = new Map();
+        (_unlinked || []).filter(u => u.reason === 'nid_not_in_patients').forEach(u => {
+            const nid = cleanNid(u.national_id); if (!nid || !isValidNid(nid)) return;
+            const e = m.get(nid) || { nid, name: '', codes: [], rows: 0, value: 0 };
+            if (!e.name) e.name = cleanName(u.patient_name) || '';
+            e.codes.push(`${u.source}:${u.code}`); e.rows += Number(u.n_rows) || 0; e.value += Number(u.total_value) || 0;
+            m.set(nid, e);
+        });
+        return [...m.values()].sort((a, b) => b.value - a.value || b.rows - a.rows);
+    }
+    window._ingNewPatTemplate = async function () {
+        try {
+            await loadCats();
+            const list = patCandidates(); if (!list.length) return;
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(list.map(e => ({
+                'National ID': e.nid, Name: e.name, 'Financial category': '', 'Codes (system:code)': e.codes.join(' | '), Rows: e.rows, 'Value EGP': Math.round(e.value * 100) / 100,
+            })), { header: ['National ID', 'Name', 'Financial category', 'Codes (system:code)', 'Rows', 'Value EGP'] }), 'Patients to create');
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(_cats.map(c => ({ 'Financial category (copy exactly)': c.category_name, Id: c.id }))), 'Financial categories');
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['How to fill this workbook'], ['Fill "Financial category" on every row using a name from the "Financial categories" sheet (or its Id). Fix Name if it is missing or wrong.'],
+                ['Rows with a blank category are NOT created. Upload the file back in Review → "Create missing patients".']]), 'Read me');
+            XLSX.writeFile(wb, 'patients_to_create.xlsx');
+        } catch (e) { _msg = { type: 'error', text: e.message }; render(); }
+    };
+    window._ingNewPatFile = async function (file) {
+        if (!file) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can create patients.' }; return render(); }
+        _busy = true; _msg = null; _newPat = null; render();
+        try {
+            await loadCats();
+            const wb = await readWorkbook(file);
+            const sn = wb.SheetNames.find(n => /patients?to?create/i.test(n.replace(/\s+/g, ''))) || wb.SheetNames[0];
+            const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { defval: '', raw: true });
+            const byName = new Map(_cats.map(c => [clean(c.category_name).toLowerCase(), c])), byId = new Map(_cats.map(c => [String(c.id), c]));
+            const items = [], seen = new Set();
+            for (const r of rows) {
+                const nid = cleanNid(latinDigits(pick(r, ['National ID', 'National_ID', 'NationalID'])));
+                if (!nid || seen.has(nid)) continue; seen.add(nid);
+                const name = cleanName(pick(r, ['Name', 'Patient name', 'Name in file']));
+                const raw = clean(pick(r, ['Financial category', 'Category'])).replace(/\.0+$/, '');
+                const cat = raw ? (byName.get(raw.toLowerCase()) || byId.get(raw) || null) : null;
+                const it = { nid, name, cat, raw, status: 'ready', detail: '' };
+                if (!isValidNid(nid)) { it.status = 'badNid'; it.detail = 'not a 14-digit national ID or a passport number'; }
+                else if (!name) { it.status = 'noName'; it.detail = 'name is missing'; }
+                else if (!raw) { it.status = 'noCat'; it.detail = 'financial category not filled'; }
+                else if (!cat) { it.status = 'badCat'; it.detail = `"${raw}" is not a financial category`; }
+                items.push(it);
+            }
+            if (!items.length) throw new Error(`No rows with a National ID found in ${file.name}.`);
+            // Patients that already exist (created meanwhile, or the ID was never really missing): never created twice.
+            const nids = items.filter(i => i.status === 'ready').map(i => i.nid), have = new Set();
+            for (let i = 0; i < nids.length; i += 60) {
+                const list = nids.slice(i, i + 60).map(n => '"' + n.replace(/"/g, '') + '"').join(',');
+                const r = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=${PATIENT_COLS.nid}&${PATIENT_COLS.nid}=in.(${encodeURIComponent(list)})`, { headers: headers() });
+                (r.data || []).forEach(x => { const k = cleanNid(x[PATIENT_COLS.nid]); if (k) have.add(k); });
+            }
+            items.forEach(i => { if (i.status === 'ready' && have.has(i.nid)) { i.status = 'exists'; i.detail = 'already in patients: press Re-link all'; } });
+            _newPat = { file: file.name, items };
+        } catch (e) { _msg = { type: 'error', text: (e.response && e.response.data && e.response.data.message) || e.message || String(e) }; }
+        _busy = false; render();
+    };
+    window._ingNewPatCancel = () => { _newPat = null; _newPatRun = null; render(); };
+    window._ingNewPatRun = async function () {
+        if (!_newPat || _busy || !canWrite()) return;
+        const todo = _newPat.items.filter(i => i.status === 'ready'); if (!todo.length) return;
+        _busy = true; _msg = null; _newPatRun = { done: 0, total: todo.length }; render();
+        const toRow = (i) => ({ [PATIENT_COLS.nid]: i.nid, [PATIENT_COLS.name]: i.name, [PATIENT_COLS.cat]: i.cat.id });
+        const post = (rows) => axios.post(`${SUPABASE_URL}/rest/v1/patients`, rows, { headers: headers({ 'Content-Type': 'application/json', Prefer: 'return=minimal' }) });
+        let created = 0, failed = [];
+        for (let i = 0; i < todo.length; i += 50) {
+            const chunk = todo.slice(i, i + 50);
+            try { await post(chunk.map(toRow)); created += chunk.length; }
+            catch (e) {   // one bad row must not block the others: retry the chunk row by row
+                for (const it of chunk) {
+                    try { await post([toRow(it)]); created++; }
+                    catch (e2) { const d = e2.response && e2.response.data; failed.push(`${it.nid}: ${(d && (d.message || d.hint)) || e2.message}`); }
+                }
+            }
+            _newPatRun.done = Math.min(i + 50, todo.length); render();
+        }
+        let linkTxt = '';
+        try {
+            const rl = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_autolink`, {}, { headers: headers({ 'Content-Type': 'application/json' }) });
+            const d = rl.data || {}; linkTxt = ' Re-link finished. Still unlinked: ' + Object.keys(d).map(k => `${k} ${fmt(d[k].unlinked)}`).join(' · ') + '.';
+        } catch (e) { linkTxt = ' Patients were created but the automatic re-link failed: press Re-link all.'; }
+        _msg = { type: failed.length ? 'warn' : 'ok', text: `${fmt(created)} new patients created and mapped.${linkTxt}` + (failed.length ? ` ${fmt(failed.length)} failed: ${failed.slice(0, 3).join(' · ')}${failed.length > 3 ? ' …' : ''}` : '') };
+        _newPat = null; _newPatRun = null; _busy = false; _unlinked = null; render();
+        try { await loadUnlinked(); } catch (e) { /* refreshed next time the tab opens */ } render();
+    };
+    function newPatPanel() {
+        const can = canWrite() && !_busy, cands = patCandidates(), P = _newPat;
+        let body = '';
+        if (_newPatRun) {
+            const pct = Math.round(_newPatRun.done / _newPatRun.total * 100);
+            body = `<div class="ing-row" style="justify-content:space-between;margin-bottom:8px"><b>Creating patients…</b><span class="ing-dim">${fmt(_newPatRun.done)} of ${fmt(_newPatRun.total)} · ${pct}%</span></div><div class="ing-progress"><div style="width:${pct}%"></div></div>`;
+        } else if (P) {
+            const c = {}; P.items.forEach(i => { c[i.status] = (c[i.status] || 0) + 1; });
+            const bad = (c.noCat || 0) + (c.badCat || 0) + (c.noName || 0) + (c.badNid || 0), ready = c.ready || 0;
+            const ord = { badNid: 0, noName: 0, badCat: 0, noCat: 1, exists: 2, ready: 3 };
+            const ST = { ready: ['Will be created', 'ok'], exists: ['Already a patient', 'mute'], noCat: ['Category missing', 'warn'], badCat: ['Unknown category', 'bad'], noName: ['Name missing', 'bad'], badNid: ['Invalid ID', 'bad'] };
+            const sample = P.items.slice().sort((a, b) => ord[a.status] - ord[b.status]).slice(0, 10);
+            body = `<div class="ing-row" style="margin-bottom:6px">${ico('file', 18)}<b>${esc(P.file)}</b></div>
+                <div class="ing-grid">${card('Will be created', fmt(ready), 'name + national ID + category', 'ok')}${card('Already patients', fmt(c.exists || 0), 'skipped, Re-link all attaches them', '')}${card('Need a fix', fmt(bad), 'category, name or ID problem; not created', bad ? 'warn' : '')}</div>
+                <div class="ing-tablewrap" style="margin-top:14px"><table class="ing-table"><thead><tr><th>Status</th><th>National ID</th><th>Name</th><th>Financial category</th></tr></thead><tbody>
+                ${sample.map(i => `<tr><td><span class="ing-badge ${ST[i.status][1]}">${ST[i.status][0]}</span>${i.detail ? `<div class="ing-dim">${esc(i.detail)}</div>` : ''}</td><td class="ing-mono">${esc(i.nid)}</td><td class="ing-name">${esc(i.name || '—')}</td><td>${esc(i.cat ? i.cat.category_name : i.raw || '—')}</td></tr>`).join('')}
+                </tbody></table></div><div class="ing-dim" style="margin:8px 2px 14px">Problems shown first, ${fmt(sample.length)} of ${fmt(P.items.length)} rows.</div>
+                <div class="ing-row"><button class="ing-btn ing-btn-primary" onclick="_ingNewPatRun()" ${can && ready ? '' : 'disabled'}>${ico('check', 15)} Create ${fmt(ready)} patients and link their codes</button><button class="ing-btn ing-btn-ghost" onclick="_ingNewPatCancel()">Cancel</button></div>`;
+        } else {
+            const tot = cands.reduce((s, e) => s + e.value, 0);
+            body = cands.length ? `<div class="ing-grid" style="margin:0 0 14px">${card('Patients to create', fmt(cands.length), 'valid ID, not in patients table', 'acc')}${card('Codes waiting', fmt(cands.reduce((s, e) => s + e.codes.length, 0)), 'will link once created', '')}${card('Value waiting', fmt(tot), 'EGP', '')}</div>
+                <div class="ing-row" style="margin-bottom:14px"><button class="ing-btn ing-btn-ghost" onclick="_ingNewPatTemplate()">${ico('download', 15)} Download list to fill financial category</button></div>`
+                : `<div class="ing-empty">${ico('check', 26)}<div>No waiting code has a valid national ID that is missing from patients.</div></div>`;
+            body += cands.length ? dropzone('newpat', 'Drop the filled patients list here', 'or click to browse · .xlsx', '.xlsx,.xls', !can, 'upload', true) : '';
+        }
+        return `<div class="ing-card"><div class="ing-card-h"><div><div class="ing-title">Create missing patients</div><p class="ing-sub">For waiting codes whose file carries a valid national ID (14 digits) or passport number that is not in the patients table. Download the list, fill the <b>Financial category</b> of each patient, upload it back: they are created with their name and ID, then every waiting code with that ID is linked.</p></div></div>${body}</div>`;
     }
 
     // ── History tab ─────────────────────────────────────────────────────────
