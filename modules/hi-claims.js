@@ -1,3 +1,33 @@
+/* v26 (Dec 2026) — PAGE LAYOUT, SIGNATURE KEPT WITH ITS CONTENT, PAGE LOCATOR + PAGE NUMBERS
+ *  • Signature + stamp row no longer lands alone on an extra page. Every document (invoice, bill, medical report, cover) is measured after it is built (claimPager, runs inside the printed HTML itself,
+ *    so it works for «طباعة», «⬇ HTML», the PDF server and the in-browser PDF alike):
+ *      1) if only a little spills to one more page (typically just the signature row) the spacing is squeezed in 3 gentle steps (cell padding → logo / margins / signature size → a slight zoom), the lightest step that removes the extra page wins;
+ *      2) if squeezing is not enough, the signature row travels with the last ≥110px of content (never alone), and a table's total row never travels alone either;
+ *      3) pages that do continue repeat the table header (thead), like the browser used to.
+ *  • Every printed page has a footer: bottom-left, faint, abbreviated LOCATOR «CLAIM · C3/12 · R7 · p2/5 · FIN» = claim · cover 3 of 12 · row 7 in that cover's table · page 2 of the 5 pages of that approval's papers · document type
+ *    (INV detailed invoice · FIN final invoice · STB stay bill · VIS visit invoice · RPT medical report · CV cover · MC main cover); centre: «document name — page j of m» (pages inside that one document); right: approval number.
+ *  • Page numbers run across ALL papers of one approval (invoices, bills, report) in print order, so a mixed-up pile can be put back in order; covers are numbered inside their own cover.
+ *  • Pages are real fixed A4 frames (A4 − 8mm margins; covers A4 landscape) so the footer position and the page count are identical in print, PDF server and in-browser PDF.
+ */
+/* v23 (Dec 2026) — PRINTING CENTER TAB («مركز الطباعة») — STAGE 1
+ *  • The claims screen now has two tabs: «إنشاء المطالبة» (unchanged) and «🖨 مركز الطباعة».
+ *  • Printing center: pick the CURRENT claim (the approvals selected in the first tab) or ANY PREVIOUS claim (list of financial_claims, search, ✔ = exact first-print copy) and tick what to print:
+ *    invoices (both / detailed / final / none) · medical reports · cover letters (law + branch) · main cover page · signatures + stamp · covers Excel. Output: print parts / PDF and/or Excel.
+ *  • Reprint of previous claims moved here (the old name box was removed from the first tab). window.reprintClaimSnapshot is unchanged, so other pages keep working.
+ *  • Covers Excel: the per-cover sheets are gone; kept = «الملخص», «تفصيل الأغطية» (one cover per row) and «كل الأغطية» (all covers, vertical). XL_SHEET_PER_COVER = true brings them back.
+ *  • New print options: claimType «none» (no invoices) and ctx.noCovers (no cover letters).
+ */
+/* v25 (Dec 2026) — STAGE 3: setting of every line (outpatient / inpatient / ICU / O.R); Final invoice rows split by setting on mixed approvals; consultation fees = own row with visit counts, never on an invoice;
+ *    final bills for inpatient stay / ICU stay / O.R (ctx.stayBills); one checkbox prints invoices for ALL service categories; consumables invoice signed by Physician / Nurse.
+ */
+/* v24 (Dec 2026) — STAGE 2: PER-VISIT SERVICE INVOICES (ctx.visitInv / visitOther): medication, scan + interventional radiology, blood bank, consumables; one invoice per approval + category + dispensing date.
+ */
+/* v22 (Dec 2026) — APPROVALS THAT MIX AN INPATIENT STAY AND OUTPATIENT VISITS
+ *  • A stay inside the approval with other dated bills OUTSIDE the stay is NORMAL: those days are outpatient visits (visit fee rules unchanged) and are no longer flagged.
+ *  • The ONLY date error left (besides future dates): a stay period (stay_from → stay_to) that starts before the approval's issue date or ends after its expiry date (or ends before it starts).
+ *  • Such an approval now prints TWO medical reports: «Inpatient» (stay services) and «Outpatient» (visits outside the stay). Pure inpatient / pure outpatient approvals still print one report.
+ *  • «🔍 مراجعة وتصحيح» edits the stay period (from / to, days recalculated) of a stay line that leaves the approval frame.
+ */
 /* v20 (Nov 2026) — EXACT REPRINT OF A CLAIMED CLAIM
  *  • Creating a real claim now also stores a FROZEN PRINT COPY (table hi_claim_snapshots, sql/hi_claim_snapshots.sql): the approvals exactly as printed (patient data, branch, diagnosis, items, discount, serials, order),
  *    the print options (type / report / signatures / main cover / covers only), the print date, the printing user, the discount % and the part size. It is written once and never changed.
@@ -214,7 +244,7 @@
         dx_missing_first:   { label: '⚠ بدون تشخيص أولًا',                get: a => a.diagnosis ? 1 : 0, num: true, diag: true },
         ins_missing_first:  { label: '⚠ بدون رقم تأميني / قانون أولًا',   get: a => (a.insurance_number && a.usufruct_law) ? 1 : 0, num: true, diag: true },
         issues_count:       { label: '⚠ الأكثر ملاحظات أولًا (الكل)',      get: a => a._pr ? a._pr.count : 0, num: true, diag: true, dir: 'desc' },
-        date_problems:      { label: '⚠ مشاكل التواريخ أولًا (مستقبلي / خارج الإقامة)', get: a => a._pr ? (a._pr.future + a._pr.outside) : 0, num: true, diag: true, dir: 'desc' },
+        date_problems:      { label: '⚠ مشاكل التواريخ أولًا (مستقبلي / إقامة خارج فترة الموافقة)', get: a => a._pr ? (a._pr.future + a._pr.outside) : 0, num: true, diag: true, dir: 'desc' },
     };
     const norm = s => String(s ?? '').toLowerCase().replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').trim();
     const $ = id => document.getElementById(id);
@@ -251,21 +281,28 @@
     }
     const incomplete = a => !a.insurance_number || !a.usufruct_law;
     // v17 — what is still wrong with an approval BEFORE its claim is printed (the same checks the medical-report warning uses, but per line so they can be fixed)
-    //   future  = purchase lines dated after today · outside = dated lines (not O.R / accommodation) outside the patient's stay period (from the stay lines)
+    //   future  = purchase lines dated after today · outside = STAY LINES whose period (stay_from → stay_to) leaves the approval's own frame [issue_date … expiry_date] (or ends before it starts).
+    //   v22: dated bills outside a stay are NOT a problem — an approval may hold an inpatient stay and, around it, ordinary outpatient visits.
     function dateIssues(a) {
         if (a._di) return a._di;
         const today = U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10);
-        const future = [], dated = []; let sMin = '', sMax = '', icuNoDates = false;
+        const iss = String(a.issue_raw || '').slice(0, 10), exp = String(a.expiry_raw || '').slice(0, 10);
+        const future = [], outside = []; let sMin = '', sMax = '', icuNoDates = false;
         for (const t of Object.values(a.purchases_by_type || {})) for (const it of t.items) {
             const nm = String(it.item_name || ''), d = /^\d{4}-\d{2}-\d{2}/.test(it.service_date || '') ? it.service_date.slice(0, 10) : '';
-            const L = { t: t.type_name, it, d };
-            if (d && d > today) future.push(L);
-            if (it.stay_from && it.stay_to && stayKind(nm)) { const f = it.stay_from.slice(0, 10), e2 = it.stay_to.slice(0, 10); if (!sMin || f < sMin) sMin = f; if (!sMax || e2 > sMax) sMax = e2; }
+            if (d && d > today) future.push({ t: t.type_name, it, d });
+            if (it.stay_from && it.stay_to && !it.fee) {
+                const f = it.stay_from.slice(0, 10), e2 = it.stay_to.slice(0, 10);
+                if (stayKind(nm)) { if (!sMin || f < sMin) sMin = f; if (!sMax || e2 > sMax) sMax = e2; }
+                const why = [];
+                if (iss && f < iss) why.push('بداية الإقامة قبل بداية الموافقة');
+                if (exp && e2 > exp) why.push('نهاية الإقامة بعد انتهاء الموافقة');
+                if (e2 < f) why.push('نهاية الإقامة قبل بدايتها');
+                if (why.length) outside.push({ t: t.type_name, it, d: f, stay: true, f, e: e2, why });
+            }
             if (stayKind(nm) === 'icu' && !(it.stay_from && it.stay_to)) icuNoDates = true;
-            if (d && canonType(t.type_name) !== 'O.R' && reportClassify(t.type_name, nm, '') !== 'accommodation') dated.push(L);
         }
-        const outside = sMin ? dated.filter(L => L.d < sMin || L.d > sMax) : [];
-        return (a._di = { future, outside, sMin, sMax, icuNoDates });
+        return (a._di = { future, outside, sMin, sMax, icuNoDates, iss, exp });
     }
     function probs(a) {
         const d = dateIssues(a);
@@ -302,6 +339,11 @@
         claimsSection.id = 'claimsSection';
         claimsSection.className = 'section hidden';
         claimsSection.innerHTML = `
+            <div dir="rtl" class="flex gap-2 mb-4" id="claimsTabBar">
+                <button type="button" data-claims-tab="create" class="px-5 py-2.5 rounded-xl font-bold bg-indigo-600 text-white">📄 إنشاء المطالبة</button>
+                <button type="button" data-claims-tab="print" class="px-5 py-2.5 rounded-xl font-bold bg-white border text-gray-700">🖨 مركز الطباعة</button>
+            </div>
+            <div id="claimsTabCreate">
             <div class="bg-white rounded-2xl shadow p-6 mb-6" dir="rtl">
                 <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
                     <div>
@@ -319,6 +361,7 @@
                             <option value="detailed">تفصيلية فقط (Detailed Invoice)</option>
                             <option value="final">نهائية فقط (Final Invoice)</option>
                             <option value="report">التقارير الطبية فقط</option>
+                            <option value="none">بدون فواتير (من مركز الطباعة)</option>
                         </select></div>
                     <div class="flex items-end"><button onclick="searchApprovalsForClaim()" class="bg-indigo-600 text-white px-6 py-2.5 rounded-xl w-full hover:bg-indigo-700 font-bold"><i class="ri-search-line"></i> بحث</button></div>
                 </div>
@@ -342,7 +385,7 @@
                 <div class="p-3 rounded-xl border border-teal-300 bg-teal-50 mb-2 space-y-2">
                     <label class="flex items-start gap-2 cursor-pointer">
                         <input type="checkbox" id="claimCoversExcel" class="mt-1">
-                        <span class="text-sm"><b>تصدير الأغطية أيضًا كملف Excel</b> — ملف .xlsx (ورقة ملخص + ورقة بكل الأغطية + ورقة لكل غطاء) يُنزَّل بجانب الطباعة / PDF. ينطبق على المعاينة وإنشاء المطالبة. وفي «أجزاء الطباعة» يوجد زر Excel دائمًا.</span>
+                        <span class="text-sm"><b>تصدير الأغطية أيضًا كملف Excel</b> — ملف .xlsx (ورقة ملخص + ورقة بكل الأغطية + بدون ورقة لكل غطاء) يُنزَّل بجانب الطباعة / PDF. ينطبق على المعاينة وإنشاء المطالبة. وفي «أجزاء الطباعة» يوجد زر Excel دائمًا.</span>
                     </label>
                     <label class="flex items-start gap-2 cursor-pointer">
                         <input type="checkbox" id="claimCoversOnly" class="mt-1">
@@ -363,11 +406,7 @@
                     <select id="claimBatchSize" class="p-2 border rounded-lg"><option>20</option><option>30</option><option selected>40</option><option>50</option><option>75</option><option>100</option></select>
                     <span class="text-xs text-gray-500">المطالبة الأكبر من الدفعة لا تُفتح كمستند واحد: تظهر نافذة «أجزاء الطباعة» (طباعة/حفظ PDF لكل جزء، أو حفظ كل الأجزاء ودمجها في PDF واحد). الأجزاء الأصغر أخف وأسرع.</span>
                 </div>
-                <div class="flex flex-wrap items-center gap-3 p-3 rounded-xl border border-gray-200">
-                    <label class="text-sm font-bold" for="reprintClaimNo">إعادة طباعة مطالبة موجودة (بالاسم)</label>
-                    <input id="reprintClaimNo" type="text" dir="ltr" placeholder="NOV-2026" class="p-2 border rounded-lg w-40" autocomplete="off">
-                    <button type="button" onclick="reprintExistingClaim()" class="bg-slate-700 text-white px-4 py-2 rounded-lg hover:bg-slate-800 font-bold"><i class="ri-printer-line"></i> تجهيز الأجزاء</button>
-                </div>
+                <div class="p-3 rounded-xl border border-gray-200 text-sm text-gray-700">🖨 <b>إعادة طباعة مطالبة سابقة</b> وخيارات الطباعة الموسّعة أصبحت في تبويب <b>«مركز الطباعة»</b> أعلاه.</div>
                 <div class="flex flex-wrap items-center gap-3 p-3 rounded-xl border border-amber-300 bg-amber-50 mt-2">
                     <span class="text-sm font-bold">🧾 الكشف الطبي (40) + الإشراف الطبي (75 للوريدي = 115) للصرف المسجَّل سابقًا</span>
                     <button type="button" onclick="backfillVisitFees()" class="bg-amber-600 text-white px-4 py-2 rounded-lg hover:bg-amber-700 font-bold">احتساب ومراجعة قبل التطبيق</button>
@@ -381,7 +420,7 @@
                     <div class="grid md:grid-cols-5 gap-3">
                         <input id="claimFilterQ" type="text" placeholder="تصفية: مريض / رقم قومي / رقم موافقة / رقم تأميني" class="p-2.5 border rounded-xl md:col-span-2" autocomplete="off">
                         <select id="claimFilterLaw" class="p-2.5 border rounded-xl"><option value="">كل القوانين</option></select>
-                        <select id="claimFilterData" class="p-2.5 border rounded-xl"><option value="all">كل البيانات</option><option value="anyissue">⚠ أي ملاحظة (للمراجعة)</option><option value="nodx">بدون تشخيص</option><option value="noins">بدون رقم تأميني</option><option value="nolaw">بدون قانون انتفاع</option><option value="missing">بيانات التأمين ناقصة (رقم أو قانون)</option><option value="nonid">رقم قومي غير صالح</option><option value="future">صرف بتاريخ مستقبلي</option><option value="outside">صرف خارج فترة الإقامة</option><option value="icunodates">إقامة رعاية مركزة بدون فترة</option><option value="complete">بيانات التأمين مكتملة</option></select>
+                        <select id="claimFilterData" class="p-2.5 border rounded-xl"><option value="all">كل البيانات</option><option value="anyissue">⚠ أي ملاحظة (للمراجعة)</option><option value="nodx">بدون تشخيص</option><option value="noins">بدون رقم تأميني</option><option value="nolaw">بدون قانون انتفاع</option><option value="missing">بيانات التأمين ناقصة (رقم أو قانون)</option><option value="nonid">رقم قومي غير صالح</option><option value="future">صرف بتاريخ مستقبلي</option><option value="outside">إقامة خارج فترة الموافقة</option><option value="icunodates">إقامة رعاية مركزة بدون فترة</option><option value="complete">بيانات التأمين مكتملة</option></select>
                         <div class="flex gap-2"><select id="claimSort" class="p-2.5 border rounded-xl flex-1">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('')}</select>
                             <button type="button" id="claimDir" class="px-3 border rounded-xl bg-gray-50 hover:bg-gray-100" title="عكس الاتجاه">↑</button></div>
                     </div>
@@ -398,9 +437,52 @@
                     <div class="text-center text-gray-400 py-8">اختر الفترة الزمنية ثم اضغط بحث</div>
                 </div>
             </div>
+            </div>
+            <div id="claimsTabPrint" class="hidden" dir="rtl">
+                <div class="bg-white rounded-2xl shadow p-6 mb-6">
+                    <h2 class="text-2xl font-extrabold mb-1">🖨 مركز الطباعة</h2>
+                    <p class="text-sm text-gray-500 mb-4">اختر المطالبة (الحالية أو سابقة) ثم حدّد ما يُطبع. إعادة طباعة مطالبة سابقة تتم من نسختها الأصلية المحفوظة (✔) كما طُبعت أول مرة.</p>
+                    <div class="grid md:grid-cols-2 gap-4">
+                        <div class="p-3 border rounded-xl space-y-2">
+                            <div class="font-bold text-sm">١) المطالبة</div>
+                            <label class="flex items-center gap-2 text-sm"><input type="radio" name="pctSrc" value="prev" checked> مطالبة سابقة</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="radio" name="pctSrc" value="cur"> المطالبة الحالية (الموافقات المحددة في تبويب الإنشاء) — <span id="pctCurInfo" class="text-gray-600"></span></label>
+                        </div>
+                        <div class="p-3 border rounded-xl space-y-2">
+                            <div class="font-bold text-sm">٢) ما يُطبع</div>
+                            <div><label class="text-xs font-bold" for="pctInv">فواتير المطالبة</label>
+                                <select id="pctInv" class="w-full p-2 border rounded-lg"><option value="both">كلا الفاتورتين (Detailed + Final)</option><option value="detailed">تفصيلية فقط</option><option value="final">نهائية فقط</option><option value="none">بدون فواتير</option></select></div>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctReport" checked> التقارير الطبية</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctVisit"> فواتير الخدمات (كل الفئات) — فاتورة لكل فئة ولكل تاريخ صرف: أدوية · تحاليل · أشعة وأشعة تداخلية · باثولوجي · بنك الدم · مستلزمات · عمليات… (بدون رسوم الكشف)</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctStay"> الفواتير النهائية للإقامة الداخلية / العناية المركزة / غرفة العمليات</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctCovers" checked> خطابات الأغطية (قانون الانتفاع + الفرع)</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctMain"> الغطاء الرئيسي للمطالبة (صفحة الإجماليات + تفصيل الأغطية)</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctSign" checked> توقيع وختم المطالبة</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctExcel"> ملف Excel للأغطية (الملخص + تفصيل الأغطية + كل الأغطية)</label>
+                            <label class="flex items-center gap-2 text-sm p-2 rounded-lg bg-fuchsia-50 border border-fuchsia-300"><input type="checkbox" id="pctCoversOnly"> <b>الأغطية فقط</b> — بدون فواتير ولا تقارير (يتجاهل بقية الاختيارات أعلاه ما عدا الغطاء الرئيسي والتوقيع)</label>
+                            <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctBig" checked> تكبير الخطوط في كل المحتوى (نحو +3 نقاط: 10 → 13 · 12 → 14)</label>
+                        </div>
+                    </div>
+                    <div id="pctPrevBox" class="mt-4">
+                        <div class="flex flex-wrap items-center gap-2 mb-2">
+                            <input id="pctFilter" type="text" placeholder="بحث باسم المطالبة أو رقمها (Index)" class="p-2 border rounded-lg w-72" autocomplete="off">
+                            <button type="button" id="pctReload" class="px-3 py-2 rounded-lg border text-sm">↻ تحديث القائمة</button>
+                            <span id="pctPrevMsg" class="text-xs text-gray-600"></span>
+                        </div>
+                        <div id="pctList" class="border rounded-xl overflow-auto" style="max-height:360px"></div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3 mt-4">
+                        <button type="button" id="pctRunPrev" class="bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold hover:bg-emerald-700">🖨 تجهيز الطباعة للمطالبة المختارة</button>
+                        <button type="button" id="pctRunPreview" class="hidden bg-amber-500 text-white px-5 py-2.5 rounded-xl font-bold">👁 معاينة (بدون تسجيل)</button>
+                        <button type="button" id="pctRunCur" class="hidden bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold">إنشاء المطالبة وطباعتها</button>
+                        <button type="button" id="pctRunCoversPdf" class="bg-fuchsia-700 text-white px-5 py-2.5 rounded-xl font-bold hover:bg-fuchsia-800" title="الغطاء الرئيسي + كل الأغطية فقط في ملف PDF واحد (للمطالبة المختارة، أو معاينة بدون تسجيل للمطالبة الحالية)">🗂 الأغطية فقط — ملف PDF واحد</button>
+                    </div>
+                </div>
+            </div>
         `;
         mainContainer.appendChild(claimsSection);
         wireClaimsUi();
+        wirePrintTab();
         return true;
     }
 
@@ -662,7 +744,7 @@
         const p = a._pr || probs(a), b = (t, bg, fg) => `<span style="display:inline-block;margin:1px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:${bg};color:${fg}">${t}</span>`;
         const out = [];
         if (p.future) out.push(b(`تاريخ مستقبلي ×${p.future}`, '#fee2e2', '#991b1b'));
-        if (p.outside) out.push(b(`خارج الإقامة ×${p.outside}`, '#ffedd5', '#9a3412'));
+        if (p.outside) out.push(b(`إقامة خارج الموافقة ×${p.outside}`, '#ffedd5', '#9a3412'));
         if (p.icuNoDates) out.push(b('إقامة بدون فترة', '#fef9c3', '#854d0e'));
         if (p.badNid) out.push(b('رقم قومي غير صالح', '#f3e8ff', '#6b21a8'));
         const fix = (p.future || p.outside) ? ` <button type="button" data-hi-fix-dates="${a.id}" class="px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">🔍 مراجعة وتصحيح</button>` : '';
@@ -680,20 +762,45 @@
         const draw = () => {
             const d = dateIssues(a), rows = [], seen = new Map();
             d.future.forEach(L => { const r = { L, why: ['تاريخ مستقبلي'] }; rows.push(r); seen.set(L, r); });
-            d.outside.forEach(L => { if (seen.has(L)) seen.get(L).why.push('خارج فترة الإقامة'); else rows.push({ L, why: ['خارج فترة الإقامة'] }); });
+            d.outside.forEach(L => rows.push({ L, why: L.why }));
             rows.sort((x, y) => String(x.L.d).localeCompare(String(y.L.d)));
-            const stay = d.sMin ? `فترة الإقامة المسجّلة: <b dir="ltr">${esc(d.sMin)} → ${esc(d.sMax)}</b>` : 'لا توجد فترة إقامة مسجّلة';
+            const stay = `فترة الموافقة: <b dir="ltr">${esc(d.iss || '—')} → ${esc(d.exp || '—')}</b>` + (d.sMin ? ` · فترة الإقامة المسجّلة: <b dir="ltr">${esc(d.sMin)} → ${esc(d.sMax)}</b>` : '');
             ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:1000px;width:100%;max-height:90vh;overflow:auto;padding:18px">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><div><b>${esc(a.patient_name)}</b> — <span dir="ltr" class="font-mono">${esc(a.approval_number)}</span></div><button type="button" id="hdfClose" class="px-3 py-1 border rounded-lg bg-gray-50">إغلاق</button></div>
                 <div class="text-sm text-gray-600" style="margin:6px 0 10px">${stay} · اليوم: <span dir="ltr">${esc(today)}</span> — صحّح التاريخ ثم اضغط حفظ على السطر.</div>
-                ${rows.length ? `<table class="w-full text-sm border"><thead class="bg-gray-100"><tr><th class="p-2 border text-right">الصنف</th><th class="p-2 border text-right">الفئة</th><th class="p-2 border">الكمية</th><th class="p-2 border text-right">المشكلة</th><th class="p-2 border">التاريخ</th><th class="p-2 border"></th></tr></thead><tbody>${rows.map((r, i) => r.L.it.id == null
+                ${rows.length ? `<table class="w-full text-sm border"><thead class="bg-gray-100"><tr><th class="p-2 border text-right">الصنف</th><th class="p-2 border text-right">الفئة</th><th class="p-2 border">الكمية</th><th class="p-2 border text-right">المشكلة</th><th class="p-2 border">التاريخ</th><th class="p-2 border"></th></tr></thead><tbody>${rows.map((r, i) => r.L.stay
+                    ? `<tr><td class="p-2 border">${esc(r.L.it.item_name)}</td><td class="p-2 border">${esc(r.L.t)}</td><td class="p-2 border text-center">${esc(r.L.it.quantity)} يوم</td><td class="p-2 border text-red-700">${esc(r.why.join(' + '))}</td>
+                        <td class="p-2 border" dir="ltr"><input type="date" data-from="${i}" value="${esc(r.L.f)}" class="p-1 border rounded"> → <input type="date" data-to="${i}" value="${esc(r.L.e)}" class="p-1 border rounded"></td>
+                        <td class="p-2 border" style="white-space:nowrap">${d.iss ? `<button type="button" data-setf="${esc(d.iss)}" data-row="${i}" class="px-2 py-0.5 text-xs border rounded bg-white">بداية الموافقة</button> ` : ''}${d.exp ? `<button type="button" data-sett="${esc(d.exp)}" data-row="${i}" class="px-2 py-0.5 text-xs border rounded bg-white">نهاية الموافقة</button> ` : ''}<button type="button" data-savestay="${i}" class="px-3 py-0.5 text-xs rounded bg-emerald-600 text-white font-bold">💾 حفظ</button></td></tr>`
+                    : r.L.it.id == null
                     ? `<tr><td class="p-2 border">${esc(r.L.it.item_name)}</td><td class="p-2 border">${esc(r.L.t)}</td><td class="p-2 border text-center">${esc(r.L.it.quantity)}</td><td class="p-2 border text-red-700">${esc(r.why.join(' + '))}</td><td class="p-2 border text-center" dir="ltr">${esc(r.L.d)}</td><td class="p-2 border text-xs text-gray-500">رسم تلقائي — يُعاد احتسابه من تواريخ الصرف</td></tr>`
                     : `<tr><td class="p-2 border">${esc(r.L.it.item_name)}</td><td class="p-2 border">${esc(r.L.t)}</td><td class="p-2 border text-center">${esc(r.L.it.quantity)}</td><td class="p-2 border text-red-700">${esc(r.why.join(' + '))}</td>
                         <td class="p-2 border"><input type="date" data-row="${i}" value="${esc(r.L.d)}" class="p-1 border rounded" dir="ltr"></td>
-                        <td class="p-2 border" style="white-space:nowrap">${d.sMin ? `<button type="button" data-set="${esc(d.sMin)}" data-row="${i}" class="px-2 py-0.5 text-xs border rounded bg-white">بداية الإقامة</button> <button type="button" data-set="${esc(d.sMax)}" data-row="${i}" class="px-2 py-0.5 text-xs border rounded bg-white">نهاية الإقامة</button> ` : ''}<button type="button" data-save="${i}" class="px-3 py-0.5 text-xs rounded bg-emerald-600 text-white font-bold">💾 حفظ</button></td></tr>`).join('')}</tbody></table>`
+                        <td class="p-2 border" style="white-space:nowrap"><button type="button" data-save="${i}" class="px-3 py-0.5 text-xs rounded bg-emerald-600 text-white font-bold">💾 حفظ</button></td></tr>`).join('')}</tbody></table>`
                     : '<div class="p-6 text-center text-green-700 font-bold">✓ لا توجد ملاحظات تواريخ متبقية لهذه الموافقة</div>'}
             </div>`;
             ov.querySelector('#hdfClose').onclick = close;
+            ov.querySelectorAll('[data-setf]').forEach(btn => { btn.onclick = () => { ov.querySelector(`input[data-from="${btn.dataset.row}"]`).value = btn.dataset.setf; }; });
+            ov.querySelectorAll('[data-sett]').forEach(btn => { btn.onclick = () => { ov.querySelector(`input[data-to="${btn.dataset.row}"]`).value = btn.dataset.sett; }; });
+            // v22: save a corrected STAY PERIOD — must lie inside the approval frame; the day count (= quantity) is recalculated with the bill's rule (to − from, a same-day stay = 1)
+            ov.querySelectorAll('[data-savestay]').forEach(btn => {
+                btn.onclick = async () => {
+                    const r = rows[Number(btn.dataset.savestay)], i = btn.dataset.savestay;
+                    const f = ov.querySelector(`input[data-from="${i}"]`).value, t = ov.querySelector(`input[data-to="${i}"]`).value;
+                    if (!/^\d{4}-\d{2}-\d{2}$/.test(f) || !/^\d{4}-\d{2}-\d{2}$/.test(t)) { window.showToast('اختر تاريخي البداية والنهاية', 'error'); return; }
+                    if (t < f) { window.showToast('نهاية الإقامة قبل بدايتها', 'error'); return; }
+                    if ((d.iss && f < d.iss) || (d.exp && t > d.exp)) { window.showToast('فترة الإقامة ما زالت خارج فترة الموافقة (' + (d.iss || '—') + ' → ' + (d.exp || '—') + ')', 'error'); return; }
+                    const days = Math.max(1, Math.round((Date.parse(t) - Date.parse(f)) / 86400000));
+                    btn.disabled = true;
+                    try {
+                        const h = { ...(window.getHeaders ? window.getHeaders() : {}), 'Content-Type': 'application/json', Prefer: 'return=representation' };
+                        const res = await axios.patch(`${SUPABASE_URL}/rest/v1/purchases?id=eq.${encodeURIComponent(r.L.it.id)}&claim_id=is.null`, { stay_from: f, stay_to: t, quantity: days }, { headers: h });
+                        if (!Array.isArray(res.data) || !res.data.length) throw new Error('لم يُحفظ التعديل — لا توجد صلاحية أو أن السطر أُدرج في مطالبة');
+                        r.L.it.stay_from = f; r.L.it.stay_to = t; r.L.it.quantity = days; a._di = null; changed = true;
+                        refreshProbs([a]); draw();
+                    } catch (e) { btn.disabled = false; window.showToast('تعذر حفظ فترة الإقامة: ' + U.errMsg(e), 'error'); }
+                };
+            });
             ov.querySelectorAll('[data-set]').forEach(btn => { btn.onclick = () => { ov.querySelector(`input[data-row="${btn.dataset.row}"]`).value = btn.dataset.set; }; });
             ov.querySelectorAll('[data-save]').forEach(btn => {
                 btn.onclick = async () => {
@@ -1008,7 +1115,7 @@
     // A part = WHOLE covers only: the claim is first cut into covers (law + branch, ≤ COVER_MAX_ROWS patients), then covers are packed into parts
     // up to the batch size (a single cover is never split, so a part can exceed the batch size by at most one cover).
     function planParts(ctx, size) {
-        if (ctx.coversOnly) size = Math.max(size, 600);                 // v19: covers only → few, light pages per part
+        if (ctx.coversOnly || (ctx.noCovers && ctx.claimType === 'none' && !ctx.withReport && !ctx.visitInv && !ctx.stayBills)) size = Math.max(size, 600);                 // v19: covers only → few, light pages per part
         // v20: a claim that was first printed as ONE document (not in parts) is reprinted as one document in the same order — one part holding every approval
         if (ctx.single && ctx.approvals.length) return [{ groups: makeCoverGroups(ctx.approvals), rows: [...ctx.approvals], from: 1, to: ctx.approvals.length }];
         const parts = []; let cur = null, n = 0;
@@ -1022,7 +1129,7 @@
         // v19: the main cover (whole-claim totals) goes in the first part only; «covers only» drops the invoices / reports of the part
         const withMain = !!ctx.mainCover && part.from === 1;
         return buildClaimHtml(part.rows, ctx.claimNumber, ctx.dateFrom, ctx.dateTo, ctx.totalValue, ctx.claimType,
-            { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: part.groups, coverTotal: ctx.approvals.length, sign: ctx.sign,
+            { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: ctx.noCovers ? [] : part.groups, locGroups: part.groups, visitInv: !!ctx.visitInv, visitOther: !!ctx.visitOther, stayBills: !!ctx.stayBills, coverTotal: ctx.approvals.length, sign: ctx.sign,
               onlyCovers: !!ctx.coversOnly, mainCover: withMain, mainTotals: withMain ? claimTotals(ctx.approvals) : null,
               printedAt: ctx.printedAt, supervisor: ctx.supervisor, discountPct: ctx.discountPct });
     }
@@ -1115,11 +1222,27 @@
     // v18 — WHY IT WAS SLOW: html2canvas clones the WHOLE host document (the entire application DOM + every stylesheet: remixicon css/font, tailwind …)
     //   into a new iframe on EVERY call, i.e. once per invoice / report / cover. Now the documents are rendered inside ONE small dedicated iframe that
     //   holds only the claim's own CSS, so each call clones a few KB instead of the application. Images are inlined once (logo) and tall documents are sliced.
+    // the stage is a whole A4 sheet per frame (8mm margins as padding), so one frame = exactly one PDF page; the footer sits where it sits in print (8mm margin + 3mm spare)
+    const PAGED_STAGE_CSS = `#pdfStage .pgf{margin:0!important;padding:8mm 8mm 0!important;box-sizing:border-box!important;width:210mm!important;height:297mm!important;box-shadow:none!important;outline:0!important}#pdfStage .pgf.land{width:297mm!important;height:210mm!important}#pdfStage .pgfoot{left:8mm!important;right:8mm!important;bottom:11mm!important}`;
+    function renderPagedFrame(html) {
+        return new Promise((resolve, reject) => {
+            const f = document.createElement('iframe'); f.setAttribute('aria-hidden', 'true');
+            f.style.cssText = 'position:fixed;left:-30000px;top:0;width:1200px;height:1200px;border:0;visibility:hidden;pointer-events:none';
+            document.body.appendChild(f);
+            try { const d = f.contentDocument; d.open(); d.write(html); d.close(); } catch (e) { f.remove(); return reject(e); }
+            let tries = 0;
+            const tick = () => { const w = f.contentWindow; if (w && w.__claimPaged) return resolve(f); if (++tries > 400) { f.remove(); return reject(new Error('page engine timeout')); } setTimeout(tick, 50); };
+            tick();
+        });
+    }
     async function htmlToPdfBytes(html, progress, shouldStop) {
         await ensurePdfLibs();
-        const doc = new DOMParser().parseFromString(html, 'text/html');
+        // v26: the claim HTML carries its own page engine; run it in a hidden frame and rasterise the resulting A4 frames (one frame = one PDF page, footer + numbering included)
+        let live = null;
+        if (html.indexOf('data-claim-pager') > -1) { try { live = await renderPagedFrame(html); } catch (e) { console.warn('page engine (in-browser pdf) failed → plain pages', e); live = null; } }
+        const doc = live ? live.contentDocument : new DOMParser().parseFromString(html, 'text/html');
         const css = [...doc.querySelectorAll('style')].map(x => x.textContent).join('\n');
-        const blocks = [...doc.body.children].filter(el => el.nodeType === 1);
+        const blocks = [...doc.body.children].filter(el => el.nodeType === 1 && el.tagName !== 'SCRIPT');
         const logo = await logoDataUrl();
         if (logo) doc.querySelectorAll('img').forEach(im => { if (im.getAttribute('src') === LOGO_URL) im.setAttribute('src', logo); });
         const fr = document.createElement('iframe'); fr.setAttribute('aria-hidden', 'true');
@@ -1127,7 +1250,7 @@
         document.body.appendChild(fr);
         try {
             const fd = fr.contentDocument; fd.open();
-            fd.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff}${scopeCss(css, '#pdfStage')}</style></head><body><div id="pdfStage" dir="rtl" style="background:#fff;font-size:9px;direction:rtl;padding:8px;box-sizing:border-box"></div></body></html>`);
+            fd.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff}${scopeCss(css, '#pdfStage')}${live ? PAGED_STAGE_CSS : ''}</style></head><body><div id="pdfStage" dir="rtl" style="background:#fff;font-size:9px;direction:rtl;padding:${live ? 0 : 8}px;box-sizing:border-box"></div></body></html>`);
             fd.close();
             const stage = fd.getElementById('pdfStage');
             const { PDFDocument } = window.PDFLib, pdf = await PDFDocument.create();
@@ -1167,7 +1290,7 @@
                 if (done % 8 === 0) await _sleep(0);                       // let the browser breathe / free memory
             }
             return await pdf.save({ useObjectStreams: false });             // pages are already-compressed JPEGs: object-stream packing only costs time
-        } finally { fr.remove(); }
+        } finally { fr.remove(); if (live) live.remove(); }
     }
     function downloadBytes(bytes, fileName, mime) {
         const url = URL.createObjectURL(new Blob([bytes], { type: mime || 'application/pdf' }));
@@ -1192,6 +1315,28 @@
         if (!r.ok) throw new Error('PDF server HTTP ' + r.status);
         return r;
     }
+    // v27 — the covers of a claim (main cover + every cover letter, no invoices, no reports) as ONE PDF file. PDF server when it runs, else the in-browser renderer.
+    async function coversOnlyPdf(ctx) {
+        const msg = t => { const m = $('printCenterMsg'); if (m) m.textContent = t; };
+        if (!ctx || !Array.isArray(ctx.approvals) || !ctx.approvals.length) { window.showToast('لا توجد موافقات لطباعة أغطيتها', 'error'); return false; }
+        const sign = ctx.sign !== false ? await ensureSigAssets() : false;
+        const c2 = { ...ctx, sign, coversOnly: true, noCovers: false, single: true, visitInv: false, visitOther: false, stayBills: false };
+        const html = partHtml(c2, planParts(c2, 600)[0]);
+        const file = String(c2.claimNumber).replace(/[^\w\-\u0600-\u06FF]+/g, '_') + '_covers.pdf';
+        window.showToast('جاري تجهيز ملف PDF للأغطية فقط…', 'info'); msg('الأغطية فقط: جاري إنشاء PDF واحد…');
+        try {
+            let bytes = null;
+            if (await pdfServerUp(true)) {
+                try { bytes = new Uint8Array(await (await srvPostHtml('/pdf', html)).arrayBuffer()); }
+                catch (e) { console.warn('pdf server failed → in-browser fallback', e); _srvOk = null; }
+            }
+            if (!bytes) bytes = await htmlToPdfBytes(html, (d, n) => msg(`الأغطية فقط: تحويل ${d} / ${n} مستند…`), null);
+            downloadBytes(bytes, file, 'application/pdf');
+            msg(`✔ تم حفظ الأغطية فقط في ملف PDF واحد (${(bytes.length / 1048576).toFixed(1)} MB)`);
+            window.showToast(`تم حفظ أغطية المطالبة ${ctx.claimNumber} في ملف PDF واحد`, 'success');
+            return true;
+        } catch (e) { console.error('covers pdf', e); window.showToast('تعذر إنشاء PDF الأغطية: ' + U.errMsg(e), 'error'); return false; }
+    }
     async function openPrintCenter(ctx) {
         const size = ctx.batchSize || getBatchSize();            // v20: a saved claim keeps the part size it was first printed with
         const sign = ctx.sign !== false ? await ensureSigAssets() : false;
@@ -1212,6 +1357,7 @@
                 <button type="button" data-pc="saveall" class="px-3 py-1 rounded-lg bg-indigo-600 text-white text-sm">⬇ حفظ كل الأجزاء (HTML)</button>
                 <button type="button" data-pc="pdfall" class="px-3 py-1 rounded-lg bg-rose-700 text-white text-sm">⬇ PDF لكل الأجزاء (ملف لكل جزء)</button>
                 <button type="button" data-pc="xlsx" class="px-3 py-1 rounded-lg bg-green-700 text-white text-sm">📊 الأغطية Excel (المطالبة كلها)</button>
+                <button type="button" data-pc="coverspdf" class="px-3 py-1 rounded-lg bg-fuchsia-800 text-white text-sm">🗂 الأغطية فقط — PDF واحد</button>
                 ${srvUp ? `<button type="button" data-pc="pdfone" class="px-3 py-1 rounded-lg bg-fuchsia-700 text-white text-sm">⚡ PDF واحد للمطالبة كلها (سريع — سيرفر PDF)</button>` : ''}
                 <button type="button" data-pc="stop" class="px-3 py-1 rounded-lg bg-white border border-rose-400 text-rose-700 text-sm">⏹ إيقاف</button></div>
                 <div id="printCenterMsg" class="text-xs text-gray-700 mt-2"></div></div>
@@ -1286,6 +1432,7 @@
                     return;
                 }
                 if (act === 'xlsx') { await exportCoversExcel(_pc); return; }
+                if (act === 'coverspdf') { _pc.busy = -1; try { await coversOnlyPdf(_pc); } finally { _pc.busy = null; } return; }
                 if (act === 'pdfone') { await pdfOneFile(); return; }
                 if (act === 'print' || act === 'save' || act === 'pdf') await runPart(Number(b.dataset.i), act);
                 else if (act === 'printall' || act === 'saveall' || act === 'pdfall') {
@@ -1427,6 +1574,7 @@
     //   ExcelJS is loaded from cdnjs on first use; if it cannot be loaded an Excel-readable .xls (HTML) with the same layout is saved instead.
     // ═══════════════════════════════════════════════════════════════════════════
     const wantCoversExcel = () => $('claimCoversExcel')?.checked === true;
+    const XL_SHEET_PER_COVER = false;      // v23: the per-cover sheets are not exported any more (true brings them back)
     const COVER_XL_HEAD = ['#', 'اسم المريض', 'الرقم القومي', 'رقم الموافقة', 'الرقم التأميني', 'قانون الانتفاع', 'تاريخ الإصدار', 'الحالة', 'رقم الفاتورة النهائية', 'القيمة بعد الخصم', 'اسم الفرع'];
     const COVER_XL_W = [5, 28, 17, 15, 16, 22, 13, 11, 13, 14, 16];
     const SUM_XL_W = [30, 30, 22, 22];
@@ -1593,7 +1741,7 @@
             xlBreakdownSheet(wb, X, M);
             const wsAll = xlSheet(wb, X, 'كل الأغطية', COVER_XL_W, true); let r = 1;
             M.covers.forEach(c => { r = xlCoverBlock(wsAll, X, r, c, M); });
-            M.covers.forEach(c => { const ws = xlSheet(wb, X, `${c.idx}-${c.law}-${c.branch}`, COVER_XL_W, true); xlCoverBlock(ws, X, 1, c, M); });
+            if (XL_SHEET_PER_COVER) M.covers.forEach(c => { const ws = xlSheet(wb, X, `${c.idx}-${c.law}-${c.branch}`, COVER_XL_W, true); xlCoverBlock(ws, X, 1, c, M); });   // v23: off — only the 3 shared sheets
             const bytes = await wb.xlsx.writeBuffer();
             downloadBytes(bytes, M.file + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
             window.showToast(`تم حفظ أغطية المطالبة ${ctx.claimNumber} كملف Excel (${M.covers.length} غطاء)`, 'success');
@@ -1664,13 +1812,15 @@
                 ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS, ...(opt.options || {}), ...(opt.coversOnly ? { coversOnly: true } : {}) });
                 ctx.canFreeze = !!opt.canFreeze;
             }
-            let output = opt.format === 'xlsx' ? 'xlsx' : 'print';
+            let output = opt.output || (opt.format === 'xlsx' ? 'xlsx' : 'print');
+            if (opt.override) Object.assign(ctx, opt.override);                 // v23: options chosen in the printing center win over the saved ones
             if (opt.askOptions) {
                 const o = await askReprintOptions(ctx, claimNumber);
                 if (!o) return;
                 Object.assign(ctx, o.print); output = o.output;
             }
             if (opt.coversOnly) ctx.coversOnly = true;
+            if (output === 'coverspdf') { await coversOnlyPdf(ctx); return; }
             if (output === 'xlsx' || output === 'both') await exportCoversExcel(ctx);
             if (output !== 'xlsx') await openPrintCenter(ctx);
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
@@ -1690,6 +1840,118 @@
         } catch (e) { console.error('reprint claim', e); window.showToast('تعذر تجهيز المطالبة: ' + U.errMsg(e), 'error'); }
     }
     window.reprintExistingClaim = reprintExistingClaim;
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v23 — PRINTING CENTER TAB («مركز الطباعة») — current claim or any previous claim, one set of print options
+    // ═══════════════════════════════════════════════════════════════════════════
+    let _pcOpt = null;                                       // options only the printing center sets (noCovers) — read by generateClaim for the current claim
+    const PCT = { claims: [], snaps: new Set(), sel: null, loaded: false, loading: false };
+    function pctSrc() { return document.querySelector('input[name="pctSrc"]:checked')?.value || 'prev'; }
+    function pctOptions() {
+        const only = $('pctCoversOnly')?.checked === true;                       // v27: explicit «covers only»
+        const inv = only ? 'none' : $('pctInv').value, report = !only && $('pctReport').checked, visit = !only && $('pctVisit').checked, visitOther = visit, stay = !only && $('pctStay').checked,
+            covers = only || $('pctCovers').checked, main = $('pctMain').checked, sign = $('pctSign').checked, excel = $('pctExcel').checked;
+        const claimType = inv === 'none' ? (report ? 'report' : 'none') : inv;
+        return { inv, report, covers, main, sign, excel, only,
+            printable: inv !== 'none' || report || visit || stay || covers || main,
+            ctxOpts: { claimType, withReport: report, sign, coversOnly: only || (inv === 'none' && !report && !visit && !stay && covers), mainCover: main, noCovers: !covers, visitInv: visit, visitOther, stayBills: stay } };
+    }
+    // v27: covers of the chosen claim → ONE PDF (previous claim: from its saved copy · current claim: a trial run that registers nothing)
+    async function pctRunCoversPdf() {
+        const o = pctOptions();
+        if (pctSrc() === 'cur') {
+            if (!selectedApprovalIds.size) { window.showToast('حدّد الموافقات من تبويب الإنشاء أولًا', 'error'); return; }
+            $('claimSign').checked = o.sign; $('claimCoversOnly').checked = true; $('claimMainCover').checked = o.main;
+            _pcOpt = { noCovers: false, visitInv: false, visitOther: false, stayBills: false, forceCenter: true, coversPdf: true };
+            try { await generateClaim(true); } finally { _pcOpt = null; }
+            return;
+        }
+        if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
+        const c = PCT.claims.find(x => String(x.id) === String(PCT.sel)); if (!c) return;
+        await reprintClaimById(c.id, c.claim_number, { options: { ...o.ctxOpts, coversOnly: true }, override: { ...o.ctxOpts, coversOnly: true, noCovers: false }, output: 'coverspdf' });
+    }
+    function pctShowTab(tab) {
+        $('claimsTabCreate')?.classList.toggle('hidden', tab !== 'create');
+        $('claimsTabPrint')?.classList.toggle('hidden', tab !== 'print');
+        document.querySelectorAll('#claimsTabBar [data-claims-tab]').forEach(b => {
+            const on = b.dataset.claimsTab === tab;
+            b.className = 'px-5 py-2.5 rounded-xl font-bold ' + (on ? 'bg-indigo-600 text-white' : 'bg-white border text-gray-700');
+        });
+        if (tab === 'print') { pctSyncSource(); if (!PCT.loaded && !PCT.loading) pctLoadClaims(); }
+    }
+    function pctSyncSource() {
+        const cur = pctSrc() === 'cur';
+        $('pctPrevBox')?.classList.toggle('hidden', cur);
+        $('pctRunPrev')?.classList.toggle('hidden', cur);
+        $('pctRunPreview')?.classList.toggle('hidden', !cur);
+        $('pctRunCur')?.classList.toggle('hidden', !cur);
+        const n = selectedApprovalIds.size;
+        if ($('pctCurInfo')) $('pctCurInfo').textContent = n ? `${n} موافقة محددة` : 'لا توجد موافقات محددة — حدّدها من تبويب الإنشاء';
+    }
+    async function pctLoadClaims() {
+        PCT.loading = true; const msg = $('pctPrevMsg'); if (msg) msg.textContent = 'جاري تحميل المطالبات…';
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        try {
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/financial_claims?select=*&order=id.desc&limit=500`, { headers });
+            PCT.claims = r.data || [];
+            try { const sr = await axios.get(`${SUPABASE_URL}/rest/v1/${SNAP_TABLE}?select=claim_id&limit=5000`, { headers }); PCT.snaps = new Set((sr.data || []).map(x => String(x.claim_id))); }
+            catch (e) { PCT.snaps = new Set(); }
+            PCT.loaded = true; if (msg) msg.textContent = `${PCT.claims.length} مطالبة`;
+            pctRenderList();
+        } catch (e) { console.error('print center claims', e); if (msg) msg.textContent = ''; window.showToast('تعذر تحميل قائمة المطالبات: ' + U.errMsg(e), 'error'); }
+        finally { PCT.loading = false; }
+    }
+    function pctRenderList() {
+        const box = $('pctList'); if (!box) return;
+        const q = String($('pctFilter')?.value || '').trim().toLowerCase();
+        const rows = PCT.claims.filter(c => !q || String(c.claim_number || '').toLowerCase().includes(q) || String(c.id) === q);
+        const d10 = v => String(v || '').slice(0, 10);
+        const gross = c => { const k = ['gross', 'total_value', 'total_gross', 'total_amount'].find(x => c[x] != null); return k ? fmt(c[k]) : ''; };
+        if (!rows.length) { box.innerHTML = '<div class="p-4 text-center text-gray-400 text-sm">لا توجد مطالبات مطابقة</div>'; return; }
+        box.innerHTML = `<table class="w-full text-sm"><thead class="bg-gray-50 sticky top-0"><tr><th class="p-2"></th><th class="p-2 text-right">الاسم</th><th class="p-2">Index</th><th class="p-2">تاريخ الإنشاء</th><th class="p-2">الفترة</th><th class="p-2">القيمة</th><th class="p-2">النسخة</th></tr></thead><tbody>${rows.map(c => {
+            const snap = PCT.snaps.has(String(c.id));
+            return `<tr class="border-t ${String(PCT.sel) === String(c.id) ? 'bg-emerald-50' : ''}"><td class="p-2"><input type="radio" name="pctClaim" value="${esc(c.id)}" ${String(PCT.sel) === String(c.id) ? 'checked' : ''}></td>
+                <td class="p-2 text-right font-bold" dir="ltr">${esc(c.claim_number || '')}</td><td class="p-2 text-center">${esc(c.id)}</td><td class="p-2 text-center">${esc(dmy(c.generated_at || c.created_at) || '')}</td>
+                <td class="p-2 text-center text-xs">${esc(dmy(c.date_from) && d10(c.date_from) !== OPEN_FROM_DATE ? dmy(c.date_from) : '…')} → ${esc(dmy(c.date_to) || '…')}</td><td class="p-2 text-center">${gross(c)}</td>
+                <td class="p-2 text-center text-xs">${snap ? '<span style="color:#047857">✔ أصلية</span>' : '<span style="color:#b45309">⚠ إعادة بناء</span>'}</td></tr>`;
+        }).join('')}</tbody></table>`;
+    }
+    async function pctRunPrevious() {
+        const o = pctOptions();
+        if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
+        if (!o.printable && !o.excel) { window.showToast('حدّد ما تريد طباعته أو تصديره', 'error'); return; }
+        const c = PCT.claims.find(x => String(x.id) === String(PCT.sel)); if (!c) return;
+        await reprintClaimById(c.id, c.claim_number, { options: o.ctxOpts, override: o.ctxOpts, canFreeze: true, output: o.printable ? (o.excel ? 'both' : 'print') : 'xlsx' });
+    }
+    // current claim: the options are copied into the first tab's own controls, then the normal preview / create flow runs (nothing else changes)
+    function pctRunCurrent(preview) {
+        const o = pctOptions();
+        if (!o.printable) { window.showToast('للمطالبة الحالية اختر عنصرًا واحدًا على الأقل للطباعة (الـ Excel وحده غير كافٍ)', 'error'); return; }
+        $('claimType').value = o.ctxOpts.claimType;
+        $('claimAttachReport').checked = o.report; $('claimSign').checked = o.sign;
+        $('claimCoversOnly').checked = o.ctxOpts.coversOnly; $('claimMainCover').checked = o.main; $('claimCoversExcel').checked = o.excel;
+        _pcOpt = { noCovers: !o.covers, visitInv: o.ctxOpts.visitInv, visitOther: o.ctxOpts.visitOther, stayBills: o.ctxOpts.stayBills, forceCenter: o.ctxOpts.coversOnly };
+        const p = generateClaim(preview === true);       // called synchronously inside the click (pop-up rules)
+        Promise.resolve(p).finally(() => { _pcOpt = null; });
+    }
+    function wirePrintTab() {
+        const sec = $('claimsSection'); if (!sec) return;
+        sec.addEventListener('click', ev => {
+            const t = ev.target.closest && ev.target.closest('[data-claims-tab]'); if (t) { pctShowTab(t.dataset.claimsTab); return; }
+            const id = ev.target.id;
+            if (id === 'pctReload') pctLoadClaims();
+            else if (id === 'pctRunPrev') pctRunPrevious().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
+            else if (id === 'pctRunPreview') pctRunCurrent(true);
+            else if (id === 'pctRunCur') pctRunCurrent(false);
+            else if (id === 'pctRunCoversPdf') pctRunCoversPdf().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
+        });
+        sec.addEventListener('change', ev => {
+            if (ev.target.name === 'pctSrc') pctSyncSource();
+            else if (ev.target.name === 'pctClaim') { PCT.sel = ev.target.value; pctRenderList(); }
+        });
+        $('pctFilter')?.addEventListener('input', () => pctRenderList());
+    }
+    window.openClaimsPrintCenter = () => pctShowTab('print');
 
     // ═══ v15 — backfill of visit fees over ALL unclaimed purchases (same rules as the claim: one source of truth) ═══
     async function backfillVisitFees() {
@@ -1796,6 +2058,8 @@
         const dateTo = document.getElementById('claimDateTo').value;
         const claimType = document.getElementById('claimType').value;
         const coversOnly = wantCoversOnly(), mainCover = wantMainCover();       // v19 print options
+        const visitInv = !!(_pcOpt && _pcOpt.visitInv), visitOther = !!(_pcOpt && _pcOpt.visitOther), stayBills = !!(_pcOpt && _pcOpt.stayBills);
+        const noCovers = !!(_pcOpt && _pcOpt.noCovers);                        // v23: set by the printing center (no cover letters)
         const withReport = !coversOnly && (claimType === 'report' || $('claimAttachReport')?.checked !== false);
         const customName = String($('claimName')?.value || '').replace(/\s+/g, ' ').trim();
         const label = customName || monthClaimLabel();
@@ -1803,7 +2067,7 @@
         // open the print window NOW (inside the click) — after an await the popup blocker refuses it
         // v11: a big claim is NOT printed as one document (thousands of pages freeze / crash the browser) — it goes to the batched «print center»
         const batchSize = getBatchSize();
-        const isBig = selectedApprovals.length > (coversOnly ? Math.max(batchSize, 600) : batchSize);      // covers alone are light: one document up to ~600 approvals
+        const isBig = !!(_pcOpt && _pcOpt.forceCenter) || selectedApprovals.length > (coversOnly ? Math.max(batchSize, 600) : batchSize);      // covers alone are light: one document up to ~600 approvals
         const printWindow = isBig ? null : U.openPrintWindow(preview ? 'معاينة المطالبة' : 'المطالبة المالية');
         if (!printWindow && !isBig) window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error');
         
@@ -1819,9 +2083,10 @@
                 const total = U.round2(all.reduce((s, a) => s + a.total_value, 0));
                 const bad = withReport ? all.map(a => ({ a, list: reportIssues(a) })).filter(x => x.list.length) : [];
                 if (bad.length) window.showToast(`ملاحظات على ${bad.length} تقرير طبي (لا تظهر في الطباعة): ` + bad.slice(0, 3).map(x => `${x.a.patient_name}: ${x.list.join(' · ')}`).join(' | '), 'info');
-                if (isBig) await openPrintCenter({ approvals: all, claimNumber: label, dateFrom, dateTo, totalValue: total, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover });
+                if (_pcOpt && _pcOpt.coversPdf) await coversOnlyPdf({ approvals: all, claimNumber: label, dateFrom, dateTo, totalValue: total, claimType, asOf: claimUpper(), sign: wantSignFlag(), mainCover, claimIndex: null });
+                else if (isBig) await openPrintCenter({ approvals: all, claimNumber: label, dateFrom, dateTo, totalValue: total, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover, noCovers, visitInv, visitOther, stayBills });
                 else {
-                    const html = buildClaimHtml(all, label, dateFrom, dateTo, total, claimType, { preview: false, withReport, asOf: claimUpper(), sign: await signFlag(), onlyCovers: coversOnly, mainCover });
+                    const html = buildClaimHtml(all, label, dateFrom, dateTo, total, claimType, { preview: false, withReport, asOf: claimUpper(), sign: await signFlag(), onlyCovers: coversOnly, mainCover, visitInv, visitOther, stayBills, coverGroups: noCovers ? [] : undefined });
                     if (printWindow) U.writeAndPrint(printWindow, html);
                 }
                 if (wantCoversExcel()) await exportCoversExcel({ approvals: all, claimNumber: label, dateFrom, dateTo, asOf: claimUpper(), claimIndex: null });
@@ -1916,11 +2181,11 @@
                 // so a reprint from the reports page is the same document (same date, same age in the medical report, same order, same parts)
                 const frozen = { printedAt: new Date().toISOString(), supervisor: U.userDisplayName(), discountPct: DISCOUNT_PERCENT };
                 if (isBig) {
-                    bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover, single: false, batchSize, ...frozen };
+                    bigCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: wantSignFlag(), coversOnly, mainCover, noCovers, visitInv, visitOther, stayBills, single: false, batchSize, ...frozen };
                     snapCtx = bigCtx;
                 } else {
                     const signUsed = await signFlag();
-                    html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: signUsed, onlyCovers: coversOnly, mainCover, ...frozen });
+                    html = buildClaimHtml(selectedApprovals, claimNumber, dateFrom, dateTo, totalValue, claimType, { preview: false, claimIndex, withReport, asOf: claimUpper(), sign: signUsed, onlyCovers: coversOnly, mainCover, visitInv, visitOther, stayBills, coverGroups: noCovers ? [] : undefined, ...frozen });
                     snapCtx = { approvals: selectedApprovals, claimNumber, claimIndex, dateFrom, dateTo, totalValue, claimType, withReport, asOf: claimUpper(), sign: signUsed, coversOnly, mainCover, single: true, batchSize, ...frozen };
                 }
                 snapP = saveClaimSnapshot(snapCtx);          // stored once, never changed (insert-only table)
@@ -2026,7 +2291,7 @@
             </tr></tbody></table>`;
         }
         
-        html += _signOn ? `${sigFooter('inv', approval.id)}</div>` : `<div style="margin-top: 12px; display: flex; justify-content: space-between; padding-top: 8px; font-size: 9px;">
+        html += _signOn ? `${sigFooter('inv', approval.id)}</div>` : `<div class="sigrow" style="margin-top: 12px; display: flex; justify-content: space-between; padding-top: 8px; font-size: 9px;">
             <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">التوقيع</div>
             <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">ختم المؤسسة</div>
         </div></div>`;
@@ -2034,32 +2299,197 @@
         return html;
     }
     
-    function generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber) {
-        // Calculate summary per service type
-        const serviceTypes = Object.keys(approval.purchases_by_type);
-        const summaryRows = [];
-        let grandTotalBeforeDiscount = 0;
-        let grandTotalAfterDiscount = 0;
-        
-        for (const typeId of serviceTypes) {
-            const typeData = approval.purchases_by_type[typeId];
-            const hasDiscount = typeData.isDiscounted;
-            const discountPercent = hasDiscount ? _pct : 0;
-            const typeSubtotal = typeData.subtotal;
-            const discountValue = typeData.discount_value || 0;
-            const typeTotalAfterDiscount = U.round2(typeSubtotal - discountValue);
-            
-            grandTotalBeforeDiscount += typeSubtotal;
-            grandTotalAfterDiscount += typeTotalAfterDiscount;
-            
-            summaryRows.push({
-                type_name: typeData.type_name,
-                subtotal: typeSubtotal,
-                discount_percent: discountPercent,
-                discount_value: discountValue,
-                total_after_discount: typeTotalAfterDiscount
-            });
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v24 — PER-VISIT SERVICE INVOICES (Stage 2) — one invoice per (approval + category + dispensing date); several services of the same category and day share ONE invoice
+    //   Medication · Scan/Radiology · Intervention radiology (scan shape) · Blood transfusion · Consumables — each with its own layout and signature places.
+    //   Other categories (lab, pathology, consultations, …) get a generic invoice only when «خدمات أخرى» is ticked. Stay lines, residence and O.R are NOT here (inpatient / ICU / O.R = Stage 3).
+    //   Values are the full (pre-discount) values; the discount is shown on the final invoice per category, as before.
+    // ═══════════════════════════════════════════════════════════════════════════
+    const VISIT_KINDS = {
+        'Medication':             { shape: 'med',   color: '#1e5aa8', title: 'فاتورة صرف أدوية', en: 'Medication Dispensing Invoice', dateLabel: 'تاريخ الصرف', sigs: ['الصيدلي (اسم وتوقيع)', 'الطبيب المعالج (اسم وتوقيع)'] },
+        'Scan/Radiology':         { shape: 'scan',  color: '#6b3fa0', title: 'فاتورة خدمات الأشعة', en: 'Radiology Services Invoice', dateLabel: 'تاريخ الخدمة', sigs: ['الطبيب الطالب للخدمة (اسم وتوقيع)'] },
+        'Intervention_Radiology': { shape: 'scan',  color: '#8a3f7a', title: 'فاتورة الأشعة التداخلية', en: 'Interventional Radiology Invoice', dateLabel: 'تاريخ الخدمة', sigs: ['الطبيب الطالب للخدمة (اسم وتوقيع)'] },
+        'Blood Transfusion':      { shape: 'blood', color: '#b3261e', title: 'فاتورة بنك الدم', en: 'Blood Bank Invoice', dateLabel: 'تاريخ الخدمة', sigs: ['مسؤول بنك الدم (اسم وتوقيع)', 'الطبيب المعالج (اسم وتوقيع)'] },
+        'Consumables':            { shape: 'cons',  color: '#0f766e', title: 'فاتورة المستلزمات الطبية', en: 'Medical Consumables Invoice', dateLabel: 'تاريخ الصرف', sigs: ['الطبيب / الممرض — Physician / Nurse (اسم وتوقيع)'] }
+    };
+    const VISIT_SKIP = ['رسوم اقامه'];                        // stay lines are on the final stay bill; O.R services DO get invoices; consultation fees never do
+    function visitInvoiceHtml(approval, logoUrl, claimNumber, typeName, date, items, kind, setLabel) {
+        const K = kind || { shape: 'gen', color: '#475569', title: `فاتورة خدمات — ${typeName}`, en: 'Services Invoice', dateLabel: 'تاريخ الخدمة', sigs: ['الطبيب المعالج (اسم وتوقيع)'] };
+        const th = (t, w) => `<th style="border:1px solid ${K.color};padding:4px;background:${K.color};color:#fff;${w ? 'width:' + w + ';' : ''}">${t}</th>`;
+        const td = (v, al) => `<td style="border:1px solid #cbd5e1;padding:4px;text-align:${al || 'center'}">${v}</td>`;
+        const total = U.round2(items.reduce((s, i) => s + U.num(i.total), 0));
+        let head, rows;
+        if (K.shape === 'scan' || K.shape === 'gen') {
+            head = th('#', '6%') + th('الخدمة المُجراة') + th(K.dateLabel, '16%') + th('السعر', '16%');
+            rows = items.map((i, n) => `<tr>${td(n + 1)}${td(esc(i.item_name) + (U.num(i.quantity) > 1 ? ` <small>× ${esc(i.quantity)}</small>` : ''), 'right')}${td(esc(dmy(date) || date))}${td(fmt(i.total))}</tr>`).join('');
+        } else {
+            head = th('#', '6%') + th(K.shape === 'blood' ? 'وحدة / خدمة الدم' : K.shape === 'cons' ? 'الصنف (مستلزم طبي)' : 'الصنف') + th('الكمية', '10%') + th('سعر الوحدة', '14%') + th('الإجمالي', '16%');
+            rows = items.map((i, n) => `<tr>${td(n + 1)}${td(esc(i.item_name), 'right')}${td(esc(i.quantity))}${td(fmt(i.unit_price))}${td(fmt(i.total))}</tr>`).join('');
         }
+        const span = K.shape === 'scan' || K.shape === 'gen' ? 3 : 4;
+        const sigBox = t => `<div style="flex:1;text-align:center;font-size:9px"><div style="height:70px"></div><div style="border-top:1px solid #000;padding-top:3px;margin:0 12px">${t}</div></div>`;
+        return `<div class="page-break" data-dn="${esc(K.title)}" style="border:2px solid ${K.color};border-radius:6px;padding:10px;margin-bottom:12px;font-size:10px">
+            <div style="background:${K.color};color:#fff;text-align:center;padding:6px;margin:-10px -10px 8px -10px;border-radius:4px 4px 0 0">
+                <div style="font-size:10px">Goustave Roussy International Egypt</div>
+                <div style="font-size:14px;font-weight:bold">${esc(K.title)} — ${esc(K.en)}</div></div>
+            <div style="background:#f8f9fa;text-align:center;padding:4px 0;margin-bottom:8px"><img src="${logoUrl}" style="height:46px;width:auto;object-fit:contain"></div>
+            <div style="background:#f5f5f5;padding:6px;border-radius:4px;margin-bottom:8px">
+                <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px"><span><strong>المريض:</strong> ${esc(approval.patient_name)}</span><span><strong>الرقم القومي:</strong> ${esc(approval.patient_national_id)}</span>
+                    <span><strong>رقم الموافقة:</strong> ${esc(approval.approval_number)}</span><span><strong>الرقم التأميني:</strong> ${esc(approval.insurance_number || '-')}</span></div>
+                <div style="display:flex;justify-content:space-between;margin-top:4px"><span><strong>${esc(K.dateLabel)}:</strong> <span style="font-size:12px;font-weight:bold">${esc(dmy(date) || date)}</span></span><span><strong>تاريخ إصدار الموافقة:</strong> ${esc(approval.issue_date)}</span><span><strong>رقم المطالبة:</strong> ${claimLabelHtml(claimNumber)}</span>${setLabel ? `<span><strong>الحالة:</strong> ${esc(setLabel)}</span>` : ''}</div></div>
+            <table style="width:100%;border-collapse:collapse;font-size:10px"><thead><tr>${head}</tr></thead><tbody>${rows}
+                <tr style="background:#eef2f7;font-weight:bold"><td colspan="${span}" style="border:1px solid #cbd5e1;padding:5px;text-align:left">إجمالي الفاتورة</td><td style="border:1px solid #cbd5e1;padding:5px;text-align:center">${fmt(total)} ج.م</td></tr></tbody></table>
+            <div class="sigrow" style="display:flex;gap:16px;margin-top:24px;direction:rtl;break-inside:avoid;page-break-inside:avoid">${K.sigs.map(sigBox).join('')}</div></div>`;
+    }
+    function generateVisitInvoices(approval, logoUrl, claimNumber, withOther) {
+        // every service category gets its own invoice per visit (approval + category + dispensing date + setting), EXCEPT consultation fees (كشف / إشراف طبي):
+        // those are an add-on claimed on the final invoice, never a service on an invoice. Stay / residence lines are on the final stay bill.
+        const M = stayModel(approval), st = new Set();
+        Object.values(approval.purchases_by_type || {}).forEach(t => (t.items || []).forEach(x => st.add(settingOf(x, t.type_name, M).setting)));
+        const label = st.size > 1 || (st.size === 1 && !st.has('out'));          // name the setting on the invoice only when the approval has a stay / O.R
+        let html = '';
+        for (const key of Object.keys(approval.purchases_by_type || {})) {
+            const t = approval.purchases_by_type[key], name = t.type_name || key;
+            if (VISIT_SKIP.includes(name) || name === FEE_TYPE) continue;
+            const K = VISIT_KINDS[name], groups = {};
+            (t.items || []).forEach(i => {
+                if (i.stay_from || i.fee) return;
+                const sg = settingOf(i, name, M).setting, d = i.service_date || '-', gk = sg + '|' + d;
+                (groups[gk] = groups[gk] || { sg, d, items: [] }).items.push(i);
+            });
+            Object.values(groups).sort((a, b) => String(a.d).localeCompare(String(b.d))).forEach(g => { html += visitInvoiceHtml(approval, logoUrl, claimNumber, name, g.d, g.items, K, label ? SETTING_AR[g.sg] : ''); });
+        }
+        return html;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v25 — STAGE 3: SETTING OF EVERY LINE (outpatient / inpatient stay / ICU stay / O.R), MIXED-APPROVAL ROWS, CONSULTATION-FEE ROW, FINAL STAY BILLS
+    //   Every purchase line belongs to exactly ONE setting, so nothing is counted twice:
+    //     O.R category → «or» · date inside an ICU stay → «icu» · date inside an inpatient stay (ward / intermediate / incubator) → «ward» · everything else → «out».
+    //   Stay periods come from the approval's own stay lines (stay_from → stay_to; companion / private-nurse lines never define a stay; the discharge day is inside the stay).
+    // ═══════════════════════════════════════════════════════════════════════════
+    const SETTING_LABEL = { icu: 'ICU', ward: 'Inpatient', or: 'O.R', out: 'Outpatient' };
+    const SETTING_AR = { icu: 'عناية مركزة', ward: 'إقامة داخلية', or: 'عمليات', out: 'عيادة خارجية' };
+    const FEE_TYPE = 'Medical Care & Consultations';
+    function stayModel(approval) {
+        const raw = { icu: [], ward: [] };
+        const items = [];
+        Object.values(approval.purchases_by_type || {}).forEach(t => (t.items || []).forEach(i => items.push({ i, t })));
+        items.forEach(({ i }) => {
+            if (!(i.stay_from && i.stay_to) || COMPANION_RE.test(i.item_name)) return;
+            const k = stayKind(i.item_name);
+            if (k) raw[k === 'icu' ? 'icu' : 'ward'].push([String(i.stay_from).slice(0, 10), String(i.stay_to).slice(0, 10)]);
+        });
+        if (!raw.icu.length && !raw.ward.length) items.forEach(({ i }) => { if (i.stay_from && i.stay_to && !COMPANION_RE.test(i.item_name) && !i.fee) raw.ward.push([String(i.stay_from).slice(0, 10), String(i.stay_to).slice(0, 10)]); });
+        return { icu: mergeIntervals(raw.icu), ward: mergeIntervals(raw.ward) };
+    }
+    function segIndex(M, bucket, d) { return M[bucket].findIndex(([f, t]) => d >= f && d <= t); }
+    // → { setting, seg } for one line
+    function settingOf(it, typeName, M) {
+        const d = /^\d{4}-\d{2}-\d{2}/.test(String(it.service_date || '')) ? String(it.service_date).slice(0, 10) : '';
+        const sf = it.stay_from ? String(it.stay_from).slice(0, 10) : '';
+        const probe = sf || d;
+        if (canonType(typeName) === 'O.R') return { setting: 'or', seg: 0 };
+        if (probe) {
+            let s = segIndex(M, 'icu', probe); if (s >= 0) return { setting: 'icu', seg: s };
+            s = segIndex(M, 'ward', probe); if (s >= 0) return { setting: 'ward', seg: s };
+        }
+        return { setting: 'out', seg: 0 };
+    }
+    // «Consultation fees (outpatient visits: 5 × 40 · parenteral-medication visits: 3 × 115)» — visits are counted per date; a visit with an «إشراف طبي» line is a parenteral one
+    function feeNote(feeItems) {
+        const byDate = {};
+        feeItems.forEach(i => { const d = i.service_date || '-'; (byDate[d] = byDate[d] || { sup: false, sum: 0 }); byDate[d].sum += U.num(i.total); if (isSupName(i.item_name)) byDate[d].sup = true; });
+        const oral = Object.values(byDate).filter(v => !v.sup), par = Object.values(byDate).filter(v => v.sup);
+        const avg = a => U.round2(a.reduce((s, v) => s + v.sum, 0) / a.length);
+        const parts = [];
+        if (oral.length) parts.push(`زيارات عيادة خارجية: ${oral.length} × ${fmt(avg(oral))}`);
+        if (par.length) parts.push(`زيارات أدوية وريدية / حقن: ${par.length} × ${fmt(avg(par))}`);
+        return parts.length ? ` <span style="font-size:8px;color:#555;font-weight:normal">(${parts.join(' · ')})</span>` : '';
+    }
+    // rows of the FINAL invoice: one per (category, setting, fee/non-fee). Settings are named only when the approval really mixes more than one.
+    // The discount of a category is split between its rows by value; the last row takes the rounding difference, so the totals equal the category's own discount.
+    function finalRows(approval) {
+        const M = stayModel(approval), cells = [];
+        const present = new Set();
+        const types = Object.keys(approval.purchases_by_type || {});
+        const perType = types.map(k => {
+            const t = approval.purchases_by_type[k], map = {};
+            (t.items || []).forEach(i => {
+                const s = settingOf(i, t.type_name, M).setting, fee = !!i.fee, key = s + '|' + (fee ? 'f' : 'x');
+                present.add(s);
+                (map[key] = map[key] || { setting: s, fee, sub: 0, items: [] }); map[key].sub = U.round2(map[key].sub + U.num(i.total)); map[key].items.push(i);
+            });
+            return { k, t, rows: Object.values(map) };
+        });
+        const mixed = present.size > 1;
+        perType.forEach(({ t, rows }) => {
+            const totalDisc = t.isDiscounted ? U.num(t.discount_value != null ? t.discount_value : U.round2(t.subtotal * _pct / 100)) : 0;
+            let used = 0;
+            rows.forEach((r, n) => {
+                r.disc = !t.isDiscounted ? 0 : (n === rows.length - 1 ? U.round2(totalDisc - used) : U.round2(r.sub * _pct / 100));
+                used = U.round2(used + r.disc);
+                const base = r.fee ? `رسوم الكشف الطبي — Consultation fees${feeNote(r.items)}` : esc(t.type_name);
+                cells.push({ type_name: t.type_name, label_html: base + (mixed && !(r.setting === 'or' && canonType(t.type_name) === 'O.R') ? ` <span style="font-size:8px;color:#444">(${SETTING_LABEL[r.setting]})</span>` : ''),
+                    subtotal: r.sub, discount_percent: t.isDiscounted ? _pct : 0, discount_value: r.disc, total_after_discount: U.round2(r.sub - r.disc), setting: r.setting, fee: r.fee });
+            });
+        });
+        return cells;
+    }
+    // ── final bills for the inpatient stay / ICU stay / O.R (style of the ICU bill: navy gradient bar, patient + stay block, one row per service type, totals) ──
+    const OR_ROWS = [['open', 'رسم فتح غرفة العمليات'], ['surgeon', 'أتعاب الجراحين'], ['anes', 'أتعاب التخدير'], ['device', 'أجهزة غرفة العمليات'], ['gas', 'غازات'], ['proc', 'إجراءات / عمليات أخرى']];
+    function buildStayBills(approval, logoUrl, claimNumber, now) {
+        const M = stayModel(approval), flat = [];
+        Object.values(approval.purchases_by_type || {}).forEach(t => (t.items || []).forEach(i => { const s = settingOf(i, t.type_name, M); flat.push({ i, t, ...s, kind: stayKind(i.item_name) }); }));
+        const bills = [];
+        ['icu', 'ward'].forEach(b => M[b].forEach(([f, to], idx) => {
+            const mine = flat.filter(x => x.setting === b && x.seg === idx);
+            const rows = [], stayLines = mine.filter(x => x.kind && x.i.stay_from);
+            rows.push({ name: 'الإقامة — Stay', t: stayLines[0]?.t, sub: U.round2(stayLines.reduce((s, x) => s + U.num(x.i.total), 0)) });
+            const rest = mine.filter(x => !(x.kind && x.i.stay_from));
+            const seen = new Set();
+            CANON_ORDER.filter(c => c !== 'رسوم اقامه' && c !== 'O.R').forEach(c => { seen.add(c); const xs = rest.filter(x => canonType(x.t.type_name) === c && !x.i.fee); rows.push({ name: c, t: xs[0]?.t, sub: U.round2(xs.reduce((s, x) => s + U.num(x.i.total), 0)), tn: c }); });
+            const other = {}; rest.forEach(x => { const c = canonType(x.t.type_name); if (!seen.has(c) && c !== 'رسوم اقامه' && !x.i.fee) (other[c] = other[c] || []).push(x); });
+            Object.keys(other).forEach(c => rows.push({ name: c, t: other[c][0].t, sub: U.round2(other[c].reduce((s, x) => s + U.num(x.i.total), 0)), tn: c }));
+            bills.push({ kind: b, title: b === 'icu' ? ['فاتورة الرعاية المركزة', 'Intensive Care Patient Bill'] : ['فاتورة الإقامة الداخلية', 'Inpatient Final Bill'], from: f, to, days: nDays(f, to), rows });
+        }));
+        const orLines = flat.filter(x => x.setting === 'or');
+        if (orLines.length) {
+            const rows = OR_ROWS.map(([k, name]) => { const xs = orLines.filter(x => orKind(x.i.item_name) === k); return { name, t: xs[0]?.t || orLines[0].t, sub: U.round2(xs.reduce((s, x) => s + U.num(x.i.total), 0)) }; });
+            const ds = orLines.map(x => String(x.i.service_date || '').slice(0, 10)).filter(Boolean).sort();
+            bills.push({ kind: 'or', title: ['فاتورة غرفة العمليات', 'Operating Room Final Bill'], from: ds[0] || '', to: ds[ds.length - 1] || '', days: 0, rows });
+        }
+        return bills.map(b => stayBillHtml(approval, logoUrl, claimNumber, now, b)).join('');
+    }
+    function stayBillHtml(approval, logoUrl, claimNumber, now, b) {
+        let before = 0, after = 0;
+        const body = b.rows.map((r, n) => {
+            const disc = r.t && r.t.isDiscounted && r.sub ? U.round2(r.sub * _pct / 100) : 0, net = U.round2(r.sub - disc);
+            before = U.round2(before + r.sub); after = U.round2(after + net);
+            const td = (v, al) => `<td style="padding:5px 8px;text-align:${al || 'center'};border-bottom:1px solid #e2e8f0">${v}</td>`;
+            return `<tr style="background:${n % 2 ? '#fff' : '#f8fafc'}">${td(esc(r.name), 'right')}${td(r.sub ? fmt(r.sub) : '')}${td(disc ? fmt(disc) : (r.sub ? '-' : ''))}${td(r.sub ? fmt(net) : '')}</tr>`;
+        }).join('');
+        const dd = v => esc(dmy(v) || v || '-');
+        const meta = (k, v) => `<tr><td style="color:#555;padding:2px 0;width:38%">${k}</td><td style="font-weight:bold">${v}</td></tr>`;
+        return `<div class="page-break" data-dn="${esc(b.title[0])}" style="border:1px solid #c8d8e8;border-radius:6px;padding:10px;margin-bottom:12px;font-size:10px">
+            <div style="text-align:center;margin-bottom:6px"><img src="${logoUrl}" style="height:46px;width:auto;object-fit:contain"></div>
+            <div style="background:linear-gradient(135deg,#1e3a5f,#2d6a9f);color:#fff;text-align:center;padding:8px 0;border-radius:6px;margin-bottom:8px;-webkit-print-color-adjust:exact;print-color-adjust:exact">
+                <div style="font-size:15px;font-weight:bold">${b.title[0]} — ${b.title[1]}</div><div style="font-size:9px;opacity:.85;margin-top:2px">${esc(approval.approval_number)} · ${claimLabelHtml(claimNumber)}</div></div>
+            <table style="width:100%;border-collapse:collapse;margin-bottom:8px"><tr>
+                <td style="width:50%;vertical-align:top"><table style="width:100%;border:0">${meta('اسم المريض:', esc(approval.patient_name))}${meta('الرقم القومي:', esc(approval.patient_national_id))}${meta('رقم الموافقة:', esc(approval.approval_number))}${meta('الرقم التأميني:', esc(approval.insurance_number || '-'))}</table></td>
+                <td style="width:50%;vertical-align:top;border-right:1px solid #dde"><table style="width:100%;border:0">${meta('رقم الفاتورة النهائية:', esc(approval.final_serial ?? '-'))}${meta('تاريخ الطباعة:', esc(now))}${meta(b.kind === 'or' ? 'تواريخ العمليات:' : 'فترة الإقامة:', `${dd(b.from)} → ${dd(b.to)}`)}${b.kind === 'or' ? '' : meta('عدد أيام الإقامة:', `${b.days} يوم`)}</table></td></tr></table>
+            <table style="width:100%;border-collapse:collapse;font-size:10px"><thead><tr>
+                <th style="padding:6px 8px;text-align:right;color:#000 !important;font-weight:bold">الخدمة / البيان</th><th style="padding:6px 8px;color:#000 !important;font-weight:bold">القيمة قبل الخصم (ج.م)</th><th style="padding:6px 8px;color:#000 !important;font-weight:bold">قيمة الخصم (ج.م)</th><th style="padding:6px 8px;color:#000 !important;font-weight:bold">القيمة بعد الخصم (ج.م)</th></tr></thead>
+                <tbody>${body}</tbody>
+                <tfoot><tr style="background:#e8f4f8;font-weight:bold"><td style="padding:6px 8px;text-align:right">الإجمالي</td><td style="text-align:center">${fmt(before)}</td><td style="text-align:center">${fmt(U.round2(before - after))}</td><td style="text-align:center;background:#d4edda">${fmt(after)} ج.م</td></tr></tfoot></table>
+            ${_signOn ? sigFooter('final', approval.id) : `<div class="sigrow" style="margin-top:18px;display:flex;justify-content:space-between;font-size:9px"><div style="width:150px;text-align:center;border-top:1px solid #000;padding-top:3px">التوقيع</div><div style="width:150px;text-align:center;border-top:1px solid #000;padding-top:3px">ختم المؤسسة</div></div>`}</div>`;
+    }
+
+    function generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber) {
+        // v25: one row per category — and per setting (Inpatient / ICU / O.R / Outpatient) when the approval mixes them; consultation fees are their own row with the visit counts
+        const summaryRows = finalRows(approval);
+        const grandTotalBeforeDiscount = U.round2(summaryRows.reduce((t, r) => t + r.subtotal, 0));
+        const grandTotalAfterDiscount = U.round2(summaryRows.reduce((t, r) => t + r.total_after_discount, 0));
         
         let html = `<div class="page-break" style="border: 1px solid #ddd; margin-bottom: 15px; padding: 10px; border-radius: 5px;">
             <div style="background: #2c3e50; color: white; text-align: center; padding: 5px; margin: -10px -10px 10px -10px; border-radius: 5px 5px 0 0;">
@@ -2106,7 +2536,7 @@
                 <tbody>
                     ${summaryRows.map(row => `
                         <tr>
-                            <td style="border: 1px solid #ddd; padding: 6px;">${esc(row.type_name)}</td>
+                            <td style="border: 1px solid #ddd; padding: 6px;">${row.label_html}</td>
                             <td style="border: 1px solid #ddd; padding: 6px; text-align: center;">${fmt(row.subtotal)}</td>
                             <td style="border: 1px solid #ddd; padding: 6px; text-align: center;">${row.discount_percent > 0 ? row.discount_percent + '%' : '-'}</td>
                             <td style="border: 1px solid #ddd; padding: 6px; text-align: center;">${row.discount_value > 0 ? fmt(row.discount_value) : '-'}</td>
@@ -2125,7 +2555,7 @@
                 </tfoot>
             </table>
             
-            ${_signOn ? sigFooter('final', approval.id) : `<div style="margin-top: 15px; display: flex; justify-content: space-between; padding-top: 10px; font-size: 9px;">
+            ${_signOn ? sigFooter('final', approval.id) : `<div class="sigrow" style="margin-top: 15px; display: flex; justify-content: space-between; padding-top: 10px; font-size: 9px;">
                 <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">التوقيع</div>
                 <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">ختم المؤسسة</div>
             </div>`}
@@ -2334,17 +2764,11 @@
         if (dates.some(d => d > today)) out.push('يوجد تاريخ صرف مستقبلي — راجع البيانات');
         if (!parseNationalId(approval.patient_national_id).valid) out.push('الرقم القومي غير صالح — تعذر استنتاج السن والنوع');
         if (!cleanName(approval.diagnosis)) out.push('التشخيص غير مُسجَّل لهذه الموافقة');
-        // v10: stay checks — an ICU residence line saved without its period, and services dated outside the stay
-        let sMin = '', sMax = '', icuNoDates = false;
-        const dated = [];
-        for (const t of Object.values(approval.purchases_by_type || {})) for (const it of t.items) {
-            const nm = String(it.item_name || '');
-            if (it.stay_from && it.stay_to && stayKind(nm)) { const f = it.stay_from.slice(0, 10), e2 = it.stay_to.slice(0, 10); if (!sMin || f < sMin) sMin = f; if (!sMax || e2 > sMax) sMax = e2; }
-            if (stayKind(nm) === 'icu' && !(it.stay_from && it.stay_to)) icuNoDates = true;
-            if (/^\d{4}-\d{2}-\d{2}/.test(it.service_date || '') && canonType(t.type_name) !== 'O.R' && reportClassify(t.type_name, nm, '') !== 'accommodation') dated.push(it.service_date.slice(0, 10));
-        }
-        if (icuNoDates) out.push('إقامة الرعاية المركزة بدون فترة (من – إلى) — لن تظهر مدة الإقامة في التقرير');
-        if (sMin && dated.some(d => d < sMin || d > sMax)) out.push('يوجد صرف بتاريخ خارج فترة الإقامة — راجع التواريخ');
+        // v22: stay checks — an ICU residence line saved without its period, and a stay period outside the approval's own frame.
+        //      Bills dated outside a stay are ordinary outpatient visits (never an error).
+        const dI = dateIssues(approval);
+        if (dI.icuNoDates) out.push('إقامة الرعاية المركزة بدون فترة (من – إلى) — لن تظهر مدة الإقامة في التقرير');
+        if (dI.outside.length) out.push('فترة إقامة تقع خارج فترة الموافقة (من تاريخ الإصدار إلى الانتهاء) — راجع تواريخ الإقامة');
         return out;
     }
 
@@ -2724,8 +3148,7 @@
         const inpDay = new Set(lines.filter(l => l.date && !(l.from && l.to) && (canonType(l.type) === 'O.R' || l.group === 'accommodation')).map(l => l.date));
         const isInpDate = d => inpDay.has(d) || stayIv.some(([f, t]) => d >= f && d <= t);
         const outDates = [...enc.keys()].filter(d => !isInpDate(d) && (Object.keys(enc.get(d).groups).length || enc.get(d).supplies)).sort();
-        const mixedBody = () => `<div class="ln hd"><b>INPATIENT / ICU PERIOD</b></div>${stayReportBody(lines.filter(l => (l.from && l.to) || !l.date || isInpDate(l.date)), adm, pid)}
-            <div class="ln hd"><b>OUTPATIENT VISITS (outside the inpatient period)</b></div>${outDates.map(encHtml).join('')}`;
+        const mixed = stayCase && outDates.length > 0;     // v22: stay + outpatient visits on the same approval → TWO reports (inpatient · outpatient)
         // closing summary (inpatient): merged from all encounters
         let closing = '';
         if (inpatient) {
@@ -2748,21 +3171,30 @@
         const icuPeriods = mergeIntervals(icu.core).map(([f, t]) => { const n = dayCount(f, t); return `<div class="ln"><b>ICU:</b> Pt was managed in the Intensive Care Unit from ${dmy(f)} to ${dmy(t)} (${n} day${n === 1 ? '' : 's'}) with 24-hour nursing care and daily specialist medical supervision.</div>`; }).join('');
         const icuSupport = Object.keys(icu.dev).length
             ? `<div class="ln"><b>ICU support:</b> ${Object.entries(icu.dev).map(([k, v]) => esc(k) + (v.days ? ` (${v.days} day${v.days === 1 ? '' : 's'})` : v.times > 1 ? ` (x${v.times})` : '')).join(', ')}</div>` : '';
-        return `<div class="page-break mr">
-            <table class="mrwrap"><thead><tr><td class="mrhead">Medical report — ${esc(approval.patient_name)} — ID ${esc(approval.patient_national_id)} — Approval ${esc(approval.approval_number)}</td></tr></thead><tbody><tr><td class="mrbody">
+        // one printed report page-set: kind = '' (single report) | 'Inpatient' | 'Outpatient'
+        const page = (kind, body, showWarn) => `<div class="page-break mr" data-dn="Medical report${kind ? ' (' + kind + ')' : ''}" data-lang="en">
+            <table class="mrwrap"><thead><tr><td class="mrhead">Medical report${kind ? ' (' + kind + ')' : ''} — ${esc(approval.patient_name)} — ID ${esc(approval.patient_national_id)} — Approval ${esc(approval.approval_number)}</td></tr></thead><tbody><tr><td class="mrbody">
                 <div class="mrlogo"><img src="${logoUrl}" alt="Logo"></div>
-                <h2>Medical report</h2><div class="sub">Health Insurance</div>
+                <h2>Medical report</h2><div class="sub">Health Insurance${kind ? ' — ' + (kind === 'Inpatient' ? 'Inpatient stay services' : 'Outpatient visits') : ''}</div>
                 <table class="mrid"><tr>${idRow('Patient name', approval.patient_name)}${idRow('National ID', approval.patient_national_id)}</tr>
                     <tr>${idRow('Age', pid.ageText)}${idRow('Sex', pid.sex)}</tr>
                     <tr>${idRow('Nationality', 'Egyptian')}${idRow('Approval no.', approval.approval_number)}</tr></table>
                 <div class="ln"><b>Diagnosis:</b> ${dx ? esc(dx) : '<span class="dxblank">&nbsp;</span>'}</div>
-                ${stayCase ? (outDates.length ? mixedBody() : stayReportBody(lines, adm, pid)) : `${admission}${icuPeriods}${icuSupport}
-                <div class="ln hd"><b>Pt came to hospital at:</b></div>
-                ${encounters}
-                ${closing}`}
-                ${warn.length ? `<div class="mrwarn">${warn.map(esc).join(' · ')}</div>` : ''}
+                ${body}
+                ${showWarn && warn.length ? `<div class="mrwarn">${warn.map(esc).join(' · ')}</div>` : ''}
                 ${_signOn ? mrSignHtml(approval) : '<div class="mrsign"><div class="sg">DOCTOR signature</div><div class="stamp">GRI-E stamp</div></div>'}
             </td></tr></tbody></table></div>`;
+        if (mixed) {
+            // report 1 — the stay: stay lines, O.R. / accommodation days and every dispensing dated inside the stay (discharge day included)
+            const inpLines = lines.filter(l => (l.from && l.to) || !l.date || isInpDate(l.date));
+            // report 2 — the visits outside the stay, newest first (the ordinary outpatient layout)
+            const outBody = `<div class="ln hd"><b>Pt came to hospital at:</b></div>${outDates.slice().reverse().map(encHtml).join('')}`;
+            return page('Inpatient', stayReportBody(inpLines, adm, pid), true) + page('Outpatient', outBody, false);
+        }
+        return page('', stayCase ? stayReportBody(lines, adm, pid) : `${admission}${icuPeriods}${icuSupport}
+                <div class="ln hd"><b>Pt came to hospital at:</b></div>
+                ${encounters}
+                ${closing}`, true);
     }
     const REPORT_CSS = `
         .mr { direction: ltr; text-align: left; font-family: Arial, 'Segoe UI', sans-serif; font-size: 11px; }
@@ -2931,7 +3363,7 @@
             ? [col('التوقيع — موظف حسابات المرضى', sig('s2', 1)), col('ختم المؤسسة', stamp)]
             : [col('ختم المؤسسة', stamp), col('موظف حسابات المرضى', sig('s2', 1)), col('رئيس حسابات المرضى', sig('s1', 4)), col('مدير الشئون المالية والإدارية', sig('s3', 7))];
         // the room the stamp needs is PADDING of the break-avoid row (not margin): if the row moves to the next page the whole stamp moves with it
-        return `<div style="display:flex;gap:10px;direction:rtl;padding:${R.above}px 40px ${Math.max(14, R.below)}px;margin-top:${big ? 30 : 16}px;break-inside:avoid;page-break-inside:avoid">${cols.join('')}</div>`;
+        return `<div class="sigrow" style="display:flex;gap:10px;direction:rtl;padding:${R.above}px 40px ${Math.max(14, R.below)}px;margin-top:${big ? 30 : 16}px;break-inside:avoid;page-break-inside:avoid">${cols.join('')}</div>`;
     }
     // medical report: doctor signature = sig4 (+ the stamp, 30% smaller than before: 220 → 154)
     function mrSignHtml(a) {
@@ -2994,7 +3426,7 @@
             ? `<div style="position:relative;width:260px;height:${H}px;margin:0 auto">${inkEl('st', TS, TS, seed, 9, { bottom: -12, rot: 8 })}<div style="position:absolute;left:8%;right:8%;bottom:0;border-top:1px solid #000;padding-top:3px;font-size:11px;text-align:center">ختم المؤسسة</div></div>`
             : `<div style="width:220px;height:110px;margin:0 auto;border:1px dashed #888;border-radius:8px;display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;box-sizing:border-box;font-size:11px">ختم المؤسسة</div>`;
         const period = (o.dateFrom || o.dateTo) ? `${o.dateFrom ? dmy(o.dateFrom) || o.dateFrom : '…'} → ${o.dateTo ? dmy(o.dateTo) || o.dateTo : '…'}` : '';
-        return `<div class="main-cover"><div class="mc-in">
+        return `<div class="main-cover" data-dn="الغطاء الرئيسي" data-code="MC"><div class="mc-in">
             <div class="mc-band">Goustave Roussy International Egypt</div>
             <div class="mc-logo"><img src="${logoUrl}" alt="Logo"></div>
             <div class="mc-title"><div class="ar">الغطاء الرئيسي للمطالبة المالية</div><div class="en">INSURANCE CLAIM — MAIN COVER</div></div>
@@ -3019,7 +3451,7 @@
         const bd = coverBreakdown(t.coverList || []);
         if (!bd.length) return '';
         const rows = bd.map(b => `<tr><td>${b.idx} / ${b.total}</td><td class="d">${esc(b.desc)}</td><td>${b.count}</td><td class="n">${fmt(b.gross)}</td><td class="n">${fmt(b.net)}</td></tr>`).join('');
-        return `<div class="main-cover2">
+        return `<div class="main-cover2" data-dn="تفصيل الأغطية" data-code="MC">
             <div class="mc-band">Goustave Roussy International Egypt</div>
             <div class="mc-logo"><img src="${logoUrl}" alt="Logo"></div>
             <h3>تفصيل أغطية المطالبة <span dir="ltr">${esc(claimNumber)}</span>${_claimIndex != null ? ` <small dir="ltr" style="color:#64748b">(Index #${esc(_claimIndex)})</small>` : ''}</h3>
@@ -3031,6 +3463,217 @@
     }
 
     // v20 — opts.printedAt (ISO) / opts.supervisor / opts.discountPct come from the frozen copy of a saved claim; without them the live values are used (trial print, first print of a new claim before it is frozen)
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v26 — PAGE ENGINE (claimPager). Its source is embedded in every printed HTML (see pagerScript), so it must stay self-contained: no variable of this module may be used inside it.
+    //   Frames: portrait = A4 − 8mm margins (194 × 278mm, 3mm spare), cover = A4 landscape − 8mm (281 × 191mm). Each document is measured at that exact width, cut only between «atoms» (table rows,
+    //   encounters, signature rows, short blocks), and every page becomes one frame with its footer. @page margin is 8mm; the PDF server must honour the CSS @page (it already does for the landscape covers).
+    // ═══════════════════════════════════════════════════════════════════════════
+    function claimPager(cfg) {
+        var D = document, root = D.documentElement;
+        if (root.getAttribute('data-paged')) return;
+        var MM = 96 / 25.4, FOOT = 15, SMALL = 150, TAILF = 0.30, GLUE_MIN = 110, LEVELS = ['sq1', 'sq2', 'sq3'];
+        var GEO = { p: { w: 194, h: 278, cls: '' }, l: { w: 281, h: 191, cls: ' land cover-page' } };      // printable box (A4 minus 8mm margins) and the page frame height (3 mm spare)
+        var body = D.body, host = D.createElement('div');
+        host.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;pointer-events:none';
+        body.appendChild(host);
+        var blocks = [].slice.call(body.children).filter(function (e) {
+            return e !== host && e.classList && (e.classList.contains('page-break') || e.classList.contains('main-cover') || e.classList.contains('main-cover2'));
+        });
+        function atr(el, k) { return el.getAttribute(k) || ''; }
+
+        // ── atoms: the smallest pieces that must not be cut by a page boundary (table rows, encounters, signature rows, short blocks) ──
+        function collect(b, top0, cap) {
+            var out = [];
+            (function walk(rootEl, inHead) {
+                var kids = rootEl.children;
+                for (var i = 0; i < kids.length; i++) {
+                    var c = kids[i], tn = c.tagName;
+                    if (/^(SCRIPT|STYLE|COLGROUP|COL|BR)$/.test(tn)) continue;
+                    var cs = getComputedStyle(c); if (cs.display === 'none') continue;
+                    var r = c.getBoundingClientRect(); if (r.height < 0.5) continue;
+                    var a = { el: c, t: r.top - top0, bt: r.bottom - top0, k: inHead, g: false, sig: false };
+                    if (tn === 'TABLE' || tn === 'THEAD' || tn === 'TBODY' || tn === 'TFOOT') {
+                        if (tn === 'TABLE' && r.height <= SMALL) { out.push(a); continue; }              // a short table stays in one piece
+                        walk(c, inHead || tn === 'THEAD'); continue;
+                    }
+                    if (tn === 'TR') { if (r.height > cap * 0.6) walk(c, false); else out.push(a); continue; }
+                    a.sig = c.classList.contains('sigrow') || c.classList.contains('mrsign');
+                    var av = cs.breakInside === 'avoid' || cs.pageBreakInside === 'avoid', inl = true;
+                    for (var j = 0; j < c.children.length; j++) { if (getComputedStyle(c.children[j]).display.indexOf('inline') !== 0) { inl = false; break; } }
+                    if (a.sig || av || inl || r.height <= SMALL || /flex|grid/.test(cs.display)) {
+                        var nx = c.nextElementSibling;
+                        if (tn === 'HR' || (nx && nx.tagName === 'TABLE')) a.k = true;                       // heading / rule stays with the table that follows
+                        out.push(a);
+                    } else walk(c, false);
+                }
+            })(b, false);
+            // a table's last row (the «الإجمالي» row) never travels alone to the next page
+            for (var n = 1; n < out.length; n++) {
+                var e = out[n].el;
+                if (e.tagName === 'TR' && out[n - 1].el.tagName === 'TR' && e.closest('table') === out[n - 1].el.closest('table') &&
+                    (e.parentNode.tagName === 'TFOOT' || e === e.parentNode.lastElementChild)) out[n - 1].k = true;
+            }
+            // the signature / stamp row is glued to the last ≥110px of content before it, so it can never sit alone on a page
+            var s = out.length;
+            while (s > 0 && out[s - 1].sig) s--;
+            if (s < out.length) {
+                for (var q = s; q < out.length - 1; q++) out[q].g = true;
+                var acc = 0, cnt = 0;
+                for (var m = s - 1; m >= 0 && (acc < GLUE_MIN || cnt < 2); m--) { out[m].g = true; acc += out[m].bt - out[m].t; cnt++; }
+            }
+            return out;
+        }
+        // ── page plan: where every page starts. Pages after the first of a table repeat that table's header (thead) ──
+        function plan(A, H, cap, headFn, glue) {
+            var pages = [], i = 0, y0 = 0, N = A.length, guard = 0, Hc = Math.ceil(H);
+            while (guard++ < 80) {
+                var heads = pages.length ? headFn(A[i], y0) : [], hh = pages.length ? 4 : 0;       // 4px of air under a repeated header
+                heads.forEach(function (h) { hh += h.h; });
+                var room = cap - hh, j = i;
+                while (j < N && Math.ceil(A[j].bt) - y0 <= room) j++;
+                if (j >= N) { pages.push({ y0: y0, y1: Math.min(Hc, y0 + Math.floor(room)), heads: heads, hh: hh, sp: pages.length ? 4 : 0 }); break; }
+                while (j > i + 1 && (A[j - 1].k || (glue && A[j - 1].g))) j--;
+                if (j <= i) j = i + 1;
+                var y1 = Math.floor(A[j].t);                                                         // integer cuts: no 1px sliver of the next row on this page
+                pages.push({ y0: y0, y1: y1, heads: heads, hh: hh, sp: pages.length ? 4 : 0 });
+                y0 = y1; i = j;
+            }
+            return pages;
+        }
+        function analyse(b, cap) {
+            var br = b.getBoundingClientRect(), H = br.height, top0 = br.top, z = parseFloat(getComputedStyle(b).zoom) || 1;
+            var A = collect(b, top0, cap);
+            if (!A.length) { var one = [{ y0: 0, y1: Math.min(Math.ceil(H), Math.floor(cap)), heads: [], hh: 0, sp: 0 }]; return { H: H, p0: one, p1: one, tail0: H, z: z }; }
+            function headFn(a, y0) {
+                var hs = [], e = a.el.parentNode;
+                while (e && e !== b) {
+                    if (e.tagName === 'TABLE' && e.tHead && !e.tHead.contains(a.el) && e.getBoundingClientRect().top - top0 < y0 - 1) {
+                        var tr = e.getBoundingClientRect(), th = e.tHead;
+                        hs.unshift({ tbl: e, h: th.getBoundingClientRect().height, left: (tr.left - br.left) / z, w: tr.width / z,
+                            cw: [].map.call(th.rows, function (row) { return [].map.call(row.cells, function (c) { return c.getBoundingClientRect().width / z; }); }) });
+                    }
+                    e = e.parentNode;
+                }
+                return hs;
+            }
+            var p0 = plan(A, H, cap, headFn, false), p1 = plan(A, H, cap, headFn, true);
+            return { H: H, p0: p0, p1: p1, tail0: H - p0[p0.length - 1].y0, z: z };
+        }
+        // ── fit one document: if only a little spills to an extra page (typically just the signature row) squeeze the spacing until it fits the page(s) before it ──
+        function fit(b, cap) {
+            var H = b.getBoundingClientRect().height;
+            if (H <= cap + 14) return { pages: [{ y0: 0, y1: Math.min(Math.ceil(H), Math.floor(cap)), heads: [], hh: 0, sp: 0 }], sq: '', glued: false, z: 1 };
+            var base = analyse(b, cap), best = base, lvl = '';
+            if (base.p0.length >= 2 && base.tail0 <= TAILF * cap) {
+                for (var i = 0; i < LEVELS.length; i++) {
+                    b.classList.add(LEVELS[i]);
+                    var t = analyse(b, cap);
+                    if (t.p1.length < base.p1.length) { best = t; lvl = LEVELS[i]; break; }
+                    b.classList.remove(LEVELS[i]);
+                }
+            }
+            return { pages: best.p1, sq: lvl, glued: best.p1.length > best.p0.length || best.p1[best.p1.length - 1].y0 !== best.p0[best.p0.length - 1].y0, z: best.z };
+        }
+        function overlay(b, heads, z) {
+            var sh = b.cloneNode(false); sh.removeAttribute('class'); sh.className = b.className;
+            sh.style.cssText = 'margin:0;padding:0;border:0;background:none;box-shadow:none;height:auto';
+            heads.forEach(function (h) {
+                var box = D.createElement('div'); box.style.cssText = 'margin-left:' + h.left + 'px;width:' + h.w + 'px;overflow:hidden';
+                var tb = D.createElement('table'); tb.className = h.tbl.className; tb.setAttribute('style', h.tbl.getAttribute('style') || '');
+                tb.style.width = '100%'; tb.style.tableLayout = 'fixed'; tb.style.margin = '0';
+                var th = h.tbl.tHead.cloneNode(true);
+                [].forEach.call(th.rows, function (row, ri) { [].forEach.call(row.cells, function (c, ci) { if (h.cw[ri] && h.cw[ri][ci]) c.style.width = h.cw[ri][ci] + 'px'; }); });
+                tb.appendChild(th); box.appendChild(tb); sh.appendChild(box);
+            });
+            sh.className += ' pgh';
+            return sh;
+        }
+        var recs = [], squeezed = 0, glued = 0;
+        blocks.forEach(function (b) {
+            var land = b.classList.contains('cover-page'), g = land ? GEO.l : GEO.p, cap = g.h * MM - FOOT;
+            var ph = D.createComment('pg'); body.insertBefore(ph, b);
+            host.style.width = (g.w * MM) + 'px'; host.appendChild(b);
+            var res = fit(b, cap), frames = [];
+            if (res.sq) { squeezed++; b.setAttribute('data-sq', res.sq); } if (res.glued) glued++;
+            res.pages.forEach(function (pg, k) {
+                var f = D.createElement('section'); f.className = 'pgf' + g.cls;
+                if (pg.heads.length) f.appendChild(overlay(b, pg.heads, res.z));
+                var clip = D.createElement('div'); clip.className = 'pgc'; clip.style.height = Math.max(1, pg.y1 - pg.y0) + 'px'; if (pg.sp) clip.style.marginTop = pg.sp + 'px';
+                var inner = D.createElement('div'); if (pg.y0) inner.style.marginTop = (-pg.y0) + 'px';
+                inner.appendChild(k ? b.cloneNode(true) : b); clip.appendChild(inner); f.appendChild(clip);
+                var ft = D.createElement('div'); ft.className = 'pgfoot'; f.appendChild(ft);
+                frames.push(f);
+            });
+            // the clones are taken from the final state of b, so the first frame (which holds b itself) is filled last
+            frames.forEach(function (f) { body.insertBefore(f, ph); });
+            body.removeChild(ph);
+            recs.push({ b: b, frames: frames, n: frames.length });
+        });
+        body.removeChild(host);
+        // ── numbering: locator (faint, bottom-left) + page k of N inside the approval + page j of m inside the document ──
+        var tot = {}, run = {};
+        recs.forEach(function (r) { var ap = atr(r.b, 'data-appr'); if (ap) tot[ap] = (tot[ap] || 0) + r.n; });
+        recs.forEach(function (r) {
+            var b = r.b, ap = atr(r.b, 'data-appr'), cv = atr(b, 'data-cv'), cvt = atr(b, 'data-cvt'), row = atr(b, 'data-row'), code = atr(b, 'data-code'),
+                dn = atr(b, 'data-dn'), en = atr(b, 'data-lang') === 'en', apno = atr(b, 'data-apno'), base = ap ? (run[ap] || 0) : 0;
+            r.frames.forEach(function (f, i) {
+                var j = i + 1, parts = [cfg.claim];
+                if (cv) parts.push('C' + cv + (cvt ? '/' + cvt : ''));
+                if (row) parts.push('R' + row);
+                if (ap) parts.push('p' + (base + j) + '/' + tot[ap]); else parts.push('p' + j + '/' + r.n);
+                if (code) parts.push(code);
+                var L = D.createElement('span'); L.className = 'pgloc'; L.textContent = parts.join(' · ');
+                var M = D.createElement('span'); M.className = 'pgdoc';
+                M.textContent = (dn ? dn + ' — ' : '') + (en ? 'Page ' + j + ' of ' + r.n : 'صفحة ' + j + ' من ' + r.n);
+                var R = D.createElement('span'); R.className = 'pgap'; R.textContent = apno ? (en ? 'Approval ' : 'موافقة ') + apno : '';
+                var ft = f.querySelector('.pgfoot'); ft.appendChild(L); ft.appendChild(M); ft.appendChild(R);
+            });
+            if (ap) run[ap] = base + r.n;
+        });
+        root.setAttribute('data-paged', '1');
+        window.__claimPaged = { blocks: recs.length, pages: recs.reduce(function (s, r) { return s + r.n; }, 0), squeezed: squeezed, glued: glued };
+    }
+        const PAGER_CSS = `
+@page { size: A4 portrait; margin: 8mm; }
+.pgf { position: relative; box-sizing: border-box; width: 194mm; height: 278mm; overflow: hidden; break-after: page; page-break-after: always; break-inside: avoid; }
+.pgf.land { width: 281mm; height: 191mm; page: cover; }
+.pgf:last-child { break-after: auto; page-break-after: auto; }
+.pgc { overflow: hidden; }
+.pgf .page-break { page-break-before: auto !important; break-before: auto !important; margin-bottom: 0 !important; }
+.pgf .main-cover, .pgf .main-cover2 { page-break-after: auto !important; break-after: auto !important; }
+.pgfoot { position: absolute; left: 0; right: 0; bottom: 0; height: 13px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: end; direction: ltr; font: 6.5px/1 Arial, sans-serif; color: #8a9bb4; white-space: nowrap; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.pgfoot .pgloc { text-align: left; letter-spacing: .2px; } .pgfoot .pgdoc { text-align: center; font-size: 7.5px; color: #64748b; padding: 0 10px; direction: rtl; unicode-bidi: plaintext; } .pgfoot .pgap { text-align: right; }
+html[data-paged] body { margin: 0; padding: 0; }
+@media screen { html[data-paged] body { background: #e5e7eb; padding: 10px 0; } .pgf { margin: 0 auto 14px; background: #fff; box-shadow: 0 0 5px rgba(0,0,0,.3); } }
+.sq1 td, .sq1 th { padding-top: 2px !important; padding-bottom: 2px !important; } .sq1 img { height: 38px !important; }
+.sq1 .mr .enc { margin-top: 4px !important; margin-bottom: 4px !important; } .sq1 .mr .ln { margin-top: 2px !important; margin-bottom: 2px !important; } .sq1 .sigrow, .sq1 .mrsign { zoom: .9; }
+.sq2 { zoom: .96; } .sq2 td, .sq2 th { padding-top: 1px !important; padding-bottom: 1px !important; } .sq2 img { height: 32px !important; }
+.sq2 .mr .enc { margin-top: 3px !important; margin-bottom: 3px !important; } .sq2 .mr .ln { margin-top: 1px !important; margin-bottom: 1px !important; line-height: 1.35 !important; } .sq2 .sigrow, .sq2 .mrsign { zoom: .8; }
+.sq3 { zoom: .92; } .sq3 td, .sq3 th { padding-top: 1px !important; padding-bottom: 1px !important; } .sq3 img { height: 28px !important; }
+.sq3 .mr .enc { margin-top: 2px !important; margin-bottom: 2px !important; } .sq3 .mr .ln { margin-top: 1px !important; margin-bottom: 1px !important; line-height: 1.3 !important; } .sq3 .sigrow, .sq3 .mrsign { zoom: .7; }`;
+    // v27 — FONT SIZE OF THE WHOLE PRINTOUT. Small text grows the most (≈ ×1.28 at 8px, ×1.22 at 10px), large text less (≈ ×1.17 at 12px, ×1.06 from 16px up):
+    // like Word 10 → 13 and 12 → 14. Switched by the «تكبير الخطوط» box of the printing center (default on); BOOST_MAX caps the growth.
+    const fontBoost = () => { const el = $('pctBig'); return el ? el.checked : true; };
+    const bumpPx = x => Math.round(x * Math.max(1.06, 1.45 - 0.0225 * x) * 10) / 10;
+    const bumpFonts = html => html.replace(/font-size\s*:\s*(\d+(?:\.\d+)?)px/g, (m, n) => 'font-size:' + bumpPx(Number(n)) + 'px');
+    function pagerScript(claimNumber) {
+        const label = String(claimNumber == null ? '' : claimNumber) + (_claimIndex != null ? ' #' + _claimIndex : '');
+        const cfg = JSON.stringify({ claim: label }).replace(/</g, '\\u003c');
+        return `<script data-claim-pager>(function(){var f=${claimPager.toString()};var c=${cfg};function go(){try{f(c)}catch(e){console.error('claim pager',e)}}if(document.readyState==='complete')go();else window.addEventListener('load',go)})()</scr` + `ipt>`;
+    }
+    // where every approval sits in the claim: cover x of y, row n of that cover (the «#» column of the cover letter)
+    function buildLoc(groups) {
+        const m = new Map();
+        (groups || []).forEach(c => c.rows.forEach((a, i) => m.set(a.id, { cv: c.idx, cvt: c.total, row: i + 1 })));
+        return m;
+    }
+    // stamps every page-block an approval's generator produced with its approval / cover / row / document code (read by claimPager)
+    function tagDocs(html, a, code, dn, loc) {
+        const at = (loc && loc.get(a.id)) || {};
+        const attrs = ` data-appr="${esc(a.id)}" data-code="${code}" data-apno="${esc(a.approval_number || '')}"` + (at.cv ? ` data-cv="${at.cv}" data-cvt="${at.cvt}" data-row="${at.row}"` : '');
+        return html.replace(/<div class="page-break([^"]*)"( data-dn="[^"]*")?/g, (m, cls, d) => `<div class="page-break${cls}"${d || ` data-dn="${esc(dn)}"`}${attrs}`);
+    }
+
     function buildClaimHtml(approvals, claimNumber, dateFrom, dateTo, totalValue, claimType, opts) {
         opts = opts || {};
         const pinned = opts.printedAt ? new Date(opts.printedAt) : null;
@@ -3102,7 +3745,8 @@
             ${REPORT_CSS}
             ${MAIN_COVER_CSS}
             ${signCss()}
-        </style></head><body>`;
+            /*@@PAGER_CSS@@*/
+        </style><!--@@PAGER@@--></head><body>`;
         
         // per approval, in the on-screen order: detailed invoice → final invoice → medical report; the covers follow
         const wantDetailed = claimType === 'detailed' || claimType === 'both';
@@ -3112,19 +3756,22 @@
         const docList = opts.onlyCovers ? [] : approvals;
         const coverList = opts.skipCovers ? [] : (opts.coverApprovals || approvals);
         const coverAsOf = opts.asOf || V.asOf;
+        const covers = opts.coverGroups || (opts.skipCovers ? [] : makeCoverGroups(coverList));          // v26: built before the documents so every page can be located (cover x · row y)
+        const loc = buildLoc(opts.locGroups || (covers.length ? covers : makeCoverGroups(approvals)));
         if (opts.mainCover) printContent += buildMainCoverHtml(claimNumber, logoUrl, opts.mainTotals || claimTotals(approvals), { dateFrom, dateTo, asOf: coverAsOf });     // v19: first page
         for (const approval of docList) {
-            if (wantDetailed) printContent += generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber);
-            if (wantFinal) printContent += generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber);
-            if (wantReport) printContent += buildApprovalReportHtml(approval, logoUrl, false);
+            if (wantDetailed) printContent += tagDocs(generateDetailedInvoice(approval, logoUrl, supervisorName, now, claimNumber), approval, 'INV', 'فاتورة تفصيلية', loc);
+            if (wantFinal) printContent += tagDocs(generateFinalInvoice(approval, logoUrl, supervisorName, now, claimNumber), approval, 'FIN', 'فاتورة نهائية', loc);
+            if (opts.stayBills) printContent += tagDocs(buildStayBills(approval, logoUrl, claimNumber, now), approval, 'STB', 'فاتورة إقامة', loc);       // v25
+            if (opts.visitInv) printContent += tagDocs(generateVisitInvoices(approval, logoUrl, claimNumber, !!opts.visitOther), approval, 'VIS', 'فاتورة خدمات', loc);       // v24
+            if (wantReport) printContent += tagDocs(buildApprovalReportHtml(approval, logoUrl, false), approval, 'RPT', 'Medical report', loc);
         }
         
         // v12 — covers: one set per (قانون الانتفاع + approval branch), max COVER_MAX_ROWS patients per cover; built on the WHOLE claim (never cut between parts)
-        const covers = opts.coverGroups || (opts.skipCovers ? [] : makeCoverGroups(coverList));
         const coverTotal = opts.coverTotal || coverList.length;
                 covers.forEach(c => {
             const coverNet = U.round2(c.rows.reduce((s, a) => s + a.net_total, 0));
-            printContent += `<div class="page-break cover-page" style="border: 2px solid #2c3e50; padding: 10px; text-align: center;">
+            printContent += `<div class="page-break cover-page" data-dn="غطاء المطالبة" data-code="CV" data-cv="${c.idx}" data-cvt="${c.total}" style="border: 2px solid #2c3e50; padding: 10px; text-align: center;">
                 <div class="logo-container"><img src="${logoUrl}" alt="Logo"></div>
                 <h3 style="font-size: 14px; margin: 6px 0;">غطاء مطالبة مالية - Claim Cover Letter</h3>
                 <div style="font-size: 10px; display: flex; justify-content: space-between; margin: 4px 0;">
@@ -3140,12 +3787,14 @@
                     <tfoot><tr style="font-weight: bold; background: #e8f4f8;"><td colspan="9" style="text-align: left;">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${fmt(coverNet)}</td><td></td></tr></tfoot>
                 </table>
                 <div style="font-size: 9px; margin-top: 6px;">إجمالي عدد الموافقات في المطالبة: ${coverTotal}</div>
-                ${_signOn ? sigFooter('cover', c.idx) : `<div style="display: flex; justify-content: space-between; margin-top: 18px;"><div class="signature-line">التوقيع: ${esc(supervisorName)}</div><div class="signature-line">ختم المؤسسة</div></div>`}
+                ${_signOn ? sigFooter('cover', c.idx) : `<div class="sigrow" style="display: flex; justify-content: space-between; margin-top: 18px;"><div class="signature-line">التوقيع: ${esc(supervisorName)}</div><div class="signature-line">ختم المؤسسة</div></div>`}
             </div>`;
         });
         
         printContent += `</body></html>`;
-        return printContent;
+        // v27: every font of the claim is enlarged BEFORE the page engine (and its small footer) is added, so the page count and the cuts are measured on the final sizes
+        if (fontBoost()) printContent = bumpFonts(printContent);
+        return printContent.replace('/*@@PAGER_CSS@@*/', () => PAGER_CSS).replace('<!--@@PAGER@@-->', () => pagerScript(claimNumber));
     }
     
     async function init() {
