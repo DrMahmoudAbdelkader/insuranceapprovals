@@ -473,6 +473,7 @@
                     </div>
                     <div class="flex flex-wrap items-center gap-3 mt-4">
                         <button type="button" id="pctRunPrev" class="bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold hover:bg-emerald-700">🖨 تجهيز الطباعة للمطالبة المختارة</button>
+                        <button type="button" id="pctFixSerials" class="bg-white border border-amber-500 text-amber-700 px-5 py-2.5 rounded-xl font-bold hover:bg-amber-50">🛠 تصحيح أرقام الفواتير النهائية وحفظ نسخة مصححة</button>
                         <button type="button" id="pctRunPreview" class="hidden bg-amber-500 text-white px-5 py-2.5 rounded-xl font-bold">👁 معاينة (بدون تسجيل)</button>
                         <button type="button" id="pctRunCur" class="hidden bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold">إنشاء المطالبة وطباعتها</button>
                         <button type="button" id="pctRunCoversPdf" class="bg-fuchsia-700 text-white px-5 py-2.5 rounded-xl font-bold hover:bg-fuchsia-800" title="الغطاء الرئيسي + كل الأغطية فقط في ملف PDF واحد (للمطالبة المختارة، أو معاينة بدون تسجيل للمطالبة الحالية)">🗂 الأغطية فقط — ملف PDF واحد</button>
@@ -1492,6 +1493,20 @@
     }
     // → { snap, created_at } | null (no copy, or the table is not installed yet)
     async function loadClaimSnapshot(claimId) {
+        // v28: the newest corrected revision (hi_claim_snapshot_revisions) wins; the original frozen copy stays untouched underneath
+        try {
+            const h = window.getHeaders ? window.getHeaders() : {};
+            const rr = await axios.get(`${SUPABASE_URL}/rest/v1/hi_claim_snapshot_revisions?select=claim_id,rev,version,encoding,payload,created_at&claim_id=eq.${encodeURIComponent(claimId)}&order=rev.desc&limit=1`, { headers: h });
+            const rv = (rr.data || [])[0];
+            if (rv) {
+                const js = rv.encoding === 'gzip-b64' ? await _gunzip(_unb64(rv.payload)) : rv.payload;
+                const sn = JSON.parse(js);
+                if (sn && Array.isArray(sn.approvals) && sn.approvals.length) return { snap: sn, created_at: rv.created_at, rev: rv.rev };
+            }
+        } catch (e) { if (!isNoSnapTable(e)) console.warn('revision lookup failed — using the original copy', e?.message); }
+        return await loadBaseSnapshot(claimId);
+    }
+    async function loadBaseSnapshot(claimId) {
         const headers = window.getHeaders ? window.getHeaders() : {};
         let row;
         try {
@@ -1532,9 +1547,9 @@
         // final-invoice serials stored for this claim (column names guessed: the first serial-like column wins)
         const serialByAp = {};
         try {
-            const fr = await axios.get(`${SUPABASE_URL}/rest/v1/final_invoices?select=*&claim_id=eq.${encodeURIComponent(claimId)}&limit=10000`, { headers });
-            const col = ['serial', 'serial_number', 'invoice_serial', 'final_serial', 'invoice_number', 'number'].find(c => (fr.data || []).some(r => r[c] != null));
-            if (col) (fr.data || []).forEach(r => { serialByAp[r.approval_id] = r[col]; });
+            const frRows = await window.fetchAllPages(`${SUPABASE_URL}/rest/v1/final_invoices?select=*&claim_id=eq.${encodeURIComponent(claimId)}&order=id.asc`, headers);   // v28: ALL pages (the API caps one request at 1000 rows)
+            const col = ['serial', 'serial_number', 'invoice_serial', 'final_serial', 'invoice_number', 'number'].find(c => frRows.some(r => r[c] != null));
+            if (col) frRows.forEach(r => { serialByAp[r.approval_id] = r[col]; });
         } catch (e) { console.warn('final_invoices read failed', e?.message); }
         // who printed it, when and for which period — the claim row remembers
         const printedAt = claim.generated_at || null;
@@ -1883,6 +1898,7 @@
         const cur = pctSrc() === 'cur';
         $('pctPrevBox')?.classList.toggle('hidden', cur);
         $('pctRunPrev')?.classList.toggle('hidden', cur);
+        $('pctFixSerials')?.classList.toggle('hidden', cur);
         $('pctRunPreview')?.classList.toggle('hidden', !cur);
         $('pctRunCur')?.classList.toggle('hidden', !cur);
         const n = selectedApprovalIds.size;
@@ -1916,6 +1932,73 @@
                 <td class="p-2 text-center text-xs">${snap ? '<span style="color:#047857">✔ أصلية</span>' : '<span style="color:#b45309">⚠ إعادة بناء</span>'}</td></tr>`;
         }).join('')}</tbody></table>`;
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // v28 — FIX MISSING FINAL-INVOICE NUMBERS («-») AND SAVE A CORRECTED COPY (hi_claim_snapshot_revisions, sql/hi_claim_snapshot_revisions.sql)
+    //   The number printed on a final bill / in the covers «رقم الفاتورة» is the serial allocated to that approval when the claim was created (final_invoices, claim_id + approval_id).
+    //   «-» means that the copy / rebuild being printed did not find that serial. This tool reads the serials from final_invoices, puts them into the claim's saved copy (or the rebuild) and stores the result
+    //   as a NEW revision. The original frozen copy is never touched; every later reprint uses the newest revision.
+    // ═══════════════════════════════════════════════════════════════════════════
+    const REV_TABLE = 'hi_claim_snapshot_revisions';
+    const noSerial = v => v == null || String(v).trim() === '' || String(v).trim() === '-';
+    async function pctSerialsFromDb(claimId, headers) {
+        // the API returns at most 1000 rows per request (a claim can have more approvals than that) → read every page
+        const rows = await window.fetchAllPages(`${SUPABASE_URL}/rest/v1/final_invoices?select=*&claim_id=eq.${encodeURIComponent(claimId)}&order=id.asc`, headers);
+        if (!rows.length) return { map: {}, col: null, rows: 0 };
+        const known = ['serial', 'serial_number', 'invoice_serial', 'final_serial', 'invoice_number', 'number'];
+        const skip = /^(id|approval_id|claim_id|patient_id|created_at|updated_at|created_by)$/i;
+        let col = known.find(c => rows.some(x => !noSerial(x[c])));
+        if (!col) col = Object.keys(rows[0]).find(c => !skip.test(c) && /serial|invoice|number|no$/i.test(c) && rows.some(x => !noSerial(x[c])));
+        const map = {}; if (col) rows.forEach(x => { if (!noSerial(x[col])) map[x.approval_id] = x[col]; });
+        return { map, col, rows: rows.length };
+    }
+    async function saveClaimRevision(ctx, reason) {
+        try {
+            const headers = window.getHeaders ? window.getHeaders() : {};
+            const last = await axios.get(`${SUPABASE_URL}/rest/v1/${REV_TABLE}?select=rev&claim_id=eq.${encodeURIComponent(ctx.claimIndex)}&order=rev.desc&limit=1`, { headers });
+            const rev = (Number(last.data?.[0]?.rev) || 0) + 1;
+            const json = JSON.stringify(snapshotOf(ctx));
+            let encoding = 'json', payload = json;
+            if (typeof CompressionStream === 'function') { try { payload = _b64(await _gzip(json)); encoding = 'gzip-b64'; } catch (e) { payload = json; encoding = 'json'; } }
+            await axios.post(`${SUPABASE_URL}/rest/v1/${REV_TABLE}`, { claim_id: ctx.claimIndex, rev, version: SNAP_VERSION, encoding, payload, approvals_count: ctx.approvals.length, size_bytes: json.length, printed_at: ctx.printedAt || null, reason: reason || null },
+                { headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' } });
+            return { ok: true, rev };
+        } catch (e) {
+            console.error('claim revision not saved', e);
+            return { ok: false, message: isNoSnapTable(e) ? 'نفّذ ملف hi_claim_snapshot_revisions.sql في قاعدة البيانات أولًا.' : U.errMsg(e) };
+        }
+    }
+    async function fixClaimSerials(claimId, claimNumber) {
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        window.showToast('جاري فحص أرقام الفواتير النهائية...', 'info');
+        let ctx, from;
+        const saved = await loadClaimSnapshot(claimId);
+        if (saved) { ctx = { ...saved.snap, claimIndex: saved.snap.claimIndex != null ? saved.snap.claimIndex : claimId }; delete ctx.v; from = 'النسخة المحفوظة'; }
+        else {
+            if (!confirm(`المطالبة ${claimNumber || ''} ليس لها نسخة محفوظة، وسيُعاد بناؤها من البيانات الحالية ثم تُحفظ نسخة مصححة منها. متابعة؟`)) return;
+            ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS }); from = 'إعادة بناء من البيانات الحالية';
+        }
+        const miss = ctx.approvals.filter(a => noSerial(a.final_serial));
+        if (!miss.length) { window.showToast(`كل الفواتير النهائية (${ctx.approvals.length}) مرقّمة بالفعل — لا يلزم تصحيح`, 'success'); return; }
+        const { map, col, rows } = await pctSerialsFromDb(claimId, headers);
+        let fixed = 0;
+        miss.forEach(a => { const v = map[a.id]; if (!noSerial(v)) { a.final_serial = v; fixed++; } });
+        const still = miss.filter(a => noSerial(a.final_serial));
+        const list = still.slice(0, 15).map(a => `${a.approval_number} — ${a.patient_name}`).join('\n');
+        if (!fixed) { alert(`لم يُعثر على أي رقم فاتورة نهائية مسجّل لهذه الموافقات (${miss.length}) في جدول final_invoices لهذه المطالبة (صفوف الجدول: ${rows}${col ? ' · عمود الرقم: ' + col : ' · لم يُعرف عمود الرقم'}).\n\nلم يُحفظ شيء.\n${list}`); return; }
+        if (still.length && !confirm(`تم العثور على أرقام ${fixed} فاتورة من أصل ${miss.length}، وسيبقى ${still.length} بدون رقم لأنه غير مسجّل في final_invoices:\n${list}\n\nهل تريد حفظ نسخة مصححة جزئيًا؟`)) return;
+        if (!still.length && !confirm(`تم العثور على أرقام كل الفواتير الناقصة (${fixed}) من العمود «${col}». سيُحفظ نسخة مصححة جديدة (المصدر: ${from}) ولا تُمس النسخة الأصلية. متابعة؟`)) return;
+        if (!still.length && ctx.approvals.every(a => !noSerial(a.final_serial)) && !saved) ctx.approvals.sort((a, b) => Number(a.final_serial) - Number(b.final_serial));
+        const res = await saveClaimRevision(ctx, `تصحيح أرقام الفواتير النهائية: ${fixed} رقم (${from})`);
+        if (res.ok) { window.showToast(`تم حفظ النسخة المصححة رقم ${res.rev} — كل إعادة طباعة من الآن تخرج بالأرقام الجديدة${still.length ? ` (بقي ${still.length} بدون رقم)` : ''}`, 'success'); PCT.loaded = false; pctLoadClaims(); }
+        else window.showToast(res.message || 'تعذر حفظ النسخة المصححة', 'error');
+    }
+    async function pctFixSerials() {
+        if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
+        const c = PCT.claims.find(x => String(x.id) === String(PCT.sel)); if (!c) return;
+        await fixClaimSerials(c.id, c.claim_number);
+    }
+
     async function pctRunPrevious() {
         const o = pctOptions();
         if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
@@ -1941,6 +2024,7 @@
             const id = ev.target.id;
             if (id === 'pctReload') pctLoadClaims();
             else if (id === 'pctRunPrev') pctRunPrevious().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
+            else if (id === 'pctFixSerials') pctFixSerials().catch(e => window.showToast('تعذر التصحيح: ' + U.errMsg(e), 'error'));
             else if (id === 'pctRunPreview') pctRunCurrent(true);
             else if (id === 'pctRunCur') pctRunCurrent(false);
             else if (id === 'pctRunCoversPdf') pctRunCoversPdf().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
