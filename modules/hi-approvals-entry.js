@@ -796,6 +796,15 @@
             || (M.desc || '') !== o.desc || !!($('hiaNewDesc')?.value || '').trim();
     }
 
+    // the patient dialog edits the PATIENT's law; copy it only onto that patient's approvals that have no law yet (an approval already carrying a law is never touched)
+    async function fillLawFromPatient(patientId) {
+        if (!LAW.on) return;
+        try {
+            const pr = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=usufruct_law&id=eq.${encodeURIComponent(patientId)}&limit=1`, { headers: hdrs() });
+            const law = String(pr.data?.[0]?.usufruct_law || '').trim(); if (!law) return;
+            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(patientId)}&or=(usufruct_law.is.null,usufruct_law.eq.)`, { usufruct_law: law }, { headers: { ...hdrs(), Prefer: 'return=minimal' } });
+        } catch (e) { console.warn('law fill skipped', e?.message); }
+    }
     async function openEditModal(id) {
         injectStyles(); closeModal(true);
         Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null, ext: null });
@@ -807,7 +816,7 @@
         if (!a) { toast('تعذر العثور على الموافقة', 'error'); return; }
         const p = a.patients || {}, st = effStatus(a);
         M.editId = a.id;
-        M.orig = { patientId: a.patient_id, number: String(a.approval_number || '').trim().toUpperCase(), issue: a.issue_date || '', expiry: a.expiry_date || '', desc: String(a.description || '').replace(/\s+/g, ' ').trim(), status: a.status, branch: branchOf(a), hadBranch: !!String(a.branch || '').trim() };
+        M.orig = { patientId: a.patient_id, number: String(a.approval_number || '').trim().toUpperCase(), issue: a.issue_date || '', expiry: a.expiry_date || '', desc: String(a.description || '').replace(/\s+/g, ' ').trim(), status: a.status, branch: branchOf(a), hadBranch: !!String(a.branch || '').trim(), law: String(a.usufruct_law || '').trim(), lawNow: lawOf(a) };
         M.desc = M.orig.desc;
 
         const ov = document.createElement('div'); ov.id = 'hiaOverlay'; ov.className = 'hia-ov'; ov.dir = 'rtl';
@@ -834,6 +843,7 @@
                 </div>
                 <div><label class="hia-lbl" for="hiaEdIssue">تاريخ الإصدار</label><input id="hiaEdIssue" type="date" class="hia-in" value="${esc(M.orig.issue)}"></div>
                 ${BR.on ? branchField('hiaEdBranch', M.orig.branch) : ''}
+                ${LAW.on ? `<div><label class="hia-lbl" for="hiaEdLaw">قانون الانتفاع (لهذه الموافقة فقط)</label><input id="hiaEdLaw" class="hia-in" list="hiaLawList" value="${esc(M.orig.lawNow)}" autocomplete="off"><datalist id="hiaLawList">${[...new Set((L.rows || []).map(lawOf).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'ar')).map(l => `<option value="${esc(l)}">`).join('')}</datalist></div>` : ''}
                 <div><label class="hia-lbl" for="hiaEdExpiry">تاريخ الانتهاء</label><input id="hiaEdExpiry" type="date" class="hia-in" value="${esc(M.orig.expiry)}">
                   <div id="hiaEdDur" style="font-size:11px;color:#64748b;margin-top:3px;min-height:16px"></div></div>
                 <div><label class="hia-lbl">احسب الانتهاء من الإصدار</label>
@@ -927,8 +937,10 @@
         const issueChanged = issue !== o.issue, expiryChanged = expiry !== o.expiry; let descChanged = hasPending || desc !== o.desc;
         const brNew = BR.on && $('hiaEdBranch') ? readBranch('hiaEdBranch') : o.branch;
         if (BR.on && $('hiaEdBranch') && !brNew) { $('hiaEdBranch').focus(); return err('اختر فرع الموافقة — حقل إلزامي'); }
+        const lawNew = LAW.on && $('hiaEdLaw') ? String($('hiaEdLaw').value || '').replace(/\s+/g, ' ').trim() : o.lawNow;
+        const lawChanged = LAW.on && lawNew !== o.lawNow;
         const branchChanged = brNew !== o.branch;                                   // v5: a legacy approval without a branch must get one before anything else is saved
-        if (!numChanged && !issueChanged && !expiryChanged && !descChanged && !branchChanged) return err('لا توجد تعديلات للحفظ');
+        if (!numChanged && !issueChanged && !expiryChanged && !descChanged && !branchChanged && !lawChanged) return err('لا توجد تعديلات للحفظ');
 
         M.saving = true; const btn = $('hiaSave'); btn.disabled = true;
         try {
@@ -958,13 +970,14 @@
             desc = await resolveDescription(err, { skipPromote: desc === o.desc });   // unchanged legacy text is left alone; a typed one is matched / saved first
             if (!desc) return;
             descChanged = desc !== o.desc;
-            if (!numChanged && !issueChanged && !expiryChanged && !descChanged && !branchChanged) { err('لا توجد تعديلات للحفظ'); return; }
+            if (!numChanged && !issueChanged && !expiryChanged && !descChanged && !branchChanged && !lawChanged) { err('لا توجد تعديلات للحفظ'); return; }
             const body = {};                                           // only what really changed
             if (numChanged) body.approval_number = number;
             if (issueChanged) body.issue_date = issue;
             if (expiryChanged) body.expiry_date = expiry;
             if (descChanged) body.description = desc;
             if (branchChanged && BR.on) body.branch = brNew;
+            if (lawChanged) body.usufruct_law = lawNew || null;
             if (expiryChanged && o.status !== 'sent_to_insurance') body.status = expiry < localISO() ? 'expired' : 'active';
             if (auditLevel === 0) { body.last_edited_by = userId(); body.last_edited_at = new Date().toISOString(); }   // audit columns exist only when the list could read them
 
@@ -989,8 +1002,10 @@
     // v5 — the approval's own branch (approvals.branch, sql/01_approvals_branch_schema.sql). REQUIRED for every new approval: there is no silent default any more.
     // Chosen from the insurer's official list (below) — «＋ فرع آخر…» adds a new name. An approval with no branch shows a red «بدون فرع» badge and can be filtered.
     const KNOWN_BRANCHES = ['فرع القاهرة', 'فرع الجيزة', 'فرع القليوبية', 'رئاسة الهيئة', 'فرع الشرقية', 'فرع الفيوم', 'فرع بنى سويف', 'فرع المنيا', 'فرع المنوفية', 'فرع كفر الشيخ', 'فرع سوهاج', 'فرع البحيرة', 'فرع دمياط', 'فرع قنا', 'فرع الغربية'];
+    const LAW = { on: true };                     // approvals.usufruct_law exists (sql/09_approval_level_law.sql): the law is the APPROVAL's own; falls back to the patient's law when the column is missing or empty
+    const lawOf = a => String(a?.usufruct_law || a?.patients?.usufruct_law || '').trim();
     const BR = { on: true };                      // flips to false when the column does not exist yet → saving is refused with a clear message (never saved without a branch)
-    function setSel() { SEL = SEL_BASE + (BR.on ? ',branch' : '') + AUDIT_LEVELS[auditLevel]; SEL_INNER = SEL.replace('patients(', 'patients!inner('); }
+    function setSel() { SEL = SEL_BASE + (BR.on ? ',branch' : '') + (LAW.on ? ',usufruct_law' : '') + AUDIT_LEVELS[auditLevel]; SEL_INNER = SEL.replace('patients(', 'patients!inner('); }
     const brKey = s => String(s || '').replace(/\s+/g, ' ').trim().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
     const KNOWN_MAP = new Map(KNOWN_BRANCHES.map(b => [brKey(b), b]));
     const canonBranch = v => { const t = String(v || '').replace(/\s+/g, ' ').trim(); return t ? (KNOWN_MAP.get(brKey(t)) || t) : ''; };   // «فرع القاهره» and «فرع القاهرة» are the same branch
@@ -1026,7 +1041,7 @@
         name: { label: 'اسم المريض', get: a => a.patients?.name || '' },
         approval_number: { label: 'رقم الموافقة', get: a => a.approval_number || '' },
         insurance_number: { label: 'الرقم التأميني', get: a => a.patients?.insurance_number || '' },
-        law: { label: 'قانون الانتفاع', get: a => a.patients?.usufruct_law || '' },
+        law: { label: 'قانون الانتفاع', get: a => lawOf(a) },
         branch: { label: 'الفرع', get: a => branchOf(a) },
         issue_date: { label: 'تاريخ الإصدار', get: a => a.issue_date || '' },
         expiry_date: { label: 'تاريخ الانتهاء', get: a => a.expiry_date || '' },
@@ -1041,7 +1056,7 @@
         return 'active';
     }
     const isIns = p => !!(L.names && L.names.has(String(p?.financial_state ?? '').trim().toLowerCase()));
-    const insMissing = a => isIns(a.patients) && (!a.patients?.insurance_number || !a.patients?.usufruct_law);
+    const insMissing = a => isIns(a.patients) && (!a.patients?.insurance_number || !lawOf(a));
 
     function serverFilters() {
         let f = '';
@@ -1062,7 +1077,8 @@
         if ((m === 'all' || m === 'name') && likeParams('patients.name', q)) add(true, likeParams('patients.name', q));
         if ((m === 'all' || m === 'national_id') && likeParams('patients.national_id', q)) add(true, likeParams('patients.national_id', q));
         if ((m === 'all' || m === 'insurance_number') && likeParams('patients.insurance_number', q)) add(true, likeParams('patients.insurance_number', q));
-        if ((m === 'all' || m === 'law') && likeParams('patients.usufruct_law', q)) add(true, likeParams('patients.usufruct_law', q));
+        if ((m === 'all' || m === 'law') && LAW.on && likeParams('usufruct_law', q)) add(false, likeParams('usufruct_law', q));
+        else if ((m === 'all' || m === 'law') && likeParams('patients.usufruct_law', q)) add(true, likeParams('patients.usufruct_law', q));
         if ((m === 'all' || m === 'description') && likeParams('description', q)) add(false, likeParams('description', q));
         if ((m === 'all' || m === 'patient_id') && /^\d+$/.test(q)) add(false, `&patient_id=eq.${q}`);
         if (BR.on && (m === 'all' || m === 'branch') && likeParams('branch', q)) add(false, likeParams('branch', q));
@@ -1070,7 +1086,7 @@
     }
     function serverOrder() {
         const dir = L.dir === 'asc' ? 'asc' : 'desc';
-        const m = { id: 'id', patient_id: 'patient_id', approval_number: 'approval_number', issue_date: 'issue_date', expiry_date: 'expiry_date', status: 'status', branch: 'branch', name: 'patients(name)', insurance_number: 'patients(insurance_number)', law: 'patients(usufruct_law)' }[L.sort] || 'id';
+        const m = { id: 'id', patient_id: 'patient_id', approval_number: 'approval_number', issue_date: 'issue_date', expiry_date: 'expiry_date', status: 'status', branch: 'branch', name: 'patients(name)', insurance_number: 'patients(insurance_number)', law: LAW.on ? 'usufruct_law' : 'patients(usufruct_law)' }[L.sort] || 'id';
         return `&order=${m}.${dir}.nullslast,id.desc`;
     }
 
@@ -1078,6 +1094,7 @@
         for (;;) {
             try { return await fetchRowsOnce(); }
             catch (e) {
+                if (e?.response?.status === 400 && LAW.on && /approvals\.usufruct_law|usufruct_law.*does not exist/i.test(String(errMsg(e)))) { LAW.on = false; setSel(); continue; }
                 if (e?.response?.status === 400 && BR.on && /branch/i.test(String(errMsg(e)))) { BR.on = false; setSel(); continue; }
                 if (e?.response?.status === 400 && auditLevel < AUDIT_LEVELS.length - 1 && /created_|last_edited|column|schema/i.test(String(errMsg(e)))) { auditLevel++; setSel(); continue; }
                 throw e;
@@ -1108,7 +1125,7 @@
         if (L.ins === 'missing') rows = rows.filter(insMissing);
         else if (L.ins === 'complete') rows = rows.filter(a => isIns(a.patients) && !insMissing(a));
         else if (L.ins === 'non') rows = rows.filter(a => !isIns(a.patients));
-        if (L.law) rows = rows.filter(a => (a.patients?.usufruct_law || '') === L.law);
+        if (L.law) rows = rows.filter(a => lawOf(a) === L.law);
         if (L.branch === '__none__') rows = rows.filter(a => !branchOf(a));
         else if (L.branch) rows = rows.filter(a => branchOf(a) === L.branch);
         const s = SORTS[L.sort] || SORTS.id, mul = L.dir === 'asc' ? 1 : -1;
@@ -1198,7 +1215,7 @@
             const ea = e.target.closest('[data-hi-edit-approval]'); if (ea) { openEditModal(ea.dataset.hiEditApproval); return; }
             const ex = e.target.closest('[data-hi-extend]'); if (ex) { const row = (L.rows || []).find(r => String(r.id) === ex.dataset.hiExtend); if (row) openAddModal({ extendFrom: row }); else toast('تعذر العثور على الموافقة في القائمة', 'error'); return; }
             const ed = e.target.closest('[data-hi-edit-patient]');
-            if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => loadApprovals() }); return; }
+            if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { await fillLawFromPatient(ed.dataset.hiEditPatient); loadApprovals(); } }); return; }
             const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
             const cp = e.target.closest('[data-copy]'); if (cp) {
                 const val = cp.dataset.copy;
@@ -1254,14 +1271,14 @@
               <td><span class="hia-badge" style="${stBadge}">${esc(STATUS_AR[st] || st)}</span>${leftTxt}</td>
               <td style="white-space:nowrap"><div>${esc(a.issue_date || '')}</div><div style="color:#64748b">${esc(a.expiry_date || '')}</div></td>
               <td>${ins ? (p.insurance_number ? `<b dir="ltr">${esc(p.insurance_number)}</b>` : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
-              <td>${ins ? (p.usufruct_law ? esc(p.usufruct_law) : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
+              <td>${ins ? (lawOf(a) ? esc(lawOf(a)) : miss) : '<span style="color:#cbd5e1">—</span>'}</td>
               <td style="font-size:12px;white-space:nowrap">${branchOf(a) ? esc(branchOf(a)) : '<span class="hia-badge" style="background:#fee2e2;color:#991b1b" title="لم يُسجَّل فرع لهذه الموافقة — افتح «تعديل الموافقة» واختر الفرع">بدون فرع</span>'}</td>
               <td style="white-space:nowrap;font-size:12px">${auditCell(a)}</td>
               <td style="max-width:260px;font-size:12px;color:#475569" title="${esc(a.description || '')}">${esc((a.description || '').length > 90 ? a.description.slice(0, 90) + '…' : (a.description || ''))}</td>
               <td style="white-space:nowrap"><div style="display:flex;flex-direction:column;gap:6px;align-items:flex-start">
                 <button type="button" data-hi-edit-approval="${esc(a.id)}" class="hia-chip" style="background:#eef2ff;color:#4338ca;border-color:#c7d2fe">✏️ تعديل الموافقة</button>
                 <button type="button" data-hi-extend="${esc(a.id)}" class="hia-chip" style="background:#fffbeb;color:#92400e;border-color:#fde68a" title="إضافة موافقة استكمال (_R) لهذه الموافقة">➕ اضافة استكمال</button>
-                ${ins ? `<button type="button" data-hi-edit-patient="${esc(p.id)}" class="hia-chip" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️ ${(p.insurance_number && p.usufruct_law) ? 'تعديل' : 'إدخال'} بيانات التأمين</button>` : ''}</div></td>
+                ${ins ? `<button type="button" data-hi-edit-patient="${esc(p.id)}" class="hia-chip" style="background:#fff;color:#334155;border-color:#cbd5e1">✏️ ${(p.insurance_number && lawOf(a)) ? 'تعديل' : 'إدخال'} بيانات التأمين</button>` : ''}</div></td>
             </tr>`;
         }).join('');
         const pager = pages > 1 ? `<div style="display:flex;gap:6px;justify-content:center;align-items:center;margin-top:12px;flex-wrap:wrap">
@@ -1344,7 +1361,7 @@
         const data = rows.map(a => ({
             'المريض': safe(a.patients?.name || ''), 'رقم المريض': a.patient_id, 'الرقم القومي': safe(a.patients?.national_id || ''), 'رقم الموافقة': safe(a.approval_number), 'نوع الموافقة': extOf(a.approval_number).isExt ? 'استكمال R' + extOf(a.approval_number).n : 'أصلية', 'الموافقة الأصلية': safe(extOf(a.approval_number).base),
             'الحالة': STATUS_AR[effStatus(a)], 'تاريخ الإصدار': a.issue_date, 'تاريخ الانتهاء': a.expiry_date,
-            'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? (a.patients?.usufruct_law || '') : ''), 'الوصف': safe(a.description || ''), 'الفرع': safe(branchOf(a) || 'بدون فرع'),
+            'الرقم التأميني': safe(isIns(a.patients) ? (a.patients?.insurance_number || '') : ''), 'قانون الانتفاع': safe(isIns(a.patients) ? lawOf(a) : ''), 'الوصف': safe(a.description || ''), 'الفرع': safe(branchOf(a) || 'بدون فرع'),
             'سُجّلت بواسطة': safe((a.created_by && L.users[String(a.created_by)]) || ''), 'وقت التسجيل (القاهرة)': a.created_at ? AUD.cairoTime(a.created_at) : '',
             'آخر تعديل بواسطة': safe((a.last_edited_by && L.users[String(a.last_edited_by)]) || ''), 'وقت آخر تعديل (القاهرة)': a.last_edited_at ? AUD.cairoTime(a.last_edited_at) : ''
         }));

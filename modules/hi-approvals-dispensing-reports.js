@@ -85,7 +85,7 @@
         let truncated = false;
         try {
             if (currentReportType === 'approvals') {
-                let url = `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,description,diagnosis,patients(name,national_id,insurance_number,usufruct_law),profiles(full_name)`;
+                let url = `${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,description,diagnosis,usufruct_law,patients(name,national_id,insurance_number,usufruct_law),profiles(full_name)`;
                 if (status === 'expired') url += `&or=(status.eq.expired,expiry_date.lt.${today()})`;       // date-based: the stored status can lag
                 else if (status === 'active') url += `&status=eq.active&expiry_date=gte.${today()}`;
                 else if (status !== 'all') url += `&status=eq.${encodeURIComponent(status)}`;
@@ -97,7 +97,7 @@
                 try { r = await getCapped(url); }
                 catch (e) {                                       // diagnosis column not created yet (hi_workflow_v6.sql) → report without it
                     if (!/diagnosis|42703/i.test(String(e?.response?.data?.code || '') + String(e?.response?.data?.message || e?.message || ''))) throw e;
-                    r = await getCapped(url.replace('description,diagnosis,', 'description,'));
+                    r = await getCapped(url.replace('description,diagnosis,usufruct_law,', 'description,'));
                 }
                 truncated = r.truncated;
                 results = r.rows.map(a => ({
@@ -107,7 +107,7 @@
                     'تاريخ الإصدار':     a.issue_date,
                     'تاريخ الانتهاء':    a.expiry_date,
                     'الرقم التأميني':    a.patients?.insurance_number || '',
-                    'قانون الانتفاع':    a.patients?.usufruct_law || '',
+                    'قانون الانتفاع':    a.usufruct_law || a.patients?.usufruct_law || '',
                     'الحالة':            a.status === 'sent_to_insurance' ? 'أُرسلت للتأمين' : ((a.status === 'expired' || (a.expiry_date && a.expiry_date < today())) ? 'منتهية' : 'سارية'),
                     'التشخيص':           a.diagnosis || '',
                     'الوصف':             a.description || '',

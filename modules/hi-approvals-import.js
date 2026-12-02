@@ -5,7 +5,8 @@
  * WHAT IT READS from the insurer's Excel (sheet 1, header in row 1) — nothing else is used:
  *   A «رقم الخطاب»        → approvals.approval_number   (full number, e.g. 2026-3147B00061071651)
  *   B «الرقم القومى»      → looked up in patients.national_id; the PATIENT'S id goes to approvals.patient_id (never the national id)
- *   D «قانون الانتفاع»    → patients.usufruct_law  (filled when empty, CORRECTED when different — the Excel is the more reliable source)
+ *   D «قانون الانتفاع»    → approvals.usufruct_law of EACH approval row (v29: the law belongs to the approval; an earlier approval keeps the law it was printed with).
+ *                           patients.usufruct_law is only FILLED when empty (new patients get it at creation) and is never overwritten; a different value is reported, not changed.
  *   E «تاريخ القرار»      → approvals.issue_date
  *   H «الفرع»             → approvals.branch       (same canonical spelling as the add-approval screen: «فرع القاهره» = «فرع القاهرة»)
  *   I «تفاصيل»            → approvals.description
@@ -180,17 +181,17 @@
             const cur = a.laws.get(r.law); if (!cur || (r.issue || '') > cur) a.laws.set(r.law, r.issue || '');
             byPatient.set(r.nid, a);
         });
-        const lawChanges = [], lawConflicts = [];
+        const lawChanges = [], lawConflicts = [], lawDiffs = [];
         byPatient.forEach(({ patient, laws }) => {
             const sorted = [...laws.entries()].sort((a, b) => (b[1] || '').localeCompare(a[1] || ''));
             const want = sorted[0][0], have = clean(patient.usufruct_law);
             if (sorted.length > 1) lawConflicts.push({ patient, laws: sorted.map(x => x[0]), used: want });
             if (patient._new) { patient.usufruct_law = want; return; }
-            if (have !== want) lawChanges.push({ patientId: patient.id, name: patient.name, nid: normalizeNid(patient.national_id), from: have, to: want, kind: have ? 'correct' : 'fill' });
+            if (have !== want) { const c = { patientId: patient.id, name: patient.name, nid: normalizeNid(patient.national_id), from: have, to: want, kind: have ? 'diff' : 'fill' }; (have ? lawDiffs : lawChanges).push(c); }   // v29: a different law is reported only — never overwrites the patient
         });
         const reactivate = [...new Map(rows.filter(r => r.patient && r.patient.is_active === false && r.nid.length === 14).map(r => [r.patient.id, r.patient])).values()];
         const newPatients = [...stubs.values()].filter(p => rows.some(r => r.patient === p && r.status === 'new'));
-        return { rows, lawChanges, lawConflicts, newPatients, reactivate };
+        return { rows, lawChanges, lawDiffs, lawConflicts, newPatients, reactivate };
     }
 
     /* ══════════════════ commit ══════════════════ */
@@ -256,10 +257,16 @@
             const nowExisting = new Set((await fetchIn('approvals', 'approval_number', okRows.map(r => r.number), 'approval_number')).map(a => String(a.approval_number).trim().toUpperCase()));
             const todo = okRows.filter(r => { if (nowExisting.has(r.number)) { result.skippedDup++; r.status = 'duplicate'; return false; } return true; });
             const today = localISO(), uid = userId();
-            const body = r => { const expiry = expiryFor(r.issue, S.dur); return { patient_id: r.patient.id, approval_number: r.number, issue_date: r.issue, expiry_date: expiry, description: r.desc || null, branch: r.branch || null, status: expiry < today ? 'expired' : 'active', created_by: uid }; };
+            const body = r => { const expiry = expiryFor(r.issue, S.dur); return { patient_id: r.patient.id, approval_number: r.number, issue_date: r.issue, expiry_date: expiry, description: r.desc || null, branch: r.branch || null, ...(S.lawCol !== false && r.law ? { usufruct_law: r.law } : {}), status: expiry < today ? 'expired' : 'active', created_by: uid }; };   // v29: the law of the file row goes on the approval (the DB trigger fills the patient's law when the file has none)
             const post = async (rows) => {
-                const r = await axios.post(`${REST}/approvals?select=id,approval_number`, rows.map(body), { headers: { ...hdrs(), Prefer: 'return=representation' } });
-                return Array.isArray(r.data) ? r.data.length : 0;
+                const send = async () => (await axios.post(`${REST}/approvals?select=id,approval_number`, rows.map(body), { headers: { ...hdrs(), Prefer: 'return=representation' } })).data;
+                let d;
+                try { d = await send(); }
+                catch (e) {                                           // approvals.usufruct_law not created yet (sql/09_approval_level_law.sql) → save without it, once
+                    if (S.lawCol !== false && /usufruct_law/i.test(String(errMsg(e)) + JSON.stringify(e?.response?.data || ''))) { S.lawCol = false; toast('⚠ عمود قانون الانتفاع غير موجود في approvals — حُفظت الموافقات بدونه. نفّذ sql/09_approval_level_law.sql', 'error'); d = await send(); }
+                    else throw e;
+                }
+                return Array.isArray(d) ? d.length : 0;
             };
             for (const part of chunk(todo, 50)) {
                 try {
@@ -302,7 +309,7 @@
         const wb = XLSX.utils.book_new();
         const rows = S.plan.rows.map(r => ({ 'سطر الملف': r.line, 'الحالة': STATUS_LABEL[r.status] || r.status, 'رقم الخطاب': safe(r.number || clean(r.rawNumber)), 'الرقم القومي': r.nid || clean(r.rawNid), 'اسم المريض (Excel)': safe(r.excelName), 'اسم المريض (النظام)': safe(r.newPatient ? '(مريض جديد)' : (r.patient?.name || '')), 'قانون الانتفاع': safe(r.law), 'تاريخ القرار': r.issue, 'الفرع': safe(r.branch), 'التفاصيل': safe(r.desc), 'ملاحظات': r.problems.join(' / ') }));
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'الصفوف');
-        const laws = S.plan.lawChanges.map(c => ({ 'رقم المريض': c.patientId, 'الاسم': safe(c.name), 'الرقم القومي': c.nid, 'النوع': c.kind === 'fill' ? 'إدخال (كان فارغًا)' : 'تصحيح', 'القيمة السابقة': safe(c.from), 'القيمة من Excel': safe(c.to) }));
+        const laws = [...S.plan.lawChanges, ...(S.plan.lawDiffs || [])].map(c => ({ 'رقم المريض': c.patientId, 'الاسم': safe(c.name), 'الرقم القومي': c.nid, 'النوع': c.kind === 'fill' ? 'إدخال في المريض (كان فارغًا)' : 'اختلاف عن المريض — لم يُغيَّر', 'القيمة السابقة': safe(c.from), 'القيمة من Excel': safe(c.to) }));
         if (laws.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(laws), 'قانون الانتفاع');
         XLSX.writeFile(wb, `approvals_import_report_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.xlsx`);
     }
@@ -347,7 +354,7 @@
         const pick = r => S.filter === 'all' ? true : S.filter === 'duplicate' ? (r.status === 'duplicate' || r.status === 'dupfile') : S.filter === 'react' ? (r.patient && p.reactivate.includes(r.patient)) : S.filter === 'newpatient' ? (r.newPatient && (r.status === 'new' || r.status === 'saved')) : S.filter === 'nopatient' ? (r.status === 'nopatient' || r.status === 'ambiguous') : S.filter === 'invalid' ? (r.status === 'invalid' || r.status === 'failed') : r.status === S.filter;
         let table = '';
         if (p && S.filter === 'law') {
-            table = p.lawChanges.length ? `<table><thead><tr><th>#</th><th>المريض</th><th>الرقم القومي</th><th>النوع</th><th>القيمة الحالية</th><th>القيمة من Excel</th></tr></thead><tbody>${p.lawChanges.map((c, i) => `<tr><td>${i + 1}</td><td>${esc(c.name)}</td><td>${esc(c.nid)}</td><td>${c.kind === 'fill' ? 'إدخال' : '<b style="color:#b45309">تصحيح</b>'}</td><td>${esc(c.from || '—')}</td><td><b>${esc(c.to)}</b></td></tr>`).join('')}</tbody></table>` : '<div style="padding:12px;color:#64748b">كل قوانين الانتفاع مطابقة لملف Excel ✔</div>';
+            table = (p.lawChanges.length || (p.lawDiffs || []).length) ? `<table><thead><tr><th>#</th><th>المريض</th><th>الرقم القومي</th><th>النوع</th><th>القيمة الحالية</th><th>القيمة من Excel</th></tr></thead><tbody>${[...p.lawChanges, ...(p.lawDiffs || [])].map((c, i) => `<tr><td>${i + 1}</td><td>${esc(c.name)}</td><td>${esc(c.nid)}</td><td>${c.kind === 'fill' ? 'إدخال في المريض' : '<b style="color:#b45309">اختلاف — يُسجَّل على الموافقة فقط</b>'}</td><td>${esc(c.from || '—')}</td><td><b>${esc(c.to)}</b></td></tr>`).join('')}</tbody></table>` : '<div style="padding:12px;color:#64748b">كل قوانين الانتفاع مطابقة لملف Excel ✔</div>';
             if (p.lawConflicts.length) table += `<div style="padding:8px;color:#b45309;font-size:13px">⚠ ${p.lawConflicts.length} مريض لهم قانونان مختلفان داخل الملف نفسه — اعتُمد قانون أحدث قرار.</div>`;
         } else if (p) {
             const shown = p.rows.filter(pick), cap = 600;

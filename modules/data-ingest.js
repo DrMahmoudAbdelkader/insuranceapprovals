@@ -1121,9 +1121,6 @@
             await loadCats();
             const wb = await readWorkbook(file);
             const catByName = new Map(_cats.map(c => [clean(c.category_name).toLowerCase(), c.id]));
-            // The "Needs price" / "Download list" exports label the four core columns with CORE_CATS labels (Health insurance, State fund, UHIA, Economy),
-            // which are not necessarily the financial_categories.category_name values: accept those labels too, matched to their fixed ids.
-            CORE_CATS.forEach(k => { const key = k.label.toLowerCase(); if (!catByName.has(key)) catByName.set(key, k.id); });
             const parsed = parsePriceWorkbook(wb);
             if (!parsed.items.length) throw new Error(`No services found in ${file.name}. Use the "Download list" or "Full price review sheet" file: it needs a "Service name" column and either a "Type" column or sheets named Lab, Pathology, Scan, Intervention Radiology, Medication.`);
             // 1. create the services of the IR / Medication rows that are not in the catalog yet

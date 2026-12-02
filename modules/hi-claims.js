@@ -63,7 +63,7 @@
  *     (allocated atomically by the DB: rpc/allocate_final_invoice_serials)
  *   - cover letter redesigned: grouped by patient.usufruct_law ("قانون الانتفاع"), max 30 rows per cover,
  *     columns = name, national id, approval no., insurance no., law, final-invoice serial, net value, branch
- *   - patients.insurance_number / patients.usufruct_law are read from the patients table
+ *   - patients.insurance_number is read from the patients table; usufruct_law is read from approvals.usufruct_law (v29), the patient's law is only a fallback for an approval with none
  *     (see sql/insurance_claim_migration.sql)
  */
 
@@ -515,7 +515,7 @@
             const dxb = ev.target.closest && ev.target.closest('[data-hi-edit-dx]');
             if (dxb) { editDiagnosis(dxb.dataset.hiEditDx); return; }
             const ed = ev.target.closest && ev.target.closest('[data-hi-edit-patient]');
-            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: () => searchApprovalsForClaim() });
+            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { await fillLawFromPatient(ed.dataset.hiEditPatient); searchApprovalsForClaim(); } });
         });
         $('claimHiddenNote')?.addEventListener('click', ev => { if (ev.target.closest('[data-show-active]')) { V.includeActive = true; $('claimIncludeActive').checked = true; renderClaimsView(); } });
     }
@@ -626,7 +626,7 @@
                     description: approval?.description || '',
                     diagnosis: dxOf(approval?.diagnosis),
                     insurance_number: patient?.insurance_number || '',
-                    usufruct_law: patient?.usufruct_law || '',
+                    usufruct_law: approval?.usufruct_law || patient?.usufruct_law || '',      // v29: the approval's own law first
                     branch: branchOf(approval?.branch),
                     total_value: totalValue,
                     net_total: totals.net,
@@ -1567,7 +1567,7 @@
             const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
             return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
                 patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
-                insurance_number: pt.insurance_number || '', usufruct_law: pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
+                insurance_number: pt.insurance_number || '', usufruct_law: ap.usufruct_law || pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
                 purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, isExpired: false, status: '', status_class: '' };
         });
         applyAsOf(list, asOf);
@@ -3311,14 +3311,26 @@
     // approvals.branch → the printed branch: official spelling when it is one of the known branches, as typed otherwise, «غير محدد» when empty
     const branchOf = v => { const t = String(v || '').replace(/\s+/g, ' ').trim(); return t ? (_KNOWN_BR.get(_brKey(t)) || t) : BRANCH_NAME; };   // no branch recorded → falls back to «فرع القاهرة» so every printed approval has a branch
     let BR_READY = true;                        // approvals.branch exists (sql/hi_approval_branch.sql)
+    let LAW_READY = true;                       // approvals.usufruct_law exists (sql/09_approval_level_law.sql) — the law is read from the APPROVAL, the patient's law is only the fallback
+    // v29 — the usufruct law belongs to the approval. The patient dialog still edits the PATIENT's law; this copies it only onto that patient's approvals that have NO law yet
+    // (an approval that already carries a law — e.g. one already in a sent claim — is never touched).
+    async function fillLawFromPatient(patientId) {
+        try {
+            const h = window.getHeaders ? window.getHeaders() : {};
+            const pr = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=usufruct_law&id=eq.${encodeURIComponent(patientId)}&limit=1`, { headers: h });
+            const law = String(pr.data?.[0]?.usufruct_law || '').trim(); if (!law) return;
+            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(patientId)}&or=(usufruct_law.is.null,usufruct_law.eq.)`, { usufruct_law: law }, { headers: { ...h, 'Content-Type': 'application/json', Prefer: 'return=minimal' } });
+        } catch (e) { console.warn('law fill skipped', e?.message); }
+    }
     async function fetchApprovalRows(ids) {
         for (;;) {
-            const cols = 'id,approval_number,issue_date,expiry_date,patient_id,status,description' + (DX_READY ? ',diagnosis' : '') + (BR_READY ? ',branch' : '');
+            const cols = 'id,approval_number,issue_date,expiry_date,patient_id,status,description' + (DX_READY ? ',diagnosis' : '') + (BR_READY ? ',branch' : '') + (LAW_READY ? ',usufruct_law' : '');
             try { return await U.fetchIn('approvals', 'id', ids, cols); }
             catch (e) {
                 const m = String(e?.response?.data?.message || e?.message || '');
                 const bad = e?.response?.data?.code === '42703' || e?.response?.status === 400;
                 if (bad) {
+                    if (LAW_READY && /usufruct_law/i.test(m)) { LAW_READY = false; try { window.showToast('⚠ عمود قانون الانتفاع غير موجود في جدول approvals — يُقرأ من المريض مؤقتًا. نفّذ sql/09_approval_level_law.sql', 'error'); } catch (_) {} continue; }
                     if (BR_READY && (/branch/i.test(m) || !/diagnosis/i.test(m))) { BR_READY = false; try { window.showToast('⚠ عمود «الفرع» غير موجود في جدول approvals — كل الموافقات ستُطبع «'+BRANCH_NAME+'». نفّذ sql/01_approvals_branch_schema.sql', 'error'); } catch (_) {} continue; }
                     if (DX_READY) { DX_READY = false; continue; }
                 }
