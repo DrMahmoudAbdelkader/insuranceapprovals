@@ -365,6 +365,8 @@
             const notes = pick(r, ['Notes', 'ملاحظات']);   // Excel turns notes like "13/9" into date serials: ignore those
             // National ID: the file's own column, else the code→ID workbook, else the code itself when it is a national ID.
             let nid = cleanNid(pick(r, ['National_ID_Number', 'National_ID']));
+            // The pharmacy system writes truncated / corrupt IDs (e.g. 5311271): an all-digit ID that is not 14 digits is never trusted.
+            if (nid && /^\d+$/.test(nid) && !/^[23]\d{13}$/.test(nid)) nid = null;
             if (!nid && codeMap && codeMap.has(code)) { nid = codeMap.get(code); viaMap++; }
             else if (!nid && /^[23]\d{13}$/.test(code)) { nid = code; viaCode++; }
             if (!nid) {
@@ -430,6 +432,7 @@
     let _source = 'LAB', _pharmacy = null, _pharmacyPicked = false, _fileName = '', _title = '', _parsed = null, _summary = null;
     const CODEMAP_KEY = 'ingest_code_map_v1';
     let _codeMap = loadCodeMap(), _codeMapInfo = null;
+    let _namesPlan = null, _namesRun = null, _namesFrom = '2026-10-01', _namesAll = false;
     // A map kept in this browser can go stale and reintroduce wrong IDs: show when it was loaded.
     (function () { try { const m = JSON.parse(localStorage.getItem(CODEMAP_KEY + '_meta') || 'null'); if (m && _codeMap.size) _codeMapInfo = `Saved map: ${m.info}, loaded ${String(m.at).slice(0, 10)}. A map older than the latest pharmacy export can be wrong: reload it or clear it.`; } catch (e) { /* ignore */ } })();
     let _check = null, _chkTok = 0;     // result of the "already in the database?" check for the file in the preview
@@ -604,7 +607,7 @@
             for (const r of grid.slice(1)) {
                 const code = codeText(r[ci]); if (!code) continue;
                 rowsRead++;
-                const nid = cleanNid(r[ni]); if (!nid) { noId++; continue; }
+                const nid = cleanNid(r[ni]); if (!nid || (/^\d+$/.test(nid) && !/^[23]\d{13}$/.test(nid))) { noId++; continue; }
                 if (found.has(code) && found.get(code) !== nid) { conflicts++; continue; }
                 found.set(code, nid);
             }
@@ -627,7 +630,9 @@
                 }
             }
             if (!r.map.size) { _msg = { type: 'error', text: 'No code + national ID columns found in ' + file.name + '. The sheet needs one column with the pharmacy patient code and one with the national ID (header "Code" and "National ID" works best).' }; return render(); }
-            let added = 0; r.map.forEach((v, k) => { if (_codeMap.get(k) !== v) { _codeMap.set(k, v); added++; } });
+            // REPLACE, not merge: entries of an older (wrong) mapping must not survive a new load.
+            let added = 0; r.map.forEach((v, k) => { if (_codeMap.get(k) !== v) added++; });
+            _codeMap = new Map(r.map);
             saveCodeMap(file.name);
             _codeMapInfo = `${file.name}: ${fmt(r.map.size)} codes read, ${fmt(added)} new or changed.` + (r.conflicts ? ` ${fmt(r.conflicts)} codes had two different IDs (first kept).` : '') + (r.noId ? ` ${fmt(r.noId)} rows without ID ignored.` : '');
             _msg = null;
@@ -684,6 +689,95 @@
             _msg = { type: 'error', text: 'Could not load the reference file: ' + ((d && (d.message || d.hint)) || e.message || e) + (d && d.code === 'PGRST202' ? ' (run 04_checkpoints_and_mapping.sql first)' : '') };
         }
         _busy = false; render();
+    };
+    /**
+     * REFRESH PATIENT NAMES ON SAVED PHARMACY BILLS.
+     * The store exports lose Arabic ("?"), so bills saved from them have no patient name. The item-level dispensing file
+     * (Patient ID, Patient Name, Date, Pharmacy ...) does carry names. This reads it, keeps only the three pharmacies
+     * (Inpatient / Daycare / Outpatient) from the chosen date, and writes the name of each code onto the SAVED bills of that
+     * pharmacy + code since that date. Nothing is deleted and no bill value, code or date changes: the file has no bill
+     * values (most item lines have no unit price), so the bills themselves cannot be replaced from it.
+     * Two steps: choose the file (shows the plan) → Apply.
+     */
+    const PH_KEY_OF = (v) => { const t = clean(v); const p = PHARMACIES.find(x => x.key.toLowerCase() === t.toLowerCase() || x.hint.test(t)); return p ? p.key : null; };
+    const EMPTY_NAME = /^[?\s.*]*$/;
+    window._ingNamesOpt = (k, v) => { if (k === 'from') _namesFrom = v || '2026-10-01'; else _namesAll = !!v; _namesPlan = null; render(); };
+    window._ingNamesFile = async function (file) {
+        if (!file || _busy) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can do this.' }; return render(); }
+        const from = _namesFrom;
+        _busy = true; _namesPlan = null; _namesRun = null; _msg = { type: 'warn', text: 'Reading ' + file.name + ' (a large file takes a minute)…' }; render();
+        try {
+            const wb = await readWorkbook(file);
+            const sn = wb.SheetNames.find(n => /^dispensings$/i.test(n)) || wb.SheetNames[0];
+            const grid = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: '', raw: true });
+            const head = (grid[0] || []).map(normHeader);
+            const ix = (re) => head.findIndex(h => re.test(h));
+            const ci = ix(/^(patientid|patientcode|code|الكود)$/), nm = ix(/^(patientname|name|الاسم|العميل)$/), pi = ix(/^(pharmacy|الصيدليه|الصيدلية)$/), di = ix(/^date$/);
+            if (ci < 0 || nm < 0 || pi < 0 || di < 0) throw new Error('Needs the columns Patient ID, Patient Name, Pharmacy and Date in the first row.');
+            const by = new Map(); const st = { rows: 0, before: 0, otherPharmacy: 0, noCode: 0, noName: 0 };
+            for (let i = 1; i < grid.length; i++) {
+                const r = grid[i]; st.rows++;
+                const day = (toTs(r[di]) || '').slice(0, 10);
+                if (!day || day < from) { st.before++; continue; }
+                const ph = PH_KEY_OF(r[pi]); if (!ph) { st.otherPharmacy++; continue; }
+                const code = codeText(r[ci]); if (!code || /^0+$/.test(code)) { st.noCode++; continue; }
+                const name = cleanName(r[nm]); if (!name) { st.noName++; continue; }
+                const k = ph + '|' + code; let m = by.get(k); if (!m) { m = new Map(); by.set(k, m); }
+                m.set(name, (m.get(name) || 0) + 1);
+            }
+            const fileName = new Map([...by.entries()].map(([k, m]) => [k, [...m.entries()].sort((a, b) => b[1] - a[1])[0][0]]));
+            _msg = { type: 'warn', text: 'Reading the saved bills since ' + from + '…' }; render();
+            const rows = await fetchAll(`pharmacy_bills?select=pharmacy,patient_code,patient_name,total_value&bill_ts=gte.${from}T00:00:00&order=bill_key.asc`);
+            const pairs = new Map();
+            rows.forEach(b => {
+                const k = clean(b.pharmacy).toUpperCase() + '|' + clean(b.patient_code);
+                const o = pairs.get(k) || { bills: 0, value: 0, empty: 0, differ: 0 }; o.bills++; o.value += Number(b.total_value) || 0;
+                const cur = clean(b.patient_name);
+                if (!cur || EMPTY_NAME.test(cur)) o.empty++; else if (fileName.has(k) && cur !== fileName.get(k)) o.differ++;
+                pairs.set(k, o);
+            });
+            const targets = [], unmatched = []; let toUpdate = 0, already = 0, noMatchBills = 0, noMatchValue = 0;
+            pairs.forEach((o, k) => {
+                const name = fileName.get(k);
+                if (!name) { noMatchBills += o.bills; noMatchValue += o.value; unmatched.push({ key: k, ...o }); return; }
+                const n = _namesAll ? o.empty + o.differ : o.empty;
+                if (n > 0) { targets.push({ key: k, name, bills: n }); toUpdate += n; } else already += o.bills;
+            });
+            _namesPlan = { file: file.name, from, overwrite: _namesAll, st, fileCodes: fileName.size, dbBills: rows.length, dbPairs: pairs.size, targets, toUpdate, already, noMatchBills, noMatchValue, unmatched };
+            _msg = null;
+        } catch (e) {
+            const d = e.response && e.response.data;
+            _msg = { type: 'error', text: 'Could not read the names: ' + ((d && (d.message || d.hint)) || e.message || e) };
+        }
+        _busy = false; render();
+    };
+    window._ingNamesApply = async function () {
+        const pl = _namesPlan; if (!pl || _busy) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can do this.' }; return render(); }
+        _busy = true; _msg = null; _namesRun = { done: 0, total: pl.targets.length, fail: 0, firstError: '' }; render();
+        const orFilter = pl.overwrite ? '' : '&or=(patient_name.is.null,patient_name.eq.,patient_name.like.*%3F*)';
+        for (let i = 0; i < pl.targets.length; i += 8) {
+            await Promise.all(pl.targets.slice(i, i + 8).map(async (t) => {
+                const [ph, code] = [t.key.slice(0, t.key.indexOf('|')), t.key.slice(t.key.indexOf('|') + 1)];
+                try {
+                    await axios.patch(`${SUPABASE_URL}/rest/v1/pharmacy_bills?pharmacy=eq.${encodeURIComponent(ph)}&patient_code=eq.${encodeURIComponent(code)}&bill_ts=gte.${pl.from}T00:00:00${orFilter}`,
+                        { patient_name: t.name }, { headers: headers({ 'Content-Type': 'application/json', Prefer: 'return=minimal' }) });
+                } catch (e) { _namesRun.fail++; if (!_namesRun.firstError) { const d = e.response && e.response.data; _namesRun.firstError = (d && (d.message || d.hint)) || e.message || String(e); } }
+                _namesRun.done++;
+            }));
+            if ((i / 8) % 5 === 0) render();
+        }
+        const r = _namesRun;
+        _msg = r.fail ? { type: 'warn', text: `${fmt(r.done - r.fail)} of ${fmt(r.total)} pharmacy+code groups updated, ${fmt(r.fail)} failed. First error: ${r.firstError}` }
+                      : { type: 'ok', text: `Names written on about ${fmt(pl.toUpdate)} saved bills (${fmt(r.total)} pharmacy+code groups). Values, codes and dates were not touched.` };
+        _namesPlan = null; _busy = false; render();
+    };
+    window._ingNamesUnmatchedExport = function () {
+        const pl = _namesPlan; if (!pl || !pl.unmatched.length) return;
+        const rows = pl.unmatched.sort((a, b) => b.value - a.value).map(u => ({ Pharmacy: u.key.split('|')[0], Code: u.key.split('|').slice(1).join('|'), Bills: u.bills, 'Value EGP': Math.round(u.value * 100) / 100 }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Bills without a name in file');
+        XLSX.writeFile(wb, 'saved_bills_codes_not_in_names_file.xlsx');
     };
     window._ingMissingCodesExport = function () {
         const list = (_parsed && _parsed.missing) || []; if (!list.length) return;
@@ -1523,8 +1617,17 @@
     };
     const ico = (n, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ''}"/></svg>`;
     const dropzone = (kind, title, hint, accept, disabled, icon, compact) => `<label class="ing-drop${compact ? ' compact' : ''}${disabled ? ' is-disabled' : ''}" ondragenter="this.classList.add('is-over')" ondragleave="this.classList.remove('is-over')" ondrop="this.classList.remove('is-over')"><input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"><span class="ing-drop-ico">${ico(icon || 'upload', 22)}</span><span><span class="ing-drop-t">${title}</span><br><span class="ing-drop-h">${hint}</span></span></label>`;
+    const namesBox = () => {
+        const pl = _namesPlan, run = _namesRun;
+        const plan = pl ? `<div class="ing-note" style="margin-top:10px;background:#f9fafb"><div><b>${esc(pl.file)}</b>: ${fmt(pl.st.rows)} lines read · ${fmt(pl.fileCodes)} pharmacy+code names from ${esc(pl.from)} (${fmt(pl.st.before)} lines before that date, ${fmt(pl.st.otherPharmacy)} from other pharmacies such as Delivery, ${fmt(pl.st.noCode)} without a code, ${fmt(pl.st.noName)} without a name were ignored)</div>
+            <div style="margin-top:6px">Saved bills since ${esc(pl.from)}: <b>${fmt(pl.dbBills)}</b> in ${fmt(pl.dbPairs)} pharmacy+code groups.<br><b>${fmt(pl.toUpdate)} bills will get a name</b> (${fmt(pl.targets.length)} groups) · ${fmt(pl.already)} already have it · <span ${pl.noMatchBills ? 'style="color:#b45309"' : ''}>${fmt(pl.noMatchBills)} bills (${fmt2(pl.noMatchValue)} EGP) have a code that is not in the file</span>${pl.unmatched.length ? ` <button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingNamesUnmatchedExport()">Download those codes</button>` : ''}</div>
+            <div class="ing-row" style="margin-top:8px"><button class="ing-btn ing-btn-primary ing-btn-sm" onclick="_ingNamesApply()" ${_busy || !pl.toUpdate ? 'disabled' : ''}>Write ${fmt(pl.toUpdate)} names</button></div></div>` : '';
+        const prog = run && _busy ? `<div class="ing-dim" style="margin-top:8px">Writing… ${fmt(run.done)} / ${fmt(run.total)} groups${run.fail ? ', ' + fmt(run.fail) + ' failed' : ''}</div>` : '';
+        return `<div style="margin-top:10px;border-top:1px solid #e5e7eb;padding-top:10px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>Refresh patient names on saved bills</b><div class="ing-dim">Takes the item-level dispensing file (Patient ID, Patient Name, Date, Pharmacy), keeps Inpatient / Daycare / Outpatient from the date below, and writes each code's name onto its saved bills. Bill values, codes and dates are not changed and nothing is deleted. Shows a plan first.</div>
+            <div class="ing-row" style="margin-top:6px;gap:10px"><label>From <input type="date" value="${esc(_namesFrom)}" onchange="_ingNamesOpt('from', this.value)" ${_busy ? 'disabled' : ''}></label><label><input type="checkbox" ${_namesAll ? 'checked' : ''} onchange="_ingNamesOpt('all', this.checked)" ${_busy ? 'disabled' : ''}> also replace names that are already there and differ</label></div></div>${fileBtn('names', 'Choose names file', '.xlsx,.xls', _busy || !canWrite())}</div>${plan}${prog}</div>`;
+    };
     const fileBtn = (kind, label, accept, disabled) => `<label class="ing-btn ing-btn-ghost ing-btn-sm ing-filebtn${disabled ? ' is-disabled' : ''}">${ico('file', 14)} ${label}<input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"></label>`;
-    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, ref: window._ingRefFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
+    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, ref: window._ingRefFile, names: window._ingNamesFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
     const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
     const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
@@ -1542,6 +1645,7 @@
                 <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
                 ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
                 ${_source === 'PHARM' ? `<div class="ing-row" style="justify-content:space-between;margin-top:10px;border-top:1px solid #e5e7eb;padding-top:10px"><div style="max-width:640px"><b>Pharmacy dispensing export (item-level) → code reference</b><div class="ing-dim">The file with Patient ID, National ID and Patient Name per dispensed item. Saves the pharmacy's own code → ID table so wrong saved links can be detected. Adds no bills.</div></div>${fileBtn('ref', 'Load reference file', '.xlsx,.xls', _busy || !canWrite())}</div>` : ''}
+                ${_source === 'PHARM' ? namesBox() : ''}
             </div>`;
         const drop = dropzone('upload', 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
         let preview = '';
