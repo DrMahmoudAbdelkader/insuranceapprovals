@@ -310,7 +310,28 @@
     /** Name from the export: the system writes Arabic as "?", so a name made only of ? . * is no name. */
     function cleanName(v) { const n = clean(v); return !n || /^[?\s.*]+$/.test(n) ? null : n; }
 
+    /**
+     * Finds an optional column by header name, else (store export saved with "?" headers) by its CONTENT.
+     * Used for the STORE column (BCONN-CLI2, F1-PHARMACY3-DA ...) and the bill STATUS column, which were ignored before:
+     * a file mixing stores was saved wholesale under the pharmacy picked in the dropdown.
+     */
+    function findOptCol(rows, nameRe, contentTest) {
+        if (!rows.length) return null;
+        const keys = Object.keys(rows[0]);
+        const byName = keys.find(k => nameRe.test(normHeader(k)));
+        if (byName) return byName;
+        const sample = rows.slice(0, 300);
+        return keys.find(k => /^__col\d+$/.test(k) && (() => {
+            const vals = sample.map(r => r[k]).filter(v => typeof v === 'string' && v.trim() !== '');
+            return vals.length >= sample.length * 0.8 && contentTest(vals, k);
+        })()) || null;
+    }
+    const STORE_RE = /^(BCONN|F\d+-|CENTRAL|[A-Z0-9]+-(PHARM|CLI|DA|OP|IP))/i;
+
     function parsePharmacy(rows, pharmacy, title, codeMap) {
+        const storeKey = findOptCol(rows, /^(store|storename|storecode|stock|المخزن|مخزن)$/, (vals) => vals.filter(v => STORE_RE.test(v.trim())).length >= vals.length * 0.8);
+        const statusKey = findOptCol(rows, /^(status|billstatus|state|الحاله|الحالة|حاله)$/, (vals, k) => k !== storeKey && new Set(vals.map(v => v.trim())).size <= 8 && !vals.some(v => STORE_RE.test(v.trim())) && !vals.some(v => /^[?\s.*]+$/.test(v) === false && /\d{3,}/.test(v)));
+        const stores = new Map(), statuses = new Map();
         const bills = [], seen = new Set(), dupRows = [], noCodeRows = [], zeroRows = [], missing = new Map();
         let viaMap = 0, viaCode = 0;
         let skipped = 0, noCode = 0, noCodeValue = 0, dupInFile = 0, dupInFileValue = 0;
@@ -325,7 +346,11 @@
             if (!ts || value == null) { skipped++; continue; }
             const v2 = Math.round(value * 100) / 100;
             const items = toNum(pick(r, ['number_of_items_in_the_bill', 'ع.أصناف']));
-            const label = clean(pick(r, ['Pharamacy_Name', 'Pharmacy_Name'])) || titleLabel;
+            const storeVal = storeKey ? clean(r[storeKey]) : '';
+            const statusVal = statusKey ? clean(r[statusKey]) : '';
+            const label = storeVal || clean(pick(r, ['Pharamacy_Name', 'Pharmacy_Name'])) || titleLabel;
+            if (storeVal) { const o = stores.get(storeVal) || { bills: 0, value: 0 }; o.bills++; o.value += v2; stores.set(storeVal, o); }
+            if (statusVal) { const o = statuses.get(statusVal) || { bills: 0, value: 0 }; o.bills++; o.value += v2; statuses.set(statusVal, o); }
             const shaped = {
                 patient_code: code, patient_name: cleanName(pick(r, ['name', 'العميل'])),
                 bill_ts: ts, items: items ?? null, total_value: v2,
@@ -357,7 +382,8 @@
                 file_pharmacy_label: label || null,
             });
         }
-        return { bills, viaMap, viaCode, missing: [...missing.values()].sort((a, b) => b.value - a.value), skipped: skipped + noCode, noCode, noCodeValue, noCodeRows, zeroRows, dupInFile, dupInFileValue, dupRows, labels: Object.fromEntries(labels) };
+        const mapObj = (m) => Object.fromEntries([...m.entries()].sort((a, b) => b[1].bills - a[1].bills));
+        return { stores: mapObj(stores), statuses: mapObj(statuses), storeKey, statusKey, bills, viaMap, viaCode, missing: [...missing.values()].sort((a, b) => b.value - a.value), skipped: skipped + noCode, noCode, noCodeValue, noCodeRows, zeroRows, dupInFile, dupInFileValue, dupRows, labels: Object.fromEntries(labels) };
     }
 
     // ── Summaries shown before anything is written ──────────────────────────
@@ -387,7 +413,7 @@
             out.viaMap = parsed.viaMap || 0; out.viaCode = parsed.viaCode || 0;
             out.missingCodes = (parsed.missing || []).length;
             out.missingBills = out.noId; out.missingValue = (parsed.missing || []).reduce((t, m) => t + m.value, 0);
-            out.labels = parsed.labels;
+            out.labels = parsed.labels; out.stores = parsed.stores || {}; out.statuses = parsed.statuses || {};
             out.noCode = parsed.noCode || 0; out.noCodeValue = parsed.noCodeValue || 0;
             out.zeroRefunds = (parsed.zeroRows || []).length;
             out.dupValue = parsed.dupInFileValue || 0;
@@ -404,6 +430,8 @@
     let _source = 'LAB', _pharmacy = null, _pharmacyPicked = false, _fileName = '', _title = '', _parsed = null, _summary = null;
     const CODEMAP_KEY = 'ingest_code_map_v1';
     let _codeMap = loadCodeMap(), _codeMapInfo = null;
+    // A map kept in this browser can go stale and reintroduce wrong IDs: show when it was loaded.
+    (function () { try { const m = JSON.parse(localStorage.getItem(CODEMAP_KEY + '_meta') || 'null'); if (m && _codeMap.size) _codeMapInfo = `Saved map: ${m.info}, loaded ${String(m.at).slice(0, 10)}. A map older than the latest pharmacy export can be wrong: reload it or clear it.`; } catch (e) { /* ignore */ } })();
     let _check = null, _chkTok = 0;     // result of the "already in the database?" check for the file in the preview
     let _unlinked = null, _batches = null, _cats = null, _priceMsg = null;
     let _missing = null, _missLoading = false, _missLimit = 100, _missFilter = { type: 'ALL', q: '', only: 'incomplete' }, _prices = null;
@@ -550,7 +578,7 @@
     function loadCodeMap() {
         try { const a = JSON.parse(localStorage.getItem(CODEMAP_KEY) || '[]'); return new Map(a); } catch (e) { return new Map(); }
     }
-    function saveCodeMap() { try { localStorage.setItem(CODEMAP_KEY, JSON.stringify([...(_codeMap || new Map())])); } catch (e) { /* storage full or blocked: map lives for this session only */ } }
+    function saveCodeMap(info) { try { if (info) localStorage.setItem(CODEMAP_KEY + '_meta', JSON.stringify({ at: new Date().toISOString(), info })); localStorage.setItem(CODEMAP_KEY, JSON.stringify([...(_codeMap || new Map())])); } catch (e) { /* storage full or blocked: map lives for this session only */ } }
     const codeText = (v) => typeof v === 'number' ? String(Math.round(v)) : clean(v);
     /** Any sheet with a patient-code column and a national-ID column (found by header, else by content). */
     function parseCodeMap(wb) {
@@ -560,7 +588,7 @@
             if (grid.length < 2) continue;
             const head = (grid[0] || []).map(normHeader);
             let ni = head.findIndex(h => /^(nationalid|nationalidnumber|nationalidno|nid|الرقمالقومي|رقمقومي|الرقمالقومى)$/.test(h));
-            let ci = head.findIndex(h => /^(code|patientcode|pharmacycode|bconnectcode|bconnect|pharmacy|mrn|emrcode|emr|filenumber|الكود|كودالمريض|كود)$/.test(h));
+            let ci = head.findIndex(h => /^(code|patientcode|pharmacycode|patientid|bconnectcode|bconnect|pharmacy|mrn|emrcode|emr|filenumber|الكود|كودالمريض|كود)$/.test(h));
             const body = grid.slice(1, 400), width = Math.max(...grid.slice(0, 50).map(r => r.length));
             if (ni < 0) {   // by content: the column where most filled cells are 14 digits
                 let bestN = 0;
@@ -600,14 +628,63 @@
             }
             if (!r.map.size) { _msg = { type: 'error', text: 'No code + national ID columns found in ' + file.name + '. The sheet needs one column with the pharmacy patient code and one with the national ID (header "Code" and "National ID" works best).' }; return render(); }
             let added = 0; r.map.forEach((v, k) => { if (_codeMap.get(k) !== v) { _codeMap.set(k, v); added++; } });
-            saveCodeMap();
+            saveCodeMap(file.name);
             _codeMapInfo = `${file.name}: ${fmt(r.map.size)} codes read, ${fmt(added)} new or changed.` + (r.conflicts ? ` ${fmt(r.conflicts)} codes had two different IDs (first kept).` : '') + (r.noId ? ` ${fmt(r.noId)} rows without ID ignored.` : '');
             _msg = null;
             reparsePharmacy();
         } catch (e) { _msg = { type: 'error', text: 'Could not read the mapping file: ' + (e.message || e) }; }
         render();
     };
-    window._ingCodeMapClear = function () { _codeMap = new Map(); _codeMapInfo = null; saveCodeMap(); reparsePharmacy(); render(); };
+    window._ingCodeMapClear = function () { _codeMap = new Map(); _codeMapInfo = null; try { localStorage.removeItem(CODEMAP_KEY + '_meta'); } catch (e) { /* ignore */ } saveCodeMap(); reparsePharmacy(); render(); };
+    /**
+     * Item-level dispensing export (Patient ID, National ID, Patient Name, Item, Quantity, Unit_Value, Date, Time, Pharmacy).
+     * It carries the pharmacy system's own code → national ID + name for every patient, so it is the independent evidence
+     * that tells a wrong saved link from a right one. Saved in pharmacy_code_reference (rpc lk_load_code_reference) and read by
+     * the Leakage monitor's "ربط الأكواد" tab. It also refreshes the browser code map, replacing older IDs for the same codes.
+     * It adds NO bills: the values in this file are item prices, not bills.
+     */
+    window._ingRefFile = async function (file) {
+        if (!file || _busy) return;
+        if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can load this.' }; return render(); }
+        _busy = true; _msg = { type: 'warn', text: 'Reading ' + file.name + '…' }; render();
+        try {
+            const wb = await readWorkbook(file);
+            const grid = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '', raw: true });
+            const head = (grid[0] || []).map(normHeader);
+            const ix = (re) => head.findIndex(h => re.test(h));
+            const ci = ix(/^(patientid|patientcode|code|الكود)$/), ni = ix(/^(nationalid|nid|الرقمالقومي)$/), nm = ix(/^(patientname|name|الاسم|العميل)$/), pi = ix(/^(pharmacy|الصيدليه|الصيدلية)$/), di = ix(/^date$/);
+            if (ci < 0 || ni < 0) throw new Error('Needs the columns "Patient ID" and "National ID" in the first row.');
+            const by = new Map();
+            for (let i = 1; i < grid.length; i++) {
+                const r = grid[i]; const code = codeText(r[ci]); if (!code) continue;
+                const nidRaw = cleanNid(r[ni]) || '', name = nm >= 0 ? cleanName(r[nm]) : null, ph = pi >= 0 ? clean(r[pi]) : '';
+                const day = di >= 0 ? (toTs(r[di]) || '').slice(0, 10) : '';
+                let o = by.get(code); if (!o) { o = { code, nids: new Map(), names: new Map(), ph: new Set(), lines: 0, first: day, last: day }; by.set(code, o); }
+                o.lines++; if (nidRaw) o.nids.set(nidRaw, (o.nids.get(nidRaw) || 0) + 1); if (name) o.names.set(name, (o.names.get(name) || 0) + 1); if (ph) o.ph.add(ph);
+                if (day && (!o.first || day < o.first)) o.first = day; if (day && day > o.last) o.last = day;
+            }
+            const top = (m) => [...m.entries()].sort((a, b) => b[1] - a[1])[0];
+            const payload = [...by.values()].map(o => {
+                const valid = [...o.nids.entries()].filter(([k]) => /^[23]\d{13}$/.test(k)).sort((a, b) => b[1] - a[1])[0];
+                const any = top(o.nids), nmx = top(o.names);
+                return { code: o.code, nid: valid ? valid[0] : (any ? any[0] : ''), name: nmx ? nmx[0] : '', pharmacies: [...o.ph].sort().join(','), lines: o.lines, first: o.first || null, last: o.last || null };
+            });
+            let tot = { rows: 0, inserted: 0, updated: 0, without_valid_nid: 0 };
+            for (let i = 0; i < payload.length; i += 1500) {
+                const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/lk_load_code_reference`, { p_rows: payload.slice(i, i + 1500), p_file: file.name }, { headers: headers({ 'Content-Type': 'application/json' }) });
+                const d = r.data || {}; tot.rows += d.rows || 0; tot.inserted += d.inserted || 0; tot.updated += d.updated || 0; tot.without_valid_nid = d.without_valid_nid || tot.without_valid_nid;
+            }
+            let refreshed = 0;
+            payload.forEach(p => { if (/^[23]\d{13}$/.test(p.nid) && _codeMap.get(p.code) !== p.nid) { _codeMap.set(p.code, p.nid); refreshed++; } });
+            saveCodeMap(file.name + ' (pharmacy dispensing export)');
+            _wrongLinks = null;
+            _msg = { type: 'ok', text: `${file.name}: ${fmt(tot.rows)} pharmacy codes saved as reference (${fmt(tot.inserted)} new, ${fmt(tot.updated)} updated; ${fmt(payload.filter(p => !/^[23]\d{13}$/.test(p.nid)).length)} without a valid 14-digit ID). ${fmt(refreshed)} entries of the browser code map refreshed. Now open Leakage monitor → ربط الأكواد to see which saved links this contradicts.` };
+        } catch (e) {
+            const d = e.response && e.response.data;
+            _msg = { type: 'error', text: 'Could not load the reference file: ' + ((d && (d.message || d.hint)) || e.message || e) + (d && d.code === 'PGRST202' ? ' (run 04_checkpoints_and_mapping.sql first)' : '') };
+        }
+        _busy = false; render();
+    };
     window._ingMissingCodesExport = function () {
         const list = (_parsed && _parsed.missing) || []; if (!list.length) return;
         const scan = _source === 'RIS';
@@ -632,6 +709,16 @@
             all = all.concat(rows); off += rows.length;
         }
         return all;
+    }
+    /** Codes the database currently ties to the WRONG patient (v_lk_code_link, 04_checkpoints_and_mapping.sql). null = view not installed. */
+    let _wrongLinks = null;
+    async function loadWrongLinks(force) {
+        if (_wrongLinks && !force) return _wrongLinks;
+        try {
+            const rows = await fetchAll('v_lk_code_link?select=code,patient_name,suggested_name,n_rows&system=eq.BCONNECT&verdict=eq.WRONG_LINK&order=code.asc');
+            _wrongLinks = new Map(rows.map(r => [String(r.code), r]));
+        } catch (e) { _wrongLinks = null; }
+        return _wrongLinks;
     }
     const pharmDbKey = (code, ts, value) => `${code}|${ts}|${(Math.round(Number(value) * 100) / 100).toFixed(2)}`;
 
@@ -669,6 +756,11 @@
                 const have = new Set(ex.map(x => pharmDbKey(clean(x.patient_code), toTs(x.bill_ts), x.total_value)));
                 const isDup = (b) => have.has(pharmDbKey(b.patient_code, b.bill_ts, b.total_value));
                 res = { fresh: parsed.bills.filter(b => !isDup(b)), dups: parsed.bills.filter(isDup) };
+                const wl = await loadWrongLinks(true);
+                if (wl) {
+                    const seenC = new Set(); res.wrongCodes = [];
+                    parsed.bills.forEach(b => { if (wl.has(b.patient_code) && !seenC.has(b.patient_code)) { seenC.add(b.patient_code); res.wrongCodes.push(wl.get(b.patient_code)); } });
+                } else res.wrongCodes = null;
             }
             res.ok = true;
         } catch (e) {
@@ -1432,7 +1524,7 @@
     const ico = (n, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ''}"/></svg>`;
     const dropzone = (kind, title, hint, accept, disabled, icon, compact) => `<label class="ing-drop${compact ? ' compact' : ''}${disabled ? ' is-disabled' : ''}" ondragenter="this.classList.add('is-over')" ondragleave="this.classList.remove('is-over')" ondrop="this.classList.remove('is-over')"><input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"><span class="ing-drop-ico">${ico(icon || 'upload', 22)}</span><span><span class="ing-drop-t">${title}</span><br><span class="ing-drop-h">${hint}</span></span></label>`;
     const fileBtn = (kind, label, accept, disabled) => `<label class="ing-btn ing-btn-ghost ing-btn-sm ing-filebtn${disabled ? ' is-disabled' : ''}">${ico('file', 14)} ${label}<input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"></label>`;
-    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
+    window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, ref: window._ingRefFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
     const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
     const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
@@ -1449,6 +1541,7 @@
             <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Optional: pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Not needed for codes already mapped in the Review tab: after saving, each bill is linked to its patient through those saved mappings. Use it only to add new codes. This box is not for the bills file.'} Kept in this browser.</div></div>
                 <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
                 ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
+                ${_source === 'PHARM' ? `<div class="ing-row" style="justify-content:space-between;margin-top:10px;border-top:1px solid #e5e7eb;padding-top:10px"><div style="max-width:640px"><b>Pharmacy dispensing export (item-level) → code reference</b><div class="ing-dim">The file with Patient ID, National ID and Patient Name per dispensed item. Saves the pharmacy's own code → ID table so wrong saved links can be detected. Adds no bills.</div></div>${fileBtn('ref', 'Load reference file', '.xlsx,.xls', _busy || !canWrite())}</div>` : ''}
             </div>`;
         const drop = dropzone('upload', 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
         let preview = '';
@@ -1477,6 +1570,9 @@
             ${s.zeroRefunds ? `<div class="text-xs text-gray-600 mt-3">${fmt(s.zeroRefunds)} bills with value 0 are refunds and were ignored (listed in the download below).</div>` : ''}
             ${s.source === 'RIS' && s.portalRows ? `<div class="text-xs mt-3 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">HIS scan file: ${fmt(s.portalRows)} rows. National ID found for <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} (EMR code → patient). ${_hisMapInfo ? esc(_hisMapInfo) : ''}${s.noId ? ` <b>${fmt(s.missingCodes)}</b> EMR codes have no national ID in the mapping: <button class="underline" onclick="_ingMissingCodesExport()">download them</button>, run the mapping SQL (or load the HIS patients file above) and upload again.` : ''}</div>` : ''}
             ${s.source === 'RIS' && ck && ck.ok && ck.newServices && ck.newServices.length ? `<div class="text-xs text-indigo-700 mt-2"><b>${fmt(ck.newServices.length)}</b> service names are new to the catalog (e.g. ${ck.newServices.slice(0, 3).map(x => esc(x.name)).join(' · ')}). They are added on save and need prices in <b>Price lists</b>. <button class="underline" onclick="_ingNewServicesExport()">Download the list</button></div>` : ''}
+            ${s.source === 'PHARM' && Object.keys(s.stores || {}).length ? `<div class="text-xs mt-2 ${Object.keys(s.stores).length > 1 ? 'text-amber-700' : 'text-gray-600'}">Store column in the file: ${Object.entries(s.stores).map(([k, v]) => `<b>${esc(k)}</b> (${fmt(v.bills)} bills, EGP ${fmt(v.value)})`).join(' · ')}.${Object.keys(s.stores).length > 1 ? ' <b>More than one store is in this file but all of it will be saved as the pharmacy chosen above.</b> Split the file per store, or check that this is intended.' : ' Saved with each bill.'}</div>` : ''}
+            ${s.source === 'PHARM' && Object.keys(s.statuses || {}).length > 1 ? `<div class="text-xs text-amber-700 mt-2">Status column has several values: ${Object.entries(s.statuses).map(([k, v]) => `<b>${esc(k)}</b> (${fmt(v.bills)} bills, EGP ${fmt(v.value)})`).join(' · ')}. Only value 0 is treated as a refund; check that none of these statuses means cancelled / returned.</div>` : ''}
+            ${s.source === 'PHARM' && ck && ck.ok && ck.wrongCodes && ck.wrongCodes.length ? `<div class="text-xs text-red-700 mt-2"><b>${fmt(ck.wrongCodes.length)}</b> patient codes in this file are ALREADY tied to the wrong patient in the database (the pharmacy's own export says otherwise, e.g. ${ck.wrongCodes.slice(0, 2).map(w => esc(w.code + ': ' + (w.patient_name || '') + ' → ' + (w.suggested_name || ''))).join(' · ')}). Their bills will follow the wrong link. Fix them in Leakage monitor → <b>ربط الأكواد</b> first, then save.</div>` : ''}
             ${s.noCode ? `<div class="text-xs text-amber-700 mt-3">${fmt(s.noCode)} bills have no patient code (cash walk-ins) and cannot be linked to a patient, so they are not saved: EGP ${fmt2(s.noCodeValue)} in total. They are listed in the download below.</div>` : ''}
             ${s.source === 'PHARM' && s.rows ? `<div class="text-xs mt-2 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">National ID: <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} bills got one (${fmt(s.viaMap)} from the code→ID file, ${fmt(s.viaCode)} because the code is itself a national ID).${s.noId ? ` <b>${fmt(s.missingCodes)}</b> patient codes (${fmt(s.noId)} bills, EGP ${fmt2(s.missingValue)}) have no national ID: codes already linked by earlier uploads still link, the rest wait in <b>Review</b>. <button class="underline" onclick="_ingMissingCodesExport()">Download these codes</button>, fill the National ID column and load the sheet back above.` : ''}</div>` : ''}
             ${s.byDept ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
