@@ -2639,10 +2639,7 @@
                 </tfoot>
             </table>
             
-            ${_signOn ? sigFooter('final', approval.id) : `<div class="sigrow" style="margin-top: 15px; display: flex; justify-content: space-between; padding-top: 10px; font-size: 9px;">
-                <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">التوقيع</div>
-                <div style="width: 150px; text-align: center; border-top: 1px solid #000; padding-top: 3px;">ختم المؤسسة</div>
-            </div>`}
+            ${_signOn ? sigFooter('final4', approval.id) : `<div class="sigrow" style="margin-top: 30px; display: flex; gap: 10px; direction: rtl; padding: 0 40px; font-size: 9px; break-inside: avoid; page-break-inside: avoid;">${['موظف حسابات المرضى', 'مدير حسابات المرضى', 'مدير الشئون المالية والإدارية', 'يعتمد'].map(l => `<div style="flex: 1 1 0; min-width: 0; margin: 0 8%; padding-top: 3px; border-top: 1px solid #000; text-align: center; height: 60px; box-sizing: border-box;">${l}</div>`).join('')}</div>`}
         </div>`;
         
         return html;
@@ -3447,6 +3444,7 @@
     // signature row of the bills / covers (RTL: the first column is the rightmost). Stamp 30% smaller than before (270 / 210 → 189 / 147), signatures larger, all over their lines.
     //   inv   (detailed invoice) : signature = sig2 · institution stamp
     //   final (final invoice)    : stamp · sig2 (موظف حسابات المرضى) · sig1 (رئيس حسابات المرضى) · sig3 (مدير الشئون المالية والإدارية)
+    //   final4 (v27)             : the per-service-type final invoice only: موظف حسابات المرضى · مدير حسابات المرضى · مدير الشئون المالية والإدارية · يعتمد (stamp), one row, equal columns
     //   cover                    : same four as the final invoice, a little smaller so a 30-row cover still fits one landscape page
     function sigFooter(kind, seed) {
         const big = kind !== 'cover';
@@ -3457,6 +3455,8 @@
         const stamp = inkEl('st', TS, TS, seed, 9, { bottom: -12, rot: 8 });
         const cols = kind === 'inv'
             ? [col('التوقيع — موظف حسابات المرضى', sig('s2', 1)), col('ختم المؤسسة', stamp)]
+            : kind === 'final4'
+            ? [col('موظف حسابات المرضى', sig('s2', 1)), col('مدير حسابات المرضى', sig('s1', 4)), col('مدير الشئون المالية والإدارية', sig('s3', 7)), col('يعتمد', stamp)]
             : [col('ختم المؤسسة', stamp), col('موظف حسابات المرضى', sig('s2', 1)), col('رئيس حسابات المرضى', sig('s1', 4)), col('مدير الشئون المالية والإدارية', sig('s3', 7))];
         // the room the stamp needs is PADDING of the break-avoid row (not margin): if the row moves to the next page the whole stamp moves with it
         return `<div class="sigrow" style="display:flex;gap:10px;direction:rtl;padding:${R.above}px 40px ${Math.max(14, R.below)}px;margin-top:${big ? 30 : 16}px;break-inside:avoid;page-break-inside:avoid">${cols.join('')}</div>`;
