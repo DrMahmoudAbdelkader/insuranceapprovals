@@ -981,7 +981,7 @@
      *     and only a few thousand grouped rows travel. If the RPCs are not installed yet the old row-by-row path is used.
      *  2. the whole source bundle is cached in localStorage for 20 minutes (same day only): re-opening the module or reloading the page
      *     costs no request at all. «Refresh all sources» (or saving something) bypasses / clears the cache. */
-    const CACHE_KEY = 'claimsAudit.cache.v4', CACHE_TTL = 20 * 60 * 1000;
+    const CACHE_KEY = 'claimsAudit.cache.v5', CACHE_TTL = 20 * 60 * 1000;
     const cacheClear = () => { try { localStorage.removeItem(CACHE_KEY); } catch (_) { } };
     function cacheRead() { try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.today === localToday() && Date.now() - c.at < CACHE_TTL) return c; } catch (_) { } return null; }
     function cacheWrite(raw, R) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), today: localToday(), raw, R })); } catch (_) { cacheClear(); } }
@@ -1008,6 +1008,9 @@
                 breakdown: () => getAll('monthly_revenue_claimed_breakdown?select=period_month,bucket_name,claimed_amount&order=period_month.asc'),
                 sfdaily: () => getAll('audit_sf_service_daily?select=service_date,cat,value,value_main,pieces,receipts,patients&order=service_date.asc'),
                 sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
+                sfruns: () => getAll('audit_sf_ingest_log?select=*&order=run_at.desc').then(r => r.slice(0, 120)),
+                sfacts: () => getAll('audit_sf_ingest_actions?select=*&order=run_at.desc&run_at=gte.' + new Date(Date.now() - 30 * 864e5).toISOString()),
+                sftot: () => rpc('sf_ledger_totals', {}),
                 claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
                 pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
                 mv: () => getAll('audit_monthly_values?select=*&order=period_month.asc'),
@@ -1023,6 +1026,7 @@
         }
         const settings = mergeSettings(raw);
         D.sfDaily = R.sfdaily || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
+        D.sfRuns = R.sfruns || []; D.sfActs = R.sfacts || []; D.sfTot = R.sftot || [];
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
         D.mvRows = R.mv || []; D.mv = mvIndex(D.mvRows);
@@ -1078,7 +1082,7 @@
     const monthAr = k => { const [y, m] = String(k).split('-'); return `${['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'][Number(m)] || m} ${y}`; };
     const toast = (m, t) => (window.showToast ? window.showToast(m, t || 'info') : console.log(m));
     const tone = (gap, base) => { if (gap == null) return 'mute'; const a = Math.abs(gap), tol = Math.max(5000, 0.02 * Math.abs(base || 0)); return a <= tol ? 'ok' : a <= 3 * tol ? 'warn' : 'bad'; };
-    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false }, wl: { sub: 'match', payer: 'ALL', days: 14, cov: '', preview: null } };
+    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, sfmon: { site: 'all', run: null, days: 30 }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false }, wl: { sub: 'match', payer: 'ALL', days: 14, cov: '', preview: null } };
 
     const CSS = `
     .cau-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
@@ -1133,14 +1137,14 @@
 
     function paint() {
         const el = root(); if (!el) return; const D = state.D;
-        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['wl', 'قوائم الانتظار (مريض بمريض)'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
+        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['wl', 'قوائم الانتظار (مريض بمريض)'], ['sf', 'نفقة الدولة (SMC)'], ['sfmon', 'مراقبة المزامنة اليومية'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
         el.innerHTML = `<div class="hiu-page">
             <div class="hiu-head"><div><div class="hiu-title">مطابقة المطالبات بالإيرادات</div><div class="hiu-sub">Claims ⇄ Revenue audit — الإيراد = المطالب به + غير المطالب به (+ جهات الكاش)</div></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="hiu-btn hiu-btn-ghost" onclick="__ca.reload()" ${state.busy ? 'disabled' : ''}>↻ تحديث كل المصادر</button>${state.open.size ? `<button class="hiu-btn hiu-btn-ghost" onclick="__ca.drAll()">▴ إخفاء كل التفاصيل (${state.open.size})</button>` : ''}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.exportXlsx()" ${D ? '' : 'disabled'}>⬇ Excel</button></div></div>
             ${state.busy ? `<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">${esc(state.loadMsg || 'جاري التحميل...')}</div></div></div>` : D ? `
               ${migrationNotice(D)}${freshness(D)}
               <div class="cau-tabs">${tabs.map(([k, t]) => `<button class="hiu-chip ${state.tab === k ? 'active' : ''}" onclick="__ca.tab('${k}')">${t}</button>`).join('')}</div>
-              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'wl' ? viewWl(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
+              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'wl' ? viewWl(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'sfmon' ? viewSfMon(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
           </div>${state.linesModal ? linesModalHtml() : ''}`;
     }
     function migrationNotice(D) {
@@ -1313,6 +1317,60 @@
     }
 
     /* ───────── TAB 2 — State fund ───────── */
+    /** «مراقبة المزامنة اليومية»: what the daily workflow did (per site, per run, per receipt) and whether the dashboard equals the ledger */
+    function viewSfMon(D) {
+        const M = state.sfmon, runs = (D.sfRuns || []).filter(r => M.site === 'all' || (r.site || 'new') === M.site);
+        const SITE = { baseline: 'البيانات المُسلَّمة (baseline)', new: 'الموقع الجديد', old: 'الموقع القديم' };
+        const ACT = { new: ['جديدة', 'ok'], changed: ['معدّلة', 'warn'], removed: ['محذوفة', 'bad'], backfill: ['مُكمَّلة (غائبة عن البيانات الأولية)', 'info'] };
+        const tm = s => s ? new Date(s).toLocaleString('en-GB', { timeZone: 'Africa/Cairo', hour12: false }).slice(0, 17) : '—';
+        const n2 = v => v == null ? '—' : fmt(num(v)), kpi = (l, v, s2) => `<div class="hiu-kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
+        const missingTbl = D.errors && (D.errors.sfruns || D.errors.sfacts || D.errors.sftot);
+        let h = '';
+        if (missingTbl) h += notice('تعذّر تحميل بيانات المراقبة — شغّل <b dir="ltr">claims-audit-migration-v5-sync-monitor.sql</b> و <b dir="ltr">claims-audit-migration-v5b-two-sites.sql</b> مرة واحدة في Supabase.', 'warn');
+        // 1) health per site
+        const now = Date.now();
+        const health = ['new', 'old'].map(site => {
+            const r = (D.sfRuns || []).find(x => (x.site || 'new') === site && x.mode !== 'initial');
+            if (!r) return `<div class="hiu-card"><div class="hiu-h">${SITE[site]}</div>${notice('لم تُسجَّل أي مزامنة بعد لهذا الموقع.', 'warn')}</div>`;
+            const age = (now - new Date(r.run_at).getTime()) / 36e5, stale = age > 30, bad = r.status === 'failed' || r.verified === false;
+            const t = bad ? 'bad' : (stale || r.status === 'partial' || r.verified == null) ? 'warn' : 'ok';
+            return `<div class="hiu-card"><div class="hiu-h">${SITE[site]} ${B(bad ? 'يحتاج مراجعة' : t === 'ok' ? 'سليم' : 'تنبيه', t)}</div>
+              <div class="hiu-kpis">${kpi('آخر مزامنة', tm(r.run_at), `منذ ${age < 1 ? 'أقل من ساعة' : fmt(age) + ' ساعة'}${stale ? ' ⚠' : ''}`)}
+              ${kpi('الحالة', esc(r.status || 'ok'), r.error ? esc(r.error) : (r.reconcile ? 'مع مطابقة كل التبويبات' : ''))}
+              ${kpi('الداشبورد = الدفتر؟', r.verified === true ? '✔ مطابق' : r.verified === false ? '✘ فرق ' + fmt(r.verify_diff) : '—', r.verified == null ? 'لم يُفحص' : 'مجموع الفروق بالجنيه')}
+              ${kpi('جديد اليوم', n2(r.receipts_new) + ' فاتورة', n2(r.units_new) + ' وحدة · ' + n2(r.value_new) + ' ج')}</div></div>`;
+        }).join('');
+        h += `<div class="cau-grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">${health}</div>`;
+        // 2) ledger totals by origin
+        const T = D.sfTot || [], tot = T.reduce((o, x) => ({ r: o.r + num(x.receipts), l: o.l + num(x.lines), u: o.u + num(x.units), v: o.v + num(x.value) }), { r: 0, l: 0, u: 0, v: 0 });
+        h += `<div class="hiu-card"><div class="hiu-h">إجمالي الدفتر الآن حسب المصدر</div><div class="hiu-sub" style="margin-bottom:8px">البنود النشطة فقط (المحذوفة مستبعدة). الوحدات «—» = بيانات قديمة بلا كمية.</div>
+          <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>المصدر</th><th>فواتير</th><th>بنود</th><th>وحدات</th><th>القيمة</th></tr></thead><tbody>
+          ${T.map(x => `<tr><td>${esc(SITE[x.source_site] || x.source_site)}</td><td class="hiu-num">${n2(x.receipts)}</td><td class="hiu-num">${n2(x.lines)}</td><td class="hiu-num">${num(x.units_known) ? n2(x.units) : '—'}</td><td class="hiu-num">${n2(x.value)}</td></tr>`).join('') || '<tr><td colspan="5" class="hiu-empty">لا بيانات</td></tr>'}
+          <tr><td><b>الإجمالي</b></td><td class="hiu-num"><b>${fmt(tot.r)}</b></td><td class="hiu-num"><b>${fmt(tot.l)}</b></td><td class="hiu-num"><b>${fmt(tot.u)}</b></td><td class="hiu-num"><b>${fmt(tot.v)}</b></td></tr></tbody></table></div></div>`;
+        // 3) runs
+        const chips = [['all', 'الكل'], ['new', 'الموقع الجديد'], ['old', 'الموقع القديم']].map(([k, t]) => `<button class="hiu-chip ${M.site === k ? 'active' : ''}" onclick="__ca.monSite('${k}')">${t}</button>`).join('');
+        const rows = runs.map(r => {
+            const open = M.run === r.run_id + '|' + (r.site || 'new'), vb = r.verified === true ? B('✔ مطابق', 'ok') : r.verified === false ? B('✘ ' + fmt(r.verify_diff), 'bad') : B('—', 'mute');
+            const st = r.status === 'failed' ? B('فشل', 'bad') : r.status === 'partial' ? B('جزئي', 'warn') : B('تم', 'ok');
+            return `<tr style="cursor:pointer" onclick="__ca.monRun('${esc(r.run_id + '|' + (r.site || 'new'))}')"><td class="hiu-num">${tm(r.run_at)}</td><td>${esc(SITE[r.site || 'new'] || r.site)}${r.reconcile ? ' ' + B('مطابقة شاملة', 'info') : ''}</td><td>${esc(r.mode)}</td><td>${st}</td>
+              <td class="hiu-num">${n2(r.receipts_new)}</td><td class="hiu-num">${n2(r.receipts_changed)}</td><td class="hiu-num">${n2(r.receipts_removed)}</td><td class="hiu-num">${n2(r.receipts_backfill)}</td>
+              <td class="hiu-num">${n2(r.units_new)}</td><td class="hiu-num">${n2(r.units_changed)}</td><td class="hiu-num">${n2(r.units_removed)}</td>
+              <td class="hiu-num">${n2(r.value_new)}</td><td class="hiu-num">${r.value_changed_delta == null ? '—' : fmtS(num(r.value_changed_delta))}</td><td class="hiu-num">${n2(r.value_removed)}</td><td class="hiu-num">${n2(r.value_backfill)}</td><td>${vb}</td></tr>
+              ${open ? `<tr><td colspan="16">${runDetail(r)}</td></tr>` : ''}`;
+        }).join('');
+        h += `<div class="hiu-card"><div class="hiu-h">سجل المزامنات اليومية</div><div class="cau-tabs">${chips}</div><div class="hiu-sub" style="margin-bottom:8px">اضغط على أي صف لعرض الفواتير التي تغيّرت في تلك المزامنة والتحقق حسب التبويب.</div>
+          ${rows ? `<div class="hiu-twrap" style="max-height:60vh"><table class="hiu-table"><thead><tr><th rowspan="2">الوقت (القاهرة)</th><th rowspan="2">الموقع</th><th rowspan="2">النمط</th><th rowspan="2">الحالة</th>
+          <th colspan="4" style="text-align:center">فواتير</th><th colspan="3" style="text-align:center">وحدات</th><th colspan="4" style="text-align:center">قيمة (ج)</th><th rowspan="2">الداشبورد = الدفتر</th></tr>
+          <tr><th>جديدة</th><th>معدّلة</th><th>محذوفة</th><th>مُكمَّلة</th><th>جديدة</th><th>معدّلة</th><th>محذوفة</th><th>جديدة</th><th>فرق المعدّلة</th><th>محذوفة</th><th>مُكمَّلة</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="hiu-empty">لا توجد مزامنات مسجّلة بعد.</div>'}</div>`;
+        return h;
+        function runDetail(r) {
+            const acts = (D.sfActs || []).filter(a => String(a.run_id) === String(r.run_id) && (a.site || 'new') === (r.site || 'new'));
+            const cards = r.cards || {}, ck = Object.keys(cards).filter(k => !k.startsWith('_'));
+            const ctab = ck.length ? `<table class="hiu-table"><thead><tr><th>التبويب</th><th>فواتير الداشبورد</th><th>قيمتها</th><th>فواتير الدفتر</th><th>قيمتها</th><th>ناقصة من الدفتر</th><th>قيمة مختلفة</th></tr></thead><tbody>${ck.map(k => { const c = cards[k]; return `<tr><td>${esc(k)}</td><td class="hiu-num">${n2(c.dash_receipts)}</td><td class="hiu-num">${n2(c.dash_value)}</td><td class="hiu-num">${n2(c.ledger_receipts)}</td><td class="hiu-num">${n2(c.ledger_value)}</td><td class="hiu-num">${c.missing ? B(c.missing, 'bad') : '0'}</td><td class="hiu-num">${c.mismatched ? B(c.mismatched, 'bad') : '0'}</td></tr>`; }).join('')}</tbody></table>` : '<div class="hiu-sub">لم يُسجَّل تحقق لهذه المزامنة.</div>';
+            const atab = acts.length ? `<div class="hiu-twrap" style="max-height:40vh"><table class="hiu-table"><thead><tr><th>الفاتورة</th><th>القرار</th><th>التبويب</th><th>الإجراء</th><th>بنود</th><th>وحدات</th><th>قيمة قبل</th><th>قيمة بعد</th><th>ملاحظة</th></tr></thead><tbody>${acts.map(a => `<tr><td dir="ltr">${esc(a.receipt_id)}</td><td dir="ltr">${esc(a.decree_number || '')}</td><td>${esc(a.card_flag || '')}</td><td>${B((ACT[a.action] || [a.action])[0], (ACT[a.action] || [0, 'mute'])[1])}</td><td class="hiu-num">${n2(a.lines)}</td><td class="hiu-num">${n2(a.units)}</td><td class="hiu-num">${n2(a.value_before)}</td><td class="hiu-num">${n2(a.value_after)}</td><td>${esc(a.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="hiu-sub">لا فواتير تغيّرت في هذه المزامنة (أو أقدم من ٣٠ يوماً).</div>';
+            return `<div style="padding:8px">${r.error ? notice(esc(r.error), 'bad') : ''}<div class="hiu-h" style="font-size:13px">التحقق حسب التبويب</div>${ctab}<div class="hiu-h" style="font-size:13px;margin-top:10px">الفواتير المتأثرة (${acts.length})</div>${atab}</div>`;
+        }
+    }
     function viewSF(D) {
         const snaps = [...(D.snaps || [])].sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
         const bookmarklet = 'javascript:(' + encodeURIComponent('' + smcCollectorSource) + ')()';
@@ -1829,6 +1887,8 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
     }
 
     const A = {
+        monSite: v => { state.sfmon.site = v; state.sfmon.run = null; paint(); },
+        monRun: id => { state.sfmon.run = state.sfmon.run === id ? null : id; paint(); },
         tab: k => { if (!okLeave()) return; state.tab = k; paint(); },
         reload: guard(() => reload(true)),
         setAsOf: v => { state.asOf = v; paint(); },
