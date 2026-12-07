@@ -413,6 +413,11 @@
                     <span class="text-xs text-gray-600">يفحص كل الصرف غير المُطالَب به، ويعرض النتيجة والأدوية غير المصنفة (فموي/حقن) قبل أن يكتب أي شيء.</span>
                     <label class="flex items-center gap-2 text-xs w-full"><input type="checkbox" id="claimFeeNonMed"> <span>احتساب «كشف طبي 40» أيضًا لأيام العيادة الخارجية <b>بدون أدوية</b> (تحاليل / أشعة / مستلزمات فقط). الافتراضي: الكشف / الإشراف لأيام الصرف الدوائي فقط. يُقرأ عند «بحث» وعند «احتساب ومراجعة».</span></label>
                 </div>
+                <div class="flex flex-wrap items-center gap-3 p-3 rounded-xl border border-teal-300 bg-teal-50 mt-2">
+                    <span class="text-sm font-bold">🧪 مستلزمات الجلسات الوريدية (≈60) وأيام الإقامة (≈110) للصرف المسجَّل سابقًا</span>
+                    <button type="button" onclick="backfillConsumables()" class="bg-teal-600 text-white px-4 py-2 rounded-lg hover:bg-teal-700 font-bold">معاينة المستلزمات قبل التطبيق</button>
+                    <span class="text-xs text-gray-600">يعرض الأصناف بالضبط وعدد المرضى والموافقات قبل أي كتابة، ويستبعد الموافقات المُطالَب بها والقابلة للمطالبة.</span>
+                </div>
             </div>
 
             <div id="claimResultsWrap" class="bg-white rounded-2xl shadow p-6" dir="rtl">
@@ -2122,6 +2127,126 @@
         catch (e) { console.error(e); body().innerHTML = '<b style="color:#b91c1c">تعذر القراءة: ' + esc(U.errMsg(e)) + '</b> <button id="fbClose">إغلاق</button>'; $('fbClose').onclick = () => ov.remove(); }
     }
     window.backfillVisitFees = backfillVisitFees;
+
+    // ═══ v19 — automatic consumables for IV outpatient visits and inpatient stay days (preview first, nothing is written before «تطبيق») ═══
+    //  • an outpatient visit that needs the «إشراف طبي» fee (any IV / injectable drug, 40 + 75 = 115) and has NO consumables line that day gets the IV-session bundle (about 60 EGP)
+    //  • every day of an inpatient stay (stay_from .. the day before stay_to; a same-day stay counts as 1 day) with NO consumables line gets the inpatient daily bundle (about 110 EGP)
+    //  • never touches a claimed approval (any purchase already carries a claim) nor a claimable one (expired at the as-of date), never a refunded line, never a day outside the approval dates
+    //  • the bundles below are the ONLY place to change items / quantities; prices are read from service_items_backup.hi_price at run time
+    const CONS_TAG_IV = 'consumables:iv_visit', CONS_TAG_STAY = 'consumables:stay_day';
+    const CONS_IV = [[1328, 1], [1388, 1], [1291, 1], [1420, 2], [1419, 2], [1322, 2], [1382, 2], [1298, 1]];                              // cannula G18, IV set, cannula fixator, syringes 10/5 ml, plaster, gloves, extension line
+    const CONS_STAY = [[1388, 2], [1420, 3], [1419, 3], [1382, 6], [1291, 1], [1290, 2], [1484, 1], [1472, 1], [1421, 1], [1322, 1]];     // IV sets, syringes, gloves, fixator, steri-pad, bed sheet, diaper, 20 ml syringe, plaster
+    const isoAddDays = (d, n) => { const t = new Date(d + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+    function consumablesPlan(purchases, extraStays) {
+        const iso = v => /^\d{4}-\d{2}-\d{2}/.test(String(v || '')) ? String(v).slice(0, 10) : '';
+        const rows = purchases.map(p => ({ p, type: purchaseTypeName(p), name: String(purchaseItemName(p) || ''), date: iso(p.service_date), from: iso(p.stay_from), to: iso(p.stay_to) }));
+        const stays = (extraStays || []).slice(), own = [], inp = new Set();
+        rows.forEach(r => {
+            if (r.from && r.to && !COMPANION_RE.test(r.name)) { stays.push([r.from, r.to]); own.push([r.from, r.to]); }
+            if (r.date && (r.type === 'O.R' || (r.type === 'رسوم اقامه' && !(r.from && r.to)))) inp.add(r.date);
+        });
+        const inInp = d => inp.has(d) || stays.some(([f, t]) => d >= f && d <= t);
+        const iv = new Set(), have = new Set();
+        rows.forEach(r => {
+            if (!r.date) return;
+            if (r.type === 'Consumables') have.add(r.date);
+            if (r.type !== 'Medication' || FEE_NAME_RE.test(r.name) || inInp(r.date)) return;
+            const g = reportClassify(r.type, r.name, r.p.service_items_backup?.med_class);
+            const mr = medRoute(r.name, g, isCustomLine(r.p) ? null : r.p.service_items_backup);
+            if (mr.route === 'parenteral') iv.add(r.date);
+        });
+        const stay = new Set();
+        own.forEach(([f, t]) => { const end = t > f ? isoAddDays(t, -1) : f; for (let d = f, k = 0; d <= end && k < 400; d = isoAddDays(d, 1), k++) stay.add(d); });
+        return { iv, stay, have };
+    }
+    async function backfillConsumables() {
+        const headers = window.getHeaders ? window.getHeaders() : {};
+        let ov = $('consBackfill'); if (ov) ov.remove();
+        ov = document.createElement('div'); ov.id = 'consBackfill'; ov.dir = 'rtl';
+        ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9998;display:flex;align-items:center;justify-content:center;padding:16px';
+        ov.innerHTML = '<div style="background:#fff;border-radius:16px;max-width:1000px;width:100%;max-height:92vh;overflow:auto;padding:20px"><div id="cbBody">جاري قراءة الصرف… قد يستغرق دقيقة</div></div>';
+        document.body.appendChild(ov);
+        const body = () => $('cbBody');
+        const today = (U.localISODate ? U.localISODate() : new Date().toISOString().slice(0, 10));
+        const st = { asOf: today, exclClaimable: true, plans: [], prices: {}, names: {}, cnt: {}, rows: null, apRows: null, claimed: null, patientOf: {}, nameOf: {} };
+        const loadPrices = async () => {
+            const ids = [...new Set(CONS_IV.concat(CONS_STAY).map(x => x[0]))];
+            const r = await axios.get(`${SUPABASE_URL}/rest/v1/service_items_backup?select=id,item_name,hi_price,type_id&id=in.(${ids.join(',')})`, { headers });
+            (r.data || []).forEach(x => { st.prices[x.id] = Number(x.hi_price); st.names[x.id] = x.item_name; if (Number(x.type_id) !== 5) throw new Error('الصنف ' + x.id + ' ليس من فئة المستلزمات'); });
+            const miss = ids.filter(i => !(st.prices[i] > 0)); if (miss.length) throw new Error('أصناف بدون سعر أو غير موجودة في service_items_backup: ' + miss.join(', '));
+        };
+        const bundleTotal = b => U.round2(b.reduce((s, [id, q]) => s + st.prices[id] * q, 0));
+        const compute = async (reload) => {
+            if (reload) {
+                const url = () => `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,notes,${sib()}&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`;
+                st.rows = await fetchPurchasesRetry(url, headers);
+                st.claimed = new Set((await window.fetchAllPages(`${SUPABASE_URL}/rest/v1/purchases?select=approval_id&claim_id=not.is.null&order=approval_id.asc`, headers)).map(r => String(r.approval_id)));
+                const ids = [...new Set(st.rows.map(p => String(p.approval_id)))];
+                st.apRows = await fetchApprovalRows(ids); _patientStays = await loadPatientStays(st.apRows);
+                st.patientOf = {}; st.apRows.forEach(a => { st.patientOf[a.id] = a.patient_id; });
+                try { const pr = await U.fetchIn('patients', 'id', [...new Set(st.apRows.map(a => a.patient_id).filter(v => v != null))], 'id,name'); pr.forEach(p => { st.nameOf[p.id] = p.name; }); } catch (e) { console.warn('patient names unavailable', e?.message); }
+            }
+            const by = {}; st.rows.forEach(p => (by[p.approval_id] = by[p.approval_id] || []).push(p));
+            const apOf = {}; st.apRows.forEach(a => { apOf[a.id] = a; });
+            const patCons = {};                                                   // patient → dates that already have a consumables line on ANY of his open approvals
+            Object.keys(by).forEach(id => { const pid = st.patientOf[id]; by[id].forEach(p => { if (purchaseTypeName(p) === 'Consumables') { const d = String(p.service_date || '').slice(0, 10); (patCons[pid] = patCons[pid] || new Set()).add(d); } }); });
+            st.plans = []; st.cnt = { approvals: Object.keys(by).length, claimed: 0, claimable: 0, outFrame: 0, noFrame: 0 };
+            Object.keys(by).forEach(id => {
+                const a = apOf[id]; if (!a) return;
+                if (st.claimed.has(String(id))) { st.cnt.claimed++; return; }
+                if (st.exclClaimable && a.expiry_date && String(a.expiry_date).slice(0, 10) < st.asOf) { st.cnt.claimable++; return; }
+                const pid = a.patient_id, pl = consumablesPlan(by[id], _patientStays[pid] ? _patientStays[pid].filter(x => true) : []);
+                const lo = String(a.issue_date || '').slice(0, 10), hi = String(a.expiry_date || '').slice(0, 10);
+                const ok = d => { if (!pl.have.has(d) && !(patCons[pid] && patCons[pid].has(d))) { if ((lo && d < lo) || (hi && d > hi)) { st.cnt.outFrame++; return false; } return true; } return false; };
+                const ivD = [...pl.iv].filter(ok).sort(), stD = [...pl.stay].filter(ok).sort();
+                if (ivD.length || stD.length) st.plans.push({ id: Number(id), a, pid, ivD, stD });
+            });
+            st.plans.sort((x, y) => String(x.a.approval_number).localeCompare(String(y.a.approval_number)));
+        };
+        const lines = () => st.plans.flatMap(p => [].concat(
+            p.ivD.flatMap(d => CONS_IV.map(([i, q]) => ({ p, date: d, kind: 'IV', item: i, qty: q, price: st.prices[i], tag: CONS_TAG_IV }))),
+            p.stD.flatMap(d => CONS_STAY.map(([i, q]) => ({ p, date: d, kind: 'STAY', item: i, qty: q, price: st.prices[i], tag: CONS_TAG_STAY })))));
+        const render = () => {
+            const L = lines(), tot = U.round2(L.reduce((s, l) => s + l.qty * l.price, 0));
+            const nIv = st.plans.reduce((n, p) => n + p.ivD.length, 0), nSt = st.plans.reduce((n, p) => n + p.stD.length, 0);
+            const pats = new Set(st.plans.map(p => p.pid)).size;
+            const bt = (title, b) => `<div style="flex:1;min-width:300px"><b>${title}</b> — ${bundleTotal(b)} ج.م لكل يوم<table style="width:100%;font-size:12px;margin-top:4px;border-collapse:collapse">${b.map(([i, q]) => `<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:2px 4px">${esc(st.names[i] || i)}</td><td>${q} × ${st.prices[i]}</td><td>${U.round2(q * st.prices[i])}</td></tr>`).join('')}</table></div>`;
+            body().innerHTML = `<h3 style="font-weight:800;font-size:18px;margin-bottom:8px">مستلزمات الجلسات الوريدية وأيام الإقامة — معاينة قبل التطبيق</h3>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:13px;margin-bottom:8px">
+                <label>تاريخ الاستحقاق (as-of): <input type="date" id="cbAsOf" value="${st.asOf}" style="border:1px solid #cbd5e1;border-radius:6px;padding:2px 6px"></label>
+                <label><input type="checkbox" id="cbExcl" ${st.exclClaimable ? 'checked' : ''}> استبعاد الموافقات القابلة للمطالبة (المنتهية حتى هذا التاريخ)</label>
+                <button type="button" id="cbRecalc" style="background:#2563eb;color:#fff;border:0;border-radius:8px;padding:4px 12px;font-weight:700">إعادة الحساب</button></div>
+              <div style="line-height:2">مرضى: <b>${pats}</b> · موافقات ستتأثر: <b>${st.plans.length}</b> · أيام جلسة وريدية: <b>${nIv}</b> · أيام إقامة: <b>${nSt}</b> · أسطر ستُسجَّل: <b>${L.length}</b> · الإجمالي: <b>${tot} ج.م</b></div>
+              <div style="font-size:12px;color:#475569;line-height:1.9">موافقات مستبعدة: مُطالَب بها <b>${st.cnt.claimed}</b> · قابلة للمطالبة (منتهية) <b>${st.cnt.claimable}</b> · أيام خارج تواريخ الموافقة تم تجاهلها <b>${st.cnt.outFrame}</b></div>
+              <div style="display:flex;gap:16px;flex-wrap:wrap;margin:10px 0;padding:10px;border:1px solid #e2e8f0;border-radius:10px">${bt('حزمة الجلسة الوريدية (كشف 115)', CONS_IV)}${bt('حزمة يوم الإقامة', CONS_STAY)}</div>
+              <div style="max-height:40vh;overflow:auto;border:1px solid #e2e8f0;border-radius:10px"><table dir="rtl" style="width:100%;font-size:12px;border-collapse:collapse"><tr style="background:#f1f5f9;position:sticky;top:0"><th>الموافقة</th><th>المريض</th><th>جلسات وريدية (تواريخ)</th><th>أيام إقامة</th><th>ج.م</th></tr>
+              ${st.plans.map(p => { const v = U.round2(p.ivD.length * bundleTotal(CONS_IV) + p.stD.length * bundleTotal(CONS_STAY)); return `<tr style="border-bottom:1px solid #f1f5f9"><td dir="ltr">${esc(p.a.approval_number)}</td><td>${esc(st.nameOf[p.pid] || p.pid)}</td><td>${p.ivD.length ? p.ivD.length + ' : ' + esc(p.ivD.join(' ')) : '-'}</td><td>${p.stD.length ? p.stD.length + ' : ' + esc(p.stD[0] + ' → ' + p.stD[p.stD.length - 1]) : '-'}</td><td>${v}</td></tr>`; }).join('')}</table></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button type="button" id="cbApply" ${L.length ? '' : 'disabled'} style="background:#059669;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-weight:800">تطبيق وتسجيل ${L.length} سطر</button>
+                <button type="button" id="cbCsv" ${L.length ? '' : 'disabled'} style="background:#d97706;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-weight:700">⬇ تنزيل الأسطر بالتفصيل (CSV)</button>
+                <button type="button" id="cbClose" style="background:#e2e8f0;border:0;border-radius:8px;padding:8px 16px">إغلاق</button></div><div id="cbMsg" style="margin-top:10px;font-size:13px"></div>`;
+            $('cbClose').onclick = () => ov.remove();
+            $('cbRecalc').onclick = async () => { st.asOf = $('cbAsOf').value || today; st.exclClaimable = $('cbExcl').checked; await compute(false); render(); };
+            $('cbCsv').onclick = () => {
+                const cols = ['approval_number', 'patient', 'date', 'kind', 'item_id', 'item_name', 'qty', 'unit_price', 'line_total'], q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+                const data = L.map(l => ({ approval_number: l.p.a.approval_number, patient: st.nameOf[l.p.pid] || l.p.pid, date: l.date, kind: l.kind === 'IV' ? 'جلسة وريدية' : 'يوم إقامة', item_id: l.item, item_name: st.names[l.item], qty: l.qty, unit_price: l.price, line_total: U.round2(l.qty * l.price) }));
+                downloadBytes('\ufeff' + [cols.join(',')].concat(data.map(r => cols.map(c => q(r[c])).join(','))).join('\r\n'), `consumables_backfill_preview_${today}.csv`, 'text/csv;charset=utf-8');
+            };
+            $('cbApply').onclick = async () => {
+                if (!confirm(`سيُسجَّل ${L.length} سطر مستلزمات (${U.round2(tot)} ج.م) على ${st.plans.length} موافقة لـ ${pats} مريض. متابعة؟`)) return;
+                $('cbApply').disabled = true;
+                try {
+                    const uid = window.currentUser?.user?.id || null, failed = [];
+                    const rows = L.map(l => ({ approval_id: l.p.id, service_item_id: l.item, quantity: l.qty, unit_price: l.price, service_date: l.date, created_by: uid, notes: l.tag }));
+                    let added = 0; for (let i = 0; i < rows.length; i += 500) { added += await insertFeeRows(rows.slice(i, i + 500), headers, failed); $('cbMsg').textContent = `تم ${added} / ${rows.length}…`; }
+                    st.plans = [];
+                    $('cbMsg').innerHTML = `<b style="color:#047857">✔ تم تسجيل ${added} سطر مستلزمات. لن تتكرر عند إعادة التشغيل (اليوم الذي فيه مستلزمات لا يُضاف له شيء).</b>` + (failed.length ? `<div style="margin-top:8px;padding:8px;border:1px solid #f59e0b;background:#fffbeb;border-radius:10px"><b style="color:#b45309">⚠ ${failed.length} سطر رفضته قاعدة البيانات وتم تخطيه:</b><div style="max-height:160px;overflow:auto;font-size:12px" dir="ltr">${failed.slice(0, 200).map(f => esc(`${f.row.approval_id} ${f.row.service_date} item ${f.row.service_item_id}: ${f.error}`)).join('<br>')}</div></div>` : '');
+                } catch (e) { console.error(e); $('cbMsg').innerHTML = '<b style="color:#b91c1c">تعذر التطبيق: ' + esc(U.errMsg(e)) + '</b> — أعد المعاينة، لن يتكرر ما سُجّل.'; $('cbApply').disabled = false; }
+            };
+        };
+        try { await loadDiscountRules(); await loadRouteMap(); await loadPrices(); await compute(true); render(); }
+        catch (e) { console.error(e); body().innerHTML = '<b style="color:#b91c1c">تعذر القراءة: ' + esc(U.errMsg(e)) + '</b> <button id="cbClose">إغلاق</button>'; $('cbClose').onclick = () => ov.remove(); }
+    }
+    window.backfillConsumables = backfillConsumables;
 
     window.previewClaim = () => generateClaim(true);
 
