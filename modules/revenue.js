@@ -1324,16 +1324,21 @@ async function _revSelectRetry(query, run) {
                 return (a.category_name || '').trim().localeCompare((b.category_name || '').trim(), 'ar');
             });
 
+            // Deactivated categories (is_active = false) stay in `financialCategories` so old
+            // entries still resolve their name and the report filter can still find them, but
+            // they are NOT offered when creating a new entry / payslip.
+            const activeFinancialCategories = financialCategories.filter(c => c.is_active !== false);
+
             const catSelect = document.getElementById('revenueFinancialCategory');
             if (catSelect) {
                 catSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' + 
-                    financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
+                    activeFinancialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
             }
 
             const payslipCatSelect = document.getElementById('payslipFinancialCategory');
             if (payslipCatSelect) {
                 payslipCatSelect.innerHTML = '<option value="">اختر الفئة المالية</option>' +
-                    financialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
+                    activeFinancialCategories.map(c => `<option value="${c.id}">${c.category_name}</option>`).join('');
             }
 
             const reportCatSelect = document.getElementById('revenueReportFinancialCategory');
@@ -1788,7 +1793,21 @@ async function _revSelectRetry(query, run) {
                 }
                 document.getElementById('revenueDepartment').value = entry.department_id;
                 onMainDeptChange(); // shows/hides providing-dept & service-type sections for this dept
-                document.getElementById('revenueFinancialCategory').value = entry.financial_category_id;
+                {
+                    // An old entry may use a category that has since been deactivated: add it as a
+                    // temporary, clearly-marked option so the edit form doesn't blank it out.
+                    const catSel = document.getElementById('revenueFinancialCategory');
+                    catSel.querySelectorAll('option[data-inactive]').forEach(o => o.remove());
+                    if (entry.financial_category_id != null && !catSel.querySelector(`option[value="${entry.financial_category_id}"]`)) {
+                        const cat = financialCategories.find(c => String(c.id) === String(entry.financial_category_id));
+                        const opt = document.createElement('option');
+                        opt.value = entry.financial_category_id;
+                        opt.dataset.inactive = '1';
+                        opt.textContent = (cat?.category_name || entry.financial_category_id) + ' (غير مفعّلة)';
+                        catSel.appendChild(opt);
+                    }
+                    catSel.value = entry.financial_category_id;
+                }
                 // Satellite Daycare keeps its frozen category even when an older entry is opened for edit.
                 if (isSatelliteDaycareDept(departments.find(d => d.id === parseInt(entry.department_id)))) applySatelliteCategoryMode(true);
                 document.getElementById('revenueValue').value = entry.total_value;
@@ -3053,6 +3072,14 @@ async function _revSelectRetry(query, run) {
         }
         if (!departmentId) { window.showToast('الرجاء اختيار القسم الرئيسي', 'error'); return; }
         if (!financialCategoryId) { window.showToast('الرجاء اختيار الفئة المالية', 'error'); return; }
+        {
+            // Block deactivated categories for new entries; an edited old entry may keep its own.
+            const cat = financialCategories.find(c => String(c.id) === String(financialCategoryId));
+            const keptOnEdit = !!document.querySelector('#revenueFinancialCategory option[data-inactive]:checked');
+            if (cat && cat.is_active === false && !keptOnEdit) {
+                window.showToast('هذه الفئة المالية لم تعد مفعّلة، الرجاء اختيار فئة أخرى', 'error'); return;
+            }
+        }
         if (serviceTypeVisible) {
             if (!serviceType) { window.showToast('الرجاء اختيار نوع الخدمة المقدمة', 'error'); return; }
             if (serviceType === 'أخرى' && !serviceTypeOther) { window.showToast('الرجاء تحديد نوع الخدمة في حقل "أخرى"', 'error'); return; }
@@ -3650,6 +3677,9 @@ async function _revSelectRetry(query, run) {
 
         if (!patientId)       { window.showToast('الرجاء اختيار مريض', 'error'); return; }
         if (!financialCategoryId) { window.showToast('الرجاء اختيار الفئة المالية', 'error'); return; }
+        if (financialCategories.find(c => String(c.id) === String(financialCategoryId))?.is_active === false) {
+            window.showToast('هذه الفئة المالية لم تعد مفعّلة، الرجاء اختيار فئة أخرى', 'error'); return;
+        }
         if (!procedureType)   { window.showToast('الرجاء اختيار نوع الاجراء', 'error'); return; }
 
         // Doctor consultation — resolve the actual doctor name and fold it
@@ -4820,6 +4850,7 @@ async function _revSelectRetry(query, run) {
         }
         document.getElementById('revenueDepartment').value = '';
         document.getElementById('revenueSubDepartment').innerHTML = '<option value="">اختر القسم الرئيسي أولاً</option>';
+        document.querySelectorAll('#revenueFinancialCategory option[data-inactive]').forEach(o => o.remove());
         document.getElementById('revenueFinancialCategory').value = '';
         document.getElementById('revenueValue').value = '';
         document.getElementById('revenueNotes').value = '';
