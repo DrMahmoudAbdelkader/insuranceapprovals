@@ -220,6 +220,8 @@ async function _revSelectRetry(query, run) {
         if (deptId !== null && deptId !== undefined && deptId !== ''
             && SERVICE_TYPE_DEPT_IDS.includes(Number(deptId))) return true;
         if (!deptName) return false;
+        // The Economy department is being renamed to "Private Patients Department".
+        if (/private\s*patient/i.test(deptName)) return true;
         return SERVICE_TYPE_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
@@ -647,6 +649,9 @@ async function _revSelectRetry(query, run) {
     const ECONOMY_DEPT_KEYWORDS = ['الاقتصادي'];
     function isEconomyDept(deptName) {
         if (!deptName) return false;
+        // Old name "الاقتصادي" and the new name "Private Patients Department" (a typo'd
+        // "Departement" is tolerated too) both identify the same department.
+        if (/private\s*patient/i.test(deptName)) return true;
         return ECONOMY_DEPT_KEYWORDS.some(kw => deptName.includes(kw));
     }
 
@@ -4014,6 +4019,9 @@ async function _revSelectRetry(query, run) {
                     <button onclick="exportTreasuryPayslipsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
                         <i class="ri-file-excel-line"></i> تصدير Excel (حسب الفترة المحددة)
                     </button>
+                    <button id="trOpenReconBtn" type="button" onclick="window.openTreasuryRecon && window.openTreasuryRecon()" class="bg-sky-600 text-white px-4 py-2 rounded-lg text-sm">
+                        <i class="ri-scales-3-line"></i> مطابقة الخزينة مع الإيرادات
+                    </button>
                 </div>
 
                 <div id="payslipEditBox" class="hidden mb-4 p-4 bg-amber-50 border border-amber-300 rounded-xl">
@@ -5466,4 +5474,845 @@ async function _revSelectRetry(query, run) {
     } else {
         init();
     }
+})();
+
+/* ════════════════════════════════════════════════════════════════════════════
+ * TREASURY vs REVENUE RECONCILIATION  (2026-12)
+ * ────────────────────────────────────────────────────────────────────────────
+ * A stand-alone view — separate from the dashboard — that takes every treasury
+ * pay-in slip (treasury_payins, the "إيصالات الخزينة" tab) of a month and tries
+ * to find the revenue entry (revenue_entries) it belongs to.
+ *
+ * WHAT IT SHOWS
+ *   · treasury collected per month, broken down by category / procedure type /
+ *     department / day / weekday / user / patient / eligibility group / amount band;
+ *   · for every slip: is there a matching revenue entry?
+ *        - head-to-head  : same patient, same value (also 2+ entries that add up to
+ *                          the slip, or 2+ slips that add up to one entry)
+ *        - co-pay        : patient of a CO-PAY-ELIGIBLE financial category (everything
+ *                          except Private/Cash 2, State fund 4, HIO 1, UHIA 6) whose
+ *                          slip is only a share of the recorded service value
+ *        - date differs / value differs / both  (shown only in the hidden
+ *                          "matching breakdown" panel, exportable to Excel)
+ *        - absent from revenue;
+ *   · "what-if": the month's revenue as recorded vs. as it would be if the values
+ *     that are on treasury slips but absent from revenue were added to it;
+ *   · reverse check: cash revenue entries that have no treasury slip.
+ *
+ * WHAT IT CANNOT SEE (also printed inside the view)
+ *   · money collected by the treasury that was never meant to pass through the RCM
+ *     department to get a treasury pay-in slip;
+ *   · every service of the departments created AFTER "Satellite Daycare": they do not
+ *     pass through RCM, so they cannot be matched against this log.
+ *   The result is a screening tool: it must still be validated against the actual log
+ *   kept by the Treasury itself.
+ * ════════════════════════════════════════════════════════════════════════════ */
+(function () {
+    'use strict';
+    if (window.TreasuryRecon) return;   // already loaded
+
+    const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
+    const SLIPS_TABLE  = 'treasury_payins';
+
+    /* ───────────────────────── CONFIGURATION ───────────────────────── */
+    // Financial categories that are NOT eligible for a co-pay (the patient pays everything
+    // himself, or the state pays everything). 2 = Private/Cash, 4 = State fund, 1 = HIO,
+    // 6 = UHIA; 24 / 26 are the retired duplicates that were merged into 1 / 4.
+    // EVERY OTHER category is co-pay eligible.
+    const NOT_COPAY_ELIGIBLE_CAT_IDS = new Set([1, 2, 4, 6, 24, 26]);
+    const GOVT_CAT_IDS   = new Set([1, 4, 6, 24, 26]);
+    const CASH_CAT_ID    = 2;
+    const CASH_LABEL     = 'Cash - Private';
+    // Departments created AFTER this one do not pass through RCM (no treasury pay-in slip).
+    const OUT_OF_RCM_AFTER_DEPT_NAME = 'Satellite Daycare';
+    // Procedure types that are money movements, not services — there is no service entry to
+    // find in revenue for them, so they are excluded from matching by default (the user can
+    // switch each one back on in the view).
+    const DEFAULT_EXCLUDED_TYPES = ['دفعة تحت الحساب', 'تسوية الحساب', 'استرداد'];
+    const AMOUNT_TOL      = 0.01;     // EGP — two values this close are "the same"
+    const MAX_COMBINE     = 8;        // max number of entries/slips combined into one match
+    const MAX_WINDOW_DAYS = 10;       // data is always fetched ±10 days around the period
+    const TYPICAL_COPAY_PCTS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
+    const ALLOWED_ROLES   = ['admin', 'manager', 'supervisor'];
+
+    /* ───────────────────────── PURE ENGINE ───────────────────────── */
+    const E = {};
+    E.isCopayEligible = id => id != null && id !== '' && !NOT_COPAY_ELIGIBLE_CAT_IDS.has(Number(id));
+    E.dayDiff = (a, b) => Math.round((Date.parse(a + 'T00:00:00Z') - Date.parse(b + 'T00:00:00Z')) / 86400000);   // a - b
+    E.addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+    const near = (a, b) => Math.abs(a - b) <= AMOUNT_TOL;
+
+    // smallest-size subset (size >= minSize) of `items` ({v}) whose values add up to target
+    E.subsetSum = function (items, target, minSize, maxSize) {
+        const n = items.length;
+        const top = Math.min(maxSize || MAX_COMBINE, n);
+        for (let size = minSize; size <= top; size++) {
+            const pick = [];
+            const rec = (start, left, sum) => {
+                if (left === 0) return near(sum, target);
+                for (let i = start; i <= n - left; i++) {
+                    if (sum + items[i].v > target + AMOUNT_TOL) continue;       // values are positive → prune
+                    pick.push(i);
+                    if (rec(i + 1, left - 1, sum + items[i].v)) return true;
+                    pick.pop();
+                }
+                return false;
+            };
+            if (rec(0, size, 0)) return pick.map(i => items[i]);
+        }
+        return null;
+    };
+    const copayScore = ratio => Math.min(...TYPICAL_COPAY_PCTS.map(p => Math.abs(ratio * 100 - p)));
+
+    /* slips:   [{id, patient_id, revenue_date, amount, financial_category_id, status, main_department_id, procedure_type}]
+     * entries: [{id, patient_id, revenue_date, total_value, financial_category_id, department_id, sub_department_id, is_refunded}]
+     * opt:     { windowDays, satelliteDeptId, excludedTypes:Set }
+     * returns  { results: Map(slipId -> verdict), usedEntryIds:Set, directEntries:[…] }          */
+    E.match = function (slips, entries, opt) {
+        const W = Math.max(0, Math.min(MAX_WINDOW_DAYS, opt.windowDays == null ? 3 : opt.windowDays));
+        const excluded = opt.excludedTypes || new Set();
+        const out = new Map();
+        const used = new Set();
+
+        // revenue entries usable for matching: real direct (non-cross), non-refunded, positive value
+        const direct = entries.filter(e => {
+            if (e.is_refunded === true) return false;
+            if (!(Number(e.total_value) > 0)) return false;
+            if (e.sub_department_id && e.department_id !== e.sub_department_id) return false;
+            return !!e.patient_id;
+        }).map(e => ({ id: e.id, pid: String(e.patient_id), date: e.revenue_date, v: Number(e.total_value),
+                        cat: e.financial_category_id, dept: e.sub_department_id || e.department_id, raw: e }));
+        const entById = new Map(direct.map(e => [e.id, e]));
+
+        const byPatE = new Map();
+        direct.forEach(e => { if (!byPatE.has(e.pid)) byPatE.set(e.pid, []); byPatE.get(e.pid).push(e); });
+
+        // 1) pre-classification (no matching attempted)
+        const pool = [];
+        slips.forEach(s => {
+            const amount = Number(s.amount) || 0;
+            const base = { slip: s, amount, eligible: E.isCopayEligible(s.financial_category_id), entries: [], entryValue: 0 };
+            if (s.status === 'closed') { out.set(s.id, { ...base, status: 'closed', reason: 'Closed slip — never delivered to the treasury.' }); return; }
+            if (opt.satelliteDeptId != null && s.main_department_id != null && Number(s.main_department_id) > Number(opt.satelliteDeptId)) {
+                out.set(s.id, { ...base, status: 'out_of_scope', reason: 'Department created after Satellite Daycare — these services do not pass through RCM, so they cannot be matched.' }); return;
+            }
+            if (excluded.has(s.procedure_type)) {
+                out.set(s.id, { ...base, status: 'excluded_type', reason: 'Procedure type "' + s.procedure_type + '" is a money movement (advance / settlement / refund), not a service — excluded from matching.' }); return;
+            }
+            if (!s.patient_id) { out.set(s.id, { ...base, status: 'absent', reason: 'Slip has no patient — nothing to match against.' }); return; }
+            pool.push({ ...base, id: s.id, pid: String(s.patient_id), date: s.revenue_date, a: amount, cat: s.financial_category_id });
+        });
+
+        // 2) per-patient matching, strongest evidence first
+        const byPatS = new Map();
+        pool.forEach(s => { if (!byPatS.has(s.pid)) byPatS.set(s.pid, []); byPatS.get(s.pid).push(s); });
+
+        const finish = (s, status, kind, ents, extra) => {
+            const evalue = ents.reduce((t, e) => t + e.v, 0);
+            ents.forEach(e => used.add(e.id));
+            const nearest = ents.slice().sort((x, y) => Math.abs(E.dayDiff(s.date, x.date)) - Math.abs(E.dayDiff(s.date, y.date)))[0];
+            out.set(s.id, {
+                slip: s.slip, amount: s.a, eligible: s.eligible, status, kind,
+                entries: ents.map(e => ({ id: e.id, date: e.date, value: e.v, cat: e.cat, dept: e.dept })),
+                entryValue: evalue,
+                valueDiff: s.a - evalue,
+                ratio: evalue > 0 ? s.a / evalue : null,
+                dateDiff: nearest ? E.dayDiff(s.date, nearest.date) : null,
+                ...extra,
+            });
+        };
+        const pending = list => list.filter(s => !out.has(s.id));
+
+        byPatS.forEach((S, pid) => {
+            const En = byPatE.get(pid) || [];
+            const free = () => En.filter(e => !used.has(e.id));
+            S.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : y.a - x.a));
+
+            // A — same day, same value, 1 slip ↔ 1 entry
+            pending(S).forEach(s => {
+                const e = free().find(e => e.date === s.date && near(e.v, s.a));
+                if (e) finish(s, 'match_exact', 'single', [e], { reason: 'Same patient, same day, same value.' });
+            });
+            // B1 — same day, the slip equals the SUM of several entries
+            pending(S).forEach(s => {
+                const day = free().filter(e => e.date === s.date);
+                const sub = day.length > 1 ? E.subsetSum(day, s.a, 2) : null;
+                if (sub) finish(s, 'match_exact', 'entries_combined', sub, { reason: 'Slip value equals the sum of ' + sub.length + ' revenue entries of the same day.' });
+            });
+            // B2 — same day, SEVERAL slips add up to ONE entry (paid in instalments / split slips)
+            free().forEach(e => {
+                const day = pending(S).filter(s => s.date === e.date).map(s => ({ ...s, v: s.a }));
+                const sub = day.length > 1 ? E.subsetSum(day, e.v, 2) : null;
+                if (sub) sub.forEach(x => {
+                    const s = S.find(q => q.id === x.id);
+                    finish(s, 'match_exact', 'slips_combined', [e], { reason: sub.length + ' slips of the same day add up to this one revenue entry (#' + e.id + ', ' + e.v + ').', splitGroup: sub.map(q => q.id), valueDiff: 0, ratio: null });
+                });
+            });
+            // C — same day, co-pay: patient of an eligible category paid only a share of the service value
+            pending(S).filter(s => s.eligible).forEach(s => {
+                const day = free().filter(e => e.date === s.date && e.v > s.a + AMOUNT_TOL);
+                if (day.length) {
+                    const best = day.slice().sort((x, y) => copayScore(s.a / x.v) - copayScore(s.a / y.v))[0];
+                    finish(s, 'match_copay', 'single', [best], { reason: 'Co-pay-eligible category — slip is ' + (s.a / best.v * 100).toFixed(1) + '% of the recorded service value.' });
+                    return;
+                }
+                const all = free().filter(e => e.date === s.date);
+                const tot = all.reduce((t, e) => t + e.v, 0);
+                if (all.length > 1 && tot > s.a + AMOUNT_TOL) {
+                    finish(s, 'match_copay', 'entries_combined', all, { reason: 'Co-pay-eligible category — slip is ' + (s.a / tot * 100).toFixed(1) + '% of the same-day revenue (' + all.length + ' entries).' });
+                }
+            });
+            // D — same day, value differs (not explainable as co-pay)
+            pending(S).forEach(s => {
+                const day = free().filter(e => e.date === s.date);
+                if (!day.length) return;
+                const best = day.slice().sort((x, y) => Math.abs(x.v - s.a) - Math.abs(y.v - s.a))[0];
+                const higher = s.a > best.v;
+                finish(s, 'diff_value', 'single', [best], { reason: 'Same day, but treasury collected ' + (higher ? 'MORE' : 'LESS') + ' than the revenue entry' + (s.eligible || higher ? '' : ' (category is not co-pay eligible, so a partial value is not expected)') + '.' });
+            });
+            if (W > 0) {
+                const inWin = s => free().filter(e => { const d = Math.abs(E.dayDiff(s.date, e.date)); return d > 0 && d <= W; });
+                // E — other day, same value (or sum of same-day entries)
+                pending(S).forEach(s => {
+                    const c = inWin(s);
+                    const one = c.filter(e => near(e.v, s.a)).sort((x, y) => Math.abs(E.dayDiff(s.date, x.date)) - Math.abs(E.dayDiff(s.date, y.date)))[0];
+                    if (one) { finish(s, 'diff_date', 'single', [one], { reason: 'Same value, but recorded on a different day.' }); return; }
+                    const dates = [...new Set(c.map(e => e.date))].sort((x, y) => Math.abs(E.dayDiff(s.date, x)) - Math.abs(E.dayDiff(s.date, y)));
+                    for (const d of dates) {
+                        const same = c.filter(e => e.date === d);
+                        const sub = same.length > 1 ? E.subsetSum(same, s.a, 2) : null;
+                        if (sub) { finish(s, 'diff_date', 'entries_combined', sub, { reason: 'Slip equals the sum of ' + sub.length + ' entries recorded on another day.' }); return; }
+                    }
+                });
+                // F — other day AND co-pay share
+                pending(S).filter(s => s.eligible).forEach(s => {
+                    const c = inWin(s).filter(e => e.v > s.a + AMOUNT_TOL);
+                    if (!c.length) return;
+                    const best = c.slice().sort((x, y) => (Math.abs(E.dayDiff(s.date, x.date)) - Math.abs(E.dayDiff(s.date, y.date))) || (copayScore(s.a / x.v) - copayScore(s.a / y.v)))[0];
+                    finish(s, 'diff_both', 'copay', [best], { reason: 'Co-pay share (' + (s.a / best.v * 100).toFixed(1) + '%) of an entry recorded on a different day.', copayExplained: true });
+                });
+                // G — other day AND other value
+                pending(S).forEach(s => {
+                    const c = inWin(s);
+                    if (!c.length) return;
+                    const best = c.slice().sort((x, y) => (Math.abs(E.dayDiff(s.date, x.date)) - Math.abs(E.dayDiff(s.date, y.date))) || (Math.abs(x.v - s.a) - Math.abs(y.v - s.a)))[0];
+                    finish(s, 'diff_both', 'single', [best], { reason: 'Nearest entry of this patient (±' + W + ' days) — both the day and the value differ.' });
+                });
+            }
+            // leftovers — either revenue exists for the patient somewhere nearby, or nothing at all
+            pending(S).forEach(s => {
+                const any = En.length > 0;
+                const allUsed = En.length > 0 && En.every(e => used.has(e.id));
+                out.set(s.id, {
+                    slip: s.slip, amount: s.a, eligible: s.eligible, entries: [], entryValue: 0,
+                    status: any ? 'unresolved_patient' : 'absent',
+                    reason: any
+                        ? (allUsed ? 'All of this patient\'s revenue entries in the loaded period are already matched to other slips.'
+                                   : 'Patient has revenue entries in the loaded period, but none within ±' + W + ' days of this slip.')
+                        : 'No revenue entry exists for this patient in the loaded period.',
+                });
+            });
+        });
+
+        // 3) reverse check — cash revenue entries (category 2) that no slip accounts for
+        return { results: out, used, direct, entById };
+    };
+
+    E.NOT_RCM_NOTE = 'Not via RCM';
+    window.__TreasuryReconEngine = E;
+
+    /* ───────────────────────── UI / DATA LAYER ───────────────────────── */
+    const STATUS_META = {
+        match_exact:        { label: 'Matched — head to head',            color: '#16a34a', bg: 'bg-green-100 text-green-800',   bucket: 'exact'   },
+        match_copay:        { label: 'Matched — co-pay',                  color: '#0d9488', bg: 'bg-teal-100 text-teal-800',     bucket: 'copay'   },
+        diff_date:          { label: 'Date differs',                      color: '#f59e0b', bg: 'bg-amber-100 text-amber-800',   bucket: 'diff'    },
+        diff_value:         { label: 'Value differs',                     color: '#f97316', bg: 'bg-orange-100 text-orange-800', bucket: 'diff'    },
+        diff_both:          { label: 'Date & value differ',               color: '#ef4444', bg: 'bg-red-100 text-red-800',       bucket: 'diff'    },
+        unresolved_patient: { label: 'Patient has revenue — no match',    color: '#a855f7', bg: 'bg-purple-100 text-purple-800', bucket: 'unres'   },
+        absent:             { label: 'Absent from revenue',               color: '#dc2626', bg: 'bg-rose-100 text-rose-800',     bucket: 'absent'  },
+        out_of_scope:       { label: 'Not via RCM (dept after Satellite)', color: '#64748b', bg: 'bg-slate-200 text-slate-700',   bucket: 'nomatch' },
+        excluded_type:      { label: 'Excluded type (advance/settle/refund)', color: '#94a3b8', bg: 'bg-slate-100 text-slate-600', bucket: 'nomatch' },
+        closed:             { label: 'Closed slip (not collected)',       color: '#cbd5e1', bg: 'bg-gray-100 text-gray-500',     bucket: 'closed'  },
+    };
+    const BUCKETS = ['exact', 'copay', 'diff', 'unres', 'absent', 'nomatch'];
+    const BUCKET_LABEL = { exact: 'Head-to-head', copay: 'Co-pay', diff: 'Date/value differences', unres: 'Unresolved', absent: 'Absent', nomatch: 'Not matchable' };
+
+    const S = {
+        loaded: false, loading: false, from: null, to: null, windowDays: 3,
+        slips: [], entries: [], cats: [], depts: [], satelliteId: null,
+        excludedTypes: new Set(DEFAULT_EXCLUDED_TYPES),
+        res: null, rows: [], cashNoSlip: [], baseRevenue: 0, prevMonth: null,
+        what: { absent: true, unres: false, shortfall: false, nomatch: false },
+        tab: 'category', sort: {}, charts: {}, filterStatus: 'all', search: '',
+        showDiff: false, diffShowAll: false,
+    };
+
+    const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const money = n => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+    const int = n => Math.round(Number(n) || 0).toLocaleString('en-US');
+    const pct = (a, b) => b > 0 ? (a / b * 100) : 0;
+    const toast = (m, t) => { if (window.showToast) window.showToast(m, t || 'info'); else console.log(m); };
+    const headers = () => (window.getHeaders ? window.getHeaders() : {});
+    const getRole = () => window.currentUserRole || (window.currentUserProfile && window.currentUserProfile.role) || localStorage.getItem('_cachedUserRole') || '';
+    const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const weekday = d => WEEKDAYS[new Date(d + 'T00:00:00Z').getUTCDay()];
+
+    async function fetchAll(base) {
+        if (typeof window.fetchAllPages === 'function') return window.fetchAllPages(base, headers(), 1000);
+        let off = 0, all = [];
+        for (;;) {
+            const r = await axios.get(`${base}&limit=1000&offset=${off}`, { headers: headers() });
+            const rows = r.data || []; all = all.concat(rows);
+            if (rows.length < 1000) break; off += 1000;
+        }
+        return all;
+    }
+    async function refData(key, url) {
+        const run = () => axios.get(url, { headers: headers() }).then(r => r.data || []);
+        return window.getCachedReferenceData ? window.getCachedReferenceData(key, run, 30 * 60 * 1000) : run();
+    }
+    const catLabel = id => {
+        if (id == null) return 'No category';
+        if (Number(id) === CASH_CAT_ID) return CASH_LABEL;
+        const c = S.cats.find(c => Number(c.id) === Number(id));
+        return c ? c.category_name : ('Category #' + id);
+    };
+    const deptLabel = id => {
+        if (id == null || id === '') return 'No department on slip';
+        const d = S.depts.find(d => Number(d.id) === Number(id));
+        return d ? d.name_ar : ('Dept #' + id);
+    };
+    const groupOfCat = id => Number(id) === CASH_CAT_ID ? 'Private / Cash (2)' : GOVT_CAT_IDS.has(Number(id)) ? 'Government (State fund / HIO / UHIA)' : 'Co-pay eligible (other categories)';
+
+    /* ── period helpers ── */
+    function monthBounds(ym) {
+        const [y, m] = ym.split('-').map(Number);
+        const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        return { from: `${ym}-01`, to: `${ym}-${String(last).padStart(2, '0')}` };
+    }
+    const curMonth = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+    function prevMonthOf(ym) { const [y, m] = ym.split('-').map(Number); const d = new Date(Date.UTC(y, m - 2, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`; }
+
+    /* ── load + match ── */
+    async function loadAll() {
+        if (S.loading) return;
+        const mode = document.getElementById('trMode').value;
+        let from, to;
+        if (mode === 'month') { const b = monthBounds(document.getElementById('trMonth').value || curMonth()); from = b.from; to = b.to; }
+        else { from = document.getElementById('trFrom').value; to = document.getElementById('trTo').value; }
+        if (!from || !to || from > to) { toast('Please choose a valid period', 'error'); return; }
+        S.windowDays = Math.max(0, Math.min(MAX_WINDOW_DAYS, parseInt(document.getElementById('trWindow').value, 10) || 0));
+        S.loading = true; S.from = from; S.to = to;
+        setBody('<div class="py-16 text-center text-gray-400 animate-pulse"><i class="ri-loader-4-line text-4xl"></i><p class="mt-3">Loading treasury slips and revenue entries…</p></div>');
+        try {
+            const [cats, depts] = await Promise.all([
+                refData('financial_categories_id_name', `${SUPABASE_URL}/rest/v1/financial_categories?select=id,category_name&order=category_name.asc`),
+                refData('departments_all_id_name', `${SUPABASE_URL}/rest/v1/departments?select=id,name_ar&order=name_ar.asc`),
+            ]);
+            S.cats = cats; S.depts = depts.map(d => ({ ...d, id: Number(d.id) }));
+            const sat = S.depts.find(d => (d.name_ar || '').includes(OUT_OF_RCM_AFTER_DEPT_NAME));
+            S.satelliteId = sat ? sat.id : null;
+
+            const exFrom = E.addDays(from, -MAX_WINDOW_DAYS), exTo = E.addDays(to, MAX_WINDOW_DAYS);
+            const slipsQ = `${SUPABASE_URL}/rest/v1/${SLIPS_TABLE}?select=*&revenue_date=gte.${from}&revenue_date=lte.${to}&order=revenue_date.asc,payin_number.asc`;
+            const entCols = 'id,revenue_date,department_id,sub_department_id,economy_actual_department_id,patient_id,financial_category_id,total_value,service_type,is_refunded,linked_entry_id';
+            const entQ = `${SUPABASE_URL}/rest/v1/revenue_entries?select=${entCols}&revenue_date=gte.${exFrom}&revenue_date=lte.${exTo}&order=revenue_date.asc,id.asc`;
+            const [slips, entries] = await Promise.all([fetchAll(slipsQ), fetchAll(entQ)]);
+            S.slips = slips; S.entries = entries;
+
+            // previous-month comparison (amount only, cheap)
+            S.prevMonth = null;
+            if (mode === 'month') {
+                try {
+                    const pb = monthBounds(prevMonthOf(document.getElementById('trMonth').value || curMonth()));
+                    const prev = await fetchAll(`${SUPABASE_URL}/rest/v1/${SLIPS_TABLE}?select=amount,status&revenue_date=gte.${pb.from}&revenue_date=lte.${pb.to}&order=id.asc`);
+                    const act = prev.filter(r => r.status !== 'closed');
+                    S.prevMonth = { count: act.length, amount: act.reduce((t, r) => t + (Number(r.amount) || 0), 0), label: prevMonthOf(document.getElementById('trMonth').value || curMonth()) };
+                } catch (e) { console.warn('prev month load failed', e); }
+            }
+            S.loaded = true;
+            S.loading = false;
+            recompute();
+            renderAll();
+        } catch (err) {
+            S.loading = false;
+            console.error('Treasury reconciliation load error:', err);
+            setBody(`<div class="py-12 text-center"><p class="text-red-600 font-semibold">Failed to load data</p><p class="text-xs text-gray-400 mt-1">${esc(err.message || err)}</p></div>`);
+        }
+    }
+
+    function recompute() {
+        const m = E.match(S.slips, S.entries, { windowDays: S.windowDays, satelliteDeptId: S.satelliteId, excludedTypes: S.excludedTypes });
+        S.res = m;
+        S.rows = S.slips.map(s => {
+            const r = m.results.get(s.id);
+            return { ...r, slip: s, meta: STATUS_META[r.status], bucket: STATUS_META[r.status].bucket };
+        });
+        // reverse check — cash entries in the period with no slip behind them
+        const satName = id => (deptLabel(id) || '').includes('Satellite');
+        S.cashNoSlip = m.direct.filter(e => e.date >= S.from && e.date <= S.to && Number(e.cat) === CASH_CAT_ID && !m.used.has(e.id)
+            && !(S.satelliteId != null && e.dept != null && Number(e.dept) > S.satelliteId) && !satName(e.dept));
+        S.outOfRcmRevenue = m.direct.filter(e => e.date >= S.from && e.date <= S.to && S.satelliteId != null && Number(e.dept) > S.satelliteId)
+            .reduce((t, e) => t + e.v, 0);
+        // base revenue = every direct, non-refunded entry of the period (same basis as the dashboard's total),
+        // including entries without a patient / with zero value that matching itself has to skip
+        S.baseRevenue = S.entries.filter(e => e.revenue_date >= S.from && e.revenue_date <= S.to && e.is_refunded !== true
+            && !(e.sub_department_id && e.department_id !== e.sub_department_id)).reduce((t, e) => t + (Number(e.total_value) || 0), 0);
+    }
+
+    /* ── aggregation helpers ── */
+    const live = () => S.rows.filter(r => r.status !== 'closed');
+    function aggregate(rows, keyFn, labelFn) {
+        const m = new Map();
+        rows.forEach(r => {
+            const k = keyFn(r);
+            let g = m.get(k);
+            if (!g) { g = { key: k, label: labelFn ? labelFn(r, k) : k, count: 0, amount: 0, max: 0, exact: 0, copay: 0, diff: 0, unres: 0, absent: 0, nomatch: 0, patients: new Set() }; m.set(k, g); }
+            g.count++; g.amount += r.amount; g.max = Math.max(g.max, r.amount); g[r.bucket] += r.amount;
+            if (r.slip.patient_id) g.patients.add(r.slip.patient_id);
+        });
+        return [...m.values()].map(g => ({ ...g, patientCount: g.patients.size, avg: g.count ? g.amount / g.count : 0 }));
+    }
+    const matchRate = g => pct(g.exact + g.copay, g.amount - g.nomatch);
+
+    /* ── what-if: added value ── */
+    function addedFor(r) {
+        if (r.status === 'absent' && S.what.absent) return r.amount;
+        if (r.status === 'unresolved_patient' && S.what.unres) return r.amount;
+        if ((r.status === 'diff_value' || r.status === 'diff_both') && S.what.shortfall && !r.copayExplained && r.valueDiff > AMOUNT_TOL) return r.valueDiff;
+        if ((r.status === 'out_of_scope' || r.status === 'excluded_type') && S.what.nomatch) return r.amount;
+        return 0;
+    }
+
+    /* ═════════════════════════ RENDERING ═════════════════════════ */
+    function setBody(html) { const el = document.getElementById('trBody'); if (el) el.innerHTML = html; }
+
+    function kpi(title, value, sub, cls) {
+        return `<div class="rounded-xl p-3 border ${cls || 'bg-white border-gray-200'}"><div class="text-[11px] uppercase tracking-wide text-gray-500 font-semibold">${title}</div>
+                <div class="text-xl font-bold mt-1">${value}</div><div class="text-[11px] text-gray-500 mt-0.5">${sub || ''}</div></div>`;
+    }
+
+    function renderAll() {
+        const rows = live();
+        const total = rows.reduce((t, r) => t + r.amount, 0);
+        const B = {}; BUCKETS.forEach(b => B[b] = { amount: 0, count: 0 });
+        rows.forEach(r => { B[r.bucket].amount += r.amount; B[r.bucket].count++; });
+        const closed = S.rows.filter(r => r.status === 'closed');
+        const closedAmt = closed.reduce((t, r) => t + r.amount, 0);
+        const matchable = total - B.nomatch.amount;
+        const matchedAmt = B.exact.amount + B.copay.amount;
+        const amounts = rows.map(r => r.amount).sort((a, b) => a - b);
+        const median = amounts.length ? (amounts.length % 2 ? amounts[(amounts.length - 1) / 2] : (amounts[amounts.length / 2 - 1] + amounts[amounts.length / 2]) / 2) : 0;
+        const days = new Set(rows.map(r => r.slip.revenue_date));
+        const patients = new Set(rows.map(r => r.slip.patient_id).filter(Boolean));
+        const prev = S.prevMonth;
+        const delta = prev && prev.amount > 0 ? ((total - prev.amount) / prev.amount * 100) : null;
+
+        const added = rows.reduce((t, r) => t + addedFor(r), 0);
+
+        setBody(`
+        <div class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3 mb-4">
+            ${kpi('Treasury collected', money(total) + ' <span class="text-xs font-normal">EGP</span>', `${int(rows.length)} slips · ${int(patients.size)} patients` + (delta != null ? ` · <span class="${delta >= 0 ? 'text-green-600' : 'text-red-600'}">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)}% vs ${prev.label}</span>` : ''), 'bg-sky-50 border-sky-200')}
+            ${kpi('Matched head-to-head', money(B.exact.amount), `${int(B.exact.count)} slips · ${pct(B.exact.amount, matchable).toFixed(1)}% of matchable`, 'bg-green-50 border-green-200')}
+            ${kpi('Matched as co-pay', money(B.copay.amount), `${int(B.copay.count)} slips · ${pct(B.copay.amount, matchable).toFixed(1)}% of matchable`, 'bg-teal-50 border-teal-200')}
+            ${kpi('Date / value differences', money(B.diff.amount), `${int(B.diff.count)} slips · see matching breakdown`, 'bg-amber-50 border-amber-200')}
+            ${kpi('Absent from revenue', money(B.absent.amount), `${int(B.absent.count)} slips · ${pct(B.absent.amount, matchable).toFixed(1)}% of matchable`, 'bg-rose-50 border-rose-200')}
+            ${kpi('Not matchable', money(B.nomatch.amount), `${int(B.nomatch.count)} slips · outside RCM / advance / settle / refund`, 'bg-slate-50 border-slate-200')}
+        </div>
+        <div class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3 mb-4">
+            ${kpi('Unresolved', money(B.unres.amount), `${int(B.unres.count)} slips · patient has other revenue`, 'bg-purple-50 border-purple-200')}
+            ${kpi('Overall match rate', pct(matchedAmt, matchable).toFixed(1) + '%', `${money(matchedAmt)} of ${money(matchable)} matchable`)}
+            ${kpi('Closed slips (excluded)', money(closedAmt), `${int(closed.length)} slips never reached the treasury`, 'bg-gray-50 border-gray-200')}
+            ${kpi('Average / median slip', money(total / (rows.length || 1)) + ' / ' + money(median), `largest ${money(amounts[amounts.length - 1] || 0)}`)}
+            ${kpi('Active days', int(days.size), `${money(total / (days.size || 1))} per collection day`)}
+            ${kpi('Cash revenue w/o slip', money(S.cashNoSlip.reduce((t, e) => t + e.v, 0)), `${int(S.cashNoSlip.length)} cash entries · reverse check`, 'bg-orange-50 border-orange-200')}
+        </div>
+
+        ${renderWhatIf(rows, added)}
+
+        <div class="bg-white rounded-xl shadow-sm border border-gray-200 mb-4">
+            <div class="px-4 py-3 border-b flex flex-wrap items-center gap-2">
+                <span class="font-bold text-gray-700 mr-2">Breakdowns</span>
+                ${[['category', 'Financial category'], ['type', 'Procedure type'], ['dept', 'Department'], ['group', 'Eligibility group'], ['day', 'Day'], ['weekday', 'Weekday'], ['user', 'Entered by'], ['patient', 'Patients (top)'], ['band', 'Amount band'], ['status', 'Match status'], ['slips', 'All slips']]
+                    .map(([k, l]) => `<button onclick="TreasuryRecon.setTab('${k}')" class="px-3 py-1 rounded-full text-xs border ${S.tab === k ? 'bg-sky-600 text-white border-sky-700' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'}">${l}</button>`).join('')}
+            </div>
+            <div id="trTab" class="p-3 overflow-x-auto"></div>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-4 mb-4">
+            <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-3"><div class="font-bold text-gray-700 text-sm mb-2">Daily treasury collection by match status</div><div style="height:260px"><canvas id="trDayChart"></canvas></div></div>
+            <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-3"><div class="font-bold text-gray-700 text-sm mb-2">Share of treasury value by match result</div><div style="height:260px"><canvas id="trStatusChart"></canvas></div></div>
+        </div>
+
+        ${renderDiffPanelShell()}
+        `);
+        renderTab();
+        renderCharts(rows);
+        if (S.showDiff) renderDiffPanel();
+    }
+
+    /* ── what-if section ── */
+    function renderWhatIf(rows, added) {
+        const base = S.baseRevenue;
+        const adj = base + added;
+        const opt = (k, label, hint) => `<label class="flex items-start gap-1.5 text-xs text-gray-700 cursor-pointer" title="${hint}"><input type="checkbox" ${S.what[k] ? 'checked' : ''} onchange="TreasuryRecon.toggleWhat('${k}', this.checked)" class="mt-0.5"> <span>${label}</span></label>`;
+
+        // by category
+        const rec = new Map();
+        S.entries.filter(e => e.revenue_date >= S.from && e.revenue_date <= S.to && e.is_refunded !== true && !(e.sub_department_id && e.department_id !== e.sub_department_id))
+            .forEach(e => { const k = catLabel(e.financial_category_id); rec.set(k, (rec.get(k) || 0) + (Number(e.total_value) || 0)); });
+        const add = new Map();
+        rows.forEach(r => { const a = addedFor(r); if (a) { const k = catLabel(r.slip.financial_category_id); add.set(k, (add.get(k) || 0) + a); } });
+        const keys = [...new Set([...rec.keys(), ...add.keys()])];
+        const catRows = keys.map(k => ({ k, rec: rec.get(k) || 0, add: add.get(k) || 0 })).sort((a, b) => (b.rec + b.add) - (a.rec + a.add));
+
+        // by department
+        const recD = new Map();
+        S.entries.filter(e => e.revenue_date >= S.from && e.revenue_date <= S.to && e.is_refunded !== true && !(e.sub_department_id && e.department_id !== e.sub_department_id))
+            .forEach(e => { const k = deptLabel(e.sub_department_id || e.department_id); recD.set(k, (recD.get(k) || 0) + (Number(e.total_value) || 0)); });
+        const addD = new Map();
+        rows.forEach(r => { const a = addedFor(r); if (a) { const k = deptLabel(r.slip.main_department_id); addD.set(k, (addD.get(k) || 0) + a); } });
+        const dk = [...new Set([...recD.keys(), ...addD.keys()])];
+        const deptRows = dk.map(k => ({ k, rec: recD.get(k) || 0, add: addD.get(k) || 0 })).sort((a, b) => (b.rec + b.add) - (a.rec + a.add));
+
+        const tbl = (title, list) => `
+            <div class="overflow-x-auto"><table class="w-full text-xs"><thead><tr class="text-gray-400 border-b"><th class="text-left py-1">${title}</th><th class="text-right">Recorded</th><th class="text-right">+ Treasury-only</th><th class="text-right">Adjusted</th><th class="text-right">Uplift</th></tr></thead><tbody>
+            ${list.map(x => `<tr class="border-b border-gray-50"><td class="py-1">${esc(x.k)}</td><td class="text-right">${money(x.rec)}</td><td class="text-right ${x.add ? 'text-rose-600 font-semibold' : 'text-gray-300'}">${x.add ? '+' + money(x.add) : '—'}</td><td class="text-right font-semibold">${money(x.rec + x.add)}</td><td class="text-right text-gray-500">${x.rec > 0 && x.add ? '+' + (x.add / x.rec * 100).toFixed(1) + '%' : (x.add ? 'new' : '')}</td></tr>`).join('')}
+            </tbody></table></div>`;
+
+        return `
+        <div class="bg-white rounded-xl shadow-sm border border-rose-200 mb-4">
+            <div class="px-4 py-3 border-b bg-rose-50 rounded-t-xl flex flex-wrap items-center justify-between gap-2">
+                <div><span class="font-bold text-rose-800">What-if — month revenue if the treasury-only values were added</span>
+                <span class="text-xs text-rose-600 ml-2">${S.from} → ${S.to}</span></div>
+            </div>
+            <div class="p-4">
+                <div class="grid md:grid-cols-3 gap-3 mb-3">
+                    ${kpi('Revenue as recorded', money(base) + ' EGP', 'direct entries, refunds excluded (same basis as the dashboard)')}
+                    ${kpi('Treasury-only value added', '+ ' + money(added) + ' EGP', `${int(rows.filter(r => addedFor(r) > 0).length)} slips`, 'bg-rose-50 border-rose-200')}
+                    ${kpi('Revenue if added', money(adj) + ' EGP', base > 0 ? `<b class="text-rose-700">+${(added / base * 100).toFixed(2)}%</b> vs recorded` : '', 'bg-emerald-50 border-emerald-200')}
+                </div>
+                <div class="flex flex-wrap gap-x-6 gap-y-1 mb-3 p-2 bg-gray-50 rounded-lg">
+                    <span class="text-xs font-semibold text-gray-500 mr-1">Add to revenue:</span>
+                    ${opt('absent', 'Slips absent from revenue', 'No revenue entry exists for the patient')}
+                    ${opt('unres', 'Unresolved (patient has other revenue)', 'The patient has revenue entries but none that can be paired with the slip')}
+                    ${opt('shortfall', 'Shortfall where treasury > revenue', 'Only the excess of the slip over the matched entry, for value-differs rows that are not co-pay')}
+                    ${opt('nomatch', 'Not-matchable slips (outside RCM / advance / settle / refund)', 'Normally NOT part of revenue — switch on only to see the effect')}
+                </div>
+                <div class="grid lg:grid-cols-2 gap-4">${tbl('Financial category', catRows)}${tbl('Department (slip department)', deptRows)}</div>
+                <p class="text-[11px] text-gray-400 mt-2">Treasury-only value is attributed to the slip's own financial category / department; slips without a department stay under "No department on slip".</p>
+            </div>
+        </div>`;
+    }
+
+    /* ── generic sortable table ── */
+    function sortRows(list, id, def) {
+        const st = S.sort[id] || def || { k: null, dir: -1 };
+        if (!st.k) return list;
+        return list.slice().sort((a, b) => {
+            const x = a[st.k], y = b[st.k];
+            if (typeof x === 'string' || typeof y === 'string') return String(x == null ? '' : x).localeCompare(String(y == null ? '' : y), 'ar') * st.dir;
+            return ((x || 0) - (y || 0)) * st.dir;
+        });
+    }
+    function th(id, key, label, cls) {
+        const st = S.sort[id] || {};
+        const arrow = st.k === key ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
+        return `<th class="py-1.5 px-2 ${cls || 'text-right'} cursor-pointer select-none hover:text-sky-600 whitespace-nowrap" onclick="TreasuryRecon.sortBy('${id}','${key}')">${label}${arrow}</th>`;
+    }
+    function groupTable(id, firstCol, groups) {
+        const tot = groups.reduce((t, g) => { ['count', 'amount', 'exact', 'copay', 'diff', 'unres', 'absent', 'nomatch'].forEach(k => t[k] += g[k]); return t; }, { count: 0, amount: 0, exact: 0, copay: 0, diff: 0, unres: 0, absent: 0, nomatch: 0 });
+        groups.forEach(g => { g.share = pct(g.amount, tot.amount); g.rate = matchRate(g); });
+        const list = sortRows(groups, id, { k: 'amount', dir: -1 });
+        const cells = g => `<td class="text-right px-2">${int(g.count)}</td><td class="text-right px-2 font-semibold">${money(g.amount)}</td><td class="text-right px-2 text-gray-500">${money(g.avg)}</td>
+            <td class="text-right px-2 text-gray-500">${g.share == null ? '' : g.share.toFixed(1) + '%'}</td>
+            <td class="text-right px-2 text-green-700">${g.exact ? money(g.exact) : '—'}</td><td class="text-right px-2 text-teal-700">${g.copay ? money(g.copay) : '—'}</td>
+            <td class="text-right px-2 text-amber-700">${g.diff ? money(g.diff) : '—'}</td><td class="text-right px-2 text-purple-700">${g.unres ? money(g.unres) : '—'}</td>
+            <td class="text-right px-2 text-rose-700 font-semibold">${g.absent ? money(g.absent) : '—'}</td><td class="text-right px-2 text-slate-500">${g.nomatch ? money(g.nomatch) : '—'}</td>
+            <td class="text-right px-2">${(g.amount - g.nomatch) > 0 ? g.rate.toFixed(0) + '%' : '—'}</td>`;
+        return `<table class="w-full text-xs"><thead><tr class="text-gray-400 border-b">
+            ${th(id, 'label', firstCol, 'text-left')}${th(id, 'count', 'Slips')}${th(id, 'amount', 'Amount')}${th(id, 'avg', 'Avg')}${th(id, 'share', 'Share')}
+            ${th(id, 'exact', 'Head-to-head')}${th(id, 'copay', 'Co-pay')}${th(id, 'diff', 'Differences')}${th(id, 'unres', 'Unresolved')}${th(id, 'absent', 'Absent')}${th(id, 'nomatch', 'Not matchable')}${th(id, 'rate', 'Match %')}</tr></thead>
+            <tbody>${list.map(g => `<tr class="border-b border-gray-50 hover:bg-gray-50"><td class="py-1.5 px-2">${esc(g.label)}</td>${cells(g)}</tr>`).join('')}</tbody>
+            <tfoot><tr class="font-bold border-t-2"><td class="py-1.5 px-2">Total</td>${cells({ ...tot, avg: tot.count ? tot.amount / tot.count : 0, share: 100, rate: matchRate(tot) })}</tr></tfoot></table>`;
+    }
+
+    function renderTab() {
+        const el = document.getElementById('trTab'); if (!el) return;
+        const rows = live();
+        let html = '';
+        switch (S.tab) {
+            case 'category': html = groupTable('t_cat', 'Financial category', aggregate(rows, r => String(r.slip.financial_category_id), r => catLabel(r.slip.financial_category_id))); break;
+            case 'type': html = groupTable('t_type', 'Procedure type', aggregate(rows, r => r.slip.procedure_type || '—', r => r.slip.procedure_type || '—')); break;
+            case 'dept': html = groupTable('t_dept', 'Department (slip)', aggregate(rows, r => String(r.slip.main_department_id), r => deptLabel(r.slip.main_department_id))); break;
+            case 'group': html = groupTable('t_grp', 'Eligibility group', aggregate(rows, r => groupOfCat(r.slip.financial_category_id), r => groupOfCat(r.slip.financial_category_id)))
+                + '<p class="text-[11px] text-gray-400 mt-2">Co-pay-eligible = every financial category except Private/Cash (2), State fund (4), Health insurance (1) and Universal health insurance (6).</p>'; break;
+            case 'day': html = groupTable('t_day', 'Day', aggregate(rows, r => r.slip.revenue_date, r => r.slip.revenue_date + ' (' + weekday(r.slip.revenue_date).slice(0, 3) + ')')); break;
+            case 'weekday': html = groupTable('t_wd', 'Weekday', aggregate(rows, r => weekday(r.slip.revenue_date), r => weekday(r.slip.revenue_date)))
+                + '<p class="text-[11px] text-gray-400 mt-2">"Avg" is the average slip; use the Day tab for per-day totals.</p>'; break;
+            case 'user': html = groupTable('t_user', 'Entered by', aggregate(rows, r => r.slip.created_by_name || '—', r => r.slip.created_by_name || '—')); break;
+            case 'patient': {
+                const g = aggregate(rows, r => String(r.slip.patient_id), r => (r.slip.patient_name || '—') + ' · ' + (r.slip.patient_national_id || '-')).sort((a, b) => b.amount - a.amount).slice(0, 50);
+                html = '<p class="text-[11px] text-gray-400 mb-1">Top 50 patients by treasury value.</p>' + groupTable('t_pat', 'Patient', g); break;
+            }
+            case 'band': {
+                const bands = [[0, 100, '< 100'], [100, 500, '100 – 499'], [500, 1000, '500 – 999'], [1000, 5000, '1,000 – 4,999'], [5000, 20000, '5,000 – 19,999'], [20000, Infinity, '≥ 20,000']];
+                const lab = a => (bands.find(b => a >= b[0] && a < b[1]) || bands[0])[2];
+                html = groupTable('t_band', 'Slip amount band', aggregate(rows, r => lab(r.amount), r => lab(r.amount))); break;
+            }
+            case 'status': html = renderStatusTable(rows); break;
+            case 'slips': html = renderSlipsTable(); break;
+        }
+        el.innerHTML = html;
+    }
+
+    function renderStatusTable(rows) {
+        const tot = rows.reduce((t, r) => t + r.amount, 0);
+        const g = aggregate(rows, r => r.status, r => STATUS_META[r.status].label);
+        const list = sortRows(g, 't_status', { k: 'amount', dir: -1 });
+        return `<table class="w-full text-xs"><thead><tr class="text-gray-400 border-b">${th('t_status', 'label', 'Match result', 'text-left')}${th('t_status', 'count', 'Slips')}${th('t_status', 'amount', 'Amount')}<th class="text-right px-2">Share</th></tr></thead>
+        <tbody>${list.map(x => `<tr class="border-b border-gray-50"><td class="py-1.5 px-2"><span class="px-2 py-0.5 rounded-full ${STATUS_META[x.key].bg}">${x.label}</span></td><td class="text-right px-2">${int(x.count)}</td><td class="text-right px-2 font-semibold">${money(x.amount)}</td><td class="text-right px-2 text-gray-500">${pct(x.amount, tot).toFixed(1)}%</td></tr>`).join('')}</tbody></table>`;
+    }
+
+    function slipRowView(r) {
+        const s = r.slip;
+        return {
+            no: s.payin_number, date: s.revenue_date, patient: s.patient_name || '—', nid: s.patient_national_id || '', type: s.procedure_type || '—',
+            dept: deptLabel(s.main_department_id), cat: catLabel(s.financial_category_id), amount: r.amount, status: r.meta.label, statusKey: r.status,
+            user: s.created_by_name || '—', entryValue: r.entryValue, ref: r,
+        };
+    }
+    function renderSlipsTable() {
+        const q = S.search.trim().toLowerCase();
+        let list = S.rows.filter(r => S.filterStatus === 'all' || r.status === S.filterStatus)
+            .map(slipRowView).filter(v => !q || [v.no, v.patient, v.nid, v.type, v.dept, v.cat, v.user].join(' ').toLowerCase().includes(q));
+        const total = list.reduce((t, v) => t + v.amount, 0);
+        list = sortRows(list, 't_slips', { k: 'no', dir: -1 });
+        const shown = list.slice(0, 500);
+        return `<div class="flex flex-wrap gap-2 mb-2 items-center">
+            <input type="text" value="${esc(S.search)}" placeholder="🔍 patient / national id / slip # / type…" class="border rounded-lg px-2 py-1 text-xs flex-1 min-w-[200px]" oninput="TreasuryRecon.setSearch(this.value)">
+            <select class="border rounded-lg px-2 py-1 text-xs" onchange="TreasuryRecon.setStatusFilter(this.value)"><option value="all">All results</option>${Object.entries(STATUS_META).map(([k, m]) => `<option value="${k}" ${S.filterStatus === k ? 'selected' : ''}>${m.label}</option>`).join('')}</select>
+            <span class="text-xs text-gray-500">${int(list.length)} slips · ${money(total)} EGP${list.length > shown.length ? ' · showing first 500 (Excel has all)' : ''}</span></div>
+        <table class="w-full text-xs"><thead><tr class="text-gray-400 border-b">${th('t_slips', 'no', '#', 'text-left')}${th('t_slips', 'date', 'Date', 'text-left')}${th('t_slips', 'patient', 'Patient', 'text-left')}${th('t_slips', 'type', 'Type', 'text-left')}${th('t_slips', 'dept', 'Dept', 'text-left')}${th('t_slips', 'cat', 'Category', 'text-left')}${th('t_slips', 'amount', 'Amount')}${th('t_slips', 'entryValue', 'Matched revenue')}${th('t_slips', 'status', 'Result', 'text-left')}</tr></thead>
+        <tbody>${shown.map(v => `<tr class="border-b border-gray-50 hover:bg-gray-50" title="${esc(v.ref.reason)}"><td class="px-2 py-1 font-mono">#${esc(v.no)}</td><td class="px-2">${esc(v.date)}</td><td class="px-2">${esc(v.patient)}<span class="text-gray-400 text-[10px] block">${esc(v.nid)}</span></td><td class="px-2">${esc(v.type)}</td><td class="px-2">${esc(v.dept)}</td><td class="px-2">${esc(v.cat)}</td><td class="px-2 text-right font-semibold">${money(v.amount)}</td><td class="px-2 text-right text-gray-500">${v.entryValue ? money(v.entryValue) : '—'}</td><td class="px-2"><span class="px-2 py-0.5 rounded-full ${STATUS_META[v.statusKey].bg}">${esc(v.status)}</span></td></tr>`).join('')}</tbody></table>`;
+    }
+
+    /* ── charts ── */
+    function renderCharts(rows) {
+        if (typeof Chart === 'undefined') return;
+        Object.values(S.charts).forEach(c => { try { c.destroy(); } catch (e) {} }); S.charts = {};
+        const dayMap = new Map();
+        rows.forEach(r => { const d = r.slip.revenue_date; if (!dayMap.has(d)) dayMap.set(d, {}); const o = dayMap.get(d); o[r.bucket] = (o[r.bucket] || 0) + r.amount; });
+        const days = [...dayMap.keys()].sort();
+        const colors = { exact: '#16a34a', copay: '#0d9488', diff: '#f59e0b', unres: '#a855f7', absent: '#dc2626', nomatch: '#94a3b8' };
+        const c1 = document.getElementById('trDayChart');
+        if (c1) S.charts.day = new Chart(c1, { type: 'bar', data: { labels: days.map(d => d.slice(5)), datasets: BUCKETS.map(b => ({ label: BUCKET_LABEL[b], data: days.map(d => (dayMap.get(d)[b] || 0)), backgroundColor: colors[b] })) },
+            options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } } } });
+        const tot = BUCKETS.map(b => rows.filter(r => r.bucket === b).reduce((t, r) => t + r.amount, 0));
+        const c2 = document.getElementById('trStatusChart');
+        if (c2) S.charts.status = new Chart(c2, { type: 'doughnut', data: { labels: BUCKETS.map(b => BUCKET_LABEL[b]), datasets: [{ data: tot, backgroundColor: BUCKETS.map(b => colors[b]) }] },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '55%', plugins: { legend: { position: 'right', labels: { boxWidth: 10, font: { size: 10 } } }, tooltip: { callbacks: { label: c => ` ${money(c.parsed)} EGP (${pct(c.parsed, tot.reduce((a, b) => a + b, 0)).toFixed(1)}%)` } } } } });
+    }
+
+    /* ── hidden matching-breakdown panel ── */
+    function renderDiffPanelShell() {
+        return `<div class="bg-white rounded-xl shadow-sm border border-gray-200 mb-4">
+            <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div><span class="font-bold text-gray-700">Matching breakdown</span><span class="text-xs text-gray-400 ml-2">slips whose revenue entry has a different day or value, unresolved slips, and the reverse check</span></div>
+                <div class="flex gap-2"><button onclick="TreasuryRecon.toggleDiff()" class="px-3 py-1.5 rounded-lg text-xs bg-amber-500 text-white hover:bg-amber-600">${S.showDiff ? 'Hide' : 'Show'} matching breakdown</button>
+                <button onclick="TreasuryRecon.exportDiff()" class="px-3 py-1.5 rounded-lg text-xs bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-file-excel-line"></i> Export matching log (Excel)</button></div>
+            </div>
+            <div id="trDiff" class="${S.showDiff ? '' : 'hidden'} border-t p-3 overflow-x-auto"></div></div>`;
+    }
+    function diffRows() {
+        return S.rows.filter(r => S.diffShowAll ? r.status !== 'closed' : ['diff_date', 'diff_value', 'diff_both', 'unresolved_patient'].includes(r.status));
+    }
+    function renderDiffPanel() {
+        const el = document.getElementById('trDiff'); if (!el) return;
+        const rows = diffRows().sort((a, b) => (a.slip.revenue_date < b.slip.revenue_date ? -1 : 1));
+        const entriesTxt = r => r.entries.length ? r.entries.map(e => `#${e.id} · ${e.date} · ${money(e.value)} · ${esc(catLabel(e.cat))} · ${esc(deptLabel(e.dept))}`).join('<br>') : '<span class="text-gray-300">—</span>';
+        el.innerHTML = `
+        <div class="flex flex-wrap items-center gap-3 mb-2 text-xs">
+            <label class="flex items-center gap-1"><input type="checkbox" ${S.diffShowAll ? 'checked' : ''} onchange="TreasuryRecon.setDiffAll(this.checked)"> Show the complete matching log (also fully matched / absent / not-matchable slips)</label>
+            <span class="text-gray-500">Date window: ±${S.windowDays} day(s) — change it in the filters above.</span>
+        </div>
+        <table class="w-full text-xs"><thead><tr class="text-gray-400 border-b"><th class="text-left px-2">Slip</th><th class="text-left px-2">Patient</th><th class="text-left px-2">Slip date</th><th class="text-right px-2">Slip value</th><th class="text-left px-2">Slip category</th><th class="text-left px-2">Matched revenue entries</th><th class="text-right px-2">Revenue value</th><th class="text-right px-2">Δ value</th><th class="text-right px-2">Δ days</th><th class="text-left px-2">Result</th><th class="text-left px-2">Why</th></tr></thead>
+        <tbody>${rows.map(r => `<tr class="border-b border-gray-50 align-top"><td class="px-2 font-mono">#${esc(r.slip.payin_number)}</td><td class="px-2">${esc(r.slip.patient_name || '—')}</td><td class="px-2">${esc(r.slip.revenue_date)}</td><td class="px-2 text-right font-semibold">${money(r.amount)}</td><td class="px-2">${esc(catLabel(r.slip.financial_category_id))}${r.eligible ? '<span class="block text-[10px] text-teal-600">co-pay eligible</span>' : ''}</td><td class="px-2">${entriesTxt(r)}</td><td class="px-2 text-right">${r.entryValue ? money(r.entryValue) : '—'}</td><td class="px-2 text-right ${r.valueDiff ? (r.valueDiff > 0 ? 'text-rose-600' : 'text-amber-600') : ''}">${r.entries.length ? (r.valueDiff > 0 ? '+' : '') + money(r.valueDiff) : '—'}</td><td class="px-2 text-right">${r.dateDiff == null ? '—' : r.dateDiff}</td><td class="px-2"><span class="px-2 py-0.5 rounded-full whitespace-nowrap ${r.meta.bg}">${esc(r.meta.label)}</span></td><td class="px-2 text-gray-500">${esc(r.reason || '')}</td></tr>`).join('') || '<tr><td colspan="11" class="text-center text-gray-400 py-4">Nothing to show.</td></tr>'}</tbody></table>
+        <h4 class="font-bold text-sm text-gray-700 mt-5 mb-1">Reverse check — cash revenue entries with no treasury slip (${int(S.cashNoSlip.length)} · ${money(S.cashNoSlip.reduce((t, e) => t + e.v, 0))} EGP)</h4>
+        <p class="text-[11px] text-gray-400 mb-1">Category "${CASH_LABEL}" entries of the period that no slip accounts for (Satellite Daycare and departments after it are left out). A missing slip can mean the cash never went through the treasury — or the slip was written on another day/for another value.</p>
+        <table class="w-full text-xs"><thead><tr class="text-gray-400 border-b"><th class="text-left px-2">Entry</th><th class="text-left px-2">Date</th><th class="text-left px-2">Department</th><th class="text-right px-2">Value</th><th class="text-left px-2">Patient id</th></tr></thead>
+        <tbody>${S.cashNoSlip.slice(0, 300).map(e => `<tr class="border-b border-gray-50"><td class="px-2 font-mono">#${e.id}</td><td class="px-2">${e.date}</td><td class="px-2">${esc(deptLabel(e.dept))}</td><td class="px-2 text-right font-semibold">${money(e.v)}</td><td class="px-2">${esc(e.pid)}</td></tr>`).join('')}</tbody></table>`;
+    }
+
+    /* ── Excel export ── */
+    function wsFrom(rows, widths) {
+        const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{ Note: 'No data' }]);
+        const keys = Object.keys(rows[0] || { Note: '' });
+        ws['!cols'] = keys.map((k, i) => ({ wch: (widths && widths[i]) || Math.min(45, Math.max(10, k.length + 2)) }));
+        return ws;
+    }
+    function groupRowsForExcel(label, groups) {
+        return groups.sort((a, b) => b.amount - a.amount).map(g => ({
+            [label]: g.label, Slips: g.count, Amount: +g.amount.toFixed(2), 'Avg slip': +g.avg.toFixed(2), Patients: g.patientCount,
+            'Head-to-head': +g.exact.toFixed(2), 'Co-pay': +g.copay.toFixed(2), 'Date/value differences': +g.diff.toFixed(2),
+            Unresolved: +g.unres.toFixed(2), Absent: +g.absent.toFixed(2), 'Not matchable': +g.nomatch.toFixed(2), 'Match %': +matchRate(g).toFixed(1),
+        }));
+    }
+    function matchLogRows(rows) {
+        return rows.map(r => ({
+            'Slip #': r.slip.payin_number, 'Slip date': r.slip.revenue_date, Patient: r.slip.patient_name || '', 'National id': r.slip.patient_national_id || '',
+            'Procedure type': r.slip.procedure_type || '', Department: deptLabel(r.slip.main_department_id), 'Slip category': catLabel(r.slip.financial_category_id),
+            'Co-pay eligible': r.eligible ? 'Yes' : 'No', 'Slip amount': r.amount, Status: r.slip.status || 'active', 'Entered by': r.slip.created_by_name || '',
+            Result: r.meta.label, 'Match kind': r.kind || '',
+            'Revenue entry ids': r.entries.map(e => e.id).join(', '), 'Revenue dates': r.entries.map(e => e.date).join(', '),
+            'Revenue value': r.entryValue || '', 'Δ value (slip − revenue)': r.entries.length ? +r.valueDiff.toFixed(2) : '',
+            'Δ days (slip − revenue)': r.dateDiff == null ? '' : r.dateDiff, 'Slip ÷ revenue %': r.ratio ? +(r.ratio * 100).toFixed(1) : '',
+            'Revenue categories': [...new Set(r.entries.map(e => catLabel(e.cat)))].join(', '), 'Revenue departments': [...new Set(r.entries.map(e => deptLabel(e.dept)))].join(', '),
+            Why: r.reason || '',
+        }));
+    }
+    function cashNoSlipRows() { return S.cashNoSlip.map(e => ({ 'Revenue entry': e.id, Date: e.date, Department: deptLabel(e.dept), Value: e.v, 'Patient id': e.pid })); }
+
+    function exportDiff() {
+        if (!S.loaded) return;
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, wsFrom(matchLogRows(S.rows.filter(r => ['diff_date', 'diff_value', 'diff_both', 'unresolved_patient'].includes(r.status)))), 'Differences');
+        XLSX.utils.book_append_sheet(wb, wsFrom(matchLogRows(S.rows)), 'Full matching log');
+        XLSX.utils.book_append_sheet(wb, wsFrom(cashNoSlipRows()), 'Cash revenue w-o slip');
+        XLSX.writeFile(wb, `Treasury_matching_log_${S.from}_to_${S.to}.xlsx`);
+    }
+    function exportAll() {
+        if (!S.loaded) { toast('Load a period first', 'error'); return; }
+        const rows = live();
+        const wb = XLSX.utils.book_new();
+        const total = rows.reduce((t, r) => t + r.amount, 0);
+        const B = {}; BUCKETS.forEach(b => B[b] = { amount: 0, count: 0 });
+        rows.forEach(r => { B[r.bucket].amount += r.amount; B[r.bucket].count++; });
+        const added = rows.reduce((t, r) => t + addedFor(r), 0);
+        const sum = [
+            ['Period', `${S.from} → ${S.to}`], ['Date window (days)', S.windowDays],
+            ['Treasury collected (non-closed slips)', total], ['Slips', rows.length],
+            ...BUCKETS.map(b => [BUCKET_LABEL[b], B[b].amount, B[b].count + ' slips']),
+            ['Closed slips (excluded)', S.rows.filter(r => r.status === 'closed').reduce((t, r) => t + r.amount, 0)],
+            ['Revenue as recorded (direct, no refunds)', S.baseRevenue], ['Treasury-only value added (current what-if switches)', added],
+            ['Revenue if added', S.baseRevenue + added], ['Cash revenue entries without a slip', S.cashNoSlip.reduce((t, e) => t + e.v, 0)],
+            [], ['Notes'], ['• Money the treasury collected without an RCM pay-in slip is NOT visible here.'],
+            ['• Services of the departments created after Satellite Daycare do not pass through RCM and cannot be matched.'],
+            ['• This is a screening result — validate against the actual treasury log.'],
+        ];
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sum), 'Summary');
+        const gs = [['By category', 'Financial category', aggregate(rows, r => String(r.slip.financial_category_id), r => catLabel(r.slip.financial_category_id))],
+            ['By procedure type', 'Procedure type', aggregate(rows, r => r.slip.procedure_type || '—', r => r.slip.procedure_type || '—')],
+            ['By department', 'Department', aggregate(rows, r => String(r.slip.main_department_id), r => deptLabel(r.slip.main_department_id))],
+            ['By eligibility group', 'Group', aggregate(rows, r => groupOfCat(r.slip.financial_category_id), r => groupOfCat(r.slip.financial_category_id))],
+            ['By day', 'Day', aggregate(rows, r => r.slip.revenue_date, r => r.slip.revenue_date + ' (' + weekday(r.slip.revenue_date) + ')')],
+            ['By weekday', 'Weekday', aggregate(rows, r => weekday(r.slip.revenue_date), r => weekday(r.slip.revenue_date))],
+            ['By user', 'Entered by', aggregate(rows, r => r.slip.created_by_name || '—', r => r.slip.created_by_name || '—')],
+            ['By patient', 'Patient', aggregate(rows, r => String(r.slip.patient_id), r => (r.slip.patient_name || '—') + ' · ' + (r.slip.patient_national_id || '-'))]];
+        gs.forEach(([name, label, g]) => { const data = groupRowsForExcel(label, g); if (name === 'By day') data.sort((a, b) => String(a[label]).localeCompare(String(b[label]))); XLSX.utils.book_append_sheet(wb, wsFrom(data), name); });
+        XLSX.utils.book_append_sheet(wb, wsFrom(matchLogRows(S.rows)), 'All slips + match');
+        XLSX.utils.book_append_sheet(wb, wsFrom(matchLogRows(S.rows.filter(r => r.status === 'absent'))), 'Absent from revenue');
+        XLSX.utils.book_append_sheet(wb, wsFrom(matchLogRows(S.rows.filter(r => ['diff_date', 'diff_value', 'diff_both', 'unresolved_patient'].includes(r.status)))), 'Differences');
+        XLSX.utils.book_append_sheet(wb, wsFrom(cashNoSlipRows()), 'Cash revenue w-o slip');
+        XLSX.writeFile(wb, `Treasury_vs_Revenue_${S.from}_to_${S.to}.xlsx`);
+    }
+
+    /* ═════════════════════════ SECTION SHELL ═════════════════════════ */
+    function noteBox() {
+        const after = S.depts.filter(d => S.satelliteId != null && d.id > S.satelliteId).map(d => d.name_ar);
+        return `<details class="mb-4 bg-amber-50 border border-amber-300 rounded-xl p-3 text-xs text-amber-900" open>
+            <summary class="font-bold cursor-pointer">⚠ What this view can NOT detect — read before relying on the numbers</summary>
+            <ul class="list-disc pr-5 pl-5 mt-2 space-y-1">
+                <li>Any amount collected by the treasury that was <b>not meant to pass through the RCM department</b> to get a treasury pay-in slip never appears here — it exists only in the treasury's own log.</li>
+                <li>All services of the departments created <b>after "${OUT_OF_RCM_AFTER_DEPT_NAME}"</b> do not pass through RCM, so they cannot be matched against this log${S.satelliteId == null ? ' <b class="text-red-600">(department "' + OUT_OF_RCM_AFTER_DEPT_NAME + '" was not found, so this rule is currently NOT applied)</b>' : ''}. Slips of such departments are classed "Not matchable"${after.length ? ': <span class="text-gray-600">' + esc(after.join('، ')) + '</span>' : ''}.</li>
+                <li>Matching = same patient, then same value / same day first; co-pay shares are recognised only for co-pay-eligible categories (all except Private/Cash, State fund, HIO, UHIA). Differences are never forced into a match — they are listed in the <i>Matching breakdown</i>.</li>
+                <li>This is a screening tool: the result must still be <b>validated against the actual log kept at the Treasury</b>.</li>
+            </ul></details>`;
+    }
+
+    function buildSection() {
+        if (document.getElementById('treasuryReconSection')) return document.getElementById('treasuryReconSection');
+        const host = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen') || (document.getElementById('dashboardSection') && document.getElementById('dashboardSection').parentElement);
+        if (!host) return null;
+        const sec = document.createElement('div');
+        sec.id = 'treasuryReconSection';
+        sec.className = 'section hidden';
+        sec.setAttribute('dir', 'ltr');
+        sec.style.textAlign = 'left';
+        sec.innerHTML = `
+        <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
+            <div><h2 class="text-2xl font-bold text-gray-800 flex items-center gap-2"><span class="inline-block w-1 h-7 rounded-full bg-sky-500"></span>Treasury vs Revenue</h2>
+            <p class="text-xs text-gray-400 mt-1 ml-3">Treasury pay-in slips reconciled against revenue entries · separate from the dashboard totals</p></div>
+            <div class="flex flex-wrap items-end gap-2 bg-white border border-gray-200 rounded-xl p-2 shadow-sm">
+                <div><label class="block text-[10px] text-gray-400">Period</label><select id="trMode" class="border rounded-lg px-2 py-1 text-xs" onchange="TreasuryRecon.modeChanged()"><option value="month">Month</option><option value="range">Custom range</option></select></div>
+                <div id="trMonthBox"><label class="block text-[10px] text-gray-400">Month</label><input type="month" id="trMonth" class="border rounded-lg px-2 py-1 text-xs"></div>
+                <div id="trRangeBox" class="hidden flex gap-1"><div><label class="block text-[10px] text-gray-400">From</label><input type="date" id="trFrom" class="border rounded-lg px-2 py-1 text-xs"></div><div><label class="block text-[10px] text-gray-400">To</label><input type="date" id="trTo" class="border rounded-lg px-2 py-1 text-xs"></div></div>
+                <div><label class="block text-[10px] text-gray-400" title="How many days apart a slip and its revenue entry may be recorded and still be paired (shown as 'date differs')">Date window</label><select id="trWindow" class="border rounded-lg px-2 py-1 text-xs">${[0, 1, 2, 3, 5, 7, 10].map(n => `<option value="${n}" ${n === 3 ? 'selected' : ''}>±${n} day${n === 1 ? '' : 's'}</option>`).join('')}</select></div>
+                <button onclick="TreasuryRecon.load()" class="px-3 py-1.5 rounded-lg text-xs bg-sky-600 text-white hover:bg-sky-700"><i class="ri-refresh-line"></i> Load</button>
+                <button onclick="TreasuryRecon.exportAll()" class="px-3 py-1.5 rounded-lg text-xs bg-emerald-600 text-white hover:bg-emerald-700"><i class="ri-file-excel-line"></i> Export Excel</button>
+            </div>
+        </div>
+        <div id="trTypes"></div>
+        <div id="trNote"></div>
+        <div id="trBody"><div class="py-16 text-center text-gray-400">Choose a month and press <b>Load</b>.</div></div>`;
+        host.appendChild(sec);
+        document.getElementById('trMonth').value = curMonth();
+        return sec;
+    }
+
+    function renderTypeChips() {
+        const el = document.getElementById('trTypes'); if (!el) return;
+        const types = [...new Set([...S.slips.map(s => s.procedure_type).filter(Boolean), ...DEFAULT_EXCLUDED_TYPES])].sort();
+        const doctors = types.filter(t => t.startsWith('كشف - د/'));
+        el.innerHTML = S.loaded ? `<details class="mb-3 bg-white border border-gray-200 rounded-xl p-3 text-xs"><summary class="cursor-pointer font-semibold text-gray-600">Procedure types left OUT of matching (${S.excludedTypes.size}) — click to change</summary>
+            <div class="flex flex-wrap gap-2 mt-2">${types.filter(t => !t.startsWith('كشف - د/')).map(t => `<label class="px-2 py-1 rounded-full border ${S.excludedTypes.has(t) ? 'bg-slate-200 border-slate-400' : 'bg-white border-gray-300'} cursor-pointer"><input type="checkbox" class="mr-1" ${S.excludedTypes.has(t) ? 'checked' : ''} onchange="TreasuryRecon.toggleType(this.dataset.t, this.checked)" data-t="${esc(t)}">${esc(t)}</label>`).join('')}
+            ${doctors.length ? `<span class="text-gray-400 self-center">(+ ${doctors.length} doctor consultation types, always matched)</span>` : ''}</div>
+            <p class="text-[11px] text-gray-400 mt-1">Ticked types are money movements without a service entry (advance payment, account settlement, refund) and are reported as "Not matchable".</p></details>` : '';
+        const nb = document.getElementById('trNote'); if (nb) nb.innerHTML = noteBox();
+    }
+
+    function open() {
+        if (!ALLOWED_ROLES.includes(getRole())) { toast('Treasury reconciliation is available to admin / manager / supervisor accounts only.', 'error'); return; }
+        const sec = buildSection();
+        if (!sec) { toast('Could not mount the Treasury reconciliation view.', 'error'); return; }
+        document.querySelectorAll('.section').forEach(x => x.classList.add('hidden'));
+        sec.classList.remove('hidden');
+        document.querySelectorAll('.sidebar-btn').forEach(b => b.classList.remove('bg-gray-100'));
+        const nb = document.getElementById('trNote'); if (nb) nb.innerHTML = noteBox();
+        if (!S.loaded && !S.loading) loadAll().then(renderTypeChips);
+        window.scrollTo(0, 0);
+    }
+
+    // entry points: sidebar button (best effort) + a button inside the Treasury tab
+    function addEntryPoints() {
+        try {
+            const exportBtn = document.querySelector('#treasuryPayslipsSection button[onclick^="exportTreasuryPayslipsToExcel"]');
+            if (exportBtn && !document.getElementById('trOpenReconBtn')) {
+                const b = document.createElement('button');
+                b.id = 'trOpenReconBtn'; b.type = 'button';
+                b.className = 'bg-sky-600 text-white px-4 py-2 rounded-lg text-sm ml-2';
+                b.innerHTML = '<i class="ri-scales-3-line"></i> مطابقة الخزينة مع الإيرادات';
+                b.onclick = open;
+                exportBtn.parentElement.appendChild(b);
+            }
+        } catch (e) { /* cosmetic */ }
+    }
+    let tries = 0;
+    const timer = setInterval(() => { addEntryPoints(); if (++tries > 60 || document.getElementById('trOpenReconBtn')) clearInterval(timer); }, 1000);
+
+    window.TreasuryRecon = {
+        open, load: () => loadAll().then(renderTypeChips), exportAll, exportDiff,
+        modeChanged() { const m = document.getElementById('trMode').value; document.getElementById('trMonthBox').classList.toggle('hidden', m !== 'month'); document.getElementById('trRangeBox').classList.toggle('hidden', m === 'month'); },
+        setTab(t) { S.tab = t; renderAll(); },
+        sortBy(id, k) { const cur = S.sort[id] || {}; S.sort[id] = { k, dir: cur.k === k ? -cur.dir : (k === 'label' || k === 'type' || k === 'patient' || k === 'status' ? 1 : -1) }; renderTab(); },
+        toggleWhat(k, v) { S.what[k] = !!v; renderAll(); },
+        toggleType(t, on) { if (on) S.excludedTypes.add(t); else S.excludedTypes.delete(t); recompute(); renderAll(); renderTypeChips(); },
+        setSearch(v) { S.search = v; clearTimeout(S._st); S._st = setTimeout(renderTab, 250); },
+        setStatusFilter(v) { S.filterStatus = v; renderTab(); },
+        toggleDiff() { S.showDiff = !S.showDiff; renderAll(); },
+        setDiffAll(v) { S.diffShowAll = !!v; renderDiffPanel(); },
+        _state: S,
+    };
+    window.openTreasuryRecon = open;
+    console.log('🏦 Treasury vs Revenue reconciliation module loaded');
 })();

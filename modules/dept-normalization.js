@@ -164,7 +164,16 @@
     };
     const DEFAULT_RULE = { type: 'standard' };
 
-    function ruleFor(deptName) { return DEPT_RULES[deptName] || DEFAULT_RULE; }
+    /* The Economy department ("الاقتصادي") is being renamed in the DB to
+     * "Private Patients Department" (a typo'd "Departement" is tolerated too). Every rule /
+     * override / saved working-day setting that was stored under the old name keeps working
+     * because all lookups below go through canonDept(). */
+    const PRIVATE_DEPT_NAME_RE = /private\s*patient/i;
+    function canonDept(name) {
+        const n = String(name == null ? '' : name).trim();
+        return PRIVATE_DEPT_NAME_RE.test(n) ? 'الاقتصادي' : n;
+    }
+    function ruleFor(deptName) { return DEPT_RULES[canonDept(deptName)] || DEFAULT_RULE; }
 
     /* ── Manual per-department, per-range overrides ──────────────────
      * Stored in localStorage. Structure:
@@ -180,8 +189,8 @@
     function saveOverrides(obj) {
         try { localStorage.setItem(OVERRIDE_KEY, JSON.stringify(obj)); } catch (e) { /* storage unavailable — ignore */ }
     }
-    function overrideKey(deptName, from, to) { return `${deptName}::${from}::${to}`; }
-    function normalizeDeptKey(deptName) { return String(deptName == null ? '' : deptName).trim(); }
+    function overrideKey(deptName, from, to) { return `${canonDept(deptName)}::${from}::${to}`; }
+    function normalizeDeptKey(deptName) { return canonDept(deptName); }
     function positiveDays(value, fallback) {
         const n = Number(value);
         return Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : fallback;

@@ -308,7 +308,51 @@
      * them (see deptCatSplit / deptCatSplitList in computeMetrics). ───── */
     const STATE_FUNDED_CAT_IDS = new Set([1, 4, 6]);
     const STATE_FUNDED_LABEL   = 'نفقة الدوله، التأمين الصحي الحكومي، التأمين الصحي الشامل';
+
+    /* ══ 2026-12 UPDATE: "الاقتصادي" category vs. department disambiguation ══════════
+     * "الاقتصادي" used to be BOTH a financial category (id 2) AND a department, which
+     * made the dashboard ambiguous. Now:
+     *   · the FINANCIAL CATEGORY id 2 is shown as  "Cash - Private"
+     *   · the DEPARTMENT is being renamed in the DB to "Private Patients Department"
+     *     (department detection below accepts BOTH the old and the new spelling, so the
+     *     dashboard keeps working before, during and after the rename)
+     *
+     * "Cash - Private" is then broken down into three parts (see classifyCashEntry):
+     *   1. private — recorded under the Private Patients Department (the real
+     *                private/cash patients);
+     *   2. govt    — category 2 recorded under ANY OTHER department: government-covered
+     *                patients (financial categories 1 / 4 / 6 = HIO, state-funded, UHIA)
+     *                who paid a service in cash → "Governmental patients co-payment";
+     *   3. other   — category 2 recorded under another department, for a patient who
+     *                belongs to some OTHER financial category (insurance company,
+     *                contract …) → "Other financial categories (cash)".
+     * Parts 2 and 3 can only be told apart through the patient's real category, which a
+     * cash entry does not carry (it is stored as category 2). It is therefore inferred from
+     * the patient's most recent NON-cash revenue entry or treasury pay-in slip (see
+     * loadCashEvidence). A cash entry with no evidence at all falls into part 2 (the rule
+     * as specified: "any other department → governmental co-payment") and is counted in
+     * `defaultCount` so the dashboard can say how many were assumed rather than proven.
+     * ───────────────────────────────────────────────────────────────────────────── */
+    const CASH_CAT_ID        = 2;
+    const CASH_PARENT_LABEL  = 'Cash - Private';
+    const CASH_KIND_LABEL = {
+        private: 'Private Patients Department',
+        govt:    'Governmental Patients Co-payment',
+        other:   'Other Financial Categories (Cash)',
+    };
+    const CASH_KIND_HINT = {
+        private: 'Cash collected inside the Private Patients Department (category الاقتصادي).',
+        govt:    'Cash-paid services recorded under any other department — mainly patients of State Fund / Health Insurance / Universal Health Insurance (categories 4 / 1 / 6).',
+        other:   'Cash-paid services of patients that belong to any other financial category (incl. Satellite Daycare contractors).',
+    };
+    const PRIVATE_DEPT_NAME_RE = /private\s*patient/i;   // matches "Private Patients Department" and the typo "Departement"
+    // Latest non-cash category seen per patient: patientId(string) -> { catId, date, src }
+    const patientCatEvidence = new Map();
+    const patientCatChecked  = new Set();   // patient ids whose history has already been queried
     function normalizedCatName(catId) {
+        /* Financial category 2 ("اقتصادي" in the DB) is displayed everywhere in the
+           dashboard as "Cash - Private" — see CASH_CAT_ID below. */
+        if (Number(catId) === CASH_CAT_ID) return CASH_PARENT_LABEL;
         /* Strip any leading/trailing straight or curly quote chars the DB may include */
         const raw = catName(catId)
             .replace(/^[\u0022\u0027\u201C\u201D\s]+|[\u0022\u0027\u201C\u201D\s]+$/g, '')
@@ -431,7 +475,10 @@
 
     /* ── Utilities ── */
     function isMedDept(name) { return MED_KEYWORDS.some(k => (name || '').includes(k)); }
-    function isEconomyDept(name) { return (name || '').includes('الاقتصادي'); }
+    function isEconomyDept(name) {
+        const n = (name || '');
+        return n.includes('الاقتصادي') || PRIVATE_DEPT_NAME_RE.test(n);
+    }
     function deptColor(idx)  { return PALETTE[idx % PALETTE.length]; }
     function deptName(id)    { const d = depts.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
 
@@ -463,6 +510,7 @@
         'العناية المركزة': ['الرعاية المركزة', 'الرعاية', 'العناية', 'I.C.U', 'ICU'],
         'الجراحة':         ['الجراحات'],
         'قسم الداخلي أورام': ['الداخلي أورام', 'داخلي اورام', 'قسم الداخلي اورام'],
+        'الاقتصادي':       ['Private Patients Department', 'Private Patients Departement'],
     };
     function resolveDept(nameAr) {
         const overrideId = DEPT_ID_OVERRIDES[nameAr];
@@ -611,8 +659,84 @@
         return Math.max(1, Math.round((b - a) / 86400000) + 1);
     }
 
+    /* ── Cash ("Cash - Private") classification ───────────────────────────────── */
+    // Most recent NON-cash category found among a list of revenue entries.
+    function deriveCatEvidence(rows) {
+        const out = new Map();
+        (rows || []).forEach(e => {
+            const c = Number(e.financial_category_id);
+            if (!e.patient_id || !c || c === CASH_CAT_ID || e.is_refunded === true) return;
+            const k = String(e.patient_id), d = e.revenue_date || '';
+            const cur = out.get(k);
+            if (!cur || d >= cur.date) out.set(k, { catId: c, date: d, src: 'revenue' });
+        });
+        return out;
+    }
+    function evidenceFor(pid, localEv) {
+        const k = String(pid);
+        const a = localEv && localEv.get(k), b = patientCatEvidence.get(k);
+        if (a && b) return a.date >= b.date ? a : b;
+        return a || b || null;
+    }
+    /* Returns { kind:'private'|'govt'|'other', basis } for ONE cash (category 2) direct entry. */
+    function classifyCashEntry(e, deptId, localEv) {
+        const dn = deptName(deptId);
+        if (isEconomyDept(dn))        return { kind: 'private', basis: 'dept' };
+        if (isSatelliteDeptName(dn))  return { kind: 'other',   basis: 'satellite' };
+        const ev = evidenceFor(e.patient_id, localEv);
+        if (ev) return { kind: STATE_FUNDED_CAT_IDS.has(ev.catId) ? 'govt' : 'other', basis: 'evidence' };
+        return { kind: 'govt', basis: 'default' };
+    }
+    /* Looks up (once per patient) the real financial category of every patient that has a
+       cash entry outside the private / satellite departments, from their whole history of
+       non-cash revenue entries + treasury pay-in slips. Never throws — on any failure the
+       classifier simply falls back to in-period evidence / the default. */
+    async function loadCashEvidence(entryArrays, headers) {
+        try {
+            const ids = new Set();
+            entryArrays.forEach(arr => (arr || []).forEach(e => {
+                if (Number(e.financial_category_id) !== CASH_CAT_ID || e.is_refunded === true || !e.patient_id) return;
+                const deptId = e.sub_department_id || e.department_id;
+                if (e.sub_department_id && e.department_id !== e.sub_department_id) return;   // cross row
+                const dn = deptName(deptId);
+                if (isEconomyDept(dn) || isSatelliteDeptName(dn)) return;
+                if (!patientCatChecked.has(String(e.patient_id))) ids.add(e.patient_id);
+            }));
+            const list = [...ids];
+            for (let i = 0; i < list.length; i += 80) {
+                const chunk = list.slice(i, i + 80);
+                const inList = chunk.join(',');
+                let revRows = [], trRows = [];
+                try {
+                    revRows = await fetchAllPages(
+                        `${SUPABASE_URL}/rest/v1/revenue_entries?select=patient_id,financial_category_id,revenue_date,is_refunded` +
+                        `&patient_id=in.(${inList})&financial_category_id=neq.${CASH_CAT_ID}&order=revenue_date.desc`, headers);
+                } catch (e) { console.warn('[cash split] revenue history lookup failed', e); }
+                try {
+                    trRows = await fetchAllPages(
+                        `${SUPABASE_URL}/rest/v1/treasury_payins?select=patient_id,financial_category_id,revenue_date,status` +
+                        `&patient_id=in.(${inList})&financial_category_id=neq.${CASH_CAT_ID}&order=revenue_date.desc`, headers);
+                } catch (e) { console.warn('[cash split] treasury history lookup failed', e); }
+                const put = (pid, catId, date, src) => {
+                    const c = Number(catId); if (!pid || !c || c === CASH_CAT_ID) return;
+                    const k = String(pid), cur = patientCatEvidence.get(k);
+                    if (!cur || (date || '') >= cur.date) patientCatEvidence.set(k, { catId: c, date: date || '', src });
+                };
+                revRows.forEach(r => { if (r.is_refunded !== true) put(r.patient_id, r.financial_category_id, r.revenue_date, 'revenue'); });
+                trRows.forEach(r  => { if (r.status !== 'closed')  put(r.patient_id, r.financial_category_id, r.revenue_date, 'treasury'); });
+                chunk.forEach(id => patientCatChecked.add(String(id)));
+            }
+        } catch (err) { console.warn('[cash split] evidence load failed — using in-period evidence only', err); }
+    }
+
     /* ── Compute all metrics from raw entries ── */
     function computeMetrics(rawEntries) {
+        const localEv = deriveCatEvidence(rawEntries);
+        // "Cash - Private" breakdown accumulators (see the 2026-12 note near CASH_CAT_ID).
+        const cashAcc = {};
+        ['private', 'govt', 'other'].forEach(k => {
+            cashAcc[k] = { revenue: 0, count: 0, defaultCount: 0, defaultRevenue: 0, satelliteRevenue: 0, patients: new Set(), dayPats: {} };
+        });
         const deptMap = {};
         const dayMap  = {};
         const catMap  = {};   // financial_category_id → { revenue, patients:Set, dayPats:{date:Set} }
@@ -726,17 +850,34 @@
                     if (!catMap[cKey].dayPats[date]) catMap[cKey].dayPats[date] = new Set();
                     if (pid) catMap[cKey].dayPats[date].add(pid);
 
+                    // "Cash - Private" (category 2): split into private / governmental
+                    // co-payment / other-category cash. The global catMap row above stays ONE
+                    // aggregated row (so totals foot); the three parts are exposed through
+                    // cashSplit, and the per-DEPARTMENT table uses the part label as its key.
+                    let dKey = cKey;
+                    if (Number(catId) === CASH_CAT_ID) {
+                        const cc = classifyCashEntry(e, deptId, localEv);
+                        const acc = cashAcc[cc.kind];
+                        acc.revenue += val; acc.count++;
+                        if (cc.basis === 'default') { acc.defaultCount++; acc.defaultRevenue += val; }
+                        if (cc.basis === 'satellite') acc.satelliteRevenue += val;
+                        if (pid) acc.patients.add(pid);
+                        if (!acc.dayPats[date]) acc.dayPats[date] = new Set();
+                        if (pid) acc.dayPats[date].add(pid);
+                        dKey = (cc.kind === 'private') ? cKey : CASH_KIND_LABEL[cc.kind];
+                    }
+
                     // Per-department × category breakdown — this department's OWN
                     // entries only (economy entries bucket under the Economy dept
                     // itself here, same id as deptMap; NOT re-attributed to the
                     // real department, since this is a breakdown of what Economy's
                     // own bucket contains, not a merge into other departments).
                     if (!catByDept[deptId]) catByDept[deptId] = {};
-                    if (!catByDept[deptId][cKey]) catByDept[deptId][cKey] = { revenue: 0, patients: new Set(), dayPats: {} };
-                    catByDept[deptId][cKey].revenue += val;
-                    if (pid) catByDept[deptId][cKey].patients.add(pid);
-                    if (!catByDept[deptId][cKey].dayPats[date]) catByDept[deptId][cKey].dayPats[date] = new Set();
-                    if (pid) catByDept[deptId][cKey].dayPats[date].add(pid);
+                    if (!catByDept[deptId][dKey]) catByDept[deptId][dKey] = { revenue: 0, patients: new Set(), dayPats: {} };
+                    catByDept[deptId][dKey].revenue += val;
+                    if (pid) catByDept[deptId][dKey].patients.add(pid);
+                    if (!catByDept[deptId][dKey].dayPats[date]) catByDept[deptId][dKey].dayPats[date] = new Set();
+                    if (pid) catByDept[deptId][dKey].dayPats[date].add(pid);
 
                     // State-funded (cat 1/4/6) vs. other — per department.
                     const grp = STATE_FUNDED_CAT_IDS.has(catId) ? 'state' : 'other';
@@ -1095,9 +1236,27 @@
             return { id, name: deptName(id), state: collapse(g.state), other: collapse(g.other) };
         });
 
+        const cashParts = ['private', 'govt', 'other'].map(k => {
+            const a = cashAcc[k];
+            return {
+                kind: k, label: CASH_KIND_LABEL[k], hint: CASH_KIND_HINT[k],
+                revenue: a.revenue, count: a.count, patients: a.patients.size,
+                visits: Object.values(a.dayPats).reduce((s, set) => s + set.size, 0),
+                defaultCount: a.defaultCount, defaultRevenue: a.defaultRevenue,
+                satelliteRevenue: a.satelliteRevenue,
+            };
+        });
+        const cashSplit = {
+            label: CASH_PARENT_LABEL,
+            revenue: cashParts.reduce((s, p) => s + p.revenue, 0),
+            count: cashParts.reduce((s, p) => s + p.count, 0),
+            parts: cashParts,
+        };
+
         return {
             totalRevenue, totalPatients: totalPatients.size, totalVisits, activeDepts,
             refundedCount, refundedValue,
+            cashSplit,
             catList,
             medRevenue, medFromPharmacy, medFromServiceType, medPct, avgDaily, stdDaily, bestDay, worstDay,
             trendPct, dayList, deptList,
@@ -1175,6 +1334,9 @@
                        ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
                        : 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50'}">
             <i class="ri-scales-3-line"></i> Compare Periods</button>` : ''}
+        <button onclick="window.openTreasuryRecon ? window.openTreasuryRecon() : (window.showToast && window.showToast('Treasury reconciliation module is not loaded yet — open the Treasury tab once, then retry.', 'error'))"
+            class="px-4 py-1.5 rounded-full text-sm font-medium bg-white text-sky-700 border border-sky-300 hover:bg-sky-50 flex items-center gap-1 shadow-sm">
+            <i class="ri-bank-line"></i> Treasury vs Revenue</button>
         <button id="dbExportBtn" onclick="window._db.exportExcel()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
@@ -1683,6 +1845,27 @@ ${state.compareMode && canCompare() ? `
             tbl.querySelector('tbody').innerHTML = '<tr><td colspan="4" class="text-center text-gray-400 py-4">No category data</td></tr>';
             return;
         }
+        const cashChildrenHtml = (c) => {
+            if (c.name !== CASH_PARENT_LABEL || !m.cashSplit || !m.cashSplit.revenue) return '';
+            const cs = m.cashSplit;
+            return cs.parts.map(p => {
+                const ofParent = cs.revenue > 0 ? (p.revenue / cs.revenue * 100) : 0;
+                const ofTotal  = m.totalRevenue > 0 ? (p.revenue / m.totalRevenue * 100) : 0;
+                const warn = (p.kind === 'govt' && p.defaultCount > 0)
+                    ? `<span class="text-[10px] text-amber-600 block" title="No other financial category was found for these patients, so they were counted here by the default rule.">⚠ ${p.defaultCount} entr${p.defaultCount === 1 ? 'y' : 'ies'} (${fmt(p.defaultRevenue)} EGP) counted by default — patient category not found</span>` : '';
+                const sat = (p.kind === 'other' && p.satelliteRevenue > 0)
+                    ? `<span class="text-[10px] text-gray-400 block">incl. Satellite Daycare contractors: ${fmt(p.satelliteRevenue)} EGP</span>` : '';
+                return `
+            <tr class="db-sparkrow border-b border-gray-50 bg-amber-50/40" title="${p.hint}">
+                <td class="py-1.5 px-2 pl-8 text-xs text-gray-600">
+                    <span class="text-gray-400 mr-1">└</span>${p.label}${warn}${sat}
+                </td>
+                <td class="py-1.5 px-2 text-xs font-semibold text-indigo-600 text-right">${fmt(p.revenue)} ${wdTag(p.revenue, wd)}</td>
+                <td class="py-1.5 px-2 text-xs text-gray-500 text-right">${p.patients.toLocaleString('en-US')} ${wdTag(p.patients, wd)}</td>
+                <td class="py-1.5 px-2 text-right text-[11px] text-gray-500">${ofParent.toFixed(1)}% of cash<br><span class="text-gray-400">${ofTotal.toFixed(1)}% of total</span></td>
+            </tr>`;
+            }).join('');
+        };
         const rows = m.catList.map((c, i) => {
             const share = m.totalRevenue > 0 ? (c.revenue / m.totalRevenue * 100) : 0;
             const color = PALETTE[i % PALETTE.length];
@@ -1702,7 +1885,7 @@ ${state.compareMode && canCompare() ? `
                         <span class="text-xs text-gray-500">${share.toFixed(1)}%</span>
                     </div>
                 </td>
-            </tr>`;
+            </tr>${cashChildrenHtml(c)}`;
         }).join('');
         tbl.querySelector('tbody').innerHTML = rows;
     }
@@ -3222,8 +3405,16 @@ ${state.compareMode && canCompare() ? `
         const ws = wb.addWorksheet('Financial Categories');
         const headerRow = ws.addRow(['Category', 'Revenue (EGP)', 'Patients']);
         styleHeaderRow(headerRow);
-        m.catList.forEach(c => ws.addRow([c.name, Math.round(c.revenue), c.patients]));
-        autoWidth(ws, [34, 18, 12]);
+        m.catList.forEach(c => {
+            ws.addRow([c.name, Math.round(c.revenue), c.patients]);
+            if (c.name === CASH_PARENT_LABEL && m.cashSplit && m.cashSplit.revenue) {
+                m.cashSplit.parts.forEach(p => {
+                    const r = ws.addRow(['    └ ' + p.label + (p.kind === 'govt' && p.defaultCount ? ` (incl. ${p.defaultCount} by default rule)` : ''), Math.round(p.revenue), p.patients]);
+                    r.font = { italic: true, color: { argb: 'FF475569' } };
+                });
+            }
+        });
+        autoWidth(ws, [52, 18, 12]);
         return ws;
     }
 
@@ -3971,6 +4162,7 @@ ${state.compareMode && canCompare() ? `
                 // still include everything, including Friday/holiday activity.
                 const wdA = computeWorkingDays(fromA, toA);
                 const wdB = computeWorkingDays(fromB, toB);
+                await loadCashEvidence([entA, entB], headers);
                 const mA = computeMetricsFull(entA);
                 const mB = computeMetricsFull(entB);
                 lastCompare = {
@@ -4140,6 +4332,7 @@ ${state.compareMode && canCompare() ? `
                 return;
             }
 
+            await loadCashEvidence([entries], headers);   // real category of cash patients (Cash - Private split)
             const m = computeMetricsFull(entries);
             lastMetrics     = m;
             lastPeriodLabel = `${from} → ${to}`;
