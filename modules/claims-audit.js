@@ -131,8 +131,9 @@
     }
     /** snapshot → the five buckets of money the state fund still holds an invoice for */
     function smcTotals(s) {
-        const st = s.stages || {}, v = k => (st[k] && st[k].value != null) ? num(st[k].value) : 0;
-        const t = { review: r2(v('A01') + v('A02') + v('A0')), accounts: r2(st.PAID && st.PAID.value != null ? st.PAID.value : num(s.unpaid_value)), unsent: r2(v('P')), returned: r2(v('R01')), paid: r2(num(s.paid_value)), warnings: [...(s.warnings || [])] };
+        const st = s.stages || {}, v = k => (st[k] && st[k].value != null) ? num(st[k].value) : 0, sumKeys = re => Object.keys(st).filter(k => re.test(k)).reduce((a, k) => a + v(k), 0);
+        /* any review stage the dashboard starts to show (A03, A04 …) and any returned stage (R01, R02 …) is counted, not only the ones known today */
+        const t = { review: r2(sumKeys(/^A\d+$/)), accounts: r2(st.PAID && st.PAID.value != null ? st.PAID.value : num(s.unpaid_value)), unsent: r2(v('P')), returned: r2(sumKeys(/^R\d+$/)), paid: r2(num(s.paid_value)), warnings: [...(s.warnings || [])] };
         t.total = r2(t.review + t.accounts + t.unsent + t.returned + t.paid);
         const un = Object.keys(st).filter(k => st[k].value == null); if (un.length) t.warnings.push('مراحل بلا قيمة: ' + un.join(', '));
         const cnt = Object.values(st).reduce((a, x) => a + num(x.count), 0);
@@ -384,7 +385,26 @@
     }
 
     /* ── evidence at a date ── */
-    const snapAt = (D, date) => { let best = null; (D.snaps || []).forEach(s => { if (s.snapshot_date <= date && (!best || s.snapshot_date > best.snapshot_date)) best = s; }); return best; };
+    /* The two SMC dashboards (new hospital 102233, old hospital 101813) are separate populations: each has its own snapshots. The state it held at a date is the latest snapshot
+     * OF EACH HOSPITAL up to that date, added together (before: the single latest row of whichever hospital was saved last, so the other one vanished). */
+    const hospOf = s => String(s.hospital_id == null ? '' : s.hospital_id);
+    function snapsAt(D, date) { const by = {}; (D.snaps || []).forEach(s => { if (s.snapshot_date <= date) { const h = hospOf(s); if (!by[h] || s.snapshot_date > by[h].snapshot_date) by[h] = s; } }); return by; }
+    function snapAt(D, date) {
+        const by = snapsAt(D, date), hs = Object.keys(by).sort(); if (!hs.length) return null;
+        if (hs.length === 1) { const one = by[hs[0]]; return Object.assign({}, one, { _by: by }); }
+        const arr = hs.map(h => by[h]), sumN = k => arr.reduce((a, x) => a + num(x[k]), 0), anyN = k => arr.some(x => x[k] != null);
+        const stages = {}; arr.forEach(x => Object.keys(x.stages || {}).forEach(k => { const o = stages[k] || (stages[k] = { count: 0, value: null }), y = x.stages[k]; o.count += num(y.count); if (y.value != null) o.value = (o.value || 0) + num(y.value); }));
+        const dates = arr.map(x => x.snapshot_date).sort(), froms = arr.map(x => x.date_from).filter(Boolean).sort(), tos = arr.map(x => x.date_to).filter(Boolean).sort();
+        return { id: arr.map(x => x.id).join('+'), snapshot_date: dates[dates.length - 1], date_from: froms[0] || '', date_to: tos[tos.length - 1] || '', hospital_id: hs.join('+'), stages,
+            paid_count: anyN('paid_count') ? sumN('paid_count') : null, paid_value: anyN('paid_value') ? sumN('paid_value') : null, unpaid_count: anyN('unpaid_count') ? sumN('unpaid_count') : null, unpaid_value: anyN('unpaid_value') ? sumN('unpaid_value') : null,
+            total_invoices: arr.every(x => x.total_invoices != null) ? sumN('total_invoices') : null, source: 'merged', warnings: arr.reduce((w, x) => w.concat(x.warnings || []), []), _by: by };
+    }
+    /** change between two dated states: only hospitals that have a snapshot in BOTH count (a hospital that appears for the first time has no earlier figure — its first snapshot is a starting point, not a month of claims) */
+    function smcDelta(a, b) {
+        const A = (a && a._by) || {}, B = (b && b._by) || {}; let value = 0; const fresh = [];
+        Object.keys(A).forEach(h => { if (B[h]) value += smcTotals(A[h]).total - smcTotals(B[h]).total; else fresh.push(h); });
+        return { value: r2(value), fresh };
+    }
     function manualAt(D, date) {
         const o = { SF: 0, HIO: 0, UHIA: 0 }, at = {};
         (D.balances || []).forEach(b => { if (b.as_of <= date && o[b.grp] != null && (at[b.grp] == null || b.as_of >= at[b.grp])) { o[b.grp] = num(b.amount); at[b.grp] = b.as_of; } });
@@ -571,7 +591,7 @@
                     if (!a) note = 'لا توجد لقطة SMC';
                     else if (!b) note = 'أول لقطة — لا يوجد أساس للمقارنة';
                     else if (a.snapshot_date === b.snapshot_date) note = 'لا توجد لقطة جديدة في هذا الشهر';
-                    else { claimed = r2(smcTotals(a).total - smcTotals(b).total + manualClaimedExtra(D, 'SF', m).waiting); if (D.today && a.snapshot_date < e && e < D.today) note = 'آخر لقطة بتاريخ ' + a.snapshot_date; }
+                    else { const dl = smcDelta(a, b); claimed = r2(dl.value + manualClaimedExtra(D, 'SF', m).waiting); if (D.today && a.snapshot_date < e && e < D.today) note = 'آخر لقطة بتاريخ ' + a.snapshot_date; if (dl.fresh.length) note = (note ? note + ' · ' : '') + 'أول لقطة للمستشفى ' + dl.fresh.join(', ') + ' — لم تُحتسب فروقاتها بعد'; }
                 } else if (g === 'HIO') {
                     const lc = letterClaimed(D, 'HIO', m); claimed = r2(lc.total + appClaimedBetween(D, s, e) + (lc.src !== 'ledger' ? manualClaimedExtra(D, 'HIO', m).total : 0));
                     if (lc.src === 'none' && rv.HIO > 0 && !(cutoffOf(D) && m >= cutoffOf(D))) note = 'لا يوجد خطاب لهذا الشهر'; else if (lc.src === 'ledger') note = 'من دفتر الإغلاق';
@@ -689,7 +709,7 @@
     }
     /** the dashboard (new site) against the service-date ledger of the same period */
     function sfDashboardCheck(D) {
-        const snap = (D.snaps || []).slice().sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date)).pop(); if (!snap || !(D.sfDaily || []).length) return null;
+        const last = (D.snaps || []).reduce((m, x) => (!m || x.snapshot_date > m ? x.snapshot_date : m), ''), snap = last ? snapAt(D, last) : null; if (!snap || !(D.sfDaily || []).length) return null;
         const t = smcTotals(snap), ns = (D.settings && D.settings.new_site_start) || '2026-01-15', to = snap.date_to || snap.snapshot_date; let a = 0, b = 0;
         D.sfDaily.forEach(r => { const d = dayOf(r.service_date); if (d >= ns) { b += num(r.value); if (d <= to) a += num(r.value); } });
         return { snap, dash: t.total, ledgerTo: r2(a), ledgerAll: r2(b), diff: r2(a - t.total), pct: t.total ? (a - t.total) / t.total : null, from: ns, to };
@@ -929,7 +949,7 @@
         num, r2, dayOf, localToday, ym, addM, mStart, mEnd, monthsBetween, toISODate, grossOf, GROUPS, GROUP_AR,
         SMC_STAGES, parseSmcDashboardHtml, parseSmcSumPage, parseSmcHar, buildSnapshot, smcTotals, smcCollectorSource,
         parsePastedLines, parseUhiaSheets, parseHioCombined, batchCounts, batchTotal, batchChecks,
-        groupOf, bucketClass, bucketGroup, ledgerBreakdown, LEDGER_GROUPS, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
+        groupOf, bucketClass, bucketGroup, ledgerBreakdown, LEDGER_GROUPS, aggregateRevenue, addLegacy, dayCounts, sumRevenue, serviceMonthly, payerAnalysis, sfDailySeries, dailyLag, sfDashboardCheck, lagScan, STAT, snapAt, snapsAt, smcDelta, manualAt, pendingSF, appUnclaimedAt, appClaimedBetween, ledgerClaimed, letterClaimed, evalAt, monthlyRows,
         DEPT_WAITING, DEPT_BMT, CHUNKS, CHUNK_AR, MV_ALLOWED, chunkOf, subFold, foldChunks, revenueDetail, mvIndex, manualClaimedExtra, memo, projectRows, chunkSeries, parseMonthCell, parseMonthlyPaste,
         WL_TRACKED, WL_DB_FIELDS, arNorm, wlGroupOf, wlNorm, parseWaitingSheets, wlDiff, wlIndex, wlPreviewMonths, wlRevRows, matchWaiting, wlRows, wlMonthly, wlCases, wlVsTyped,
     };
@@ -981,7 +1001,7 @@
      *     and only a few thousand grouped rows travel. If the RPCs are not installed yet the old row-by-row path is used.
      *  2. the whole source bundle is cached in localStorage for 20 minutes (same day only): re-opening the module or reloading the page
      *     costs no request at all. «Refresh all sources» (or saving something) bypasses / clears the cache. */
-    const CACHE_KEY = 'claimsAudit.cache.v5', CACHE_TTL = 20 * 60 * 1000;
+    const CACHE_KEY = 'claimsAudit.cache.v4', CACHE_TTL = 20 * 60 * 1000;
     const cacheClear = () => { try { localStorage.removeItem(CACHE_KEY); } catch (_) { } };
     function cacheRead() { try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.today === localToday() && Date.now() - c.at < CACHE_TTL) return c; } catch (_) { } return null; }
     function cacheWrite(raw, R) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), today: localToday(), raw, R })); } catch (_) { cacheClear(); } }
@@ -1008,9 +1028,6 @@
                 breakdown: () => getAll('monthly_revenue_claimed_breakdown?select=period_month,bucket_name,claimed_amount&order=period_month.asc'),
                 sfdaily: () => getAll('audit_sf_service_daily?select=service_date,cat,value,value_main,pieces,receipts,patients&order=service_date.asc'),
                 sfmeta: () => getAll('audit_settings?select=key,value&key=eq.sf_ledger'),
-                sfruns: () => getAll('audit_sf_ingest_log?select=*&order=run_at.desc').then(r => r.slice(0, 120)),
-                sfacts: () => getAll('audit_sf_ingest_actions?select=*&order=run_at.desc&run_at=gte.' + new Date(Date.now() - 30 * 864e5).toISOString()),
-                sftot: () => rpc('sf_ledger_totals', {}),
                 claims: () => getAll('financial_claims?select=id,claim_number,generated_at,status,total_value,net_total&order=id.asc'),
                 pending: () => getAll('pending_decree_orders?select=id,decree_number,status,created_at,completed_at,dispensing_date,items:pending_decree_items(total_value,dispensing_date)&order=id.asc'),
                 mv: () => getAll('audit_monthly_values?select=*&order=period_month.asc'),
@@ -1026,7 +1043,6 @@
         }
         const settings = mergeSettings(raw);
         D.sfDaily = R.sfdaily || []; D.sfMeta = (R.sfmeta && R.sfmeta[0] && R.sfmeta[0].value) || null; D.periods = R.periods; D.breakdown = R.breakdown; D.snaps = R.snaps; D.balances = R.balances; D.purchases = R.purchases; D.claims = R.claims;
-        D.sfRuns = R.sfruns || []; D.sfActs = R.sfacts || []; D.sfTot = R.sftot || [];
         D.claimGen = {}; (R.claims || []).forEach(c => { D.claimGen[c.id] = c.generated_at; });
         D.settings = withCutoff(settings, R.claims); D.rawSettings = raw;
         D.mvRows = R.mv || []; D.mv = mvIndex(D.mvRows);
@@ -1082,7 +1098,7 @@
     const monthAr = k => { const [y, m] = String(k).split('-'); return `${['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'][Number(m)] || m} ${y}`; };
     const toast = (m, t) => (window.showToast ? window.showToast(m, t || 'info') : console.log(m));
     const tone = (gap, base) => { if (gap == null) return 'mute'; const a = Math.abs(gap), tol = Math.max(5000, 0.02 * Math.abs(base || 0)); return a <= tol ? 'ok' : a <= 3 * tol ? 'warn' : 'bad'; };
-    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, sfmon: { site: 'all', run: null, days: 30 }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false }, wl: { sub: 'match', payer: 'ALL', days: 14, cov: '', preview: null } };
+    const state = { tab: 'recon', D: null, asOf: '', busy: false, loadMsg: '', letters: { payer: 'HIO', uhiaPreview: null, form: false }, smc: { draft: null }, linesModal: null, svc: { payer: 'SF', month: '', chunk: 'all' }, open: new Set(), ch: { payer: 'SF', sub: 'cmp', allMonths: false }, wl: { sub: 'match', payer: 'ALL', days: 14, cov: '', preview: null } };
 
     const CSS = `
     .cau-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
@@ -1137,14 +1153,14 @@
 
     function paint() {
         const el = root(); if (!el) return; const D = state.D;
-        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['wl', 'قوائم الانتظار (مريض بمريض)'], ['sf', 'نفقة الدولة (SMC)'], ['sfmon', 'مراقبة المزامنة اليومية'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
+        const tabs = [['recon', 'المطابقة'], ['svc', 'تحليل شهر الخدمة'], ['ch', 'التجزئة الشهرية'], ['wl', 'قوائم الانتظار (مريض بمريض)'], ['sf', 'نفقة الدولة (SMC)'], ['letters', 'خطابات المطالبات HIO / UHIA'], ['settings', 'الإعدادات والأرصدة']];
         el.innerHTML = `<div class="hiu-page">
             <div class="hiu-head"><div><div class="hiu-title">مطابقة المطالبات بالإيرادات</div><div class="hiu-sub">Claims ⇄ Revenue audit — الإيراد = المطالب به + غير المطالب به (+ جهات الكاش)</div></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="hiu-btn hiu-btn-ghost" onclick="__ca.reload()" ${state.busy ? 'disabled' : ''}>↻ تحديث كل المصادر</button>${state.open.size ? `<button class="hiu-btn hiu-btn-ghost" onclick="__ca.drAll()">▴ إخفاء كل التفاصيل (${state.open.size})</button>` : ''}<button class="hiu-btn hiu-btn-ghost" onclick="__ca.exportXlsx()" ${D ? '' : 'disabled'}>⬇ Excel</button></div></div>
             ${state.busy ? `<div class="hiu-card"><div class="hiu-empty"><span class="hiu-spin"></span><div style="margin-top:8px">${esc(state.loadMsg || 'جاري التحميل...')}</div></div></div>` : D ? `
               ${migrationNotice(D)}${freshness(D)}
               <div class="cau-tabs">${tabs.map(([k, t]) => `<button class="hiu-chip ${state.tab === k ? 'active' : ''}" onclick="__ca.tab('${k}')">${t}</button>`).join('')}</div>
-              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'wl' ? viewWl(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'sfmon' ? viewSfMon(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
+              ${state.tab === 'recon' ? viewRecon(D) : state.tab === 'svc' ? viewSvc(D) : state.tab === 'ch' ? viewChunks(D) : state.tab === 'wl' ? viewWl(D) : state.tab === 'sf' ? viewSF(D) : state.tab === 'letters' ? viewLetters(D) : viewSettings(D)}` : ''}
           </div>${state.linesModal ? linesModalHtml() : ''}`;
     }
     function migrationNotice(D) {
@@ -1317,66 +1333,12 @@
     }
 
     /* ───────── TAB 2 — State fund ───────── */
-    /** «مراقبة المزامنة اليومية»: what the daily workflow did (per site, per run, per receipt) and whether the dashboard equals the ledger */
-    function viewSfMon(D) {
-        const M = state.sfmon, runs = (D.sfRuns || []).filter(r => M.site === 'all' || (r.site || 'new') === M.site);
-        const SITE = { baseline: 'البيانات المُسلَّمة (baseline)', new: 'الموقع الجديد', old: 'الموقع القديم' };
-        const ACT = { new: ['جديدة', 'ok'], changed: ['معدّلة', 'warn'], removed: ['محذوفة', 'bad'], backfill: ['مُكمَّلة (غائبة عن البيانات الأولية)', 'info'] };
-        const tm = s => s ? new Date(s).toLocaleString('en-GB', { timeZone: 'Africa/Cairo', hour12: false }).slice(0, 17) : '—';
-        const n2 = v => v == null ? '—' : fmt(num(v)), kpi = (l, v, s2) => `<div class="hiu-kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s2 || ''}</div></div>`;
-        const missingTbl = D.errors && (D.errors.sfruns || D.errors.sfacts || D.errors.sftot);
-        let h = '';
-        if (missingTbl) h += notice('تعذّر تحميل بيانات المراقبة — شغّل <b dir="ltr">claims-audit-migration-v5-sync-monitor.sql</b> و <b dir="ltr">claims-audit-migration-v5b-two-sites.sql</b> مرة واحدة في Supabase.', 'warn');
-        // 1) health per site
-        const now = Date.now();
-        const health = ['new', 'old'].map(site => {
-            const r = (D.sfRuns || []).find(x => (x.site || 'new') === site && x.mode !== 'initial');
-            if (!r) return `<div class="hiu-card"><div class="hiu-h">${SITE[site]}</div>${notice('لم تُسجَّل أي مزامنة بعد لهذا الموقع.', 'warn')}</div>`;
-            const age = (now - new Date(r.run_at).getTime()) / 36e5, stale = age > 30, bad = r.status === 'failed' || r.verified === false;
-            const t = bad ? 'bad' : (stale || r.status === 'partial' || r.verified == null) ? 'warn' : 'ok';
-            return `<div class="hiu-card"><div class="hiu-h">${SITE[site]} ${B(bad ? 'يحتاج مراجعة' : t === 'ok' ? 'سليم' : 'تنبيه', t)}</div>
-              <div class="hiu-kpis">${kpi('آخر مزامنة', tm(r.run_at), `منذ ${age < 1 ? 'أقل من ساعة' : fmt(age) + ' ساعة'}${stale ? ' ⚠' : ''}`)}
-              ${kpi('الحالة', esc(r.status || 'ok'), r.error ? esc(r.error) : (r.reconcile ? 'مع مطابقة كل التبويبات' : ''))}
-              ${kpi('الداشبورد = الدفتر؟', r.verified === true ? '✔ مطابق' : r.verified === false ? '✘ فرق ' + fmt(r.verify_diff) : '—', r.verified == null ? 'لم يُفحص' : 'مجموع الفروق بالجنيه')}
-              ${kpi('جديد اليوم', n2(r.receipts_new) + ' فاتورة', n2(r.units_new) + ' وحدة · ' + n2(r.value_new) + ' ج')}</div></div>`;
-        }).join('');
-        h += `<div class="cau-grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">${health}</div>`;
-        // 2) ledger totals by origin
-        const T = D.sfTot || [], tot = T.reduce((o, x) => ({ r: o.r + num(x.receipts), l: o.l + num(x.lines), u: o.u + num(x.units), v: o.v + num(x.value) }), { r: 0, l: 0, u: 0, v: 0 });
-        h += `<div class="hiu-card"><div class="hiu-h">إجمالي الدفتر الآن حسب المصدر</div><div class="hiu-sub" style="margin-bottom:8px">البنود النشطة فقط (المحذوفة مستبعدة). الوحدات «—» = بيانات قديمة بلا كمية.</div>
-          <div class="hiu-twrap" style="max-height:none"><table class="hiu-table"><thead><tr><th>المصدر</th><th>فواتير</th><th>بنود</th><th>وحدات</th><th>القيمة</th></tr></thead><tbody>
-          ${T.map(x => `<tr><td>${esc(SITE[x.source_site] || x.source_site)}</td><td class="hiu-num">${n2(x.receipts)}</td><td class="hiu-num">${n2(x.lines)}</td><td class="hiu-num">${num(x.units_known) ? n2(x.units) : '—'}</td><td class="hiu-num">${n2(x.value)}</td></tr>`).join('') || '<tr><td colspan="5" class="hiu-empty">لا بيانات</td></tr>'}
-          <tr><td><b>الإجمالي</b></td><td class="hiu-num"><b>${fmt(tot.r)}</b></td><td class="hiu-num"><b>${fmt(tot.l)}</b></td><td class="hiu-num"><b>${fmt(tot.u)}</b></td><td class="hiu-num"><b>${fmt(tot.v)}</b></td></tr></tbody></table></div></div>`;
-        // 3) runs
-        const chips = [['all', 'الكل'], ['new', 'الموقع الجديد'], ['old', 'الموقع القديم']].map(([k, t]) => `<button class="hiu-chip ${M.site === k ? 'active' : ''}" onclick="__ca.monSite('${k}')">${t}</button>`).join('');
-        const rows = runs.map(r => {
-            const open = M.run === r.run_id + '|' + (r.site || 'new'), vb = r.verified === true ? B('✔ مطابق', 'ok') : r.verified === false ? B('✘ ' + fmt(r.verify_diff), 'bad') : B('—', 'mute');
-            const st = r.status === 'failed' ? B('فشل', 'bad') : r.status === 'partial' ? B('جزئي', 'warn') : B('تم', 'ok');
-            return `<tr style="cursor:pointer" onclick="__ca.monRun('${esc(r.run_id + '|' + (r.site || 'new'))}')"><td class="hiu-num">${tm(r.run_at)}</td><td>${esc(SITE[r.site || 'new'] || r.site)}${r.reconcile ? ' ' + B('مطابقة شاملة', 'info') : ''}</td><td>${esc(r.mode)}</td><td>${st}</td>
-              <td class="hiu-num">${n2(r.receipts_new)}</td><td class="hiu-num">${n2(r.receipts_changed)}</td><td class="hiu-num">${n2(r.receipts_removed)}</td><td class="hiu-num">${n2(r.receipts_backfill)}</td>
-              <td class="hiu-num">${n2(r.units_new)}</td><td class="hiu-num">${n2(r.units_changed)}</td><td class="hiu-num">${n2(r.units_removed)}</td>
-              <td class="hiu-num">${n2(r.value_new)}</td><td class="hiu-num">${r.value_changed_delta == null ? '—' : fmtS(num(r.value_changed_delta))}</td><td class="hiu-num">${n2(r.value_removed)}</td><td class="hiu-num">${n2(r.value_backfill)}</td><td>${vb}</td></tr>
-              ${open ? `<tr><td colspan="16">${runDetail(r)}</td></tr>` : ''}`;
-        }).join('');
-        h += `<div class="hiu-card"><div class="hiu-h">سجل المزامنات اليومية</div><div class="cau-tabs">${chips}</div><div class="hiu-sub" style="margin-bottom:8px">اضغط على أي صف لعرض الفواتير التي تغيّرت في تلك المزامنة والتحقق حسب التبويب.</div>
-          ${rows ? `<div class="hiu-twrap" style="max-height:60vh"><table class="hiu-table"><thead><tr><th rowspan="2">الوقت (القاهرة)</th><th rowspan="2">الموقع</th><th rowspan="2">النمط</th><th rowspan="2">الحالة</th>
-          <th colspan="4" style="text-align:center">فواتير</th><th colspan="3" style="text-align:center">وحدات</th><th colspan="4" style="text-align:center">قيمة (ج)</th><th rowspan="2">الداشبورد = الدفتر</th></tr>
-          <tr><th>جديدة</th><th>معدّلة</th><th>محذوفة</th><th>مُكمَّلة</th><th>جديدة</th><th>معدّلة</th><th>محذوفة</th><th>جديدة</th><th>فرق المعدّلة</th><th>محذوفة</th><th>مُكمَّلة</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="hiu-empty">لا توجد مزامنات مسجّلة بعد.</div>'}</div>`;
-        return h;
-        function runDetail(r) {
-            const acts = (D.sfActs || []).filter(a => String(a.run_id) === String(r.run_id) && (a.site || 'new') === (r.site || 'new'));
-            const cards = r.cards || {}, ck = Object.keys(cards).filter(k => !k.startsWith('_'));
-            const ctab = ck.length ? `<table class="hiu-table"><thead><tr><th>التبويب</th><th>فواتير الداشبورد</th><th>قيمتها</th><th>فواتير الدفتر</th><th>قيمتها</th><th>ناقصة من الدفتر</th><th>قيمة مختلفة</th></tr></thead><tbody>${ck.map(k => { const c = cards[k]; return `<tr><td>${esc(k)}</td><td class="hiu-num">${n2(c.dash_receipts)}</td><td class="hiu-num">${n2(c.dash_value)}</td><td class="hiu-num">${n2(c.ledger_receipts)}</td><td class="hiu-num">${n2(c.ledger_value)}</td><td class="hiu-num">${c.missing ? B(c.missing, 'bad') : '0'}</td><td class="hiu-num">${c.mismatched ? B(c.mismatched, 'bad') : '0'}</td></tr>`; }).join('')}</tbody></table>` : '<div class="hiu-sub">لم يُسجَّل تحقق لهذه المزامنة.</div>';
-            const atab = acts.length ? `<div class="hiu-twrap" style="max-height:40vh"><table class="hiu-table"><thead><tr><th>الفاتورة</th><th>القرار</th><th>التبويب</th><th>الإجراء</th><th>بنود</th><th>وحدات</th><th>قيمة قبل</th><th>قيمة بعد</th><th>ملاحظة</th></tr></thead><tbody>${acts.map(a => `<tr><td dir="ltr">${esc(a.receipt_id)}</td><td dir="ltr">${esc(a.decree_number || '')}</td><td>${esc(a.card_flag || '')}</td><td>${B((ACT[a.action] || [a.action])[0], (ACT[a.action] || [0, 'mute'])[1])}</td><td class="hiu-num">${n2(a.lines)}</td><td class="hiu-num">${n2(a.units)}</td><td class="hiu-num">${n2(a.value_before)}</td><td class="hiu-num">${n2(a.value_after)}</td><td>${esc(a.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="hiu-sub">لا فواتير تغيّرت في هذه المزامنة (أو أقدم من ٣٠ يوماً).</div>';
-            return `<div style="padding:8px">${r.error ? notice(esc(r.error), 'bad') : ''}<div class="hiu-h" style="font-size:13px">التحقق حسب التبويب</div>${ctab}<div class="hiu-h" style="font-size:13px;margin-top:10px">الفواتير المتأثرة (${acts.length})</div>${atab}</div>`;
-        }
-    }
     function viewSF(D) {
         const snaps = [...(D.snaps || [])].sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
         const bookmarklet = 'javascript:(' + encodeURIComponent('' + smcCollectorSource) + ')()';
-        let prev = null;
-        const rows = snaps.map(s => { const t = smcTotals(s), d = prev ? t.total - prev.total : null; prev = t;
-            return `<tr><td class="hiu-num">${dmy(s.snapshot_date)}</td><td class="hiu-num">${fmt(t.review)}</td><td class="hiu-num">${fmt(t.accounts)}</td><td class="hiu-num">${fmt(t.unsent)}</td><td class="hiu-num">${fmt(t.returned)}</td><td class="hiu-num">${fmt(t.paid)}</td><td class="hiu-num"><b>${fmt(t.total)}</b></td><td class="hiu-num cau-gap ${d == null ? 'mute' : 'ok'}">${d == null ? '—' : fmtS(d)}</td><td>${B(s.source || '', 'mute')} ${t.warnings.length ? B('⚠ ' + t.warnings.length, 'warn') : ''}</td><td><button class="hiu-btn hiu-btn-danger hiu-btn-sm" onclick="__ca.delSnap('${esc(s.id)}')">حذف</button></td></tr>`; }).reverse().join('');
+        const prevBy = {};
+        const rows = snaps.map(s => { const t = smcTotals(s), h = hospOf(s), d = prevBy[h] ? t.total - prevBy[h].total : null; prevBy[h] = t;
+            return `<tr><td class="hiu-num">${dmy(s.snapshot_date)}${h ? ` <span class="hiu-sub">${esc(h)}</span>` : ''}</td><td class="hiu-num">${fmt(t.review)}</td><td class="hiu-num">${fmt(t.accounts)}</td><td class="hiu-num">${fmt(t.unsent)}</td><td class="hiu-num">${fmt(t.returned)}</td><td class="hiu-num">${fmt(t.paid)}</td><td class="hiu-num"><b>${fmt(t.total)}</b></td><td class="hiu-num cau-gap ${d == null ? 'mute' : 'ok'}">${d == null ? '—' : fmtS(d)}</td><td>${B(s.source || '', 'mute')} ${t.warnings.length ? B('⚠ ' + t.warnings.length, 'warn') : ''}</td><td><button class="hiu-btn hiu-btn-danger hiu-btn-sm" onclick="__ca.delSnap('${esc(s.id)}')">حذف</button></td></tr>`; }).reverse().join('');
         const pend = (D.pendingItems || []).filter(i => i.order_status !== 'completed'), byM = {};
         pend.forEach(i => { const k = ym(i.dispensing_date || i.order_dispensing_date || i.created_at); const o = byM[k] || (byM[k] = { n: 0, v: 0 }); o.n++; o.v += num(i.total_value); });
         const dr = state.smc.draft;
@@ -1571,8 +1533,9 @@
             if (ctx === 'mo') {
                 const e = mEnd(m), pe = mEnd(addM(m, -1)), a = snapAt(D, e), b = snapAt(D, pe);
                 if (!a || !b || a.snapshot_date === b.snapshot_date) return { rows: [], value: null, note: 'لا توجد لقطتا SMC مختلفتان لحساب ما أُرسل خلال الشهر.' };
-                const ta = smcTotals(a).total, tb = smcTotals(b).total;
-                return { rows: [{ l: `لقطة SMC ${dmy(a.snapshot_date)}`, s: 'أحدث لقطة حتى نهاية الشهر', v: fmt(ta), n: ta }, { l: `− لقطة SMC ${dmy(b.snapshot_date)}`, s: 'أحدث لقطة حتى نهاية الشهر السابق', v: fmt(tb), n: -tb }], value: r2(ta - tb), note: 'الزيادة بين لقطتين = ما أُرسل إلى SMC خلال الشهر.' };
+                const dl = smcDelta(a, b), A = a._by || {}, B = b._by || {}, hs = Object.keys(A).filter(h => B[h]), rows = [];
+                hs.forEach(h => { const ta = smcTotals(A[h]).total, tb = smcTotals(B[h]).total, tag = hs.length > 1 ? ` (مستشفى ${h})` : ''; rows.push({ l: `لقطة SMC ${dmy(A[h].snapshot_date)}${tag}`, s: 'أحدث لقطة حتى نهاية الشهر', v: fmt(ta), n: ta }, { l: `− لقطة SMC ${dmy(B[h].snapshot_date)}${tag}`, s: 'أحدث لقطة حتى نهاية الشهر السابق', v: fmt(tb), n: -tb }); });
+                return { rows, value: dl.value, note: 'الزيادة بين لقطتين لكل مستشفى = ما أُرسل إلى SMC خلال الشهر.' + (dl.fresh.length ? ' (مستشفى ' + dl.fresh.join(', ') + ': أول لقطة — بلا أساس للمقارنة بعد)' : '') };
             }
             const rw = svcRows(D).find(x => x.month === m), P = rw && rw.SF;
             if (!P || P.claimedReg == null) return { rows: [], value: null, note: 'لا يوجد دفتر خدمة لهذا الشهر.' };
@@ -1887,8 +1850,6 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
     }
 
     const A = {
-        monSite: v => { state.sfmon.site = v; state.sfmon.run = null; paint(); },
-        monRun: id => { state.sfmon.run = state.sfmon.run === id ? null : id; paint(); },
         tab: k => { if (!okLeave()) return; state.tab = k; paint(); },
         reload: guard(() => reload(true)),
         setAsOf: v => { state.asOf = v; paint(); },
