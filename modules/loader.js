@@ -77,6 +77,7 @@
         approvalsImport: false,
         hiStatistics: false,
         activityMonitor: false,
+        treasuryMatching: false,
     };
 
     window.chartInstances = window.chartInstances || {};
@@ -428,6 +429,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
         { id: 'claimsaudit',      title: 'Claims ⇄ Revenue Audit',      icon: 'ri-scales-3-line',            allowedRoles: ['admin','manager'] },
         { id: 'patientBalances',  title: 'Patient Balances Across Depts',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
+        // Treasury slips ⇄ revenue entries matching + manual settlement (modules/treasury-matching.js). Its totals feed the dashboard treasury view.
+        { id: 'treasurymatching', title: 'Treasury ⇄ Revenue Matching',            icon: 'ri-links-line',               allowedRoles: ['admin','manager'] },
         { id: 'reports',          title: 'تقارير الموافقات والصرف',          icon: 'ri-bar-chart-line',           allowedRoles: ['admin','manager'] },
         { id: 'archiveDecrees',   title: 'أرشيف القرارات المنفذة',           icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
         { id: 'archiveClaims',    title: 'أرشيف المطالبات المغلقة',          icon: 'ri-archive-line',             allowedRoles: ['admin','manager'] },
@@ -481,6 +484,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // OWNER-ONLY: shown and openable solely when _isOwner() is true (see navigateTo / _renderSidebar). allowedRoles [] so
         // it fails CLOSED for everyone else if anything above is bypassed.
         { id: 'activitymonitor', title: 'سجل نشاط المستخدمين', icon: 'ri-pulse-line', allowedRoles: [] },
+        { id: 'revenueaudit', title: 'سجل تعديلات الإيرادات', icon: 'ri-file-shield-2-line', allowedRoles: [] },
     ];
 
     /* ─── Navigation groups ──────────────────────────────────────────────────
@@ -559,7 +563,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','patientBalances','dataingest','leakagemonitor','hisaudit','histats'],
+            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',
@@ -583,7 +587,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'owner_audit_group',
             label: 'المراقبة (المالك فقط)',
             icon: 'ri-pulse-line',
-            ids: ['activitymonitor'],
+            ids: ['activitymonitor', 'revenueaudit'],
         },
     ];
 
@@ -728,7 +732,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (!known) return false;
         // Owner-only page: block typed URLs / bookmarks / #userManagement for everyone else.
         if (id === 'userManagement' && !_isOwner()) { _trackDenied(id); return false; }
-        if (id === 'activitymonitor' && !_isOwner()) { _trackDenied(id); return false; }
+        if ((id === 'activitymonitor' || id === 'revenueaudit') && !_isOwner()) { _trackDenied(id); return false; }
         // Per-user grant check: blocks typed URLs / bookmarks / #hash for any
         // module this user was not granted. Falls back to the first allowed
         // module so a refused hash never leaves a blank screen.
@@ -754,6 +758,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         }
         // UHIA screens build their own markup on first open: make sure their section exists before it is un-hidden below
         if (id === 'approvalsimport') ensureSection('approvalsImportSection', 'استيراد الموافقات');
+        if (id === 'treasurymatching') ensureSection('treasurymatchingSection', 'مطابقة الخزينة بالإيرادات');
         if (id === 'uhiaapprovals')  ensureSection('uhiaApprovalsSection',  'موافقات التأمين الشامل');
         if (id === 'uhiadispensing') ensureSection('uhiaDispensingSection', 'صرف جديد — التأمين الشامل');
         if (id === 'uhiareports')    ensureSection('uhiaReportsSection',    'التقارير الطبية — التأمين الشامل');
@@ -772,6 +777,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'submittedbills'    && window.loadSubmittedBills) window.loadSubmittedBills();
         if (id === 'hibundles'         && window.loadHiBundleBuilder) window.loadHiBundleBuilder();
         if (id === 'patientBalances'   && window.refreshPatientBalances) window.refreshPatientBalances();
+        if (id === 'treasurymatching'  && window.loadTreasuryMatching)  window.loadTreasuryMatching();
         if (id === 'prescribingdashboard' && window.loadPrescribingDashboard) window.loadPrescribingDashboard();
         if (id === 'mrcodeimporter' && window.loadMrCodeImporter) window.loadMrCodeImporter();
         if (id === 'decreerenewal' && window.loadDecreeRenewal) window.loadDecreeRenewal();
@@ -802,6 +808,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'casemanagementanalytics' && window.loadCaseManagementAnalytics) window.loadCaseManagementAnalytics();
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
         if (id === 'activitymonitor' && window.loadActivityMonitor) window.loadActivityMonitor();
+        if (id === 'revenueaudit' && window.loadRevenueAudit) window.loadRevenueAudit();
         _trackOpen(id);
         return id;
     }
@@ -918,6 +925,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         );
         if (visibleIds.has('userManagement') && !_isOwner()) visibleIds.delete('userManagement');
         if (_isOwner()) visibleIds.add('activitymonitor'); else visibleIds.delete('activitymonitor');   // owner-only, never by role/grant
+        if (_isOwner()) visibleIds.add('revenueaudit'); else visibleIds.delete('revenueaudit');
         if (!visibleIds.size) {
             // profile/grants may simply not be loaded yet -> a few bounded retries, then tell the user instead of spinning
             if (_sidebarRetries++ < SIDEBAR_MAX_RETRIES) { setTimeout(renderSidebar, 500); return; }
@@ -1119,6 +1127,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['revenue',               'modules/revenue.js'],
             ['revenueStats',          'modules/revenue-stats.js'],
             ['patientBalances',       'modules/patient-balances.js'],
+            ['treasuryMatching',      'modules/treasury-matching.js?v=20261211'],
             ['archiveDecrees',        'modules/archive-decrees.js'],
             ['archiveClaims',         'modules/hi-claims-archive.js'],
             ['userManagement',        'modules/user-management.js'],
@@ -1166,10 +1175,11 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
             ['activityMonitor',        'modules/activity-monitor.js'],
+            ['revenueAudit',           'modules/revenue-audit.js'],
         ];
 
         // activity-monitor.js is the owner's tool: other users never even download it (the database is the real lock)
-        await Promise.all(mods.filter(([n]) => n !== 'activityMonitor' || _isOwner()).map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
+        await Promise.all(mods.filter(([n]) => !['activityMonitor', 'revenueAudit'].includes(n) || _isOwner()).map(([n, f]) => loadScript(f, n).catch(() => console.warn(`Module ${n} failed`))));
 
         // pdf.js needs its worker script pointed at explicitly (it doesn't
         // infer this from its own <script src>). Must happen after the
@@ -1215,6 +1225,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.revenueModuleReady)         ensureSection('treasuryPayslipsSection',  'إيصالات الخزينة');
             if (window.revenueStatsReady)          ensureSection('revenueStatsSection',      'تحليلات الإيرادات');
             if (window.patientBalancesModuleReady) ensureSection('patientBalancesSection',   'أرصدة المرضى المتقاطعة');
+            if (window.treasuryMatchingReady)      ensureSection('treasurymatchingSection',  'مطابقة الخزينة بالإيرادات');
             if (window.archiveDecreesReady)        ensureSection('archiveDecreesSection',    'أرشيف القرارات');
             if (window.archiveClaimsReady)         ensureSection('archiveClaimsSection',     'أرشيف المطالبات');
             if (window.userManagementReady)        ensureSection('userManagementSection',    'إدارة المستخدمين');
@@ -1251,6 +1262,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
             if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');
+            if (_isOwner()) ensureSection('revenueauditSection', 'سجل تعديلات الإيرادات');
 
             await renderSidebar();
 

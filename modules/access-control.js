@@ -57,6 +57,8 @@
      */
     const MODULE_META = {
         userManagement: { hardOwnerOnly: true },
+        activitymonitor: { hardOwnerOnly: true },
+        revenueaudit: { hardOwnerOnly: true },
 
         prescribingdashboard: {
             legacyDefault: false,                       // owner lock removed: un-migrated users do NOT get it until you tick it
@@ -78,6 +80,8 @@
                 // def:false  -> newly granted dashboard users do NOT get comparison until you tick it
                 // grandfather:true -> users saved before this feature existed keep it until you untick it
                 { key: 'compare', label: 'مقارنة الفترات + تصدير PowerPoint', def: false, grandfather: true },
+                // Treasury vs Revenue view. OFF for everyone but the owner until ticked (legacyDefault:false also covers un-migrated users).
+                { key: 'treasury', label: 'عرض الخزينة مقابل الإيرادات', def: false, legacyDefault: false },
             ],
         },
 
@@ -147,6 +151,7 @@
         return m.allowedRoles.includes(role);
     }
     function legacyFeature(m, f, p) {
+        if (f.legacyDefault === false) return false;
         if (f.column) return !!(p && p[f.column]);
         return true;                      // legacy users had everything inside a module
     }

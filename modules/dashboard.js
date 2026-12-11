@@ -574,6 +574,7 @@
     const DASHBOARD_MODULE_ID = 'dashboard';   // must equal the dashboard's id in loader.js registerModules() / MODULE_META
     const COMPARE_FEATURE_KEY = 'compare';
     let compareAllowed = false;
+    let treasuryAllowed = false;
 
     function canCompare() { return compareAllowed; }
 
@@ -1334,9 +1335,9 @@
                        ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
                        : 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50'}">
             <i class="ri-scales-3-line"></i> Compare Periods</button>` : ''}
-        <button onclick="window.openTreasuryRecon ? window.openTreasuryRecon() : (window.showToast && window.showToast('Treasury reconciliation module is not loaded yet — open the Treasury tab once, then retry.', 'error'))"
+        ${treasuryAllowed ? `<button onclick="window.openTreasurySummary && window.openTreasurySummary()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-white text-sky-700 border border-sky-300 hover:bg-sky-50 flex items-center gap-1 shadow-sm">
-            <i class="ri-bank-line"></i> Treasury vs Revenue</button>
+            <i class="ri-bank-line"></i> Treasury Totals</button>` : ''}
         <button id="dbExportBtn" onclick="window._db.exportExcel()"
             class="px-4 py-1.5 rounded-full text-sm font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-sm">
             <i class="ri-file-excel-2-line"></i> Export Excel</button>
@@ -1582,6 +1583,97 @@ ${state.compareMode && canCompare() ? `
         shellReady = true;
         // DISABLED per request: if (state.juneFix.open) renderJuneFixPanel();
     }
+
+    /* ── Treasury summary (totals + final matching outcome ONLY) ──────────────────
+     * All matching logic, per-receipt detail and manual settlement live in modules/treasury-matching.js.
+     * This panel only displays its final numbers and refreshes whenever a decision is saved there
+     * ('treasury-matching-updated'). */
+    let treasuryRange = null;
+    function renderTreasurySummary(S) {
+        const el = document.getElementById('dbTreasury');
+        if (!el || !S) return;
+        const tile = (label, amount, sub, tone) => `
+            <div class="rounded-xl border p-3 bg-${tone}-50 border-${tone}-200">
+                <div class="text-xs text-gray-500">${label}</div>
+                <div class="text-lg font-bold text-${tone}-700">${fmt(amount)} <span class="text-xs font-normal">EGP</span></div>
+                <div class="text-xs text-gray-400">${sub}</div>
+            </div>`;
+        const pct = S.groups.E.amount > 0 ? (S.matchedTotal.amount / S.groups.E.amount * 100) : 0;
+        const cats = (S.addOnByCategory || []).slice(0, 5).map(c =>
+            `<div class="flex justify-between text-xs text-gray-600"><span>${c.name}</span><span class="font-medium">${fmt(c.amount)} <span class="text-gray-400">(${c.count})</span></span></div>`).join('');
+        el.innerHTML = `
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+            ${tile('Treasury collected (excl. voided)', S.receipts.amount - S.voided.amount, `${fmt(S.receipts.count - S.voided.count)} receipts`, 'slate')}
+            ${tile('Matched to revenue entries', S.matchedTotal.amount, `${fmt(S.matchedTotal.count)} receipts · ${pct.toFixed(1)}% of service receipts`, 'emerald')}
+            ${tile('Deposits held in patient ledger', S.deposits.amount, `${fmt(S.deposits.count)} receipts — not revenue`, 'sky')}
+            ${tile('To add to revenue', S.addOn.total, 'cash not present in revenue entries', 'rose')}
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="rounded-xl border border-gray-200 p-3">
+                <div class="text-xs font-semibold text-gray-600 mb-2">What makes up the amount to add</div>
+                <div class="space-y-1 text-xs text-gray-600">
+                    <div class="flex justify-between"><span>Direct add-ons (file opening, companion, dressing, films, lab puncture entry)</span><b>${fmt(S.addOn.directAddOn)}</b></div>
+                    <div class="flex justify-between"><span>Service receipts with no matching revenue entry</span><b>${fmt(S.addOn.unmatchedServices)}</b></div>
+                    <div class="flex justify-between"><span>Unlinked co-payments</span><b>${fmt(S.addOn.copayUnlinked)}</b></div>
+                    <div class="flex justify-between"><span>Confirmed manually after review</span><b>${fmt(S.addOn.confirmedManual)}</b></div>
+                </div>
+            </div>
+            <div class="rounded-xl border border-gray-200 p-3">
+                <div class="text-xs font-semibold text-gray-600 mb-2">To add — by financial category (top 5)</div>
+                <div class="space-y-1">${cats || '<div class="text-xs text-gray-400">Nothing to add</div>'}</div>
+            </div>
+        </div>
+        <p class="text-[11px] text-gray-400 mt-3">${S.pendingReview > 0 ? `<span class="text-rose-600 font-semibold">${fmt(S.pendingReview)} receipt(s) still need review</span> · ` : ''}${fmt(S.reviewed.count)} reviewed manually · period ${S.from} → ${S.to}. Figures update automatically when a decision is saved in Treasury Matching.</p>`;
+    }
+    async function loadTreasurySummary(from, to) {
+        const el = document.getElementById('dbTreasury');
+        if (!el) return;
+        if (!window.TreasuryMatching) { el.innerHTML = '<div class="text-center text-gray-400 py-4 text-sm">Treasury Matching module is not loaded.</div>'; return; }
+        try {
+            const S = await window.TreasuryMatching.load(from, to);
+            renderTreasurySummary(S);
+        } catch (e) {
+            console.error('Treasury summary failed', e);
+            el.innerHTML = `<div class="text-center text-rose-500 py-4 text-sm">Failed to load treasury totals: ${e.message || e}</div>`;
+        }
+    }
+    // When a decision is saved (or a range reloaded) inside Treasury Matching, refresh the panel for the same period.
+    window.addEventListener('treasury-matching-updated', ev => {
+        const S = ev.detail;
+        if (S && treasuryRange && S.from === treasuryRange.from && S.to === treasuryRange.to) renderTreasurySummary(S);
+    });
+
+
+    /* Separate, permission-gated Treasury Totals view (opens as an overlay; never part of the main dashboard). */
+    window.openTreasurySummary = function () {
+        if (!window.AccessControl?.canUse(DASHBOARD_MODULE_ID, 'treasury')) {
+            window.showToast && window.showToast('You do not have access to Treasury totals.', 'error'); return;
+        }
+        const r = treasuryRange;
+        if (!r) { window.showToast && window.showToast('Load the dashboard first.', 'error'); return; }
+        document.getElementById('dbTreasuryOverlay')?.remove();
+        const ov = document.createElement('div');
+        ov.id = 'dbTreasuryOverlay';
+        ov.className = 'fixed inset-0 z-[9999] bg-black/50 flex items-start justify-center overflow-auto p-4';
+        ov.innerHTML = `<div class="bg-white rounded-xl shadow-xl w-full max-w-4xl mt-8 overflow-hidden">
+            <div class="db-section-hdr-slate flex items-center gap-2 justify-between flex-wrap">
+                <div class="flex items-center gap-2"><i class="ri-bank-line text-white/80"></i>
+                    <span class="font-bold">Treasury — Totals &amp; Matching Outcome</span>
+                    <span class="text-xs opacity-70 ml-2">${r.from} → ${r.to}</span></div>
+                <div class="flex items-center gap-2">
+                    <button id="dbTreasuryOpenMod" class="text-xs bg-white/15 hover:bg-white/25 border border-white/30 rounded-full px-3 py-1">Open matching details →</button>
+                    <button id="dbTreasuryClose" class="text-white/80 hover:text-white text-lg leading-none px-2">✕</button>
+                </div>
+            </div>
+            <div id="dbTreasury" class="p-4"><div class="text-center text-gray-400 py-4 animate-pulse">Loading treasury totals…</div></div>
+        </div>`;
+        document.body.appendChild(ov);
+        const close = () => ov.remove();
+        ov.addEventListener('click', e => { if (e.target === ov) close(); });
+        document.getElementById('dbTreasuryClose').onclick = close;
+        document.getElementById('dbTreasuryOpenMod').onclick = () => { close(); window._rcmNavigate && window._rcmNavigate('treasurymatching'); };
+        loadTreasurySummary(r.from, r.to);
+    };
 
     /* ── KPI tiles ── */
     function renderKPIs(m, wd) {
@@ -4231,39 +4323,28 @@ ${state.compareMode && canCompare() ? `
         const section = document.getElementById('dashboardSection');
         if (!section || section.classList.contains('hidden')) return;
 
-        /* Role guard — admin / manager / supervisor only. */
-        const role = getUserRole();
-        if (!['admin', 'manager', 'supervisor'].includes(role)) {
+        /* Access guard — User Management grants decide (role list only if AccessControl is unavailable). */
+        const AC = window.AccessControl;
+        if (AC) await AC.ready();
+        const allowed = AC && AC.getModule(DASHBOARD_MODULE_ID)
+            ? AC.canAccess(DASHBOARD_MODULE_ID)
+            : ['admin', 'manager', 'supervisor'].includes(getUserRole());
+        if (!allowed) {
             section.innerHTML = `
                 <div class="flex flex-col items-center justify-center py-20 text-gray-400">
                     <i class="ri-lock-line text-6xl mb-4 opacity-30"></i>
                     <p class="text-xl font-semibold text-gray-600">Access Restricted</p>
-                    <p class="text-sm mt-2">The dashboard is available to admin and managerial accounts only.</p>
+                    <p class="text-sm mt-2">You do not have permission to view the dashboard.</p>
                 </div>`;
             return;
         }
 
-        /* ── Ensure allowed_department_ids is loaded before fetching entries ──
-           permissions.js sets window.currentUserAllowedDeptIds asynchronously.
-           loadDashboard() can be triggered before that completes (race condition).
-           For supervisor, fetch directly from DB if the value is not yet available. */
-        if (role === 'supervisor' && window.currentUserAllowedDeptIds === undefined) {
-            const _uid = window.currentUser?.user?.id;
-            if (_uid) {
-                try {
-                    const _h = window.getHeaders ? window.getHeaders() : {};
-                    const _pr = await axios.get(
-                        `${SUPABASE_URL}/rest/v1/profiles?select=allowed_department_ids&id=eq.${_uid}`,
-                        { headers: _h }
-                    );
-                    window.currentUserAllowedDeptIds = _pr.data?.[0]?.allowed_department_ids || [];
-                } catch(_e) { window.currentUserAllowedDeptIds = []; }
-            } else {
-                window.currentUserAllowedDeptIds = [];
-            }
-        }
+        /* Department scope comes from the same grants (null = all departments). */
+        if (AC) window.currentUserAllowedDeptIds = AC.allowedDepartmentIds() || [];
 
         await resolveCompareAccess();
+        const treasuryNow = !!window.AccessControl?.canUse(DASHBOARD_MODULE_ID, 'treasury');
+        if (treasuryNow !== treasuryAllowed) { treasuryAllowed = treasuryNow; shellReady = false; }
         if (!compareAllowed && state.compareMode) {   // privilege revoked → make sure no compare UI lingers
             state.compareMode = false; state.cmpA = { from: null, to: null }; state.cmpB = { from: null, to: null };
             lastCompare = null; shellReady = false;
@@ -4344,6 +4425,7 @@ ${state.compareMode && canCompare() ? `
             renderDeptCards(m, wd);
             renderOutlierBanner(m);
             renderDayTable(m);
+            treasuryRange = { from, to };   // remembered for the Treasury Totals view (loaded only when opened)
 
             if (state.deepDeptId) renderDeepDive(state.deepDeptId, m, wd);
 

@@ -4019,7 +4019,7 @@ async function _revSelectRetry(query, run) {
                     <button onclick="exportTreasuryPayslipsToExcel()" class="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm">
                         <i class="ri-file-excel-line"></i> تصدير Excel (حسب الفترة المحددة)
                     </button>
-                    <button id="trOpenReconBtn" type="button" onclick="window.openTreasuryRecon && window.openTreasuryRecon()" class="bg-sky-600 text-white px-4 py-2 rounded-lg text-sm">
+                    <button id="trOpenReconBtn" type="button" onclick="window.openTreasuryRecon && window.openTreasuryRecon()" class="hidden bg-sky-600 text-white px-4 py-2 rounded-lg text-sm">
                         <i class="ri-scales-3-line"></i> مطابقة الخزينة مع الإيرادات
                     </button>
                 </div>
@@ -4169,6 +4169,7 @@ async function _revSelectRetry(query, run) {
 
     // page === undefined -> stay on the current page (used after edit/close/delete)
     async function loadTreasuryPayslips(page) {
+        window.AccessControl?.ready().then(() => document.getElementById('trOpenReconBtn')?.classList.toggle('hidden', !window.AccessControl.canUse('dashboard', 'treasury')));
         const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         if (typeof page === 'number') _payslipPage = Math.max(1, page);
@@ -5533,7 +5534,6 @@ async function _revSelectRetry(query, run) {
     const MAX_COMBINE     = 8;        // max number of entries/slips combined into one match
     const MAX_WINDOW_DAYS = 10;       // data is always fetched ±10 days around the period
     const TYPICAL_COPAY_PCTS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
-    const ALLOWED_ROLES   = ['admin', 'manager', 'supervisor'];
 
     /* ───────────────────────── PURE ENGINE ───────────────────────── */
     const E = {};
@@ -5753,7 +5753,6 @@ async function _revSelectRetry(query, run) {
     const pct = (a, b) => b > 0 ? (a / b * 100) : 0;
     const toast = (m, t) => { if (window.showToast) window.showToast(m, t || 'info'); else console.log(m); };
     const headers = () => (window.getHeaders ? window.getHeaders() : {});
-    const getRole = () => window.currentUserRole || (window.currentUserProfile && window.currentUserProfile.role) || localStorage.getItem('_cachedUserRole') || '';
     const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const weekday = d => WEEKDAYS[new Date(d + 'T00:00:00Z').getUTCDay()];
 
@@ -6271,8 +6270,9 @@ async function _revSelectRetry(query, run) {
         const nb = document.getElementById('trNote'); if (nb) nb.innerHTML = noteBox();
     }
 
-    function open() {
-        if (!ALLOWED_ROLES.includes(getRole())) { toast('Treasury reconciliation is available to admin / manager / supervisor accounts only.', 'error'); return; }
+    async function open() {
+        await window.AccessControl?.ready();
+        if (!window.AccessControl?.canUse('dashboard', 'treasury')) { toast('You do not have permission to view Treasury reconciliation.', 'error'); return; }
         const sec = buildSection();
         if (!sec) { toast('Could not mount the Treasury reconciliation view.', 'error'); return; }
         document.querySelectorAll('.section').forEach(x => x.classList.add('hidden'));
@@ -6290,7 +6290,7 @@ async function _revSelectRetry(query, run) {
             if (exportBtn && !document.getElementById('trOpenReconBtn')) {
                 const b = document.createElement('button');
                 b.id = 'trOpenReconBtn'; b.type = 'button';
-                b.className = 'bg-sky-600 text-white px-4 py-2 rounded-lg text-sm ml-2';
+                b.className = 'hidden bg-sky-600 text-white px-4 py-2 rounded-lg text-sm ml-2';
                 b.innerHTML = '<i class="ri-scales-3-line"></i> مطابقة الخزينة مع الإيرادات';
                 b.onclick = open;
                 exportBtn.parentElement.appendChild(b);
