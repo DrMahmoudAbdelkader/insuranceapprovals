@@ -183,7 +183,9 @@
     // "unique patient" count would always be 1. For that department every ENTRY counts
     // as one patient; every other department still counts unique patient ids.
     const SATELLITE_DEPT_NAME = 'Satellite Daycare';
-    const SURGERY_DEPT_KEYS   = ['الجراحات', 'الجراحه', 'الجراحة'];
+    // Surgery / endoscopy are recorded under العمليات (department 9) ONLY; الجراحات is a regular department.
+    // Same rule as dashboard.js — the two modules must always agree.
+    const SURGERY_DEPT_KEYS   = ['العمليات'];
     const BMT_DEPT_KEYS       = ['زرع النخاع', 'زراعة النخاع', 'زراعة نخاع'];
     const OUTLIER_THRESHOLD   = 500000;   // single entry strictly above this = outlier (BMT excluded)
     let _statsHasSurgeryKind  = true;
@@ -200,13 +202,23 @@
         });
         return ids.size + satelliteEntries;
     }
+    // One entry per department (العمليات and الجراحات are NEVER merged). A department is reported only when at least one of
+    // its rows carries a surgery/endoscopy tag — otherwise there is no split to show (same rule as dashboard.js).
     function buildSurgeryKindStats(data) {
-        const rows = data.filter(r => isDirect(r) && isSurgeryRow(r));
-        const total = rows.reduce((s, r) => s + (r.total_value || 0), 0);
-        const endo  = rows.filter(r => r.surgery_service_kind === 'endoscopy');
-        const endoValue = endo.reduce((s, r) => s + (r.total_value || 0), 0);
-        return { total, endoValue, endoPatients: countPatients(endo),
-                 untagged: rows.filter(r => !r.surgery_service_kind).length, rows: rows.length };
+        const byDept = {};
+        data.filter(r => isDirect(r) && isSurgeryRow(r)).forEach(r => { (byDept[mainName(r)] = byDept[mainName(r)] || []).push(r); });
+        return Object.keys(byDept).map(name => {
+            const rows = byDept[name];
+            const sum = a => a.reduce((s, r) => s + (r.total_value || 0), 0);
+            const endo = rows.filter(r => r.surgery_service_kind === 'endoscopy');
+            const surg = rows.filter(r => r.surgery_service_kind === 'surgery');
+            const untagged = rows.filter(r => !r.surgery_service_kind);
+            return { name, total: sum(rows), rows: rows.length, tagged: endo.length + surg.length,
+                     endoValue: sum(endo), endoPatients: countPatients(endo),
+                     surgValue: sum(surg), surgPatients: countPatients(surg),
+                     untaggedValue: sum(untagged), untagged: untagged.length,
+                     patients: countPatients(rows) };
+        }).filter(k => k.tagged > 0);
     }
     function buildOutlierStats(data) {
         const out = data.filter(isOutlierRow);
@@ -657,21 +669,25 @@
 
 
     function generateSurgeryKindSection(data) {
-        const k = buildSurgeryKindStats(data);
-        if (!k.rows) return '';
-        const pct = k.total > 0 ? ((k.endoValue / k.total) * 100).toFixed(1) : '0.0';
-        return `
+        const list = buildSurgeryKindStats(data);
+        if (!list.length) return '';
+        const f = n => Math.round(n).toLocaleString();
+        return list.map(k => {
+            const pct = k.total > 0 ? ((k.endoValue / k.total) * 100).toFixed(1) : '0.0';
+            return `
             <div class="bg-white rounded-xl shadow overflow-hidden mb-6">
                 <div class="p-4 bg-violet-50 border-b">
-                    <h3 class="text-lg font-bold text-gray-800">🔬 قسم الجراحات — جراحه / مناظير</h3>
+                    <h3 class="text-lg font-bold text-gray-800">🔬 قسم ${k.name} — جراحه / مناظير</h3>
                 </div>
                 <div class="p-4 text-sm text-gray-700">
-                    إجمالي قسم الجراحات: <strong>${k.total.toLocaleString()}</strong> ج.م —
-                    منها <strong class="text-violet-700">${k.endoValue.toLocaleString()}</strong> ج.م (${pct}%) من خدمات المناظير
-                    لعدد <strong>${k.endoPatients}</strong> مريض.
-                    ${k.untagged ? `<div class="text-xs text-amber-600 mt-1">⚠️ ${k.untagged} قيد بدون تصنيف (مسجل قبل إضافة الحقل) — يُحتسب ضمن «جراحه».</div>` : ''}
+                    إجمالي القسم: <strong>${f(k.total)}</strong> ج.م لعدد <strong>${k.patients}</strong> مريض (فريد).
+                    <div class="mt-1">جراحه: <strong>${f(k.surgValue)}</strong> ج.م — <strong>${k.surgPatients}</strong> مريض</div>
+                    <div>مناظير: <strong class="text-violet-700">${f(k.endoValue)}</strong> ج.م (${pct}%) — <strong>${k.endoPatients}</strong> مريض</div>
+                    <div class="text-xs text-gray-500 mt-1">المريض الذي أجرى جراحة ومنظاراً يُحتسب في كل تصنيف، ومرة واحدة فقط في إجمالي القسم.</div>
+                    ${k.untagged ? `<div class="text-xs text-amber-600 mt-1">⚠️ ${k.untagged} قيد (${f(k.untaggedValue)} ج.م) بدون تصنيف (مسجل قبل إضافة الحقل) — داخل إجمالي القسم فقط.</div>` : ''}
                 </div>
             </div>`;
+        }).join('');
     }
 
     function generateOutlierSection(data) {

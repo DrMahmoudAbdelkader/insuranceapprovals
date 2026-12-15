@@ -68,6 +68,7 @@
         decreeOpenTracker: false,
         decreeStatusTracking: false,
         decreeTopup: false,
+        pendingBillingRecon: false,
         patientFiles: false,
         accessControl: false,
         caseManagement: false,
@@ -472,6 +473,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreestatustracking', title: 'متابعة حالة الطلبات (SMC)', icon: 'ri-radar-line', allowedRoles: [] },
         // Owner-only like the status tracker (AccessControl grants widen it); allowedRoles [] fails CLOSED.
         { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
+        // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
+        { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
         // «ملف المريض»: scanned papers -> top of the patient's PDF in R2. The staff who register decree requests need it,
         // so it is open to those roles; the edge function `patient-file` is the real lock (PATIENT_FILE_ROLES).
         { id: 'patientfiles', title: 'ملف المريض (إضافة أوراق جديده لملف المريض)', icon: 'ri-folder-user-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
@@ -523,7 +526,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -645,6 +648,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
+            pendingbillingrecon: 'pendingBillingReconSection',
             patientfiles: 'patientFilesSection',
             activitymonitor: 'activityMonitorSection',
         };
@@ -802,6 +806,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreedailyscan' && window.loadDecreeDailyScan) window.loadDecreeDailyScan();
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
+        if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
         if (id === 'patientfiles' && window.loadPatientFiles) window.loadPatientFiles();
         if (id === 'decreeopentracker' && window.loadDecreeOpenTracker) window.loadDecreeOpenTracker();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
@@ -1171,6 +1176,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
             ['decreeTopup',            'modules/decree-topup.js'],
+            ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261214'],   // bump ?v= when you rebuild it
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
@@ -1260,6 +1266,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
+            if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
             if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');
             if (_isOwner()) ensureSection('revenueauditSection', 'سجل تعديلات الإيرادات');

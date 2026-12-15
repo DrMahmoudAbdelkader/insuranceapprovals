@@ -25,7 +25,9 @@ const DEPTS = [
     { id: 6, name_ar: 'المعمل' },
     { id: 7, name_ar: 'زرع النخاع' },
     { id: 8, name_ar: 'العناية المركزة' },
-    { id: 9, name_ar: 'الاقتصادي' },
+    { id: 9, name_ar: 'Élite Care' },   // dashboard now hands the department over as "Élite Care"
+    { id: 10, name_ar: 'العمليات' },     // Operations (the real "Surgical Department")
+    { id: 11, name_ar: 'قسم الداخلي أورام' }, // department with NO slide of its own (Economy fallback)
 ];
 function deptName(id) { const d = DEPTS.find(d => d.id === id); return d ? d.name_ar : 'Unknown'; }
 
@@ -75,16 +77,34 @@ function totals(deptList) {
 //    One outlier is Economy-attributed to ICU, so ICU changes in `ex` although it has no direct outlier.
 function withExtras(m, tag) {
     const A = tag === 'A';
-    m.deptList.find(d => d.id === 3).endo = { value: Math.round(m.deptList.find(d => d.id === 3).revenue * 0.22), patients: 14 + (A ? 3 : 0) };
+    // Surgery + endoscopy are both recorded under department 10 here (= العمليات, id 9 in the real database).
+    const sg = m.deptList.find(d => d.id === 10), sgRev = sg.revenue;
+    sg.kinds = { surgery: { value: Math.round(sgRev * 0.70), patients: 31 + (A ? 4 : 0), visits: 40 + (A ? 5 : 0) }, endoscopy: { value: Math.round(sgRev * 0.22), patients: 14 + (A ? 3 : 0), visits: 17 + (A ? 2 : 0) }, untagged: { value: Math.round(sgRev * 0.08), patients: 5, visits: 6 } };
+    sg.patients = 44 + (A ? 5 : 0);   // real unique total (31 + 14 + 5 = 50 would double count shared patients)
+    m.deptList.forEach(d => {
+        const vis = Object.values(d.dailyPats).reduce((q, v) => q + v, 0);
+        d.catBreakdown = [
+            { name: 'Private - Cash', patients: Math.round(d.patients * 0.45), visits: Math.round(vis * 0.5), revenue: Math.round(d.revenue * 0.4) },
+            { name: 'State Fund', patients: Math.round(d.patients * 0.4), visits: Math.round(vis * 0.4), revenue: Math.round(d.revenue * 0.45) },
+            { name: 'Health Insurance', patients: Math.round(d.patients * 0.25), visits: Math.round(vis * 0.2), revenue: d.revenue - Math.round(d.revenue * 0.4) - Math.round(d.revenue * 0.45) },
+        ];
+    });
+    m.catList = [{ name: 'Private - Cash', patients: 300, visits: 520, revenue: 2400000 }, { name: 'State Fund', patients: 280, visits: 610, revenue: 2100000 }, { name: 'Health Insurance', patients: 120, visits: 260, revenue: 900000 }];
+    m.cashSplit = { label: 'Private - Cash', parts: [
+        { kind: 'private',   label: 'Private',                        revenue: A ? 900000 : 800000, patients: A ? 40 : 36, visits: (A ? 40 : 36) * 2, depts: [{ name: 'المعمل', revenue: A ? 500000 : 450000, share: A ? 55.6 : 56.3, patients: 20 }, { name: 'Élite Care', revenue: A ? 400000 : 350000, share: A ? 44.4 : 43.7, patients: 22 }] },
+        { kind: 'economy',   label: 'Economy',                        revenue: A ? 650000 : 700000, patients: A ? 28 : 30, visits: (A ? 28 : 30) * 2, depts: [{ name: 'العناية المركزة', revenue: A ? 650000 : 700000, share: 100, patients: 28 }] },
+        { kind: 'satellite', label: 'Private - Satellite Daycare',    revenue: A ? 120000 : 90000,  patients: A ? 12 : 9,  depts: [{ name: 'Satellite Daycare', revenue: A ? 120000 : 90000, share: 100, patients: 12 }] },
+        { kind: 'pmi',       label: 'Private Medical Insurance (PMI)', revenue: A ? 2100000 : 1900000, patients: A ? 96 : 88, visits: (A ? 96 : 88) * 2, depts: [{ name: 'داي كير', revenue: A ? 1200000 : 1000000, share: 57, patients: 60 }, { name: 'المعمل', revenue: A ? 900000 : 900000, share: 43, patients: 40 }] },
+    ] };
     m.econSvcList = [
         { service: 'دواء',     value: 820000 * (A ? 1.1 : 1), depts: [{ id: 6, name: 'المعمل', value: 1 }, { id: 2, name: 'Satellite Daycare', value: 1 }] },
         { service: 'تحليل دم', value: 410000 * (A ? 0.9 : 1), depts: [{ id: 6, name: 'المعمل', value: 1 }] },
-        { service: 'إقامة',    value: 300000, depts: [{ id: 9, name: 'الاقتصادي', value: 1 }] },
+        { service: 'إقامة',    value: 300000, depts: [{ id: 9, name: 'Élite Care', value: 1 }] },
         { service: 'رعايه',    value: A ? 760000 : 0, depts: [{ id: 8, name: 'العناية المركزة', value: 1 }] },
     ];
     if (A) {
         m.outliers = { count: 2, value: 1300000, byDept: [
-            { id: 9, name: 'الاقتصادي', count: 1, value: 700000, months: { '2026-07': { count: 1, value: 700000 } } },
+            { id: 9, name: 'Élite Care', count: 1, value: 700000, months: { '2026-07': { count: 1, value: 700000 } } },
             { id: 3, name: 'الجراحات', count: 1, value: 600000, months: { '2026-07': { count: 1, value: 600000 } } } ] };
         const ex = JSON.parse(JSON.stringify(m)); delete ex.outliers; delete ex.ex;
         ex.deptList.find(d => d.id === 9).revenue -= 700000;
@@ -121,9 +141,11 @@ console.log('Payload built. Departments:', payload.departments.map(d => d.name))
 console.log('KPI totalRevenue', payload.kpiSummary.totalRevenue);
 
 const pptx = PptxExport.buildComparePptx(PptxGenJS, payload);
-pptx.writeFile({ fileName: '/home/claude/work/demo_output.pptx' }).then(() => {
+pptx.write({ outputType: 'nodebuffer' }).then(buf => {
+    // (Node-safe: writeFile() would take pptxgenjs's browser path because this script defines a global `window`.)
+    require('fs').writeFileSync('/home/claude/work/demo_output.pptx', buf);
     console.log('Wrote demo_output.pptx');
 }).catch(e => {
-    console.error('writeFile failed:', e);
+    console.error('write failed:', e);
     process.exit(1);
 });

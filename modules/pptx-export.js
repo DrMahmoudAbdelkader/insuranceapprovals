@@ -30,7 +30,7 @@
  * Slides that carried no information are no longer generated:
  *   · "Direct Revenue View" is skipped when the department has no Economy-attributed
  *     component in either period (it would be a copy of the standard slide), and for
- *     Private (Economic) itself (its direct revenue is 0 by definition).
+ *     Élite Care itself (its direct revenue is 0 by definition).
  *     Set SKIP_EMPTY_DIRECT_VIEW = false below to restore them.
  *
  * HOW TO WIRE IT UP (unchanged)
@@ -109,15 +109,20 @@
     const MASTER_DARK = 'GR_DARK';
 
     /* ── Department slide configuration ────────────────────────────── */
+    const ELITE_KEY = 'Élite Care';   // the department stored as "الاقتصادي"
     const PPTX_DEPT_SLIDES = [
         { key: 'Daycare',                          matchNames: ['داي كير'] },
-        { key: 'Surgical Department',              matchNames: ['العمليات', 'الجراحة', 'الجراحات'] },
+        // Surgical Department = department 9 (العمليات) ONLY. Surgery and endoscopy are both recorded under it
+        // (dept.kinds → "Surgery vs Endoscopy" slide). الجراحات is a DIFFERENT department with its own entry below —
+        // merging them double-counted patients and mixed revenues.
+        { key: 'Surgical Department',              matchNames: ['العمليات'] },
+        { key: 'Surgeries Department',           matchNames: ['الجراحات', 'الجراحه', 'الجراحة'] },
         { key: 'Radiology',                        matchNames: ['الأشعه', 'الأشعة'] },
         { key: 'Interventional Radiology',         matchNames: ['الأشعه التداخليه', 'الأشعة التداخلية'] },
         { key: 'Lab',                              matchNames: ['المعمل'] },
         { key: 'BMT (Bone Marrow Transplant)',     matchNames: ['زرع النخاع'], kind: 'bmt' },
         { key: 'ICU',                              matchNames: ['العناية المركزة'], kind: 'icu' },
-        { key: 'Private (Economic)',               matchNames: ['الاقتصادي'] },
+        { key: ELITE_KEY,                          matchNames: ['الاقتصادي', 'Élite Care', 'Elite Care'] },
         { key: 'Outpatient Pharmacy',              matchNames: ['صيدلية الخارجي'] },
         { key: 'Emergency Department',             matchNames: ['الطوارئ'] },
         { key: 'Satellite Daycare',                matchNames: ['Satellite Daycare'] },
@@ -212,12 +217,20 @@
             const map = {};
             (metrics.deptList || []).forEach(d => {
                 const nm = deptName ? deptName(d.id) : d.name;
-                if (!map[nm]) map[nm] = { revenue: 0, directRevenue: 0, patients: 0, visitsRaw: 0, catBreakdown: [], endoValue: 0, endoPatients: 0, daily: {}, dailyRev: {} };
+                if (!map[nm]) map[nm] = { revenue: 0, directRevenue: 0, patients: 0, visitsRaw: 0, catBreakdown: [], endoValue: 0, endoPatients: 0, kinds: null, daily: {}, dailyRev: {} };
                 map[nm].revenue += Number(d.revenue || 0);
                 map[nm].directRevenue += Number(d.directRevenue ?? d.revenueExcludingEconomy ?? d.ownRevenue ?? d.directRev ?? d.revenue ?? 0);
                 map[nm].patients += Number(d.patients || 0);
                 map[nm].endoValue += Number((d.endo && d.endo.value) || 0);
                 map[nm].endoPatients += Number((d.endo && d.endo.patients) || 0);
+                if (d.kinds) {
+                    if (!map[nm].kinds) map[nm].kinds = { surgery: { value: 0, patients: 0, visits: 0 }, endoscopy: { value: 0, patients: 0, visits: 0 }, untagged: { value: 0, patients: 0, visits: 0 } };
+                    ['surgery', 'endoscopy', 'untagged'].forEach(k => {
+                        map[nm].kinds[k].value += Number((d.kinds[k] && d.kinds[k].value) || 0);
+                        map[nm].kinds[k].visits += Number((d.kinds[k] && d.kinds[k].visits) || 0);
+                        map[nm].kinds[k].patients += Number((d.kinds[k] && d.kinds[k].patients) || 0);
+                    });
+                }
                 map[nm].visitsRaw += Object.values(d.dailyPats || {}).reduce((s, v) => s + Number(v || 0), 0);
                 Object.entries(d.dailyPats || {}).forEach(([iso, v]) => { map[nm].daily[iso] = (map[nm].daily[iso] || 0) + Number(v || 0); });
                 Object.entries(d.dailyRev || {}).forEach(([iso, v]) => { map[nm].dailyRev[iso] = (map[nm].dailyRev[iso] || 0) + Number(v || 0); });
@@ -232,18 +245,21 @@
             let aRev = 0, bRev = 0, aDirectRev = 0, bDirectRev = 0, aPatients = 0, bPatients = 0;
             let aVisitsRaw = 0, bVisitsRaw = 0;
             let aEndoV = 0, bEndoV = 0, aEndoP = 0, bEndoP = 0;
+            const mkKinds = () => ({ surgery: { value: 0, patients: 0, visits: 0 }, endoscopy: { value: 0, patients: 0, visits: 0 }, untagged: { value: 0, patients: 0, visits: 0 } });
+            let aKinds = null, bKinds = null;
+            const addKinds = (acc, k) => { if (!k) return acc; acc = acc || mkKinds(); ['surgery', 'endoscopy', 'untagged'].forEach(x => { acc[x].value += k[x].value; acc[x].patients += k[x].patients; acc[x].visits += (k[x].visits || 0); }); return acc; };
             let aCats = [], bCats = [];
             let aDaily = {}, bDaily = {}, aDailyRev = {}, bDailyRev = {};
             let wA = null, wB = null;
             cfg.matchNames.forEach(nm => {
                 const a = aByName[nm], b = bByName[nm];
                 if (a) {
-                    aRev += a.revenue; aDirectRev += a.directRevenue; aPatients += a.patients; aVisitsRaw += a.visitsRaw; aEndoV += a.endoValue; aEndoP += a.endoPatients; aCats.push(...a.catBreakdown);
+                    aRev += a.revenue; aDirectRev += a.directRevenue; aPatients += a.patients; aVisitsRaw += a.visitsRaw; aEndoV += a.endoValue; aEndoP += a.endoPatients; aKinds = addKinds(aKinds, a.kinds); aCats.push(...a.catBreakdown);
                     Object.entries(a.daily).forEach(([k, v]) => { aDaily[k] = (aDaily[k] || 0) + v; });
                     Object.entries(a.dailyRev).forEach(([k, v]) => { aDailyRev[k] = (aDailyRev[k] || 0) + v; });
                 }
                 if (b) {
-                    bRev += b.revenue; bDirectRev += b.directRevenue; bPatients += b.patients; bVisitsRaw += b.visitsRaw; bEndoV += b.endoValue; bEndoP += b.endoPatients; bCats.push(...b.catBreakdown);
+                    bRev += b.revenue; bDirectRev += b.directRevenue; bPatients += b.patients; bVisitsRaw += b.visitsRaw; bEndoV += b.endoValue; bEndoP += b.endoPatients; bKinds = addKinds(bKinds, b.kinds); bCats.push(...b.catBreakdown);
                     Object.entries(b.daily).forEach(([k, v]) => { bDaily[k] = (bDaily[k] || 0) + v; });
                     Object.entries(b.dailyRev).forEach(([k, v]) => { bDailyRev[k] = (bDailyRev[k] || 0) + v; });
                 }
@@ -286,16 +302,19 @@
             return {
                 name: cfg.key,
                 kind: cfg.kind || null,
+                wd: { current: wA, previous: wB },   // this department's OWN working days (used by every per-WD figure on its slides)
+                kinds: (aKinds || bKinds) ? { current: aKinds || mkKinds(), previous: bKinds || mkKinds() } : null,
                 endo: (aEndoV > 0 || bEndoV > 0) ? { current: { value: aEndoV, patients: aEndoP }, previous: { value: bEndoV, patients: bEndoP } } : null,
                 outliers: (!lastCompare._isEx && (oc.count || op.count)) ? { current: oc, previous: op, viaEconomy: null } : null,
                 exSummary: null,
                 admissions,
                 dailyVisits: hasDaily ? { current: dailyCur, previous: dailyPrev, revenueCurrent: hasDailyRev ? dailyRevCur : null, revenuePrevious: hasDailyRev ? dailyRevPrev : null, offsetCurrent: weekOffset(fromA), offsetPrevious: weekOffset(fromB) } : null,
+                visits: { current: aVisitsRaw, previous: bVisitsRaw },   // patient × day, department level
                 visitsPerWd: { current: aVisitsRaw / wA, previous: bVisitsRaw / wB },
                 revenuePerWd: { current: aRev / wA, previous: bRev / wB },
                 totalPeriodRevenue: { current: aRev, previous: bRev },
-                directRevenuePerWd: { current: (cfg.key === 'Private (Economic)' ? 0 : aDirectRev / wA), previous: (cfg.key === 'Private (Economic)' ? 0 : bDirectRev / wB) },
-                directPeriodRevenue: { current: (cfg.key === 'Private (Economic)' ? 0 : aDirectRev), previous: (cfg.key === 'Private (Economic)' ? 0 : bDirectRev) },
+                directRevenuePerWd: { current: (cfg.key === ELITE_KEY ? 0 : aDirectRev / wA), previous: (cfg.key === ELITE_KEY ? 0 : bDirectRev / wB) },
+                directPeriodRevenue: { current: (cfg.key === ELITE_KEY ? 0 : aDirectRev), previous: (cfg.key === ELITE_KEY ? 0 : bDirectRev) },
                 patients: { current: aPatients, previous: bPatients },
                 categoryBreakdown: { current: normalizeCategories(aCats), previous: normalizeCategories(bCats) },
             };
@@ -352,7 +371,48 @@
         const avgPatsA = mA.totalPatients / wdA, avgPatsB = mB.totalPatients / wdB;
         const categoriesA = normalizeCategories(mA.catList || mA.categories || mA.financialCategories || []);
         const categoriesB = normalizeCategories(mB.catList || mB.categories || mB.financialCategories || []);
-        const directDepartments = departments.filter(d => d.name !== 'Private (Economic)');
+        const directDepartments = departments.filter(d => d.name !== ELITE_KEY);
+
+        // Departments that have revenue but no slide of their own (typically the pre-migration Economy fallback
+        // department, or one that only ever received Élite Care services). Without them the cross-department chart
+        // silently lost their money.
+        const covered = new Set(PPTX_DEPT_SLIDES.flatMap(c => c.matchNames));
+        const otherDepartments = [];
+        [...new Set([...Object.keys(aByName), ...Object.keys(bByName)])].forEach(nm => {
+            if (covered.has(nm) || nm === 'Unknown') return;
+            const a = aByName[nm] || { revenue: 0, directRevenue: 0 }, b = bByName[nm] || { revenue: 0, directRevenue: 0 };
+            if (!(a.revenue > 0 || b.revenue > 0)) return;
+            const wa = deptWdA(nm) || wdA, wb = deptWdB(nm) || wdB;
+            otherDepartments.push({ name: nm, kind: null,
+                revenuePerWd: { current: a.revenue / wa, previous: b.revenue / wb },
+                totalPeriodRevenue: { current: a.revenue, previous: b.revenue } });
+        });
+        // Full-revenue view: every department's revenue INCLUDING what it delivered under Élite Care.
+        // Élite Care itself is not a bar (its money already sits inside the delivering departments).
+        const fullDepartments = [...directDepartments, ...otherDepartments];
+
+        // Private - Cash sub-categories (Private / Economy / Private - Satellite Daycare / PMI), both periods.
+        const csA = mA.cashSplit || null, csB = mB.cashSplit || null;
+        const cashSplit = (csA || csB) ? (() => {
+            const kinds = ['private', 'economy', 'satellite', 'pmi'];
+            const pick = (cs, k) => (cs && (cs.parts || []).find(p => p.kind === k)) || null;
+            return {
+                label: (csA && csA.label) || (csB && csB.label) || 'Private - Cash',
+                parts: kinds.map(k => {
+                    const a = pick(csA, k), b = pick(csB, k);
+                    const names = [...new Set([...(a ? a.depts : []), ...(b ? b.depts : [])].map(d => d.name))];
+                    return {
+                        kind: k, label: (a && a.label) || (b && b.label) || k,
+                        current: { revenue: a ? a.revenue : 0, patients: a ? a.patients : 0, visits: a ? (a.visits || 0) : 0 },
+                        previous: { revenue: b ? b.revenue : 0, patients: b ? b.patients : 0, visits: b ? (b.visits || 0) : 0 },
+                        depts: names.map(nm => {
+                            const da = a && a.depts.find(d => d.name === nm), db = b && b.depts.find(d => d.name === nm);
+                            return { name: nm, current: { revenue: da ? da.revenue : 0, share: da ? da.share : 0 }, previous: { revenue: db ? db.revenue : 0, share: db ? db.share : 0 } };
+                        }).sort((x, y) => y.current.revenue - x.current.revenue || y.previous.revenue - x.previous.revenue),
+                    };
+                }),
+            };
+        })() : null;
 
         return {
             monthLabelCurrent: monthLabel(fromA),
@@ -366,9 +426,12 @@
                 visitsPerWd: { current: avgVisitsA, previous: avgVisitsB },
                 totalPatients: { current: mA.totalPatients, previous: mB.totalPatients },
                 patientsPerWd: { current: avgPatsA, previous: avgPatsB },
+                revenuePerPatient: { current: mA.totalPatients ? mA.totalRevenue / mA.totalPatients : 0, previous: mB.totalPatients ? mB.totalRevenue / mB.totalPatients : 0 },
             },
             departments,
             directDepartments,
+            fullDepartments,
+            cashSplit,
             outlierSummary,
             hasPresentedOutliers: departments.some(d => !!d.outliers),
             excl,
@@ -390,8 +453,9 @@
         const out = {};
         toCategoryRows(rows).forEach(r => {
             const name = String(r.name ?? r.category ?? r.categoryName ?? r.financialCategory ?? r.type ?? 'Unclassified');
-            const prev = out[name] || { name, patients: 0, revenue: 0, directRevenue: 0 };
+            const prev = out[name] || { name, patients: 0, visits: 0, revenue: 0, directRevenue: 0 };
             prev.patients += Number(r.patients ?? r.patientCount ?? r.count ?? 0);
+            prev.visits += Number(r.visits ?? 0);
             prev.revenue += Number(r.revenue ?? r.totalRevenue ?? r.amount ?? 0);
             prev.directRevenue += Number(r.directRevenue ?? r.revenue ?? r.totalRevenue ?? r.amount ?? 0);
             out[name] = prev;
@@ -561,7 +625,7 @@
     function addThankYouSlide(pptx) {
         const slide = pptx.addSlide({ masterName: MASTER_DARK });
         slide.addText('Thank you', T({ x: 0, y: 3.0, w: L.W, h: 1.0, align: 'center', fontSize: 36, color: 'FFFFFF', valign: 'middle' }));
-        slide.addText('GUSTAVE ROUSSY Interanational Egypt', T({ x: 0, y: 4.05, w: L.W, h: 0.4, align: 'center', fontSize: 14, bold: true, color: 'A9C4CC', charSpacing: 2, valign: 'middle' }));
+        slide.addText('GUSTAVE ROUSSY International Egypt', T({ x: 0, y: 4.05, w: L.W, h: 0.4, align: 'center', fontSize: 14, bold: true, color: 'A9C4CC', charSpacing: 2, valign: 'middle' }));
     }
 
     function outlierBannerRuns(lead, rest) {
@@ -573,7 +637,7 @@
         const slide = newSlide(pptx);
         const k = payload.kpiSummary, pm = payload.monthLabelPrevious;
         addHeader(slide, opts.exMode ? 'Executive KPI Summary — Excluding Outliers' : 'Executive KPI Summary',
-            `${pm} vs ${payload.monthLabelCurrent} — normalized per working day`);
+            `${pm} vs ${payload.monthLabelCurrent} — Visits = patient × day (a patient seen on 3 days = 3 visits); Unique Patients = distinct people`);
 
         const os = opts.outlierSummary || payload.outlierSummary;
         let gridY = L.TOP;
@@ -591,7 +655,7 @@
             mk('Total Revenue (EGP)', k.totalRevenue, 'int'), mk('Revenue / Working Day', k.revenuePerWd, 'int'), mk('Total Visits', k.totalVisits, 'int'),
         ], gridY, cardH);
         addCardRow(pptx, slide, [
-            mk('Visits / Working Day', k.visitsPerWd, '1dp'), mk('Unique Patients', k.totalPatients, 'int'), mk('Patients / Working Day', k.patientsPerWd, '1dp'),
+            mk('Visits / Working Day', k.visitsPerWd, '1dp'), mk('Unique Patients', k.totalPatients, 'int'), mk('Revenue / Unique Patient', k.revenuePerPatient || { current: 0, previous: 0 }, 'int'),
         ], gridY + cardH + L.GAP, cardH);
     }
 
@@ -622,7 +686,7 @@
         const viaOn = v && (v.current > 0.5 || v.previous > 0.5);
         const noteY = r.y + rows.length * rowH + 0.07;
         if (viaOn && r.y + r.h - noteY >= 0.3) {
-            slide.addText('* Outlier revenue attributed to this department through Private (Economic).', T({ x: r.x, y: noteY, w: r.w, h: r.y + r.h - noteY, fontSize: 10, italic: true, color: COLORS.gray, valign: 'top' }));
+            slide.addText('* Outlier revenue attributed to this department through Élite Care.', T({ x: r.x, y: noteY, w: r.w, h: r.y + r.h - noteY, fontSize: 10, italic: true, color: COLORS.gray, valign: 'top' }));
         } else if (!viaOn && r.y + r.h - noteY >= 0.3) {
             slide.addText(`Single entries above ${fmtInt(OUTLIER_THRESHOLD)} EGP; bone marrow excluded.`, T({ x: r.x, y: noteY, w: r.w, h: r.y + r.h - noteY, fontSize: 10, italic: true, color: COLORS.gray, valign: 'top' }));
         }
@@ -652,7 +716,7 @@
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent;
         const d = dept.dailyVisits;
         const hasRev = !!(d.revenueCurrent && d.revenuePrevious);
-        const r = addPanel(pptx, slide, x, y, w, h, `Daily ${hasRev ? 'visits & revenue' : 'visits'} — ${pm} vs ${cm} (aligned by weekday)`);
+        const r = addPanel(pptx, slide, x, y, w, h, `Daily ${hasRev ? 'visits & direct revenue' : 'visits'} — ${pm} vs ${cm} (aligned by weekday)`);
         const offC = d.offsetCurrent || 0, offP = d.offsetPrevious || 0;
         const first = Math.min(offC, offP);                        // drop empty leading columns
         const last = Math.max(offC + d.current.length, offP + d.previous.length);
@@ -673,8 +737,8 @@
             return;
         }
         const revSeries = [
-            { name: `Revenue — ${pm}`, labels, values: place(d.revenuePrevious, offP) },
-            { name: `Revenue — ${cm}`, labels, values: place(d.revenueCurrent, offC) },
+            { name: `Direct revenue — ${pm}`, labels, values: place(d.revenuePrevious, offP) },
+            { name: `Direct revenue — ${cm}`, labels, values: place(d.revenueCurrent, offC) },
         ];
         slide.addChart([
             { type: pptx.charts.LINE, data: visitsSeries, options: { chartColors: [COLORS.grayLight, COLORS.teal], lineSize: 2.25, lineDash: 'solid', lineDataSymbol: 'circle', lineDataSymbolSize: 5 } },
@@ -682,7 +746,7 @@
         ], Object.assign({}, box, font, legend, {
             valAxes: [
                 { showValAxisTitle: true, valAxisTitle: 'Visits', valAxisTitleFontSize: 9, valAxisTitleColor: COLORS.teal, valAxisLabelFormatCode: '#,##0', valGridLine: { color: 'E3EBEB', size: 0.5 } },
-                { showValAxisTitle: true, valAxisTitle: 'Revenue (EGP)', valAxisTitleFontSize: 9, valAxisTitleColor: 'C2410C', valAxisLabelFormatCode: '#,##0', valAxisLabelColor: 'C2410C', valGridLine: { style: 'none' } },
+                { showValAxisTitle: true, valAxisTitle: 'Direct revenue (EGP)', valAxisTitleFontSize: 9, valAxisTitleColor: 'C2410C', valAxisLabelFormatCode: '#,##0', valAxisLabelColor: 'C2410C', valGridLine: { style: 'none' } },
             ],
             catAxes: [{ catAxisLabelFontSize: 8 }, { catAxisHidden: true }],
             catGridLine: { style: 'solid', color: 'EEF3F3', size: 0.5 },
@@ -695,6 +759,29 @@
         const total = L.CW - L.GAP * (specs.length - 1), sum = specs.reduce((s, p) => s + p.weight, 0);
         let x = L.MX;
         specs.forEach(p => { const w = total * p.weight / sum; p.draw(x, y, w, h); x += w + L.GAP; });
+    }
+
+    /* Slim strip under the cards: unique patients, visits and the two revenue-per-unit ratios, both periods. */
+    function addPatientStrip(pptx, slide, payload, dept, y, h) {
+        const pm = payload.monthLabelPrevious;
+        const rpp = (rev, n) => (n > 0 ? rev / n : 0);
+        const cells = [
+            { label: dept.name === 'Satellite Daycare' ? 'PATIENTS (1 PER ENTRY)' : 'UNIQUE PATIENTS', cur: dept.patients.current, prev: dept.patients.previous },
+            { label: 'TOTAL VISITS (patient × day)', cur: dept.visits.current, prev: dept.visits.previous },
+            { label: 'REVENUE / UNIQUE PATIENT', cur: rpp(dept.totalPeriodRevenue.current, dept.patients.current), prev: rpp(dept.totalPeriodRevenue.previous, dept.patients.previous) },
+            { label: 'REVENUE / VISIT', cur: rpp(dept.totalPeriodRevenue.current, dept.visits.current), prev: rpp(dept.totalPeriodRevenue.previous, dept.visits.previous) },
+        ];
+        slide.addShape(pptx.ShapeType.roundRect, { x: L.MX, y, w: L.CW, h, rectRadius: 0.06, fill: { color: COLORS.cardBg }, line: { color: COLORS.border, width: 0.75 } });
+        const cw = L.CW / cells.length;
+        cells.forEach((c, i) => {
+            const x = L.MX + i * cw, ch = changeInfo(c.cur, c.prev), col = ch.kind === 'down' ? COLORS.downTextAlt : (ch.kind === 'up' ? COLORS.upTextAlt : COLORS.neutralText);
+            slide.addText(c.label, T({ x: x + 0.2, y: y + 0.05, w: cw - 0.3, h: 0.22, fontSize: 9, bold: true, color: COLORS.tealSubtle, charSpacing: 1, valign: 'middle' }));
+            slide.addText([
+                { text: fmtInt(c.cur) + '  ', options: { bold: true, fontSize: 15, color: COLORS.teal } },
+                { text: ch.text, options: { bold: true, fontSize: 10, color: col } },
+                { text: `   (${fmtInt(c.prev)} in ${abbr(pm)})`, options: { fontSize: 9, color: COLORS.gray } },
+            ], T({ x: x + 0.2, y: y + 0.27, w: cw - 0.3, h: h - 0.32, valign: 'middle' }));
+        });
     }
 
     function addDeptSlide(pptx, payload, dept) {
@@ -712,16 +799,17 @@
             { label: 'Total Period Revenue', current: dept.totalPeriodRevenue.current, previous: dept.totalPeriodRevenue.previous, previousMonth: pm, fmt: 'int' },
         ];
         const panels = [];
-        if (dept.endo && !icu) panels.push({ weight: 1.0, draw: (x, y, w, h) => drawEndoPanel(pptx, slide, payload, dept, x, y, w, h) });
+        if (dept.endo && !dept.kinds && !icu) panels.push({ weight: 1.0, draw: (x, y, w, h) => drawEndoPanel(pptx, slide, payload, dept, x, y, w, h) });
         if (dept.outliers && !icu) {
             panels.push({ weight: 1.15, draw: (x, y, w, h) => drawOutlierPanel(pptx, slide, payload, dept, x, y, w, h) });
             if (dept.exMode) panels.push({ weight: 1.5, draw: (x, y, w, h) => drawMethodPanel(pptx, slide, payload, dept, x, y, w, h) });
             else if (dept.exSummary) panels.push({ weight: 1.45, draw: (x, y, w, h) => drawExclusionPanel(pptx, slide, payload, dept, x, y, w, h) });
         }
+        const STRIP_H = 0.62, G2 = 0.12;
 
         if (icu) {
-            // 3 + 2 grid; the free slot of row 2 hosts the outlier panel (when there is one).
-            const a = dept.admissions, rowH = 2.4, row2Y = L.TOP + rowH + L.GAP;
+            // 3 + 2 grid; the free slot of row 2 hosts the outlier panel (when there is one). Strip at the bottom.
+            const a = dept.admissions, rowH = 2.1, row2Y = L.TOP + rowH + G2 + 0.06;
             addCardRow(pptx, slide, [
                 { label: 'ICU Bed-Days Occupancy', current: a.total.current, previous: a.total.previous, previousMonth: pm, fmt: 'pct' },
                 { label: 'State Fund + UHIA Beds', current: a.state.current, previous: a.state.previous, previousMonth: pm, fmt: 'pct' },
@@ -733,6 +821,7 @@
             } else {
                 addCardRow(pptx, slide, revCards, row2Y, rowH);
             }
+            addPatientStrip(pptx, slide, payload, dept, row2Y + rowH + G2, STRIP_H);
             return;
         }
 
@@ -741,15 +830,13 @@
             : { label: 'Visits per Working Day', current: dept.visitsPerWd.current, previous: dept.visitsPerWd.previous, previousMonth: pm, fmt: '1dp' };
         const cards = [first, ...revCards];
         const showChart = !panels.length && !bmt && dept.dailyVisits && !dept.exMode;
-        if (panels.length || showChart) {
-            const cardH = showChart ? 2.05 : 2.3, bandY = L.TOP + cardH + L.GAP, bandH = L.BOT - bandY;
-            addCardRow(pptx, slide, cards, L.TOP, cardH);
-            if (panels.length) addPanelBand(slide, panels, bandY, bandH);
-            else drawDailyChartPanel(pptx, slide, payload, dept, L.MX, bandY, L.CW, bandH);
-        } else {
-            const cardH = 2.9;   // nothing to show underneath: centre one larger row in the content zone
-            addCardRow(pptx, slide, cards, L.TOP + (L.CH - cardH) / 2, cardH);
-        }
+        const cardH = (panels.length || showChart) ? 1.75 : 2.4;
+        addCardRow(pptx, slide, cards, L.TOP, cardH);
+        const stripY = L.TOP + cardH + G2;
+        addPatientStrip(pptx, slide, payload, dept, stripY, STRIP_H);
+        const bandY = stripY + STRIP_H + G2, bandH = L.BOT - bandY;
+        if (panels.length) addPanelBand(slide, panels, bandY, bandH);
+        else if (showChart) drawDailyChartPanel(pptx, slide, payload, dept, L.MX, bandY, L.CW, bandH);
     }
 
     function isEmptyDept(d) {
@@ -766,7 +853,7 @@
         const slide = newSlide(pptx);
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent;
         addHeader(slide, `${dept.name} | Direct Revenue View`, `Economic-attributed revenue excluded · ${pm} vs ${cm}`);
-        addBanner(pptx, slide, L.TOP - 0.05, 0.55, [{ text: 'Direct revenue only — the Private / Economic collection component is removed from this comparison.', options: {} }], 'info');
+        addBanner(pptx, slide, L.TOP - 0.05, 0.55, [{ text: 'Direct revenue only — the Élite Care collection component is removed from this comparison.', options: {} }], 'info');
 
         const cardY = L.TOP + 0.7, removedC = Math.max(0, dept.totalPeriodRevenue.current - dept.directPeriodRevenue.current), removedP = Math.max(0, dept.totalPeriodRevenue.previous - dept.directPeriodRevenue.previous);
         addCardRow(pptx, slide, [
@@ -801,33 +888,42 @@
     function addDeptCategorySlide(pptx, payload, dept) {
         const slide = newSlide(pptx);
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent;
-        addHeader(slide, `${dept.name} | Financial Category Mix`, `${pm} vs ${cm} · patients and revenue by financial category`);
+        addHeader(slide, `${dept.name} | Financial Category Mix`, `${pm} vs ${cm} · unique patients, visits and revenue by financial category`);
         const catsA = dept.categoryBreakdown.previous || [], catsB = dept.categoryBreakdown.current || [];
         const totalA = catsA.reduce((n, r) => n + (r.revenue || 0), 0), totalB = catsB.reduce((n, r) => n + (r.revenue || 0), 0);
-        const patsA = catsA.reduce((n, r) => n + (r.patients || 0), 0), patsB = catsB.reduce((n, r) => n + (r.patients || 0), 0);
+        // Headline numbers are the department's REAL totals (same as the dashboard card). Summing the table's own
+        // columns would count a patient once per category and a visit once per category.
+        const patsA = dept.patients.previous, patsB = dept.patients.current, visA = dept.visits.previous, visB = dept.visits.current;
+        const catPatsB = catsB.reduce((n, r) => n + (r.patients || 0), 0), catPatsA = catsA.reduce((n, r) => n + (r.patients || 0), 0);
+        const wdC = (dept.wd && dept.wd.current) || payload.wdCurrent || 1, wdP = (dept.wd && dept.wd.previous) || payload.wdPrevious || 1;
         addCardRow(pptx, slide, [
-            { label: 'Total Patients', current: patsB, previous: patsA, previousMonth: pm, fmt: 'int' },
+            { label: dept.name === 'Satellite Daycare' ? 'Patients (1 per entry)' : 'Unique Patients', current: patsB, previous: patsA, previousMonth: pm, fmt: 'int' },
+            { label: 'Total Visits (patient × day)', current: visB, previous: visA, previousMonth: pm, fmt: 'int' },
             { label: 'Total Period Revenue', current: totalB, previous: totalA, previousMonth: pm, fmt: 'int' },
-            { label: 'Revenue / Working Day', current: totalB / (payload.wdCurrent || 1), previous: totalA / (payload.wdPrevious || 1), previousMonth: pm, fmt: 'int' },
         ], L.TOP, CARD_H_COMPACT);
 
         const rows = capWithOther([...new Set([...catsA, ...catsB].map(r => r.name))].map(name => {
             const a = catsA.find(r => r.name === name) || { name }, b = catsB.find(r => r.name === name) || { name };
-            return { name, aPatients: a.patients || 0, bPatients: b.patients || 0, aRevenue: a.revenue || 0, bRevenue: b.revenue || 0 };
+            return { name, aPatients: a.patients || 0, bPatients: b.patients || 0, aVisits: a.visits || 0, bVisits: b.visits || 0, aRevenue: a.revenue || 0, bRevenue: b.revenue || 0 };
         }).sort((a, b) => b.bRevenue - a.bRevenue), 7, 'Other');
 
-        const bandY = L.TOP + CARD_H_COMPACT + L.GAP, bandH = L.BOT - bandY;
+        const bandY = L.TOP + CARD_H_COMPACT + L.GAP, bandH = L.BOT - bandY - 0.25;
         if (!rows.length) {
             const e = addPanel(pptx, slide, L.MX, bandY, L.CW, bandH, null);
             slide.addText('No financial-category data was recorded for this department in either period.', T({ x: e.x, y: e.y, w: e.w, h: e.h, fontSize: 14, italic: true, color: COLORS.tealSubtle, align: 'center', valign: 'middle' }));
             return;
         }
-        const tableW = 8.0, panelX = L.MX + tableW + L.GAP, panelW = L.CW - tableW - L.GAP;
+        const tableW = 8.3, panelX = L.MX + tableW + L.GAP, panelW = L.CW - tableW - L.GAP;
         const pa = abbr(pm), pc = abbr(cm);
-        const header = ['Financial Category', `Pts ${pa}`, `Pts ${pc}`, 'Pts Δ', `Rev ${pa}`, `Rev ${pc}`, 'Rev Δ'];
-        const body = rows.map(r => [r.name, fmtInt(r.aPatients), fmtInt(r.bPatients), ch2cell(r.bPatients, r.aPatients), fmtInt(r.aRevenue), fmtInt(r.bRevenue), ch2cell(r.bRevenue, r.aRevenue)]);
+        const header = ['Financial Category', `Pts ${pa}`, `Pts ${pc}`, `Visits ${pa}`, `Visits ${pc}`, `Rev ${pa}`, `Rev ${pc}`, 'Rev Δ'];
+        const body = rows.map(r => [r.name, fmtInt(r.aPatients), fmtInt(r.bPatients), fmtInt(r.aVisits), fmtInt(r.bVisits), fmtInt(r.aRevenue), fmtInt(r.bRevenue), ch2cell(r.bRevenue, r.aRevenue)]);
+        body.push([{ text: 'Department total', bold: true }, fmtInt(patsA), fmtInt(patsB), fmtInt(visA), fmtInt(visB), fmtInt(totalA), fmtInt(totalB), ch2cell(totalB, totalA)]);
         const rowH = Math.min(0.42, bandH / (body.length + 1));
-        addStyledTable(slide, [header, ...body], { x: L.MX, y: bandY, w: tableW, colW: [2.2, 0.85, 0.85, 0.85, 1.15, 1.15, 0.95], rowH, fontSize: 11 });
+        addStyledTable(slide, [header, ...body], { x: L.MX, y: bandY, w: tableW, colW: [2.0, 0.7, 0.7, 0.8, 0.8, 1.1, 1.1, 1.1], rowH, fontSize: 10, totalRow: true });
+        if (catPatsB > patsB || catPatsA > patsA) {
+            slide.addText('Total row = real department totals. A patient (or visit) billed under several categories appears in each category row, so the rows can add up to more.',
+                T({ x: L.MX, y: L.BOT - 0.2, w: L.CW, h: 0.22, fontSize: 9, italic: true, color: COLORS.tealSubtle, valign: 'middle' }));
+        }
 
         // Insight panel (dark): derived directly from the table rows.
         const real = rows.filter(r => r.name !== 'Other');
@@ -835,36 +931,41 @@
         const mover = real.slice().sort((a, b) => Math.abs(b.bRevenue - b.aRevenue) - Math.abs(a.bRevenue - a.aRevenue))[0];
         const p = addPanel(pptx, slide, panelX, bandY, panelW, bandH, 'Reading the change', { dark: true });
         const ch = changeInfo(totalB, totalA);
-        slide.addText(`${fmtInt(totalB)} EGP`, T({ x: p.x, y: p.y, w: p.w, h: 0.55, fontSize: 26, bold: true, color: 'FFFFFF', valign: 'middle' }));
-        slide.addText(`${ch.text}  vs ${pm}`, T({ x: p.x, y: p.y + 0.58, w: p.w, h: 0.32, fontSize: 14, bold: true, color: ch.kind === 'down' ? 'F5B3A8' : 'ADE5C8', valign: 'middle' }));
-        let yy = p.y + 0.98;
-        if (top && totalB > 0) {
-            slide.addText('LARGEST CATEGORY', T({ x: p.x, y: yy, w: p.w, h: 0.25, fontSize: 10, bold: true, color: 'A9C4CC', charSpacing: 1, valign: 'middle' }));
+        slide.addText(`${fmtInt(totalB)} EGP`, T({ x: p.x, y: p.y, w: p.w, h: 0.5, fontSize: 24, bold: true, color: 'FFFFFF', valign: 'middle' }));
+        slide.addText(`${ch.text}  vs ${pm}`, T({ x: p.x, y: p.y + 0.5, w: p.w, h: 0.28, fontSize: 13, bold: true, color: ch.kind === 'down' ? 'F5B3A8' : 'ADE5C8', valign: 'middle' }));
+        const rwB = totalB / wdC, rwA = totalA / wdP, chw = changeInfo(rwB, rwA);
+        slide.addText(`${fmtInt(rwB)} EGP / working day (${chw.text})`, T({ x: p.x, y: p.y + 0.8, w: p.w, h: 0.26, fontSize: 11, color: 'C8D9DC', valign: 'middle' }));
+        let yy = p.y + 1.15;
+        if (top && totalB > 0 && yy + 0.8 <= p.y + p.h + 0.1) {
+            slide.addText('LARGEST CATEGORY', T({ x: p.x, y: yy, w: p.w, h: 0.22, fontSize: 9, bold: true, color: 'A9C4CC', charSpacing: 1, valign: 'middle' }));
             // name and figure on separate lines: Arabic names must never share a line with numbers (bidi mixing)
-            slide.addText(top.name, T({ x: p.x, y: yy + 0.26, w: p.w, h: 0.3, fontSize: 14, bold: true, color: 'FFFFFF', valign: 'middle' }));
-            slide.addText(`${fmt1(top.bRevenue / totalB * 100)}% of period revenue`, T({ x: p.x, y: yy + 0.56, w: p.w, h: 0.26, fontSize: 12, color: 'C8D9DC', valign: 'middle' }));
-            yy += 0.88;
+            slide.addText(top.name, T({ x: p.x, y: yy + 0.23, w: p.w, h: 0.28, fontSize: 13, bold: true, color: 'FFFFFF', valign: 'middle' }));
+            slide.addText(`${fmt1(top.bRevenue / totalB * 100)}% of period revenue`, T({ x: p.x, y: yy + 0.51, w: p.w, h: 0.24, fontSize: 11, color: 'C8D9DC', valign: 'middle' }));
+            yy += 0.82;
         }
-        if (mover && (mover.bRevenue - mover.aRevenue) !== 0 && yy + 0.85 <= p.y + p.h + 0.1) {
+        if (mover && (mover.bRevenue - mover.aRevenue) !== 0 && yy + 0.8 <= p.y + p.h + 0.1) {
             const dv = mover.bRevenue - mover.aRevenue;
-            slide.addText('LARGEST MOVER', T({ x: p.x, y: yy, w: p.w, h: 0.25, fontSize: 10, bold: true, color: 'A9C4CC', charSpacing: 1, valign: 'middle' }));
-            slide.addText(mover.name, T({ x: p.x, y: yy + 0.26, w: p.w, h: 0.3, fontSize: 14, bold: true, color: 'FFFFFF', valign: 'middle' }));
-            slide.addText(`${dv >= 0 ? '+' : '−'}${fmtInt(Math.abs(dv))} EGP vs ${pm}`, T({ x: p.x, y: yy + 0.56, w: p.w, h: 0.26, fontSize: 12, color: 'C8D9DC', valign: 'middle' }));
+            slide.addText('LARGEST MOVER', T({ x: p.x, y: yy, w: p.w, h: 0.22, fontSize: 9, bold: true, color: 'A9C4CC', charSpacing: 1, valign: 'middle' }));
+            slide.addText(mover.name, T({ x: p.x, y: yy + 0.23, w: p.w, h: 0.28, fontSize: 13, bold: true, color: 'FFFFFF', valign: 'middle' }));
+            slide.addText(`${dv >= 0 ? '+' : '−'}${fmtInt(Math.abs(dv))} EGP vs ${pm}`, T({ x: p.x, y: yy + 0.51, w: p.w, h: 0.24, fontSize: 11, color: 'C8D9DC', valign: 'middle' }));
         }
     }
 
-    /* Cross-department chart: direct revenue per working day, Economy excluded. */
+    /* Cross-department chart: FULL revenue per working day — each department's own revenue PLUS what it delivered
+     * under Élite Care. Élite Care itself is not a bar (its money is already inside the delivering departments). */
     function addDirectOverviewSlide(pptx, payload) {
         const slide = newSlide(pptx);
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent;
-        addHeader(slide, 'Departmental Revenue per Working Day — Direct', `${pm} vs ${cm} · Economic / Private collections excluded from every bar`);
-        const items = (payload.directDepartments || []).filter(d => d.directRevenuePerWd.current > 0 || d.directRevenuePerWd.previous > 0);
+        addHeader(slide, 'Departmental Revenue per Working Day', `${pm} vs ${cm} · full department revenue, including each department's Élite Care share`);
+        const items = (payload.fullDepartments || payload.directDepartments || [])
+            .filter(d => d.revenuePerWd.current > 0 || d.revenuePerWd.previous > 0)
+            .sort((a, b) => b.revenuePerWd.current - a.revenuePerWd.current);
         if (!items.length) return;
         const r = addPanel(pptx, slide, L.MX, L.TOP, L.CW, L.CH, null);
         const labels = items.map(d => d.name);
         slide.addChart(pptx.charts.BAR, [
-            { name: pm, labels, values: items.map(d => Math.round(d.directRevenuePerWd.previous)) },
-            { name: cm, labels, values: items.map(d => Math.round(d.directRevenuePerWd.current)) },
+            { name: pm, labels, values: items.map(d => Math.round(d.revenuePerWd.previous)) },
+            { name: cm, labels, values: items.map(d => Math.round(d.revenuePerWd.current)) },
         ], {
             x: r.x - 0.05, y: r.y - 0.1, w: r.w + 0.1, h: r.h + 0.2, barDir: 'bar', barGrouping: 'clustered', chartColors: [COLORS.grayLight, COLORS.teal], barGapWidthPct: 50,
             showValue: true, dataLabelPosition: 'outEnd', dataLabelFontFace: 'Arial', dataLabelFontSize: 10, dataLabelColor: COLORS.gray, dataLabelFormatCode: '#,##0',
@@ -872,6 +973,76 @@
             catAxisLabelFontFace: 'Arial', catAxisLabelFontSize: 11, catAxisLabelColor: COLORS.teal, catAxisOrientation: 'maxMin',
             valAxisHidden: true, valGridLine: { style: 'none' }, catGridLine: { style: 'none' },
         });
+    }
+
+    /* Surgery vs endoscopy inside one department (department 9 العمليات): revenue, unique patients and visits. */
+    function addSurgeryEndoSlide(pptx, payload, dept) {
+        const slide = newSlide(pptx);
+        const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent, pa = abbr(pm), pc = abbr(cm);
+        addHeader(slide, `${dept.name} — Surgery vs Endoscopy`, `${pm} vs ${cm} · both recorded under ${dept.name}; each department figure below is the real total, not a sum of the two`);
+        const c = dept.kinds.current, p = dept.kinds.previous;
+        const hasUntagged = c.untagged.value > 0 || p.untagged.value > 0 || c.untagged.patients > 0 || p.untagged.patients > 0;
+        const H = CARD_H_COMPACT, g = 0.15;
+        addCardRow(pptx, slide, [
+            { label: 'Surgery Revenue', current: c.surgery.value, previous: p.surgery.value, previousMonth: pm, fmt: 'int' },
+            { label: 'Endoscopy Revenue', current: c.endoscopy.value, previous: p.endoscopy.value, previousMonth: pm, fmt: 'int' },
+            { label: 'Department Total Revenue', current: dept.totalPeriodRevenue.current, previous: dept.totalPeriodRevenue.previous, previousMonth: pm, fmt: 'int' },
+        ], L.TOP, H);
+        addCardRow(pptx, slide, [
+            { label: 'Surgery — Unique Patients', current: c.surgery.patients, previous: p.surgery.patients, previousMonth: pm, fmt: 'int' },
+            { label: 'Endoscopy — Unique Patients', current: c.endoscopy.patients, previous: p.endoscopy.patients, previousMonth: pm, fmt: 'int' },
+            { label: 'Department — Unique Patients', current: dept.patients.current, previous: dept.patients.previous, previousMonth: pm, fmt: 'int' },
+        ], L.TOP + H + g, H);
+        const rpv = (v, n) => (n > 0 ? v / n : 0);
+        const line = (label, o, prev) => [label, fmtInt(prev.visits), fmtInt(o.visits), ch2cell(o.visits, prev.visits), fmtInt(rpv(prev.value, prev.visits)), fmtInt(rpv(o.value, o.visits)), ch2cell(rpv(o.value, o.visits), rpv(prev.value, prev.visits))];
+        const body = [line('Surgery', c.surgery, p.surgery), line('Endoscopy', c.endoscopy, p.endoscopy)];
+        if (hasUntagged) body.push(line('No choice saved (older entries)', c.untagged, p.untagged));
+        body.push(line('Department total', { visits: dept.visits.current, value: dept.totalPeriodRevenue.current }, { visits: dept.visits.previous, value: dept.totalPeriodRevenue.previous }));
+        const tY = L.TOP + 2 * H + 2 * g + 0.05, rowH = Math.min(0.34, (L.BOT - tY - 0.3) / (body.length + 1));
+        addStyledTable(slide, [['Visits (patient × day)', `Visits ${pa}`, `Visits ${pc}`, 'Visits Δ', `Rev/Visit ${pa}`, `Rev/Visit ${pc}`, 'Rev/Visit Δ'], ...body], {
+            x: L.MX, y: tY, w: L.CW, colW: [3.9, 1.3, 1.3, 1.2, 1.5, 1.5, 1.433], rowH, fontSize: 10, totalRow: true,
+        });
+        slide.addText('A patient with both a surgery and an endoscopy counts in each kind but once in the department’s unique total.',
+            T({ x: L.MX, y: L.BOT - 0.2, w: L.CW, h: 0.22, fontSize: 9, italic: true, color: COLORS.tealSubtle, valign: 'middle' }));
+    }
+
+    /* Private - Cash sub-categories: summary table + per-department shares. */
+    function addCashSplitSlides(pptx, payload) {
+        const cs = payload.cashSplit;
+        if (!cs || !cs.parts.some(x => x.current.revenue > 0 || x.previous.revenue > 0 || x.current.patients > 0 || x.previous.patients > 0)) return;
+        const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent, pa = abbr(pm), pc = abbr(cm);
+        const slide = newSlide(pptx);
+        addHeader(slide, `${cs.label} — Sub-categories`, `${pm} vs ${cm} · Private, Economy, Private - Satellite Daycare and Private Medical Insurance (PMI)`);
+        const sum = (sel) => cs.parts.reduce((n, x) => n + sel(x), 0);
+        const body = cs.parts.map(x => [x.label, fmtInt(x.previous.patients), fmtInt(x.current.patients), ch2cell(x.current.patients, x.previous.patients),
+            fmtInt(x.previous.visits), fmtInt(x.current.visits),
+            fmtInt(x.previous.revenue), fmtInt(x.current.revenue), ch2cell(x.current.revenue, x.previous.revenue)]);
+        const tp = sum(x => x.previous.patients), tc = sum(x => x.current.patients), vp = sum(x => x.previous.visits), vc = sum(x => x.current.visits), rp = sum(x => x.previous.revenue), rc = sum(x => x.current.revenue);
+        body.push([{ text: 'Sum of the four rows', bold: true }, fmtInt(tp), fmtInt(tc), ch2cell(tc, tp), fmtInt(vp), fmtInt(vc), fmtInt(rp), fmtInt(rc), ch2cell(rc, rp)]);
+        addStyledTable(slide, [['Sub-category', `Pts ${pa}`, `Pts ${pc}`, 'Pts Δ', `Visits ${pa}`, `Visits ${pc}`, `Rev ${pa}`, `Rev ${pc}`, 'Rev Δ'], ...body], {
+            x: L.MX, y: L.TOP, w: L.CW, colW: [3.5, 0.9, 0.9, 0.95, 1.0, 1.0, 1.5, 1.5, 0.883], rowH: 0.5, fontSize: 11, totalRow: true,
+        });
+        slide.addText('Pts = unique patients, Visits = patient × day, counted inside each sub-category — a patient in two sub-categories appears in both, so the last row is a plain sum and not a hospital total. PMI covers every corporate category other than State Fund, HIO, UHIA and Private; those categories also have their own rows in the hospital category table, so PMI overlaps with them.',
+            T({ x: L.MX, y: L.TOP + 0.5 * (body.length + 1) + 0.2, w: L.CW, h: 0.8, fontSize: 11, italic: true, color: COLORS.tealSubtle, valign: 'top' }));
+
+        // Department shares, one block per sub-category (top 3 + Other).
+        const slide2 = newSlide(pptx);
+        addHeader(slide2, `${cs.label} — Department Share`, `${pm} vs ${cm} · which department the money of each sub-category belongs to`);
+        const rows = [];
+        cs.parts.forEach(x => {
+            if (!x.depts.length) return;
+            const top = x.depts.slice(0, 3), rest = x.depts.slice(3);
+            const list = rest.length ? [...top, { name: 'Other departments',
+                current: { revenue: rest.reduce((n, d) => n + d.current.revenue, 0), share: rest.reduce((n, d) => n + d.current.share, 0) },
+                previous: { revenue: rest.reduce((n, d) => n + d.previous.revenue, 0), share: rest.reduce((n, d) => n + d.previous.share, 0) } }] : top;
+            list.forEach((d, i) => rows.push([{ text: i === 0 ? x.label : '', bold: true }, d.name, fmtInt(d.previous.revenue), fmtInt(d.current.revenue), `${fmt1(d.current.share)}%`, ch2cell(d.current.revenue, d.previous.revenue)]));
+        });
+        if (rows.length) {
+            const rowH = Math.min(0.4, (L.BOT - L.TOP) / (rows.length + 1));
+            addStyledTable(slide2, [['Sub-category', 'Department', `Rev ${pa}`, `Rev ${pc}`, `Share ${pc}`, 'Rev Δ'], ...rows], {
+                x: L.MX, y: L.TOP, w: L.CW, colW: [3.6, 3.2, 1.6, 1.6, 1.0, 1.133], rowH, fontSize: rowH < 0.32 ? 10 : 11, align: ['left', 'left', 'right', 'right', 'right', 'right'],
+            });
+        }
     }
 
     /* Economy: every service type's revenue per working day in both periods. */
@@ -891,7 +1062,7 @@
         const perPage = Math.ceil(rows.length / pages);
         for (let pg = 0; pg < pages; pg++) {
             const slide = newSlide(pptx);
-            const base = opts.exMode ? 'Private (Economic) — Service Types, Excluding Outliers' : 'Private (Economic) — Comparison by Service Type';
+            const base = opts.exMode ? 'Élite Care — Service Types, Excluding Outliers' : 'Élite Care — Comparison by Service Type';
             addHeader(slide, base + (pages > 1 ? ` (${pg + 1}/${pages})` : ''), `${pm} vs ${cm} · revenue per working day (${svc.wdPrevious} vs ${svc.wdCurrent} working days)`);
             let tableY = L.TOP;
             if (opts.exMode && opts.outliers) {
@@ -912,11 +1083,11 @@
     function addHospitalCategorySlide(pptx, payload) {
         const slide = newSlide(pptx);
         const pm = payload.monthLabelPrevious, cm = payload.monthLabelCurrent, pa = abbr(pm), pc = abbr(cm);
-        addHeader(slide, 'Hospital-Wide Financial Category Breakdown', `${pm} vs ${cm} · period totals and revenue per working day`);
+        addHeader(slide, 'Hospital-Wide Financial Category Breakdown', `${pm} vs ${cm} · unique patients, visits and revenue by category`);
         const a = payload.categoryBreakdown.previous || [], b = payload.categoryBreakdown.current || [];
         const rows = capWithOther([...new Set([...a, ...b].map(r => r.name))].map(name => {
             const x = a.find(r => r.name === name) || { name }, y = b.find(r => r.name === name) || { name };
-            return { name, patientsA: x.patients || 0, patientsB: y.patients || 0, revenueA: x.revenue || 0, revenueB: y.revenue || 0 };
+            return { name, patientsA: x.patients || 0, patientsB: y.patients || 0, visitsA: x.visits || 0, visitsB: y.visits || 0, revenueA: x.revenue || 0, revenueB: y.revenue || 0 };
         }).sort((x, y) => y.revenueB - x.revenueB), 9, 'Other');
         if (!rows.length) {
             const e = addPanel(pptx, slide, L.MX, L.TOP, L.CW, L.CH, null);
@@ -924,16 +1095,18 @@
             return;
         }
         const wP = payload.wdPrevious || 1, wC = payload.wdCurrent || 1;
-        const sum = k => rows.reduce((s, r) => s + r[k], 0);
-        const mk = r => [r.name, fmtInt(r.patientsA), fmtInt(r.patientsB), fmtInt(r.revenueA), fmtInt(r.revenueB), fmtInt(r.revenueA / wP), fmtInt(r.revenueB / wC), ch2cell(r.revenueB, r.revenueA)];
-        const tot = { name: 'Total', patientsA: sum('patientsA'), patientsB: sum('patientsB'), revenueA: sum('revenueA'), revenueB: sum('revenueB') };
-        const body = [...rows.map(mk), mk(tot).map((c, i) => (i === 0 ? { text: 'Total', bold: true } : c))];
+        const k = payload.kpiSummary;
+        const sum = key => rows.reduce((s, r) => s + r[key], 0);
+        const mk = r => [r.name, fmtInt(r.patientsA), fmtInt(r.patientsB), fmtInt(r.visitsA), fmtInt(r.visitsB), fmtInt(r.revenueA), fmtInt(r.revenueB), fmtInt(r.revenueA / wP), fmtInt(r.revenueB / wC), ch2cell(r.revenueB, r.revenueA)];
+        // Total row = REAL hospital totals (unique patients / visits de-duplicated across categories), not the column sums.
+        const tot = { name: 'Hospital total', patientsA: k.totalPatients.previous, patientsB: k.totalPatients.current, visitsA: k.totalVisits.previous, visitsB: k.totalVisits.current, revenueA: sum('revenueA'), revenueB: sum('revenueB') };
+        const body = [...rows.map(mk), mk(tot).map((c, i) => (i === 0 ? { text: 'Hospital total', bold: true } : c))];
         const rowH = Math.min(0.46, (L.BOT - 0.4 - L.TOP) / (body.length + 1));
-        addStyledTable(slide, [['Financial Category', `Pts ${pa}`, `Pts ${pc}`, `Rev ${pa}`, `Rev ${pc}`, `Rev/WD ${pa}`, `Rev/WD ${pc}`, 'Rev Δ'], ...body], {
-            x: L.MX, y: L.TOP, w: L.CW, colW: [2.7, 1.1, 1.1, 1.55, 1.55, 1.5, 1.5, 1.133], rowH, fontSize: 11, totalRow: true,
+        addStyledTable(slide, [['Financial Category', `Pts ${pa}`, `Pts ${pc}`, `Visits ${pa}`, `Visits ${pc}`, `Rev ${pa}`, `Rev ${pc}`, `Rev/WD ${pa}`, `Rev/WD ${pc}`, 'Rev Δ'], ...body], {
+            x: L.MX, y: L.TOP, w: L.CW, colW: [2.55, 0.8, 0.8, 0.9, 0.9, 1.35, 1.35, 1.15, 1.15, 1.183], rowH, fontSize: 10, totalRow: true,
         });
-        slide.addText(`Revenue / WD = period revenue ÷ working days (${pm}: ${payload.wdPrevious}, ${cm}: ${payload.wdCurrent}). Totals include every category shown, including “Other”.`,
-            T({ x: L.MX, y: L.BOT - 0.3, w: L.CW, h: 0.3, fontSize: 10, italic: true, color: COLORS.tealSubtle, valign: 'middle' }));
+        slide.addText(`Pts = unique patients, Visits = patient × day. Category rows count a patient in every category they were billed under, so they can add up to more than the Hospital total row (which is de-duplicated). Rev/WD = revenue ÷ working days (${pm}: ${payload.wdPrevious}, ${cm}: ${payload.wdCurrent}).`,
+            T({ x: L.MX, y: L.BOT - 0.38, w: L.CW, h: 0.4, fontSize: 9, italic: true, color: COLORS.tealSubtle, valign: 'top' }));
     }
 
     /* ══════════════════════════════════════════════════════════════════
@@ -964,14 +1137,15 @@
 
         payload.departments.forEach(dept => {
             if (SKIP_EMPTY_DEPARTMENTS && isEmptyDept(dept)) return;
+            if (dept.kinds) addSurgeryEndoSlide(pptx, payload, dept);
             addDeptSlide(pptx, payload, dept);
             if (excl && dept.outliers) {
                 const ed = excl.departments.find(x => x.name === dept.name);
                 if (ed) addDeptSlide(pptx, excl, { ...ed, outliers: dept.outliers, exMode: true });
             }
-            if (!(SKIP_EMPTY_DIRECT_VIEW && (dept.name === 'Private (Economic)' || !hasEconomicComponent(dept)))) addDeptDirectSlide(pptx, payload, dept);
+            if (!(SKIP_EMPTY_DIRECT_VIEW && (dept.name === ELITE_KEY || !hasEconomicComponent(dept)))) addDeptDirectSlide(pptx, payload, dept);
             addDeptCategorySlide(pptx, payload, dept);
-            if (dept.name === 'Private (Economic)' && payload.economyServiceTypes) {
+            if (dept.name === ELITE_KEY && payload.economyServiceTypes) {
                 addEconomyServiceTypeSlides(pptx, payload, payload.economyServiceTypes);
                 if (excl && excl.economyServiceTypes && dept.outliers && (dept.outliers.current.count || dept.outliers.previous.count)) {
                     addEconomyServiceTypeSlides(pptx, excl, excl.economyServiceTypes, { exMode: true, outliers: dept.outliers });
@@ -979,6 +1153,7 @@
             }
         });
         addHospitalCategorySlide(pptx, payload);
+        addCashSplitSlides(pptx, payload);
         addThankYouSlide(pptx);
         return pptx;
     }

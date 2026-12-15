@@ -168,7 +168,7 @@
      * "Private Patients Department" (a typo'd "Departement" is tolerated too). Every rule /
      * override / saved working-day setting that was stored under the old name keeps working
      * because all lookups below go through canonDept(). */
-    const PRIVATE_DEPT_NAME_RE = /private\s*patient/i;
+    const PRIVATE_DEPT_NAME_RE = /private\s*patient|[eé]lite\s*care/i;   // old "Private Patients Department" spellings + new "Élite Care"
     function canonDept(name) {
         const n = String(name == null ? '' : name).trim();
         return PRIVATE_DEPT_NAME_RE.test(n) ? 'الاقتصادي' : n;

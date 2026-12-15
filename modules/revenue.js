@@ -23,7 +23,7 @@ const REV_COLS_BASE = 'id,revenue_date,decree_number,department_id,sub_departmen
     + 'needs_decree_renewal,decree_renewal_name,decree_tumor_type,notes';
 let _revHasTumorCustom = true;
 // surgery_service_kind ('surgery' | 'endoscopy') is the NEW column added for the
-// الجراحات department's جراحه / مناظير choice. Like decree_tumor_type_custom it is
+// العمليات department's (id 9) جراحه / مناظير choice (moved from الجراحات, which is now a regular department). Like decree_tumor_type_custom it is
 // optional on the read side: if the migration has not been run yet the server answers
 // 400 and the list/report simply retry without it (see _revSelectRetry) instead of
 // breaking the whole screen.
@@ -278,12 +278,12 @@ async function _revSelectRetry(query, run) {
     let _satellitePatient = null; // { id, name, national_id } once resolved
 
     // ── Surgery department: surgery vs. endoscopy ────────────────────────────
-    // The الجراحات department takes one extra mandatory choice per entry —
-    // surgery (جراحه) or endoscopy (مناظير). Stored in revenue_entries.surgery_service_kind
+    // The العمليات department (id 9) takes one extra mandatory choice per entry —
+    // surgery (جراحه) or endoscopy (مناظير). الجراحات (id 6) is a regular department again. Stored in revenue_entries.surgery_service_kind
     // as 'surgery' / 'endoscopy'. NOTE: this is NOT the same field as service_type
     // (دواء / تحليل دم / ...), which surgery entries still carry independently.
-    // Matched by name; deliberately does NOT match 'العمليات' (the OR / providing dept).
-    const SURGERY_DEPT_KEYWORDS = ['الجراحات', 'الجراحه', 'الجراحة'];
+    // Matched by name (same convention as the other keyword lists). Deliberately does NOT match الجراحات any more.
+    const SURGERY_DEPT_KEYWORDS = ['العمليات'];
     const SURGERY_KINDS = { surgery: 'جراحه', endoscopy: 'مناظير' };
     function isSurgeryDept(dept) {
         return !!dept && !!dept.name_ar && SURGERY_DEPT_KEYWORDS.some(kw => dept.name_ar.includes(kw));
@@ -953,13 +953,13 @@ async function _revSelectRetry(query, run) {
                     </div>
 
                     <!-- ══════════════════════════════════════════════════════════
-                         SURGERY / ENDOSCOPY — appears only when main dept = الجراحات.
+                         SURGERY / ENDOSCOPY — appears only when main dept = العمليات (id 9).
                          Mandatory. Stored in surgery_service_kind and used by the
-                         dashboard + PowerPoint to show how much of the surgery
+                         dashboard + PowerPoint to show how much of the operations
                          department's total came from endoscopy services.
                     ═══════════════════════════════════════════════════════════ -->
                     <div id="surgeryKindSection" class="hidden mb-4 p-3 bg-violet-50 border border-violet-300 rounded-xl">
-                        <label class="block text-sm font-bold mb-2 text-violet-700">تصنيف الخدمة بقسم الجراحات *</label>
+                        <label class="block text-sm font-bold mb-2 text-violet-700">تصنيف الخدمة بقسم العمليات *</label>
                         <select id="revenueSurgeryKind" class="w-full p-2 border rounded-lg">
                             <option value="">اختر: جراحه / مناظير</option>
                             <option value="surgery">جراحه</option>
@@ -1865,7 +1865,7 @@ async function _revSelectRetry(query, run) {
                     setContractorFromValue(entry.contractor_name);
                 }
 
-                // Restore surgery / endoscopy choice (الجراحات only).
+                // Restore surgery / endoscopy choice (العمليات only).
                 if (!document.getElementById('surgeryKindSection').classList.contains('hidden')) {
                     const kindSel = document.getElementById('revenueSurgeryKind');
                     if (kindSel) kindSel.value = entry.surgery_service_kind || '';
@@ -2148,7 +2148,7 @@ async function _revSelectRetry(query, run) {
             }
         }
 
-        // ── Surgery / endoscopy choice: only for الجراحات. ───────────────────
+        // ── Surgery / endoscopy choice: only for العمليات (id 9). ────────────
         const surgerySection = document.getElementById('surgeryKindSection');
         if (surgerySection) {
             if (isSurgeryDept(dept)) {

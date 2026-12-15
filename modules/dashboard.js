@@ -47,7 +47,7 @@
 
     const SERVICE_TYPE_DEPTS = [
         'العناية المركزة', 'زرع النخاع', 'العمليات',
-        'الطوارئ', 'الاقتصادي',
+        'الطوارئ', 'الاقتصادي',   // = Élite Care (resolved through DEPT_NAME_ALIASES)
         // ⚠ 2026-08-29 FIX: 'الأطفال' was silently matching nothing — the
         // real departments.name_ar value is 'طب الأطفال' (confirmed against
         // exported entries). Any name in this array that doesn't exactly
@@ -334,18 +334,35 @@
      * `defaultCount` so the dashboard can say how many were assumed rather than proven.
      * ───────────────────────────────────────────────────────────────────────────── */
     const CASH_CAT_ID        = 2;
-    const CASH_PARENT_LABEL  = 'Cash - Private';
+    const CASH_PARENT_LABEL  = 'Private - Cash';
+    /* ══ 2026-12 (rev 2) — "Private - Cash" now has FOUR sub-categories ═══════════════
+     *   private   → "Private"                       category 2 saved under the Élite Care department
+     *                                               (shares are shown by the department that actually
+     *                                               delivered the service — economy_actual_department_id)
+     *   economy   → "Economy"                       category 2 saved under any OTHER department for a
+     *                                               patient whose real category is 4 / 1 / 6
+     *                                               (State Fund / HIO / UHIA)
+     *   satellite → "Private - Satellite Daycare"   category 2 saved under Satellite Daycare
+     *   pmi       → "Private Medical Insurance (PMI)" every entry whose financial category is NOT
+     *                                               1 / 2 / 4 / 6 (all corporate dispensings), plus
+     *                                               cash entries of patients proven to belong to such
+     *                                               a corporate category.
+     * Each sub-category carries `depts` (share per department) so the UI can expand it. ═══ */
+    const CASH_KINDS = ['private', 'economy', 'satellite', 'pmi'];
     const CASH_KIND_LABEL = {
-        private: 'Private Patients Department',
-        govt:    'Governmental Patients Co-payment',
-        other:   'Other Financial Categories (Cash)',
+        private:   'Private',
+        economy:   'Economy',
+        satellite: 'Private - Satellite Daycare',
+        pmi:       'Private Medical Insurance (PMI)',
     };
     const CASH_KIND_HINT = {
-        private: 'Cash collected inside the Private Patients Department (category الاقتصادي).',
-        govt:    'Cash-paid services recorded under any other department — mainly patients of State Fund / Health Insurance / Universal Health Insurance (categories 4 / 1 / 6).',
-        other:   'Cash-paid services of patients that belong to any other financial category (incl. Satellite Daycare contractors).',
+        private:   'Cash (category الاقتصادي) saved under the Élite Care department. Click to see which department delivered the service.',
+        economy:   'Cash-paid services (category الاقتصادي) saved under other departments for patients of State Fund / Health Insurance / Universal Health Insurance (categories 4 / 1 / 6).',
+        satellite: 'All values collected in the Satellite Daycare department under category الاقتصادي.',
+        pmi:       'Every service saved under a financial category other than 1 / 2 / 4 / 6 (all corporate / private-insurance dispensings).',
     };
-    const PRIVATE_DEPT_NAME_RE = /private\s*patient/i;   // matches "Private Patients Department" and the typo "Departement"
+    const ELITE_CARE_NAME = 'Élite Care';
+    const PRIVATE_DEPT_NAME_RE = /private\s*patient|[eé]lite\s*care/i;   // old "Private Patients Department" spellings + new "Élite Care"
     // Latest non-cash category seen per patient: patientId(string) -> { catId, date, src }
     const patientCatEvidence = new Map();
     const patientCatChecked  = new Set();   // patient ids whose history has already been queried
@@ -412,7 +429,9 @@
      *     visits, normalization) is recomputed by the one real code path, never patched.
      * ═══════════════════════════════════════════════════════════════════════════════ */
     const SATELLITE_DEPT_NAME = 'Satellite Daycare';
-    const SURGERY_DEPT_KEYS   = ['الجراحات', 'الجراحه', 'الجراحة'];
+    // Surgery / endoscopy are recorded under department 9 (العمليات) ONLY. الجراحات (id 6) is a regular department:
+    // leftover 'surgery' tags on its old rows are ignored here, never shown as a split.
+    const SURGERY_DEPT_KEYS   = ['العمليات'];
     const BMT_DEPT_KEYS       = ['زرع النخاع', 'زراعة النخاع', 'زراعة نخاع'];
     const OUTLIER_THRESHOLD   = 500000;
     let hasSurgeryKind        = true;     // false once the SQL migration is found missing (400)
@@ -510,7 +529,7 @@
         'العناية المركزة': ['الرعاية المركزة', 'الرعاية', 'العناية', 'I.C.U', 'ICU'],
         'الجراحة':         ['الجراحات'],
         'قسم الداخلي أورام': ['الداخلي أورام', 'داخلي اورام', 'قسم الداخلي اورام'],
-        'الاقتصادي':       ['Private Patients Department', 'Private Patients Departement'],
+        'الاقتصادي':       ['Élite Care', 'Elite Care', 'Private Patients Department', 'Private Patients Departement'],
     };
     function resolveDept(nameAr) {
         const overrideId = DEPT_ID_OVERRIDES[nameAr];
@@ -679,14 +698,14 @@
         if (a && b) return a.date >= b.date ? a : b;
         return a || b || null;
     }
-    /* Returns { kind:'private'|'govt'|'other', basis } for ONE cash (category 2) direct entry. */
+    /* Returns { kind:'private'|'economy'|'satellite'|'pmi', basis } for ONE cash (category 2) direct entry. */
     function classifyCashEntry(e, deptId, localEv) {
         const dn = deptName(deptId);
-        if (isEconomyDept(dn))        return { kind: 'private', basis: 'dept' };
-        if (isSatelliteDeptName(dn))  return { kind: 'other',   basis: 'satellite' };
+        if (isEconomyDept(dn))        return { kind: 'private',   basis: 'dept' };
+        if (isSatelliteDeptName(dn))  return { kind: 'satellite', basis: 'satellite' };
         const ev = evidenceFor(e.patient_id, localEv);
-        if (ev) return { kind: STATE_FUNDED_CAT_IDS.has(ev.catId) ? 'govt' : 'other', basis: 'evidence' };
-        return { kind: 'govt', basis: 'default' };
+        if (ev) return { kind: STATE_FUNDED_CAT_IDS.has(ev.catId) ? 'economy' : 'pmi', basis: 'evidence' };
+        return { kind: 'economy', basis: 'default' };
     }
     /* Looks up (once per patient) the real financial category of every patient that has a
        cash entry outside the private / satellite departments, from their whole history of
@@ -735,9 +754,20 @@
         const localEv = deriveCatEvidence(rawEntries);
         // "Cash - Private" breakdown accumulators (see the 2026-12 note near CASH_CAT_ID).
         const cashAcc = {};
-        ['private', 'govt', 'other'].forEach(k => {
-            cashAcc[k] = { revenue: 0, count: 0, defaultCount: 0, defaultRevenue: 0, satelliteRevenue: 0, patients: new Set(), dayPats: {} };
+        CASH_KINDS.forEach(k => {
+            cashAcc[k] = { revenue: 0, cashRevenue: 0, count: 0, defaultCount: 0, defaultRevenue: 0, patients: new Set(), dayPats: {}, byDept: {} };
         });
+        // adds one entry to a sub-category (isCash=false for the non-cash PMI entries)
+        const addCashPart = (kind, val, pid, date, shareDeptId, isCash) => {
+            const acc = cashAcc[kind];
+            acc.revenue += val; acc.count++;
+            if (isCash) acc.cashRevenue += val;
+            if (pid) acc.patients.add(pid);
+            if (!acc.dayPats[date]) acc.dayPats[date] = new Set();
+            if (pid) acc.dayPats[date].add(pid);
+            const b = acc.byDept[shareDeptId] || (acc.byDept[shareDeptId] = { revenue: 0, patients: new Set() });
+            b.revenue += val; if (pid) b.patients.add(pid);
+        };
         const deptMap = {};
         const dayMap  = {};
         const catMap  = {};   // financial_category_id → { revenue, patients:Set, dayPats:{date:Set} }
@@ -776,6 +806,7 @@
         const deptCatSplit = {}; // deptId -> { state:{revenue,patients:Set,dayPats}, other:{revenue,patients:Set,dayPats} }
 
         const surgeryEndoByDept = {};   // deptId -> { value, patients:Set } (endoscopy-tagged direct rows)
+        const surgeryKindsByDept = {};  // deptId -> { surgery|endoscopy|untagged: { value, patients:Set } } (الجراحات only — NOT العمليات)
         const econSvc = {};             // service_type -> { value, byDept:{realDeptId:value} } (direct Economy rows)
         rawEntries.forEach((e, entryIdx) => {
             const deptId   = e.sub_department_id || e.department_id;
@@ -815,6 +846,15 @@
                     if (!surgeryEndoByDept[deptId]) surgeryEndoByDept[deptId] = { value: 0, patients: new Set() };
                     surgeryEndoByDept[deptId].value += val;
                     if (pid) surgeryEndoByDept[deptId].patients.add(pid);
+                }
+                // Split by the surgery/endoscopy choice (revenue_entries.surgery_service_kind). Any department whose rows carry
+                // the tag is split; the العمليات / الجراحات departments also report rows without a tag as 'untagged'.
+                if (isSurgeryDeptName(deptName(deptId))) {
+                    const kk = e.surgery_service_kind === 'endoscopy' ? 'endoscopy' : (e.surgery_service_kind === 'surgery' ? 'surgery' : 'untagged');
+                    const kb = surgeryKindsByDept[deptId] || (surgeryKindsByDept[deptId] = {});
+                    if (!kb[kk]) kb[kk] = { value: 0, patients: new Set(), days: new Set() };
+                    kb[kk].value += val;
+                    if (pid) { kb[kk].patients.add(pid); kb[kk].days.add(date + '|' + pid); }
                 }
 
                 // Medication spend = pharmacy departments (whole bill) PLUS any
@@ -858,14 +898,16 @@
                     let dKey = cKey;
                     if (Number(catId) === CASH_CAT_ID) {
                         const cc = classifyCashEntry(e, deptId, localEv);
-                        const acc = cashAcc[cc.kind];
-                        acc.revenue += val; acc.count++;
-                        if (cc.basis === 'default') { acc.defaultCount++; acc.defaultRevenue += val; }
-                        if (cc.basis === 'satellite') acc.satelliteRevenue += val;
-                        if (pid) acc.patients.add(pid);
-                        if (!acc.dayPats[date]) acc.dayPats[date] = new Set();
-                        if (pid) acc.dayPats[date].add(pid);
+                        // Élite Care money is shown by the department that really delivered the service.
+                        const shareDept = cc.kind === 'private'
+                            ? (e.economy_actual_department_id || PRE_MIGRATION_ECONOMY_DEPT_ID)
+                            : deptId;
+                        addCashPart(cc.kind, val, pid, date, shareDept, true);
+                        if (cc.basis === 'default') { cashAcc[cc.kind].defaultCount++; cashAcc[cc.kind].defaultRevenue += val; }
                         dKey = (cc.kind === 'private') ? cKey : CASH_KIND_LABEL[cc.kind];
+                    } else if (!STATE_FUNDED_CAT_IDS.has(Number(catId))) {
+                        // any financial category other than 1 / 2 / 4 / 6 → PMI (corporate)
+                        addCashPart('pmi', val, pid, date, deptId, false);
                     }
 
                     // Per-department × category breakdown — this department's OWN
@@ -1091,6 +1133,13 @@
                     catBreakdown: buildCatBreakdown(nid, isEcon),
                     isSatellite: isSatelliteDeptName(deptName(nid)),
                     endo: surgeryEndoByDept[nid] ? { value: surgeryEndoByDept[nid].value, patients: surgeryEndoByDept[nid].patients.size } : null,
+                    kinds: (() => {
+                        const kb = surgeryKindsByDept[nid];
+                        if (!kb || !((kb.surgery && kb.surgery.value > 0) || (kb.endoscopy && kb.endoscopy.value > 0) || (kb.surgery && kb.surgery.patients.size) || (kb.endoscopy && kb.endoscopy.patients.size))) return null;   // no tagged rows → no split to show
+                        const o = {};
+                        ['surgery', 'endoscopy', 'untagged'].forEach(k => { const b = kb[k]; o[k] = b ? { value: b.value, patients: b.patients.size, visits: b.days.size } : { value: 0, patients: 0, visits: 0 }; });
+                        return o;
+                    })(),
                 };
             });
 
@@ -1237,19 +1286,27 @@
             return { id, name: deptName(id), state: collapse(g.state), other: collapse(g.other) };
         });
 
-        const cashParts = ['private', 'govt', 'other'].map(k => {
+        const cashParts = CASH_KINDS.map(k => {
             const a = cashAcc[k];
+            const depts = Object.entries(a.byDept).map(([id, b]) => ({
+                id: +id, name: deptName(+id), revenue: b.revenue, patients: b.patients.size,
+                share: a.revenue > 0 ? b.revenue / a.revenue * 100 : 0,
+            })).sort((x, y) => y.revenue - x.revenue);
             return {
                 kind: k, label: CASH_KIND_LABEL[k], hint: CASH_KIND_HINT[k],
-                revenue: a.revenue, count: a.count, patients: a.patients.size,
+                revenue: a.revenue, cashRevenue: a.cashRevenue, count: a.count, patients: a.patients.size,
                 visits: Object.values(a.dayPats).reduce((s, set) => s + set.size, 0),
                 defaultCount: a.defaultCount, defaultRevenue: a.defaultRevenue,
-                satelliteRevenue: a.satelliteRevenue,
+                depts,
             };
         });
         const cashSplit = {
             label: CASH_PARENT_LABEL,
-            revenue: cashParts.reduce((s, p) => s + p.revenue, 0),
+            // revenue = the real category-2 cash only (this is what the category table foots to).
+            revenue: cashParts.reduce((s, p) => s + p.cashRevenue, 0),
+            // groupRevenue = the four sub-categories added together (PMI also contains non-cash
+            // corporate categories that are listed on their own rows too — informational overlap).
+            groupRevenue: cashParts.reduce((s, p) => s + p.revenue, 0),
             count: cashParts.reduce((s, p) => s + p.count, 0),
             parts: cashParts,
         };
@@ -1938,23 +1995,42 @@ ${state.compareMode && canCompare() ? `
             return;
         }
         const cashChildrenHtml = (c) => {
-            if (c.name !== CASH_PARENT_LABEL || !m.cashSplit || !m.cashSplit.revenue) return '';
+            if (c.name !== CASH_PARENT_LABEL || !m.cashSplit || !m.cashSplit.parts.some(p => p.revenue)) return '';
             const cs = m.cashSplit;
-            return cs.parts.map(p => {
-                const ofParent = cs.revenue > 0 ? (p.revenue / cs.revenue * 100) : 0;
+            const grp = cs.groupRevenue || 0;
+            const head = `
+            <tr class="border-b border-gray-50 bg-amber-50/60">
+                <td colspan="4" class="py-1 px-2 pl-8 text-[11px] text-amber-700">
+                    Sub-categories total: <strong>${fmt(grp)} EGP</strong> — click a sub-category to see each department's share.
+                </td>
+            </tr>`;
+            return head + cs.parts.map(p => {
+                const ofParent = grp > 0 ? (p.revenue / grp * 100) : 0;
                 const ofTotal  = m.totalRevenue > 0 ? (p.revenue / m.totalRevenue * 100) : 0;
-                const warn = (p.kind === 'govt' && p.defaultCount > 0)
+                const warn = (p.kind === 'economy' && p.defaultCount > 0)
                     ? `<span class="text-[10px] text-amber-600 block" title="No other financial category was found for these patients, so they were counted here by the default rule.">⚠ ${p.defaultCount} entr${p.defaultCount === 1 ? 'y' : 'ies'} (${fmt(p.defaultRevenue)} EGP) counted by default — patient category not found</span>` : '';
-                const sat = (p.kind === 'other' && p.satelliteRevenue > 0)
-                    ? `<span class="text-[10px] text-gray-400 block">incl. Satellite Daycare contractors: ${fmt(p.satelliteRevenue)} EGP</span>` : '';
+                const pmiNote = (p.kind === 'pmi' && p.revenue - p.cashRevenue > 0)
+                    ? `<span class="text-[10px] text-gray-400 block">incl. ${fmt(p.revenue - p.cashRevenue)} EGP from corporate categories that also appear on their own rows above</span>` : '';
+                const deptRows = (p.depts || []).map(d => `
+                        <tr><td class="py-0.5 pr-3 text-gray-600">${d.name}</td>
+                            <td class="py-0.5 pr-3 text-right font-semibold text-indigo-600">${fmt(d.revenue)}</td>
+                            <td class="py-0.5 pr-3 text-right text-gray-500">${d.patients.toLocaleString('en-US')} pts</td>
+                            <td class="py-0.5 text-right text-gray-500">${d.share.toFixed(1)}%</td></tr>`).join('');
                 return `
-            <tr class="db-sparkrow border-b border-gray-50 bg-amber-50/40" title="${p.hint}">
+            <tr class="db-sparkrow border-b border-gray-50 bg-amber-50/40 cursor-pointer" title="${p.hint}"
+                onclick="var n=this.nextElementSibling;if(n)n.classList.toggle('hidden');">
                 <td class="py-1.5 px-2 pl-8 text-xs text-gray-600">
-                    <span class="text-gray-400 mr-1">└</span>${p.label}${warn}${sat}
+                    <span class="text-gray-400 mr-1">▸</span>${p.label}${warn}${pmiNote}
                 </td>
                 <td class="py-1.5 px-2 text-xs font-semibold text-indigo-600 text-right">${fmt(p.revenue)} ${wdTag(p.revenue, wd)}</td>
                 <td class="py-1.5 px-2 text-xs text-gray-500 text-right">${p.patients.toLocaleString('en-US')} ${wdTag(p.patients, wd)}</td>
-                <td class="py-1.5 px-2 text-right text-[11px] text-gray-500">${ofParent.toFixed(1)}% of cash<br><span class="text-gray-400">${ofTotal.toFixed(1)}% of total</span></td>
+                <td class="py-1.5 px-2 text-right text-[11px] text-gray-500">${ofParent.toFixed(1)}% of group<br><span class="text-gray-400">${ofTotal.toFixed(1)}% of total</span></td>
+            </tr>
+            <tr class="hidden bg-white border-b border-gray-100">
+                <td colspan="4" class="py-2 px-2 pl-12">
+                    <div class="text-[10px] uppercase tracking-wide text-gray-400 mb-1">Share by department</div>
+                    <table class="text-[11px]"><tbody>${deptRows || '<tr><td class="text-gray-400">No entries</td></tr>'}</tbody></table>
+                </td>
             </tr>`;
             }).join('');
         };
@@ -2074,9 +2150,15 @@ ${state.compareMode && canCompare() ? `
         </div>`;
     }
     function deptEndoHtml(dept) {
-        if (!dept.endo || !(dept.endo.value > 0)) return '';
-        return `<div class="text-xs text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5 mb-2 inline-block">
-            🔬 of this total, ${fmt(dept.endo.value)} EGP is from endoscopy (مناظير) services for ${dept.endo.patients.toLocaleString('en-US')} patient${dept.endo.patients === 1 ? '' : 's'}
+        // الجراحات department: show surgery and endoscopy side by side (revenue + unique patients each).
+        // The العمليات (id 9) department has no kinds and is never mixed with these numbers.
+        const k = dept.kinds;
+        if (!k) return '';
+        const row = (label, o) => `<div><span class="font-semibold">${label}</span>: ${fmt(o.value)} EGP · ${o.patients.toLocaleString('en-US')} unique patient${o.patients === 1 ? '' : 's'} · ${(o.visits || 0).toLocaleString('en-US')} visit${o.visits === 1 ? '' : 's'}</div>`;
+        return `<div class="text-xs text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-1 mb-2">
+            ${row('🔪 Surgery (جراحه)', k.surgery)}
+            ${row('🔬 Endoscopy (مناظير)', k.endoscopy)}
+            ${(k.untagged && (k.untagged.value > 0 || k.untagged.patients > 0)) ? row('Untagged (older entries)', k.untagged) : ''}
         </div>`;
     }
     function patientsLabel(dept) { return dept.isSatellite ? 'patients (1 per entry)' : 'unique patients'; }
@@ -2140,7 +2222,7 @@ ${state.compareMode && canCompare() ? `
                     <div class="text-lg font-bold text-gray-900">${fmt(dept.revenue)} ${wdTag(dept.revenue, wd)}</div>
                     <span class="${tCls} font-bold text-sm">${tIcon}${chg !== null ? Math.abs(chg).toFixed(0) + '%' : ''}</span>
                 </div>
-                <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} ${patientsLabel(dept)} ${wdTag(dept.patients, wd)}</div>
+                <div class="text-xs text-gray-400 mb-2">EGP total · ${dept.patients.toLocaleString('en-US')} ${patientsLabel(dept)} ${wdTag(dept.patients, wd)} · ${(dept.visits || 0).toLocaleString('en-US')} visits</div>
                 ${deptEndoHtml(dept)}
                 ${deptOutlierHtml(m, dept)}
                 ${dept.economyContribution > 0 ? `
@@ -2351,8 +2433,8 @@ ${state.compareMode && canCompare() ? `
             📍 This department's total above already includes <strong>${fmt(dept.economyContribution)} EGP</strong>
             worth of services delivered to <strong>${dept.economyContribPatients}</strong> economy-status patient(s)
             (visits and unique patients above are also merged the same way — by matching patient, never just added) in this period
-            (recorded under the "الاقتصادي" department, but attributed here since this department
-            actually provided the service). It is counted <strong>once</strong>, here — the "الاقتصادي" department's
+            (recorded under the "Élite Care" department, but attributed here since this department
+            actually provided the service). It is counted <strong>once</strong>, here — the "Élite Care" department's
             own card shows this same money only as an informational breakdown, not as its own total.
         </div>` : ''}
 
@@ -3486,27 +3568,57 @@ ${state.compareMode && canCompare() ? `
 
     function addDeptSheet(wb, m) {
         const ws = wb.addWorksheet('Departments');
-        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Patients', 'Is Medication Dept']);
+        const headerRow = ws.addRow(['Department', 'Revenue (EGP)', 'Direct Revenue (EGP)', 'Unique Patients', 'Visits (patient × day)', 'Is Medication Dept']);
         styleHeaderRow(headerRow);
-        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), d.patients, d.isMed ? 'Yes' : 'No']));
-        autoWidth(ws, [34, 18, 12, 16]);
+        m.deptList.forEach(d => ws.addRow([d.name, Math.round(d.revenue), Math.round(d.directRevenue || 0), d.patients, d.visits || 0, d.isMed ? 'Yes' : 'No']));
+        autoWidth(ws, [34, 18, 20, 16, 20, 16]);
         return ws;
     }
-
+    /* Surgery vs Endoscopy split (department 9 العمليات; older tagged الجراحات rows too). Same numbers as the dashboard card. */
+    function surgeryRows(m) {
+        const out = [];
+        (m.deptList || []).filter(d => d.kinds).forEach(d => {
+            [['surgery', 'Surgery (جراحه)'], ['endoscopy', 'Endoscopy (مناظير)'], ['untagged', 'Untagged (no choice saved)']].forEach(([k, label]) => {
+                const o = d.kinds[k];
+                if (k === 'untagged' && !(o.value || o.patients)) return;
+                out.push({ dept: d.name, kind: label, revenue: o.value, patients: o.patients, visits: o.visits || 0 });
+            });
+            out.push({ dept: d.name, kind: 'Department total', revenue: d.revenue, patients: d.patients, visits: d.visits || 0, total: true });
+        });
+        return out;
+    }
+    function addSurgerySheet(wb, m) {
+        const ws = wb.addWorksheet('Surgeries');
+        styleHeaderRow(ws.addRow(['Department', 'Service kind', 'Revenue (EGP)', 'Unique Patients', 'Visits (patient × day)']));
+        const rows = surgeryRows(m);
+        rows.forEach(r => { const row = ws.addRow([r.dept, r.kind, Math.round(r.revenue), r.patients, r.visits]); if (r.total) row.font = { bold: true }; });
+        if (!rows.length) ws.addRow(['No surgery / endoscopy tagged entries in this period']);
+        else {
+            ws.addRow([]);
+            const n = ws.addRow(['Note: a patient with both a surgery and an endoscopy is counted in each kind but once in the department total.']);
+            n.font = { italic: true, color: { argb: 'FF64748B' } };
+        }
+        autoWidth(ws, [30, 30, 18, 18, 22]);
+        return ws;
+    }
     function addCategorySheet(wb, m) {
         const ws = wb.addWorksheet('Financial Categories');
-        const headerRow = ws.addRow(['Category', 'Revenue (EGP)', 'Patients']);
+        const headerRow = ws.addRow(['Category', 'Revenue (EGP)', 'Unique Patients', 'Visits (patient × day)']);
         styleHeaderRow(headerRow);
         m.catList.forEach(c => {
-            ws.addRow([c.name, Math.round(c.revenue), c.patients]);
-            if (c.name === CASH_PARENT_LABEL && m.cashSplit && m.cashSplit.revenue) {
+            ws.addRow([c.name, Math.round(c.revenue), c.patients, c.visits || 0]);
+            if (c.name === CASH_PARENT_LABEL && m.cashSplit && m.cashSplit.parts.some(p => p.revenue)) {
                 m.cashSplit.parts.forEach(p => {
-                    const r = ws.addRow(['    └ ' + p.label + (p.kind === 'govt' && p.defaultCount ? ` (incl. ${p.defaultCount} by default rule)` : ''), Math.round(p.revenue), p.patients]);
+                    const r = ws.addRow(['    └ ' + p.label + (p.kind === 'economy' && p.defaultCount ? ` (incl. ${p.defaultCount} by default rule)` : ''), Math.round(p.revenue), p.patients, p.visits || 0]);
                     r.font = { italic: true, color: { argb: 'FF475569' } };
+                    (p.depts || []).forEach(d => {
+                        const dr = ws.addRow(['          · ' + d.name + ` (${d.share.toFixed(1)}%)`, Math.round(d.revenue), d.patients, '']);
+                        dr.font = { italic: true, color: { argb: 'FF94A3B8' } };
+                    });
                 });
             }
         });
-        autoWidth(ws, [52, 18, 12]);
+        autoWidth(ws, [52, 18, 16, 20]);
         return ws;
     }
 
@@ -3567,6 +3679,7 @@ ${state.compareMode && canCompare() ? `
 
         addKPISheet(wb, m, label);
         addDeptSheet(wb, m);
+        addSurgerySheet(wb, m);
         addCategorySheet(wb, m);
         addMedByDeptSheet(wb, m);
         addDailySheet(wb, m);
@@ -3609,7 +3722,7 @@ ${state.compareMode && canCompare() ? `
         const rows = [
             ['Total Revenue (EGP)', Math.round(mA.totalRevenue), Math.round(mB.totalRevenue), Math.round(mA.totalRevenue - mB.totalRevenue)],
             ['Revenue / Working Day (EGP)', Math.round(avgRevA), Math.round(avgRevB), Math.round(avgRevA - avgRevB)],
-            ['Total Visits', mA.totalVisits||0, mB.totalVisits||0, (mA.totalVisits||0) - (mB.totalVisits||0)],
+            ['Total Visits (patient × day)', mA.totalVisits||0, mB.totalVisits||0, (mA.totalVisits||0) - (mB.totalVisits||0)],
             ['Visits / Working Day', avgVisitsA.toFixed(1), avgVisitsB.toFixed(1), (avgVisitsA - avgVisitsB).toFixed(1)],
             ['Total Unique Patients', mA.totalPatients, mB.totalPatients, mA.totalPatients - mB.totalPatients],
             ['Unique Patients / Working Day', avgPatsA.toFixed(1), avgPatsB.toFixed(1), (avgPatsA - avgPatsB).toFixed(1)],
@@ -3651,6 +3764,23 @@ ${state.compareMode && canCompare() ? `
                 0, '0.0', bVisitsRaw, bVisits.toFixed(1), 0, '0.0', bPatsRaw, (bPatsRaw / wB).toFixed(1)]);
         });
         autoWidth(ws2, [34, 18, 18, 18, 16, 14, 16, 14, 22, 16, 22, 16]);
+
+        /* Surgeries: surgery vs endoscopy, both periods (same figures as the dashboard card and the PowerPoint slide). */
+        {
+            const wsS = wb.addWorksheet('Surgeries A vs B');
+            styleHeaderRow(wsS.addRow(['Department', 'Service kind', 'Revenue A (EGP)', 'Revenue B (EGP)', 'Diff (EGP)', 'Unique Patients A', 'Unique Patients B', 'Visits A', 'Visits B']));
+            const ra = surgeryRows(mA), rb = surgeryRows(mB);
+            const keys = [...new Set([...ra, ...rb].map(r => r.dept + '|' + r.kind))];
+            keys.forEach(k => {
+                const a = ra.find(r => r.dept + '|' + r.kind === k) || { revenue: 0, patients: 0, visits: 0 };
+                const b = rb.find(r => r.dept + '|' + r.kind === k) || { revenue: 0, patients: 0, visits: 0 };
+                const [dept, kind] = k.split('|');
+                const row = wsS.addRow([dept, kind, Math.round(a.revenue), Math.round(b.revenue), Math.round(a.revenue - b.revenue), a.patients, b.patients, a.visits, b.visits]);
+                if (kind === 'Department total') row.font = { bold: true };
+            });
+            if (!keys.length) wsS.addRow(['No surgery / endoscopy tagged entries in either period']);
+            autoWidth(wsS, [30, 30, 18, 18, 16, 18, 18, 12, 12]);
+        }
 
         /* Same per-department comparison, but revenue excludes each
          * department's Economy-attributed share (directRevenue only) —
@@ -4376,8 +4506,10 @@ ${state.compareMode && canCompare() ? `
                     // which is why every card fell back to "Unknown" at once.
                     // Coercing to Number() here makes the id type consistent
                     // no matter what Postgres/PostgREST hands back.
-                    depts = (data || []).map(d => ({ ...d, id: Number(d.id) }));
-                    window._dashboardDepts = depts;
+                    window._dashboardDepts = (data || []).map(d => ({ ...d, id: Number(d.id) }));   // raw names, for other modules
+                    // Dashboard display: the "الاقتصادي" department is shown as "Élite Care"
+                    // (works before AND after the DB row itself is renamed).
+                    depts = window._dashboardDepts.map(d => isEconomyDept(d.name_ar) ? { ...d, name_ar: ELITE_CARE_NAME } : d);
                 })
             );
             if (!cats.length) fetches.push(
