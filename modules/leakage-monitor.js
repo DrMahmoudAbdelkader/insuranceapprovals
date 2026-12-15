@@ -16,6 +16,8 @@
  *   rpc leakage_request_run, leakage_undismiss, leakage_dismiss_bulk (leakage_ui_addons.sql)
  *   04_checkpoints_and_mapping.sql: v_lk_checkpoints, v_lk_cp_period, v_lk_cp_dept, v_lk_cp_patient, v_lk_cp_pairs,
  *     v_lk_code_link(+_summary), v_lk_mapping_log; rpc lk_relink_code, lk_apply_reference_fixes, lk_relink_undo  (tabs: نقاط التحقق, ربط الأكواد)
+ *   02_emr_scan_mapping.sql (Dec 2026, scan data = HIS worklist matched by EMR number, no RIS): v_emr_map_health, v_emr_scan_status,
+ *     v_emr_scan_unmapped  → the "EMR / الأشعة" panel at the bottom of the نقاط التحقق tab. Read-only; panel hides itself if the views are missing.
  *
  * MONEY RULES (so the headline number is never inflated)
  *   - The EGP headline counts only HARD findings that are OPEN.
@@ -1497,7 +1499,7 @@
         DUPLICATE_PATIENT_SUSPECT: ['اشتباه ملف مكرر', 'bg-violet-50 text-violet-700 border-violet-200'], REF_NID_NOT_IN_PATIENTS: ['رقم الصيدلية غير موجود في المرضى', 'bg-pink-50 text-pink-700 border-pink-200'],
         NAME_MISMATCH: ['اسم لا يطابق', 'bg-amber-50 text-amber-700 border-amber-200'], LINKED_TO_INACTIVE: ['ملف غير نشط', 'bg-orange-50 text-orange-700 border-orange-200'],
         LINK_TO_MISSING_PATIENT: ['مريض غير موجود', 'bg-red-50 text-red-700 border-red-200'], NO_EVIDENCE: ['بلا دليل', 'bg-gray-100 text-gray-600 border-gray-200'] };
-    const SYS_AR = { BCONNECT: 'الصيدلية (B-Connect)', GLAB: 'المعمل (G-Lab)', RIS: 'الأشعة (RIS)', HIS: 'الأشعة (HIS الجديد)' };
+    const SYS_AR = { BCONNECT: 'الصيدلية (B-Connect)', GLAB: 'المعمل (G-Lab)', RIS: 'الأشعة (RIS — قديم)', HIS: 'الأشعة (HIS الجديد)' };
     const pct = (v) => v == null ? '—' : `${Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 })}%`;
     const enc = encodeURIComponent;
 
@@ -1523,6 +1525,15 @@
             ]);
             c.checks = checks; c.period = period; c.dept = dept;
         } catch (e) { c.err = sql04Missing(e) ? SQL04_HINT : errMsg(e); }
+        // EMR scan health (02_emr_scan_mapping.sql). Optional: a missing view only hides the panel.
+        try {
+            const [h, st, um] = await Promise.all([
+                apiGet('v_emr_map_health?select=*'),
+                apiGet('v_emr_scan_status?select=*&order=month.desc&limit=24'),
+                apiGet('v_emr_scan_unmapped?select=*&order=n_rows.desc&limit=200'),
+            ]);
+            c.emr = { health: (h && h[0]) || null, status: st || [], unmapped: um || [] };
+        } catch (e) { c.emr = null; }
         c.loading = false; render();
     }
     async function loadPat() {
@@ -1568,6 +1579,28 @@
         return `<select class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm" onchange="window._lk.cpSet('source',this.value)">${opt('', 'كل المصادر', S.cp.f.source)}${sources.map(s => opt(s, AUDIT_SRC[s] || s, S.cp.f.source)).join('')}</select>
             <select class="border border-gray-200 rounded-lg px-2 py-1.5 text-sm" onchange="window._lk.cpSet('month',this.value)">${opt('', 'كل الأشهر', S.cp.f.month)}${months.map(m => opt(m, m.slice(0, 7), S.cp.f.month)).join('')}</select>`;
     }
+    /** EMR mapping + scan-worklist health: the three views of 02_emr_scan_mapping.sql. */
+    function emrPanel() {
+        const e = S.cp.emr; if (!e || !e.health) return '';
+        const h = e.health, n = (v) => Number(v || 0).toLocaleString('en-US');
+        const tot = e.status.reduce((a, r) => { ['rows_total', 'completed', 'not_performed', 'cancelled', 'emr_unmapped', 'unlinked', 'completed_unlinked'].forEach(k => { a[k] = (a[k] || 0) + Number(r[k] || 0); }); return a; }, {});
+        const kpi = (l, v, sub, bad) => `<div class="p-3 rounded-xl border ${bad ? 'border-amber-200 bg-amber-50' : 'border-gray-100 bg-gray-50'}"><div class="text-[11px] text-gray-500">${l}</div><div class="text-xl font-bold text-gray-800">${v}</div><div class="text-[11px] text-gray-400">${sub || ''}</div></div>`;
+        const kpis = `<div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-3">
+            ${kpi('أرقام EMR المسجلة', n(h.emr_codes), `${n(h.patients_with_emr)} مريض · ${n(h.patients_with_several_emr)} لديهم أكثر من رقم`)}
+            ${kpi('مرضى نشطون بلا رقم EMR', n(h.active_patients_without_emr), 'لن يصل لهم أي فحص أشعة', Number(h.active_patients_without_emr) > 0)}
+            ${kpi('أرقام قومية مكررة', n(h.shared_national_ids), 'تسجيلات مكررة لنفس المريض', Number(h.shared_national_ids) > 0)}
+            ${kpi('آخر تحديث للربط', h.last_mapping_update ? String(h.last_mapping_update).slice(0, 10) : '—', 'من ملف المرضى (EMR)')}</div>`;
+        const alert = (tot.emr_unmapped || tot.completed_unlinked) ? `<div class="mb-3 p-3 rounded-xl border bg-amber-50 border-amber-200 text-amber-800 text-sm">⚠ ${n(tot.emr_unmapped)} صف أشعة برقم EMR غير مسجل، و${n(tot.completed_unlinked)} فحص <b>تم</b> بلا ربط بمريض — لن تظهر هذه الفحوص كتسرب صحيح. ارفع ملف المرضى (Data ingest ← Patients · EMR numbers) ثم أعد الفحص.</div>` : `<div class="mb-3 p-3 rounded-xl border bg-emerald-50 border-emerald-200 text-emerald-800 text-sm">✔ كل صفوف الأشعة (قائمة العمل) مرتبطة برقم EMR.</div>`;
+        const th = (t) => `<th class="px-2 py-2 text-right whitespace-nowrap">${t}</th>`;
+        const rows = e.status.map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5">${String(r.month).slice(0, 7)}</td><td class="px-2 py-1.5">${n(r.rows_total)}</td><td class="px-2 py-1.5">${n(r.completed)}</td><td class="px-2 py-1.5">${n(r.not_performed)}</td><td class="px-2 py-1.5">${n(r.cancelled)}</td><td class="px-2 py-1.5 ${Number(r.emr_unmapped) ? 'text-amber-700 font-semibold' : ''}">${n(r.emr_unmapped)}</td><td class="px-2 py-1.5 ${Number(r.completed_unlinked) ? 'text-red-700 font-semibold' : ''}">${n(r.completed_unlinked)}</td></tr>`).join('');
+        const um = e.unmapped.slice(0, 15).map(r => `<tr class="border-t border-gray-100"><td class="px-2 py-1.5 font-mono text-xs">${esc(r.emr_code)}</td><td class="px-2 py-1.5">${esc(r.patient_name || '')}</td><td class="px-2 py-1.5">${n(r.n_rows)}</td><td class="px-2 py-1.5">${n(r.n_completed)}</td><td class="px-2 py-1.5">${String(r.last_order || '').slice(0, 10)}</td></tr>`).join('');
+        return `<div class="mt-6"><div class="font-semibold text-sm mb-2"><i class="ri-scan-2-line"></i> الأشعة بالـ EMR (قائمة عمل HIS) — سلامة الربط</div>${kpis}${alert}
+            <div class="overflow-x-auto"><table class="w-full text-xs"><thead class="bg-gray-50 text-gray-600"><tr>${th('الشهر')}${th('الصفوف')}${th('تم')}${th('لم يُنفَّذ')}${th('ملغي')}${th('EMR غير مسجل')}${th('تم بلا ربط')}</tr></thead><tbody>${rows}</tbody>
+                <tfoot><tr class="border-t-2 border-gray-200 font-semibold"><td class="px-2 py-1.5">الإجمالي</td><td class="px-2 py-1.5">${n(tot.rows_total)}</td><td class="px-2 py-1.5">${n(tot.completed)}</td><td class="px-2 py-1.5">${n(tot.not_performed)}</td><td class="px-2 py-1.5">${n(tot.cancelled)}</td><td class="px-2 py-1.5">${n(tot.emr_unmapped)}</td><td class="px-2 py-1.5">${n(tot.completed_unlinked)}</td></tr></tfoot></table></div>
+            ${e.unmapped.length ? `<div class="flex items-center justify-between mt-4 mb-1"><div class="text-sm font-semibold">أرقام EMR في الأشعة غير موجودة في الربط (${n(e.unmapped.length)})</div><button onclick="window._lk.emrExport()" class="px-2.5 py-1 rounded-lg bg-white border border-gray-300 text-xs hover:bg-gray-50">تصدير Excel</button></div>
+            <div class="overflow-x-auto"><table class="w-full text-xs"><thead class="bg-gray-50 text-gray-600"><tr>${th('EMR')}${th('الاسم')}${th('الصفوف')}${th('تم')}${th('آخر طلب')}</tr></thead><tbody>${um}</tbody></table></div>` : ''}
+            <div class="text-[11px] text-gray-400 mt-2">من v_emr_map_health و v_emr_scan_status و v_emr_scan_unmapped (02_emr_scan_mapping.sql).</div></div>`;
+    }
     function renderChecklist() {
         const rows = S.cp.checks || [];
         const bad = rows.filter(r => r.status === 'fail').length, warn = rows.filter(r => r.status === 'warn').length;
@@ -1586,7 +1619,7 @@
                 ${r.drill && r.drill !== 'unlinked' ? `<div><button onclick="window._lk.cpDrill('${esc(r.drill)}')" class="mt-1 px-2.5 py-1 rounded-lg bg-white border border-current text-xs hover:bg-white/60">فتح التفاصيل</button></div>` : ''}</div>`;
         };
         return `${head}<div class="grid grid-cols-1 lg:grid-cols-2 gap-3">${rows.map(card).join('')}</div>
-            <div class="text-[11px] text-gray-400 mt-2">الحسابات من قاعدة البيانات مباشرة (v_lk_checkpoints) وتتحدث بعد كل تشغيل للفحص أو تعديل ربط.</div>`;
+            <div class="text-[11px] text-gray-400 mt-2">الحسابات من قاعدة البيانات مباشرة (v_lk_checkpoints) وتتحدث بعد كل تشغيل للفحص أو تعديل ربط.</div>${emrPanel()}`;
     }
     function renderPeriod() {
         const T = cpTotals(), rows = (S.cp.period || []).filter(r => (!S.cp.f.source || r.source === S.cp.f.source) && (!S.cp.f.month || String(r.month).slice(0, 10) === S.cp.f.month));
@@ -1772,6 +1805,7 @@
 
     const LK_NEW = {
         cpView: (v) => { S.cp.view = v; render(); if (v === 'patient' && !S.cp.pat) loadPat(); if (v === 'pairs' && !S.cp.pairs) loadPairs(); },
+        emrExport: () => xlsxOut(((S.cp.emr && S.cp.emr.unmapped) || []).map(r => ({ 'EMR': r.emr_code, 'الاسم': r.patient_name, 'عدد الصفوف': r.n_rows, 'تم': r.n_completed, 'أول طلب': String(r.first_order || '').slice(0, 10), 'آخر طلب': String(r.last_order || '').slice(0, 10) })), 'EMR unmapped', 'emr_scan_unmapped'),
         cpSet: (k, v) => { S.cp.f[k] = v; if (S.cp.view === 'patient') loadPat(); else if (S.cp.view === 'pairs') loadPairs(); else render(); },
         cpHint: (key) => { S.cp.openHint.has(key) ? S.cp.openHint.delete(key) : S.cp.openHint.add(key); render(); },
         cpDrill: (d) => {

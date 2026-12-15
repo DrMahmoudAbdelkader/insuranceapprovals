@@ -46,7 +46,24 @@
  *   Bills with net value 0 are refunds: ignored (listed in the rejected-rows download, never saved).
  *   RIS: Patient Code may be blank (portal conversion): the EMR number (EMR-0000xxxx) from Comments is used.
  *
- * HIS SCAN FILE (radiology-portal-results-*.xlsx, "Patient results release → Radiology" export of the new HIS):
+ * ═══ NEW SCAN DESIGN (Dec 2026) — the RIS is no longer used. Scan data comes from the HIS RADIOLOGY WORKLIST export
+ *   (radiology-worklist-*.xlsx: Department | MRN | Patient | Order Type | Service / Description | Status | Approval | Order Number |
+ *   HL7 Status | Report Ready | Ordered At (UTC) | Wing | Requested By | ...). One row = one ordered scan service, matched by the
+ *   EMR number (MRN, EMR-00015861), never by a RIS id.
+ *     order_id   = WL|<MRN>|<Ordered At UTC>   (Order Number is NOT in the key: it only appears after the order progresses,
+ *                                                so using it would re-insert rows saved earlier)
+ *     order_ts   = Ordered At converted to Cairo wall-clock time
+ *     status     = Ordered / InProgress / Completed / Cancelled → wl_status, and status_code 1 / 5 / 10 / 20 so the engine's
+ *                  ris_done_statuses = [10,15] (Completed) and the cancelled test (20) keep working unchanged
+ *     national id = EMR code → patient_emr_codes (view v_emr_nid_map), filled by the PATIENTS EMR upload below
+ *   THE WORKLIST IS A SNAPSHOT: orders keep changing status. Re-uploading is safe: new orders are added, orders already saved
+ *   are not duplicated, and their status / approval / report-ready are REFRESHED (ris_worklist_refresh).
+ *   PATIENTS EMR FILE (patients-*.xlsx from the HIS: MRN | Old MRN | Name | National ID | Passport Number | Simulation/Test ...):
+ *   MRN → patient through the national id (or passport when there is no national id). One patient may own several EMR numbers.
+ *   Dry-run first (nothing written), then saved with emr_apply_patients_export(); scan rows saved earlier that had no national
+ *   id get it and are re-linked. Needs 02_emr_scan_mapping.sql.
+ *
+ * (older) HIS SCAN FILE (radiology-portal-results-*.xlsx, "Patient results release → Radiology" export of the new HIS):
  *   Ready (UTC) | Patient | File number (EMR code) | Visit | Test | Type | On portal | ...
  *   Read as RIS rows (source RIS, so the leakage engine needs no change): order_id = HIS|visit|ready, order date = Ready in
  *   Cairo time, modality derived from the test name. The national ID comes from the EMR code through the
@@ -251,6 +268,78 @@
         return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
     }
 
+    // ── HIS radiology WORKLIST (new scan design) ─────────────────────────────
+    const WL_STATUS_CODE = { ordered: 1, inprogress: 5, completed: 10, cancelled: 20 };   // 10 = done (ris_done_statuses), 20 = cancelled
+    const WL_STATUS_NAME = { ordered: 'Ordered', inprogress: 'InProgress', completed: 'Completed', cancelled: 'Cancelled' };
+    function isWorklist(rows) {
+        const h = new Set(Object.keys(rows[0] || {}).map(normHeader));
+        return h.has('mrn') && h.has('servicedescription') && h.has('orderedat');
+    }
+    function parseWorklist(rows, codeMap) {
+        const lines = [], seen = new Set(), dupRows = [], missing = new Map(), issues = [], byStatus = {}, byDept = {};
+        let skipped = 0, dupInFile = 0, viaMap = 0, badStatus = 0;
+        for (const r of rows) {
+            const code = clean(pick(r, ['MRN'])).toUpperCase();
+            const service = clean(pick(r, ['Service / Description', 'Service']));
+            const iso = readyUtcIso(pick(r, ['Ordered At']));
+            const ts = cairoTs(iso);
+            if (!code || !service || !iso || !ts) { skipped++; continue; }
+            const orderId = `WL|${code}|${iso}`;
+            const pname = clean(pick(r, ['Patient'])) || null;
+            const key = orderId + '|' + service;
+            if (seen.has(key)) { dupInFile++; dupRows.push({ order_id: orderId, service, ris_patient_code: code, patient_name: pname, order_ts: ts }); continue; }
+            seen.add(key);
+            const stRaw = clean(pick(r, ['Status'])), stKey = stRaw.toLowerCase().replace(/[\s_-]/g, '');
+            const statusCode = WL_STATUS_CODE[stKey] ?? null;
+            if (statusCode == null) { badStatus++; if (issues.length < 5) issues.push(`Unknown status \"${stRaw}\" (${code}, ${service}); saved without a status code`); }
+            const wlStatus = WL_STATUS_NAME[stKey] || stRaw || null;
+            byStatus[wlStatus || '—'] = (byStatus[wlStatus || '—'] || 0) + 1;
+            const dept = clean(pick(r, ['Department'])) || null; byDept[dept || '—'] = (byDept[dept || '—'] || 0) + 1;
+            let nid = null;
+            if (codeMap && codeMap.has(code)) { nid = codeMap.get(code); viaMap++; }
+            if (!nid) {
+                const m = missing.get(code) || { code, name: pname || '', bills: 0, value: 0, first: ts, last: ts };
+                m.bills++; if (ts < m.first) m.first = ts; if (ts > m.last) m.last = ts;
+                missing.set(code, m);
+            }
+            const rr = clean(pick(r, ['Report Ready']));
+            lines.push({
+                order_id: orderId, service, order_code: clean(pick(r, ['Order Number'])) || null,
+                order_ts: ts, ris_patient_code: code, patient_name: pname,
+                national_id_raw: nid, identity_type: nid && !/^\d{14}$/.test(nid) ? 'PASSPORT' : 'NID',
+                status_code: statusCode, modality: deriveModality(service),
+                referring_physician: clean(pick(r, ['Requested By'])) || null,
+                order_number: clean(pick(r, ['Order Number'])) || null,
+                wl_status: wlStatus, wl_approval: clean(pick(r, ['Approval'])) || null,
+                report_ready: /^ready$/i.test(rr) || /^(yes|true)$/i.test(rr),
+                department: dept, requested_by: clean(pick(r, ['Requested By'])) || null,
+            });
+        }
+        return { kind: 'WL', lines, skipped, dupInFile, dupRows, viaMap, portalRows: lines.length, issues, byStatus, byDept, badStatus,
+                 missing: [...missing.values()].sort((a, b) => b.bills - a.bills) };
+    }
+
+    // ── Patients EMR export (MRN → national id / passport) ───────────────────
+    function parseEmrPatients(rows) {
+        const out = [], seen = new Set(), dupRows = []; let skipped = 0, noId = 0, tests = 0, viaPassport = 0, inactive = 0; const dates = [];
+        for (const r of rows) {
+            const emr = clean(pick(r, ['MRN', 'EMR', 'EMR Code'])).toUpperCase();
+            if (!emr) { skipped++; continue; }
+            if (seen.has(emr)) { dupRows.push({ emr }); continue; }
+            seen.add(emr);
+            let nid = cleanNid(pick(r, ['National ID', 'National ID Number']));
+            if (!nid) { const pp = cleanNid(pick(r, ['Passport Number', 'Passport'])); if (pp) { nid = pp; viaPassport++; } }
+            const isTest = yes(pick(r, ['Simulation/Test', 'Simulation Test']));
+            if (isTest) tests++; else if (!nid) noId++;
+            if (/^no$/i.test(clean(pick(r, ['Active'])))) inactive++;
+            const reg = toTs(pick(r, ['Registered'])); if (reg) dates.push(reg.slice(0, 10));
+            out.push({ emr, nid, old_mrn: clean(pick(r, ['Old MRN'])) || null,
+                       name: clean(pick(r, ['Name (AR)', 'Name (EN)', 'Name'])) || null, is_test: isTest });
+        }
+        dates.sort();
+        return { kind: 'EMR', emrRows: out, skipped, dupInFile: dupRows.length, dupRows, noId, tests, viaPassport, inactive, from: dates[0] || null, to: dates[dates.length - 1] || null };
+    }
+
     function parseRis(rows, codeMap) {
         const lines = [], seen = new Set(), dupRows = [], missing = new Map(); let skipped = 0, dupInFile = 0, viaMap = 0, portalRows = 0;
         for (const r of rows) {
@@ -399,10 +488,17 @@
             out.byRoute = { LAB_DEPT: 0, ANY_DEPT_LAB: 0, PA_DEPT: 0, NONE: 0 };
             parsed.visits.forEach(v => { out.byRoute[v.match_route || 'NONE']++; });
             out.noVisitDept = parsed.noVisitDept || 0;
+        } else if (source === 'EMR') {
+            out.rows = parsed.emrRows.length; out.detail = `${fmt(parsed.noId)} without national id / passport · ${fmt(parsed.tests)} test records`;
+            out.noId = parsed.noId; out.emr = true;
+            out.from = parsed.from; out.to = parsed.to; out.skipped = parsed.skipped; out.issues = []; out.dupInFile = parsed.dupInFile;
+            return out;
         } else if (source === 'RIS') {
+            out.wl = parsed.kind === 'WL'; out.byStatus = parsed.byStatus || null; out.byDept = parsed.byDept || null;
             parsed.lines.forEach(v => dates.push(dateOf(v.order_ts)));
             out.rows = parsed.lines.length;
             out.detail = `${fmt(new Set(parsed.lines.map(l => l.order_id)).size)} orders, ${parsed.lines.filter(l => l.status_code === 20).length} cancelled`;
+            if (out.wl) out.byDept = parsed.byDept;
             out.noId = parsed.lines.filter(v => !v.national_id_raw).length;
             out.viaMap = parsed.viaMap || 0; out.portalRows = parsed.portalRows || 0;
             out.missingCodes = (parsed.missing || []).length;
@@ -452,7 +548,8 @@
     const KNOWN_HEADERS = new Set(['Request ID', 'RequestID', 'Analysis Name', 'Analyses', 'RegistrationTime', 'Request Date',
         'Order ID', 'Service', 'Order Code', 'Patient Code', 'Patient ID', 'id', 'date', 'name', 'total_Bll_Value', 'total_Bill_Value',
         'الرقم', 'الكود', 'العميل', 'التاريخ', 'ق.الصافى', 'ق.الفاتورة', 'ع.أصناف',
-        'Ready', 'File number', 'Visit', 'Test'].map(normHeader));    // HIS "Patient results release" export
+        'Ready', 'File number', 'Visit', 'Test',
+        'MRN', 'Old MRN', 'National ID', 'Service / Description', 'Ordered At'].map(normHeader));    // new HIS worklist + patients export    // HIS "Patient results release" export
 
     /**
      * First sheet → { rows: [{header: value}], title }. The header row is FOUND, not assumed to be
@@ -507,7 +604,8 @@
     }
 
     function guessSource(name) {
-        if (/^ris|ris_orders|radiology|portal-results|his_scan/i.test(name)) return 'RIS';
+        if (/^patients[-_ ]|patients_export|emr_patients/i.test(name)) return 'EMR';
+        if (/^ris|ris_orders|radiology|worklist|portal-results|his_scan/i.test(name)) return 'RIS';
         if (/lab_visits|lab visits|glab|lab_analyses/i.test(name)) return 'LAB';
         if (/sales bills|daycare|outpatient|inpatient|pharm|صيدل|chemo|(^|[^a-z])out([^a-z]|$)/i.test(name)) return 'PHARM';
         return null;
@@ -515,6 +613,8 @@
     /** Decide the source from the column headers, so a file dropped on the wrong tab is still read correctly. */
     function sniffSource(rows) {
         const h = new Set(Object.keys(rows[0] || {}).map(normHeader));
+        if (h.has('mrn') && (h.has('oldmrn') || h.has('nationalid') || h.has('passportnumber')) && !h.has('servicedescription')) return 'EMR';
+        if (h.has('mrn') && h.has('servicedescription')) return 'RIS';     // HIS radiology worklist
         if (h.has('analysisname') || h.has('requestid')) return 'LAB';
         if ((h.has('orderid') && h.has('service')) || (h.has('filenumber') && h.has('ready') && h.has('test'))) return 'RIS';
         if (h.has('totalbllvalue') || h.has('totalbillvalue') || (h.has('الكود') && h.has('قالصافي'))) return 'PHARM';
@@ -536,7 +636,8 @@
             if (_source === 'PHARM' && !_pharmacyPicked) _pharmacy = guessPharmacy(file.name) || guessPharmacy(title) || null;
             _pharmacyPicked = false;
             if (_source === 'LAB') _parsed = parseLab(rows);
-            else if (_source === 'RIS') { await ensureHisMap(); _parsed = parseRis(rows, scanCodeMap()); _parsed._rows = rows; }
+            else if (_source === 'EMR') { _parsed = parseEmrPatients(rows); _parsed._rows = rows; }
+            else if (_source === 'RIS') { await ensureHisMap(true); _parsed = isWorklist(rows) ? parseWorklist(rows, scanCodeMap()) : parseRis(rows, scanCodeMap()); _parsed._rows = rows; }
             else { _parsed = _pharmacy ? parsePharmacy(rows, _pharmacy, title, _codeMap) : { pending: true }; _parsed._rows = rows; }
             if (!_parsed.pending) _summary = summarize(_source, _parsed);
         } catch (e) { _msg = { type: 'error', text: 'Could not read the file: ' + (e.message || e) }; }
@@ -550,23 +651,24 @@
     let _hisMap = null, _hisMapInfo = '';
     async function ensureHisMap(force) {
         if (_hisMap && !force) return;
+        _hisMap = new Map();
         try {
-            const rows = await fetchAll('his_apexis_system_ids?select=emr_code,patients(national_id)&order=emr_code.asc');
-            _hisMap = new Map();
-            rows.forEach(r => { const n = cleanNid(r.patients && r.patients.national_id); if (n && r.emr_code) _hisMap.set(clean(r.emr_code).toUpperCase(), n); });
-            _hisMapInfo = `${fmt(_hisMap.size)} EMR codes read from the H.I.S -APEXIS- System IDS table.`;
+            // New design: patient_emr_codes (view v_emr_nid_map), filled by the Patients EMR upload.
+            const rows = await fetchAll('v_emr_nid_map?select=emr_code,national_id&order=emr_code.asc');
+            rows.forEach(r => { const n = cleanNid(r.national_id); if (n && r.emr_code) _hisMap.set(clean(r.emr_code).toUpperCase(), n); });
+            _hisMapInfo = `${fmt(_hisMap.size)} EMR numbers are known (patient_emr_codes).`;
         } catch (e) {
-            _hisMap = new Map();
             const d = e.response && e.response.data;
-            _hisMapInfo = `The H.I.S -APEXIS- System IDS table could not be read (${(d && (d.message || d.hint)) || e.message}); only the loaded patients file is used.`;
+            _hisMapInfo = `The EMR mapping view v_emr_nid_map could not be read (${(d && (d.message || d.hint)) || e.message}). Run 02_emr_scan_mapping.sql, then reload.`;
         }
     }
-    function scanCodeMap() { const m = new Map(); (_codeMap || new Map()).forEach((v, k) => m.set(String(k).toUpperCase(), v)); (_hisMap || new Map()).forEach((v, k) => m.set(k, v)); return m; }
+    // Scan rows take the national id ONLY from the saved EMR mapping (never from the pharmacy code map kept in the browser: it can be stale).
+    function scanCodeMap() { return new Map(_hisMap || []); }
 
     function reparsePharmacy() {
         if (_source === 'RIS' && _parsed && _parsed._rows) {
             const rows = _parsed._rows;
-            _parsed = parseRis(rows, scanCodeMap()); _parsed._rows = rows;
+            _parsed = isWorklist(rows) ? parseWorklist(rows, scanCodeMap()) : parseRis(rows, scanCodeMap()); _parsed._rows = rows;
             _summary = summarize('RIS', _parsed); _check = null; dbCheck();
             return;
         }
@@ -830,13 +932,22 @@
         const src = _source, parsed = _parsed, pharmacy = _pharmacy;
         let res;
         try {
+            if (src === 'EMR') {
+                res = { emr: await emrRun(parsed.emrRows, true), fresh: [], dups: [] };
+                res.ok = true; if (tok !== _chkTok || parsed !== _parsed) return; _check = res; render(); return;
+            }
             if (!from || !to) throw new Error('the file has no dates');
             if (src === 'LAB') {
                 const have = new Set((await fetchAll(`lab_visits?select=request_id&${rng('request_ts')}&order=request_id.asc`)).map(x => String(x.request_id)));
                 res = { fresh: parsed.visits.filter(v => !have.has(String(v.request_id))), dups: parsed.visits.filter(v => have.has(String(v.request_id))) };
             } else if (src === 'RIS') {
-                const have = new Set((await fetchAll(`ris_order_lines?select=order_id,service&${rng('order_ts')}&order=order_id.asc,service.asc`)).map(x => x.order_id + '|' + x.service));
+                const saved = await fetchAll(`ris_order_lines?select=order_id,service,status_code,wl_status,wl_approval,report_ready&${rng('order_ts')}&order=order_id.asc,service.asc`);
+                const have = new Set(saved.map(x => x.order_id + '|' + x.service));
                 res = { fresh: parsed.lines.filter(l => !have.has(l.order_id + '|' + l.service)), dups: parsed.lines.filter(l => have.has(l.order_id + '|' + l.service)) };
+                if (parsed.kind === 'WL') {   // saved orders whose status moved on since the last upload
+                    const cur = new Map(saved.map(x => [x.order_id + '|' + x.service, x]));
+                    res.statusChanged = res.dups.filter(l => { const c = cur.get(l.order_id + '|' + l.service); return c && (c.status_code !== l.status_code || c.wl_status !== l.wl_status || c.wl_approval !== l.wl_approval || c.report_ready !== l.report_ready); }).length;
+                }
                 // Service names the catalog has never seen (the HIS names services differently from the old RIS): they get added
                 // to the catalog on save and then need a price per financial category (Price lists tab).
                 try {
@@ -894,9 +1005,56 @@
         return out;
     }
 
+    /** Sends the patients export to emr_apply_patients_export in chunks and adds the answers up. dry = report only. */
+    async function emrRun(rows, dry) {
+        const tot = { dry, total: 0, new: 0, changed: 0, same: 0, no_nid: 0, nid_not_in_patients: 0, test_skipped: 0, ambiguous: 0, scan_rows_filled: 0, patients_emr_column: null, patients_emr_column_updated: 0, issues: [] };
+        const SZ = 1500;
+        for (let i = 0; i < rows.length; i += SZ) {
+            const r = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/emr_apply_patients_export`, { p_rows: rows.slice(i, i + SZ), p_file: _fileName || null, p_dry: !!dry }, { headers: headers({ 'Content-Type': 'application/json' }) });
+            const d = r.data || {};
+            ['total', 'new', 'changed', 'same', 'no_nid', 'nid_not_in_patients', 'test_skipped', 'ambiguous', 'scan_rows_filled', 'patients_emr_column_updated'].forEach(k => { tot[k] += Number(d[k]) || 0; });
+            if (d.patients_emr_column) tot.patients_emr_column = d.patients_emr_column;
+            (d.issues || []).forEach(x => tot.issues.push(x));
+        }
+        return tot;
+    }
+    async function commitEmr() {
+        const ck = _check && _check.emr;
+        if (!ck) { _msg = { type: 'warn', text: 'Still checking the file against the patients table. Press Save again in a moment.' }; return render(); }
+        _busy = true; _msg = null; render();
+        try {
+            const r = await emrRun(_parsed.emrRows, false);
+            // scan rows that now have a national id are tied to their patient (same linker the scan upload uses)
+            let linked = null;
+            try { const rl = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ext_autolink`, { p_source: 'RIS' }, { headers: headers({ 'Content-Type': 'application/json' }) }); linked = rl.data && rl.data.RIS; } catch (e) { /* reported below */ }
+            _hisMap = null;
+            const parts = [`Patients file ${_fileName}: ${fmt(r.new)} new EMR numbers saved, ${fmt(r.changed)} moved to another patient, ${fmt(r.same)} already correct.`];
+            if (r.no_nid) parts.push(`${fmt(r.no_nid)} have no national id / passport (not mapped).`);
+            if (r.nid_not_in_patients) parts.push(`${fmt(r.nid_not_in_patients)} have an id that is not in the patients table yet (not mapped).`);
+            if (r.scan_rows_filled) parts.push(`${fmt(r.scan_rows_filled)} saved scan rows received their national id.`);
+            parts.push(linked ? `Scan rows still unlinked: ${fmt(linked.unlinked)}.` : 'Scan re-link could not be run: open Review and run it from there.');
+            _msg = { type: 'ok', text: parts.join(' ') };
+            _lastEmrIssues = r.issues;
+            _parsed = null; _summary = null; _fileName = ''; _check = null; _unlinked = null; _batches = null;
+        } catch (e) {
+            const d = e.response && e.response.data;
+            _msg = { type: 'error', text: 'Patients upload failed: ' + ((d && (d.message || d.hint)) || e.message || e) + '. Re-uploading the same file is safe.' };
+        }
+        _busy = false; render();
+    }
+    let _lastEmrIssues = [];
+    window._ingEmrIssuesExport = function () {
+        const iss = (_check && _check.emr && _check.emr.issues) || _lastEmrIssues; if (!iss || !iss.length) return;
+        const label = { no_nid: 'No national id / passport in file', nid_not_in_patients: 'National id not in patients table', changed: 'EMR was tied to another patient (moved)', ambiguous_nid: 'National id matches several patient rows' };
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(iss.map(x => ({ Reason: label[x.reason] || x.reason, MRN: x.emr, 'National ID': x.nid || '', Name: x.name || '', 'Patient id now': x.old_patient_id ?? '', 'Patient id new': x.patient_id ?? '' }))), 'EMR issues');
+        XLSX.writeFile(wb, 'emr_patients_issues_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+    };
+
     async function commit() {
         if (!_parsed || !_summary || _busy) return;
         if (!canWrite()) { _msg = { type: 'error', text: 'Only admin, manager or owner can upload.' }; return render(); }
+        if (_source === 'EMR') return commitEmr();
         if (_source === 'PHARM' && !_pharmacy) { _msg = { type: 'error', text: 'Choose which pharmacy this file belongs to.' }; return render(); }
         if (!_check) { _msg = { type: 'warn', text: 'Still checking the database for duplicates. Press Save again in a moment.' }; return render(); }
         if (!_check.ok && _source === 'PHARM') {
@@ -933,6 +1091,17 @@
                 inserted = await insertNew('pharmacy_bills', 'bill_key', tag(fresh), 'bill_key,total_value');
             }
             exact = inserted.exact !== false;
+            // Worklist = snapshot: orders already saved get their new status / approval / report-ready (only rows that changed are touched).
+            let refreshed = 0;
+            if (_source === 'RIS' && _parsed.kind === 'WL') {
+                const savedIds = new Set(inserted.map(r => r.order_id + '|' + r.service));
+                const toRefresh = _parsed.lines.filter(l => !savedIds.has(l.order_id + '|' + l.service))
+                    .map(l => ({ order_id: l.order_id, service: l.service, status_code: l.status_code, wl_status: l.wl_status, wl_approval: l.wl_approval, report_ready: l.report_ready }));
+                for (let i = 0; i < toRefresh.length; i += 1500) {
+                    const rr = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ris_worklist_refresh`, { p_rows: toRefresh.slice(i, i + 1500) }, { headers: headers({ 'Content-Type': 'application/json' }) });
+                    refreshed += Number(rr.data) || 0;
+                }
+            }
             const savedValue = _source === 'PHARM' ? inserted.reduce((s, r) => s + (Number(r.total_value) || 0), 0) : null;
 
             let res = {};
@@ -947,6 +1116,7 @@
             const parts = [`Saved ${fmt(inserted.length)} new rows${savedValue != null ? ` (EGP ${fmt2(savedValue)})` : ''} from ${_fileName}.`];
             if (dbDup) parts.push(`${fmt(dbDup)} already in the database were rejected as duplicates.`);
             if (fileDup) parts.push(`${fmt(fileDup)} repeated inside the file were removed.`);
+            if (_source === 'RIS' && _parsed && _parsed.kind === 'WL') parts.push(`${fmt(refreshed)} saved orders had their status refreshed.`);
             if (!inserted.length) parts.push('Nothing new to add.');
             else parts.push(`Still unlinked in this table: ${fmt(res.unlinked)}. Open "Review" to resolve them.`);
             if (!exact) parts.push('(Counts are from the file: this account cannot read the table back.)');
@@ -963,7 +1133,7 @@
 
     /** Everything the file contained but did not add, with the reason, for the user to check. */
     function rejectedRows() {
-        if (!_parsed || !_check || !_check.ok) return [];
+        if (!_parsed || !_check || !_check.ok || _source === 'EMR') return [];
         const out = [];
         const shape = (reason, r) => _source === 'PHARM'
             ? { Reason: reason, 'Patient code': r.patient_code, 'Patient name': r.patient_name || '', 'Bill date': (r.bill_ts || '').replace('T', ' '), Items: r.items ?? '', 'Value EGP': r.total_value }
@@ -1614,6 +1784,7 @@
         scan: 'M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3M4 12h16',
         pill: 'M10.5 20.5a5 5 0 01-7-7l10-10a5 5 0 017 7zM8.5 8.5l7 7',
         x: 'M6 6l12 12M18 6L6 18',
+        user: 'M16 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2M12 11a4 4 0 100-8 4 4 0 000 8z',
     };
     const ico = (n, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ''}"/></svg>`;
     const dropzone = (kind, title, hint, accept, disabled, icon, compact) => `<label class="ing-drop${compact ? ' compact' : ''}${disabled ? ' is-disabled' : ''}" ondragenter="this.classList.add('is-over')" ondragleave="this.classList.remove('is-over')" ondrop="this.classList.remove('is-over')"><input type="file" accept="${accept}" ${disabled ? 'disabled' : ''} onchange="_ingDropped('${kind}', this.files[0]); this.value=''"><span class="ing-drop-ico">${ico(icon || 'upload', 22)}</span><span><span class="ing-drop-t">${title}</span><br><span class="ing-drop-h">${hint}</span></span></label>`;
@@ -1630,24 +1801,43 @@
     window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, ref: window._ingRefFile, names: window._ingNamesFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
     const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
-    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (RIS / HIS)', PHARM: 'Pharmacy bills' };
+    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (HIS worklist)', PHARM: 'Pharmacy bills', EMR: 'Patients (EMR numbers)' };
+
+    function emrPreview(s, ck, warn) {
+        const r = ck && ck.ok && ck.emr ? ck.emr : null;
+        const w = r ? r.new + r.changed + r.same : 0;
+        const go = `<div class="mt-4 flex gap-2 flex-wrap">
+            <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy || !r ? 'disabled' : ''}>${_busy ? 'Saving…' : r && r.new + r.changed === 0 ? 'Nothing new to save' : 'Save EMR mapping'}</button>
+            <button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingCancel()">Cancel</button>
+            ${r && r.issues.length ? `<button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingEmrIssuesExport()">Download issues (${fmt(r.issues.length)})</button>` : ''}</div>`;
+        if (!r) return `${warn}${ck && !ck.ok ? `<div class="ing-banner error">${ico('alert', 18)}<div>Could not check the file against the patients table (${esc(ck.msg)}). Run 02_emr_scan_mapping.sql first, then reload the page.</div></div>` : '<div class="ing-lead" style="margin-top:12px">Checking the file against the patients table…</div>'}`;
+        return `${warn}<div class="ing-grid">
+            ${card('New EMR numbers', fmt(r.new), 'will be added')}
+            ${card('Already correct', fmt(r.same), 'no change')}
+            ${card('Moved to another patient', fmt(r.changed), r.changed ? 'the national id now points elsewhere: check the issues file' : 'none')}
+            ${card('Not mapped', fmt(r.no_nid + r.nid_not_in_patients), `${fmt(r.no_nid)} no id / passport · ${fmt(r.nid_not_in_patients)} id not in patients table`)}
+        </div>
+        <div class="text-xs text-gray-600 mt-3">${fmt(s.rows)} MRN rows (${s.from ? s.from + ' → ' + s.to : 'no dates'}) · ${fmt(r.test_skipped)} simulation / test records skipped${s.dupInFile ? ` · ${fmt(s.dupInFile)} repeated MRN removed` : ''}${r.ambiguous ? ` · <b class="text-amber-700">${fmt(r.ambiguous)}</b> ids match more than one patients row (the active one is used)` : ''}. The id used is the National ID, or the passport number when there is no national id.</div>
+        <div class="text-xs text-gray-500 mt-1">This was a dry run: nothing is written until you press Save. Saving also gives the saved scan rows of these EMR numbers their national id and re-links them to their patients.</div>${go}`;
+    }
 
     function uploadView() {
-        const TILE = { LAB: ['flask', 'Lab + Pathology', 'G-Lab analysis export'], RIS: ['scan', 'Scan (RIS / HIS)', 'Orders or results release'], PHARM: ['pill', 'Pharmacy bills', 'Store sales bills'] };
-        const tabs = ['LAB', 'RIS', 'PHARM'].map(s => `<button class="ing-tile ${_source === s ? 'on' : ''}" onclick="_ingSource('${s}')"><span class="ing-tile-ico">${ico(TILE[s][0], 18)}</span><span><b>${TILE[s][1]}</b><span>${TILE[s][2]}</span></span></button>`).join('');
+        const TILE = { LAB: ['flask', 'Lab + Pathology', 'G-Lab analysis export'], RIS: ['scan', 'Scan (HIS worklist)', 'radiology-worklist-*.xlsx'], PHARM: ['pill', 'Pharmacy bills', 'Store sales bills'], EMR: ['user', 'Patients · EMR numbers', 'patients-*.xlsx (MRN → national id)'] };
+        const tabs = ['LAB', 'RIS', 'PHARM', 'EMR'].map(s => `<button class="ing-tile ${_source === s ? 'on' : ''}" onclick="_ingSource('${s}')"><span class="ing-tile-ico">${ico(TILE[s][0], 18)}</span><span><b>${TILE[s][1]}</b><span>${TILE[s][2]}</span></span></button>`).join('');
         const phSel = _source !== 'PHARM' ? '' : `
             <div class="ing-note" style="margin:0 0 14px"><div class="ing-row"><b>Which pharmacy is this file from?</b>
             <select class="ing-select" onchange="_ingPharmacy(this.value)">
                 <option value="">Choose…</option>${PHARMACIES.map(p => `<option value="${p.key}" ${_pharmacy === p.key ? 'selected' : ''}>${p.label}</option>`).join('')}
             </select></div></div>`;
-        const mapBox = _source === 'LAB' ? '' : `
+        const mapBox = (_source === 'LAB' || _source === 'EMR') ? '' : _source === 'RIS' ? `
+            <div class="ing-note" style="margin:0 0 14px"><b>Scan rows find their patient through the EMR number (MRN).</b> The mapping is the saved patients table of EMR numbers (${_hisMapInfo ? esc(_hisMapInfo) : 'loaded when you choose the file'}). New EMR numbers (new registrations) enter it when you upload the <b>Patients · EMR numbers</b> file: do that first, then the worklist.</div>` : `
             <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Optional: pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Not needed for codes already mapped in the Review tab: after saving, each bill is linked to its patient through those saved mappings. Use it only to add new codes. This box is not for the bills file.'} Kept in this browser.</div></div>
                 <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
                 ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
                 ${_source === 'PHARM' ? `<div class="ing-row" style="justify-content:space-between;margin-top:10px;border-top:1px solid #e5e7eb;padding-top:10px"><div style="max-width:640px"><b>Pharmacy dispensing export (item-level) → code reference</b><div class="ing-dim">The file with Patient ID, National ID and Patient Name per dispensed item. Saves the pharmacy's own code → ID table so wrong saved links can be detected. Adds no bills.</div></div>${fileBtn('ref', 'Load reference file', '.xlsx,.xls', _busy || !canWrite())}</div>` : ''}
                 ${_source === 'PHARM' ? namesBox() : ''}
             </div>`;
-        const drop = dropzone('upload', 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
+        const drop = dropzone('upload', _source === 'EMR' ? 'Drop the patients export here' : _source === 'RIS' ? 'Drop the radiology worklist here' : 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
         let preview = '';
         if (_summary) {
             const s = _summary, ck = _check;
@@ -1664,6 +1854,7 @@
             const dbVal = ck && ck.ok && s.total != null ? ck.dups.reduce((t, b) => t + b.total_value, 0) : null;
             const checking = !ck ? 'checking database…' : '';
             const rejN = (ck && ck.ok ? ck.dups.length : 0) + s.dupInFile + (s.noCode || 0) + (s.zeroRefunds || 0);
+            if (s.source === 'EMR') preview = emrPreview(s, ck, warn); else
             preview = `${warn}
             <div class="ing-grid">
                 ${card('New rows to save', newN == null ? '…' : fmt(newN), newN == null ? checking : esc(s.detail) + (newVal != null ? ` · EGP ${fmt2(newVal)}` : ''))}
@@ -1672,19 +1863,21 @@
                 ${card('Period', s.from ? s.from + ' → ' + s.to : '—', `${fmt(s.rows)} rows after removing repeats`)}
             </div>
             ${s.zeroRefunds ? `<div class="text-xs text-gray-600 mt-3">${fmt(s.zeroRefunds)} bills with value 0 are refunds and were ignored (listed in the download below).</div>` : ''}
-            ${s.source === 'RIS' && s.portalRows ? `<div class="text-xs mt-3 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">HIS scan file: ${fmt(s.portalRows)} rows. National ID found for <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} (EMR code → patient). ${_hisMapInfo ? esc(_hisMapInfo) : ''}${s.noId ? ` <b>${fmt(s.missingCodes)}</b> EMR codes have no national ID in the mapping: <button class="underline" onclick="_ingMissingCodesExport()">download them</button>, run the mapping SQL (or load the HIS patients file above) and upload again.` : ''}</div>` : ''}
+            ${s.source === 'RIS' && s.wl ? `<div class="text-xs text-gray-600 mt-3">Worklist status · ${Object.entries(s.byStatus || {}).map(([k, v]) => `<b>${esc(k)}</b> ${fmt(v)}`).join(' · ')}. Visit type · ${Object.entries(s.byDept || {}).map(([k, v]) => `<b>${esc(k)}</b> ${fmt(v)}`).join(' · ')}.</div>
+            ${ck && ck.ok && ck.statusChanged != null ? `<div class="text-xs mt-1 ${ck.statusChanged ? 'text-indigo-700' : 'text-gray-500'}"><b>${fmt(ck.statusChanged)}</b> orders already saved have a new status / approval / report-ready in this file; they are refreshed when you save (nothing is duplicated).</div>` : ''}` : ''}
+            ${s.source === 'RIS' && s.portalRows ? `<div class="text-xs mt-3 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">${s.wl ? 'Worklist' : 'HIS scan file'}: ${fmt(s.portalRows)} rows. National ID found for <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} (EMR number → patient). ${_hisMapInfo ? esc(_hisMapInfo) : ''}${s.noId ? ` <b>${fmt(s.missingCodes)}</b> EMR numbers are not in the mapping yet (${fmt(s.noId)} rows): they are saved anyway and stay unlinked until the Patients · EMR numbers file containing them is uploaded (the page then fills their national id and links them). <button class="underline" onclick="_ingMissingCodesExport()">Download these EMR numbers</button>.` : ''}</div>` : ''}
             ${s.source === 'RIS' && ck && ck.ok && ck.newServices && ck.newServices.length ? `<div class="text-xs text-indigo-700 mt-2"><b>${fmt(ck.newServices.length)}</b> service names are new to the catalog (e.g. ${ck.newServices.slice(0, 3).map(x => esc(x.name)).join(' · ')}). They are added on save and need prices in <b>Price lists</b>. <button class="underline" onclick="_ingNewServicesExport()">Download the list</button></div>` : ''}
             ${s.source === 'PHARM' && Object.keys(s.stores || {}).length ? `<div class="text-xs mt-2 ${Object.keys(s.stores).length > 1 ? 'text-amber-700' : 'text-gray-600'}">Store column in the file: ${Object.entries(s.stores).map(([k, v]) => `<b>${esc(k)}</b> (${fmt(v.bills)} bills, EGP ${fmt(v.value)})`).join(' · ')}.${Object.keys(s.stores).length > 1 ? ' <b>More than one store is in this file but all of it will be saved as the pharmacy chosen above.</b> Split the file per store, or check that this is intended.' : ' Saved with each bill.'}</div>` : ''}
             ${s.source === 'PHARM' && Object.keys(s.statuses || {}).length > 1 ? `<div class="text-xs text-amber-700 mt-2">Status column has several values: ${Object.entries(s.statuses).map(([k, v]) => `<b>${esc(k)}</b> (${fmt(v.bills)} bills, EGP ${fmt(v.value)})`).join(' · ')}. Only value 0 is treated as a refund; check that none of these statuses means cancelled / returned.</div>` : ''}
             ${s.source === 'PHARM' && ck && ck.ok && ck.wrongCodes && ck.wrongCodes.length ? `<div class="text-xs text-red-700 mt-2"><b>${fmt(ck.wrongCodes.length)}</b> patient codes in this file are ALREADY tied to the wrong patient in the database (the pharmacy's own export says otherwise, e.g. ${ck.wrongCodes.slice(0, 2).map(w => esc(w.code + ': ' + (w.patient_name || '') + ' → ' + (w.suggested_name || ''))).join(' · ')}). Their bills will follow the wrong link. Fix them in Leakage monitor → <b>ربط الأكواد</b> first, then save.</div>` : ''}
             ${s.noCode ? `<div class="text-xs text-amber-700 mt-3">${fmt(s.noCode)} bills have no patient code (cash walk-ins) and cannot be linked to a patient, so they are not saved: EGP ${fmt2(s.noCodeValue)} in total. They are listed in the download below.</div>` : ''}
             ${s.source === 'PHARM' && s.rows ? `<div class="text-xs mt-2 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">National ID: <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} bills got one (${fmt(s.viaMap)} from the code→ID file, ${fmt(s.viaCode)} because the code is itself a national ID).${s.noId ? ` <b>${fmt(s.missingCodes)}</b> patient codes (${fmt(s.noId)} bills, EGP ${fmt2(s.missingValue)}) have no national ID: codes already linked by earlier uploads still link, the rest wait in <b>Review</b>. <button class="underline" onclick="_ingMissingCodesExport()">Download these codes</button>, fill the National ID column and load the sheet back above.` : ''}</div>` : ''}
-            ${s.byDept ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
+            ${s.byDept && s.source === 'LAB' ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
             ${s.noVisitDept ? `<div class="text-xs text-amber-700 mt-1">${fmt(s.noVisitDept)} lab visits have a blank Department(VisitDoctor); they are treated as inpatient (matched against any department with service type Lab).</div>` : ''}
             ${s.skipped - (s.noCode || 0) > 0 ? `<div class="text-xs text-gray-500 mt-1">${fmt(s.skipped - (s.noCode || 0))} blank or unreadable rows skipped.</div>` : ''}
             ${s.issues.length ? `<div class="text-xs text-amber-700 mt-2">${s.issues.slice(0, 5).map(esc).join('<br>')}</div>` : ''}
             <div class="mt-4 flex gap-2 flex-wrap">
-                <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy || !ck ? 'disabled' : ''}>${_busy ? 'Saving…' : newN === 0 ? 'Nothing new to save' : 'Save new rows to database'}</button>
+                <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy || !ck ? 'disabled' : ''}>${_busy ? 'Saving…' : newN === 0 ? (s.wl && ck && ck.statusChanged ? 'Refresh statuses of saved orders' : 'Nothing new to save') : 'Save new rows to database'}</button>
                 <button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingCancel()">Cancel</button>
                 ${rejN ? `<button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingRejectedExport()">Download rejected rows (${fmt(rejN)})</button>` : ''}
             </div>`;
