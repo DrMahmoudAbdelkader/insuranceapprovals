@@ -1163,6 +1163,8 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     // 2 + 3 coverage
     const S = d.summary || [];
     const tot = S.reduce((a, r) => ({ total: a.total + r.total, contacted: a.contacted + r.contacted, responded: a.responded + r.responded, awaiting: a.awaiting + r.awaiting, notYet: a.notYet + r.notYet, dueNow: a.dueNow + r.dueNow }), { total: 0, contacted: 0, responded: 0, awaiting: 0, notYet: 0, dueNow: 0 });
+    const SA = S.filter((r) => !r.unassigned), orphanRow = S.find((r) => r.unassigned);
+    const totA = SA.reduce((a, r) => ({ notYet: a.notYet + r.notYet }), { notYet: 0 });
     if (tot.total > 0) {
       s = slide("Patients covered by the case management team", "All patients currently registered in the module, and how many have been reached");
       card(s, L.MX, L.TOP, 3.8, 2.1, "PATIENTS IN THE MODULE", n0(tot.total), "Every patient the hospital currently follows here", C.teal);
@@ -1174,6 +1176,21 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
       s.addShape(pptx.ShapeType.roundRect, { x: 8.7, y: 5.35, w: 3.95, h: 1.0, rectRadius: 0.08, fill: { color: "EDF1F2" }, line: { color: C.border, width: 0.75 } });
       s.addText([{ text: n0(tot.notYet), options: { bold: true, fontSize: 22, color: C.gray } }, { text: "  not yet contacted — next phase", options: { fontSize: 12, color: C.gray } }], T({ x: 8.9, y: 5.35, w: 3.6, h: 1.0, valign: "middle" }));
       s.addText("Responded = any action, contact, claim, issue or incident logged on the patient by a case manager or supervisor.", T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
+
+      // financial-category slide: state fund is the main figure, the other categories follow in a smaller font
+      const FN = d.fin;
+      if (FN && FN.sf && (FN.sf.total + FN.hio.total + FN.uhia.total + FN.other.total) > 0) {
+        s = slide("Patients by financial category", "State fund patients first, then the other categories, and how many of each have been contacted");
+        card(s, L.MX, L.TOP, 5.9, 2.3, "STATE FUND PATIENTS", n0(FN.sf.total), "Patients whose financial category is state fund", C.teal);
+        card(s, L.MX + 6.2, L.TOP, 5.9, 2.3, "STATE FUND PATIENTS CONTACTED", n0(FN.sf.contacted), `${pc(FN.sf.contacted, FN.sf.total)}% of state fund patients`, C.green);
+        s.addText("Other financial categories", T({ x: L.MX, y: 4.1, w: 8, h: 0.32, fontSize: 12, bold: true, color: C.sub, valign: "middle" }));
+        const og = [["Health care organization (HIO)", FN.hio], ["Universal health insurance (UHIA)", FN.uhia], ["Private & contracted programs", FN.other]].filter((x) => x[1].total > 0);
+        const ot = og.reduce((a, x) => ({ total: a.total + x[1].total, contacted: a.contacted + x[1].contacted }), { total: 0, contacted: 0 });
+        const orows = og.map((x) => ({ cells: [x[0], n0(x[1].total), dash(x[1].contacted), pc(x[1].contacted, x[1].total) + "%"] }));
+        if (og.length > 1) orows.push({ total: true, cells: ["All other categories", n0(ot.total), dash(ot.contacted), pc(ot.contacted, ot.total) + "%"] });
+        if (orows.length) tbl(s, ["Category", "Patients", "Contacted", "Reached"], orows, { x: L.MX, y: 4.5, w: 8.2, colW: [3.8, 1.5, 1.5, 1.4], rowH: 0.36 });
+        s.addText("Contacted = a case manager has logged any contact or action on the patient. Category = the patient's financial category, otherwise the one saved on the case.", T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
+      }
 
       s = slide("Coverage by case manager", "Patients allocated to each case manager and how far they have been reached");
       const rows = S.filter((r) => r.total > 0).sort((a, b) => b.total - a.total).map((r) => ({ cells: [r.name, n0(r.total), dash(r.contacted), dash(r.responded), dash(r.awaiting), dash(r.notYet), pc(r.contacted, r.total) + "%"] }));
@@ -1208,18 +1225,18 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     }
 
     // 7 plan
-    if (tot.notYet > 0) {
+    if (totA.notYet > 0) {
       s = slide("Proposed plan: every patient reached", `Assumes ${d.perDay} new patient contacts per case manager per working day (Sunday–Thursday)`);
       const start = new Date(d.start), per = d.perDay;
-      const mg = S.filter((r) => r.notYet > 0).sort((a, b) => b.notYet - a.notYet).map((r) => { const days = Math.ceil(r.notYet / per); return { r, days, end: addWd(start, days) }; });
-      const maxDays = Math.max(...mg.map((m) => m.days)), pooled = Math.ceil(tot.notYet / (per * Math.max(1, mg.length)));
-      const ms = [[0, "Today", `${n0(tot.notYet)} to reach`]].concat([25, 50, 75, 100].map((p) => [Math.ceil((pooled * p) / 100), p + "% reached", dfmt(addWd(start, Math.ceil((pooled * p) / 100)))]));
+      const mg = SA.filter((r) => r.notYet > 0).sort((a, b) => b.notYet - a.notYet).map((r) => { const days = Math.ceil(r.notYet / per); return { r, days, end: addWd(start, days) }; });
+      const maxDays = Math.max(...mg.map((m) => m.days)), pooled = Math.ceil(totA.notYet / (per * Math.max(1, mg.length)));
+      const ms = [[0, "Today", `${n0(totA.notYet)} to reach`]].concat([25, 50, 75, 100].map((p) => [Math.ceil((pooled * p) / 100), p + "% reached", dfmt(addWd(start, Math.ceil((pooled * p) / 100)))]));
       s.addShape(pptx.ShapeType.line, { x: L.MX + 0.5, y: 2.15, w: L.CW - 1.0, h: 0, line: { color: C.teal, width: 2.5 } });
       ms.forEach((m, i) => { const x = L.MX + 0.5 + (i * (L.CW - 1.0)) / 4; s.addShape(pptx.ShapeType.ellipse, { x: x - 0.14, y: 2.01, w: 0.28, h: 0.28, fill: { color: i === 4 ? C.green : C.teal }, line: { color: "FFFFFF", width: 2 } }); s.addText(m[1], T({ x: x - 0.9, y: 1.5, w: 1.8, h: 0.35, fontSize: 13, bold: true, color: C.teal, align: "center", valign: "middle" })); s.addText(m[2], T({ x: x - 0.9, y: 2.4, w: 1.8, h: 0.35, fontSize: 11, color: C.gray, align: "center", valign: "middle" })); });
       const rows = mg.map((m) => ({ cells: [m.r.name, n0(m.r.notYet), per + " / day", Math.ceil(m.days / 5) + " wk", dfmt(m.end)] }));
       tbl(s, ["Case manager", "Patients still to reach", "Daily target", "Weeks needed", "Complete by"], rows, { x: L.MX, y: 3.1, w: 8.2, colW: [2.4, 1.9, 1.3, 1.3, 1.3], rowH: 0.42 });
       card(s, 9.1, 3.1, 3.6, 1.6, "ALL PATIENTS REACHED BY", dfmt(addWd(start, maxDays)), "", C.green);
-      s.addText("After the first contact, each patient is followed up again whenever 30 days pass without any contact or logged action.", T({ x: 9.1, y: 4.9, w: 3.6, h: 1.2, fontSize: 12, color: C.gray, valign: "top" }));
+      s.addText("After the first contact, each patient is followed up again whenever 30 days pass without any contact or logged action." + (orphanRow && orphanRow.notYet > 0 ? ` ${n0(orphanRow.notYet)} patients not yet contacted have no active case manager and are not part of this plan.` : ""), T({ x: 9.1, y: 4.9, w: 3.6, h: 1.6, fontSize: 12, color: C.gray, valign: "top" }));
     }
 
     s = pptx.addSlide({ masterName: "GR_DARK" });
@@ -1229,20 +1246,62 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
   }
   /*EXEC_DECK_END*/
 
+  /* active patients and contacted patients per financial category (state fund / HIO / UHIA / other) */
+  const finGroup = (name) => {
+    // fold case, diacritics, hamza/ya/ta-marbuta variants and every space / underscore / dash so spelling differences do not matter
+    const t = String(name || "").toLowerCase().replace(/[\u064B-\u0652\u0640]/g, "").replace(/[أإآ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/[\s_\-–—\/\\.,()]+/g, "");
+    if (/uhia|universal|شامل/.test(t)) return "uhia"; // checked first so "State fund - UHIA" and "تأمين صحي شامل" are UHIA
+    if (/state|نفقه|دوله/.test(t)) return "sf";
+    if (/hio|healthinsur|healthcareorg|تامين(ال)?صحي|هيءه|هيئه/.test(t)) return "hio"; // also "التأمين الصحي الحكومي"
+    return "other";
+  };
+  async function finBreakdown() {
+    const names = {};
+    for (const tb of ["financial_categories", "financial_category", "patient_financial_categories"]) {
+      try { ((await get(tb, { select: "*" })).data || []).forEach((r) => { names[String(r.id)] = r.name ?? r.category_name ?? r.category ?? r.label ?? r.title ?? r.name_en ?? r.name_ar ?? String(r.id); }); break; } catch (_) { /* try next table name */ }
+    }
+    const base = { order: "id.asc", or: "(case_status.is.null,case_status.neq.closed)" };
+    let cases;
+    try { cases = await getAllRows("cm_cases_list_v", { ...base, select: "id,patient_fin_raw,financial_category_name" }); }
+    catch (_) { cases = await getAllRows("cm_cases_list_v", { ...base, select: "id,financial_category_name" }); }
+    const out = await getAllRows("cm_v4_outreach_v", { select: "*", order: "case_id.asc" });
+    const contacted = new Set(out.filter((x) => x.cx_last_activity_at || x.last_activity_at).map((x) => x.case_id));
+    const r = { sf: { total: 0, contacted: 0 }, hio: { total: 0, contacted: 0 }, uhia: { total: 0, contacted: 0 }, other: { total: 0, contacted: 0 } };
+    const seen = {};
+    cases.forEach((c) => {
+      const raw = c.patient_fin_raw;
+      const label = (raw != null && raw !== "" ? (names[String(raw)] || raw) : "") || c.financial_category_name || "";
+      const gk = finGroup(label), g = r[gk]; g.total++; const hit = contacted.has(c.id); if (hit) g.contacted++;
+      const sk = String(label || "(empty)") + " | case: " + String(c.financial_category_name || "(empty)");
+      const e = (seen[sk] ||= { group: gk, patients: 0, contacted: 0 }); e.patients++; if (hit) e.contacted++;
+    });
+    // diagnostic: open the browser console (F12) after pressing Download to see exactly which category label went to which group
+    try { console.info("[Case management deck] financial category labels found:"); console.table(seen); } catch (_) { /* console not available */ }
+    return r;
+  }
+
   async function exportExecPptx(btn) {
     const old = btn ? btn.textContent : "";
     try {
       if (btn) { btn.disabled = true; btn.textContent = "Building…"; }
       await loadPptxLib(); await boot();
       const N = (v) => Number(v) || 0;
-      const [sr, v4, att] = await Promise.all([rpc("cm_exec_summary", {}).catch(() => null), v4Kpis(), v4Attention().catch(() => ({}))]);
-      const summary = ((sr && sr.data) || []).map((r) => ({ name: pname(r.manager_id) || "Unassigned", total: N(r.total_patients), contacted: N(r.contacted), responded: N(r.responded), awaiting: N(r.awaiting), notYet: N(r.not_yet), dueNow: N(r.due_now) }));
-      const rows = v4 || [], sum = (f) => rows.reduce((a, k) => a + N(k[f]), 0);
+      const [sr, v4, att, fin] = await Promise.all([rpc("cm_exec_summary", {}).catch(() => null), v4Kpis(), v4Attention().catch(() => ({})), finBreakdown().catch(() => null)]);
+      // only people who are CURRENTLY an active case manager or supervisor appear in the deck (profile flags), whatever work they did before
+      const isStaff = (id) => { const p = profiles.find((x) => x.id === id); return !!(p && p.is_active !== false && (p.is_case_manager || p.is_case_manager_supervisor)); };
+      const isCm = (id) => { const p = profiles.find((x) => x.id === id); return !!(p && p.is_active !== false && p.is_case_manager); };
+      const summary = []; const orphan = { name: "Not assigned to an active case manager", unassigned: true, total: 0, contacted: 0, responded: 0, awaiting: 0, notYet: 0, dueNow: 0 };
+      ((sr && sr.data) || []).forEach((r) => {
+        const row = { name: pname(r.manager_id) || "Unassigned", total: N(r.total_patients), contacted: N(r.contacted), responded: N(r.responded), awaiting: N(r.awaiting), notYet: N(r.not_yet), dueNow: N(r.due_now) };
+        if (r.manager_id && isCm(r.manager_id)) summary.push(row); else ["total", "contacted", "responded", "awaiting", "notYet", "dueNow"].forEach((f) => (orphan[f] += row[f]));
+      });
+      if (orphan.total > 0) summary.push(orphan);
+      const rows = (v4 || []).filter((k) => isStaff(k.user_id)), sum = (f) => rows.reduce((a, k) => a + N(k[f]), 0);
       const kpi = { sa: sum("sa_logged"), saMet: sum("sa_met"), saDue: sum("sa_due"), cl: sum("cl_total"), clOk: sum("cl_meets") + 0.5 * sum("cl_partial"), clEval: sum("cl_evaluated"), is: sum("is_total"), isMet: sum("is_met"), isDue: sum("is_due"), ir: sum("ir_total"), irMet: sum("ir_met"), irDue: sum("ir_due"), cr: sum("cr_reviewed"), oc: sum("o_contacts"), ocOn: sum("o_ontime") };
-      const people = rows.map((k) => { const cmA = N(k.sa_logged) + N(k.cl_total) + N(k.ir_total), supA = N(k.is_total) + N(k.cr_reviewed), m = N(k.sa_met) + N(k.ir_met) + N(k.is_met), dn = N(k.sa_due) + N(k.ir_due) + N(k.is_due); const cmS = cmA > 0 ? v4CmScore(k) : null, supS = supA > 0 ? v4SupScore(k) : null; const sc = [cmS, supS].filter((v) => v != null); return { name: k.full_name, role: [cmA > 0 || k.is_case_manager ? "Case manager" : "", supA > 0 || k.is_supervisor ? "Supervisor" : ""].filter(Boolean).join(" + ") || "Staff", actions: cmA + supA + N(k.o_contacts), onTime: dn > 0 ? Math.round((100 * m) / dn) : null, score: sc.length ? Math.max(...sc) : null }; });
+      const people = rows.map((k) => { const cmA = N(k.sa_logged) + N(k.cl_total) + N(k.ir_total), supA = N(k.is_total) + N(k.cr_reviewed), m = N(k.sa_met) + N(k.ir_met) + N(k.is_met), dn = N(k.sa_due) + N(k.ir_due) + N(k.is_due); const cmS = cmA > 0 ? v4CmScore(k) : null, supS = supA > 0 ? v4SupScore(k) : null; const sc = [cmS, supS].filter((v) => v != null); return { name: k.full_name, role: [isCm(k.user_id) ? "Case manager" : "", (profiles.find((x) => x.id === k.user_id) || {}).is_case_manager_supervisor ? "Supervisor" : ""].filter(Boolean).join(" + ") || "Staff", actions: cmA + supA + N(k.o_contacts), onTime: dn > 0 ? Math.round((100 * m) / dn) : null, score: sc.length ? Math.max(...sc) : null }; });
       const a = att || {};
       const attention = [["Patient claims past target", (a.v4claim || []).length, "No first action or no resolution in time"], ["Resolved claims awaiting review", (a.v4review || []).length, "Waiting for the supervisor"], ["Service actions open past target", (a.v4svc || []).length, "Closing time exceeded"], ["Incidents past target", (a.v4inc || []).length, "Response or closing time missed"], ["Patients due for contact", (a.v4out || []).length, `No contact or action for ${cf("t_outreach_alert_days", 29)}+ days`]];
-      const start = new Date(); const pptx = buildExecDeck(window.PptxGenJS, { period: `${period.from} to ${period.to}`, generated: todayStr(), summary, kpi, people, attention, perDay: cf("plan_contacts_per_day", 20), minActions: minAct(), start: start.toISOString() });
+      const start = new Date(); const pptx = buildExecDeck(window.PptxGenJS, { period: `${period.from} to ${period.to}`, generated: todayStr(), summary, fin, kpi, people, attention, perDay: cf("plan_contacts_per_day", 20), minActions: minAct(), start: start.toISOString() });
       await pptx.writeFile({ fileName: `Case_Management_Progress_${period.from}_to_${period.to}.pptx` });
     } catch (e) { alert(errMsg(e, "Could not build the PowerPoint")); }
     finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
