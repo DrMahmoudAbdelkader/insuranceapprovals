@@ -1176,7 +1176,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
             ['decreeTopup',            'modules/decree-topup.js'],
-            ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261214'],   // bump ?v= when you rebuild it
+            ['pbmMapping',            'modules/pbm-mapping.js?v=20261216'],
+            ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216'],   // bump ?v= when you rebuild it
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],

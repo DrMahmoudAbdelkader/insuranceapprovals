@@ -97,6 +97,25 @@
             ],
         },
 
+        // Owner-granted only. Features: apply / mapitems / runnow (see pending-billing-reconciler.js)
+        pendingbillingrecon: {
+            legacyDefault: false,
+            features: [
+                { key: 'apply',    label: 'تأكيد / رفض / تراجع المطابقات', def: false },
+                { key: 'mapitems', label: 'ربط أسماء الأصناف',            def: false },
+                { key: 'runnow',   label: 'تشغيل المطابقة الآن',          def: false },
+            ],
+        },
+
+        // Owner-granted only. override = correct a notes-date interpretation; review = mark a notes line reviewed
+        sfintegrity: {
+            legacyDefault: false,
+            features: [
+                { key: 'override', label: 'تصحيح تفسير التواريخ في الملاحظات', def: false },
+                { key: 'review',   label: 'تعليم السطر كمُراجَع',              def: false },
+            ],
+        },
+
         casemanagementanalytics: {
             legacyOn: p => p.is_case_management_pm === true,  // never role-based
             syncColumn: 'is_case_management_pm',

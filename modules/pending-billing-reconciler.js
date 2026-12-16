@@ -472,6 +472,11 @@
     }
 
     async function loadMap() {
+        ['pbmFilters', 'pbmBulk', 'pbmPager'].forEach(i => { if ($(i)) $(i).innerHTML = ''; });
+        return global.PBMMapping.render($('pbmBody'), { rest, rpc, toast, canMap: can('mapitems') });
+    }
+
+    async function loadMapOld() {
         $('pbmBody').innerHTML = '<div class="py-10 text-center text-gray-400">جاري التحميل…</div>';
         try {
             await loadCanon();
