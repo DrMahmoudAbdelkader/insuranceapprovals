@@ -116,6 +116,9 @@
             ],
         },
 
+        // Owner-granted only, read-only watchdog
+        pipelinehealth: { legacyDefault: false, features: [] },
+
         casemanagementanalytics: {
             legacyOn: p => p.is_case_management_pm === true,  // never role-based
             syncColumn: 'is_case_management_pm',
