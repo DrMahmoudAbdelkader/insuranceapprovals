@@ -69,6 +69,7 @@
         decreeStatusTracking: false,
         decreeTopup: false,
         pendingBillingRecon: false,
+        sfIntegrity: false,
         patientFiles: false,
         accessControl: false,
         caseManagement: false,
@@ -475,6 +476,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
+        { id: 'sfintegrity', title: 'سلامة بيانات مشتريات SF', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
         // «ملف المريض»: scanned papers -> top of the patient's PDF in R2. The staff who register decree requests need it,
         // so it is open to those roles; the edge function `patient-file` is the real lock (PATIENT_FILE_ROLES).
         { id: 'patientfiles', title: 'ملف المريض (إضافة أوراق جديده لملف المريض)', icon: 'ri-folder-user-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
@@ -566,7 +568,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
+            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','sfintegrity','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',
@@ -649,6 +651,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
             pendingbillingrecon: 'pendingBillingReconSection',
+            sfintegrity:      'sfIntegritySection',
             patientfiles: 'patientFilesSection',
             activitymonitor: 'activityMonitorSection',
         };
@@ -807,6 +810,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
+        if (id === 'sfintegrity' && window.loadSfIntegrity) window.loadSfIntegrity();
         if (id === 'patientfiles' && window.loadPatientFiles) window.loadPatientFiles();
         if (id === 'decreeopentracker' && window.loadDecreeOpenTracker) window.loadDecreeOpenTracker();
         if (id === 'casemanagement' && window.loadCaseManagement) window.loadCaseManagement();
@@ -1176,8 +1180,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
             ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
             ['decreeTopup',            'modules/decree-topup.js'],
-            ['pbmMapping',            'modules/pbm-mapping.js?v=20261216'],
-            ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216'],   // bump ?v= when you rebuild it
+            ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
+            ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
+            ['sfIntegrity',            'modules/sf-integrity.js?v=20261216'],   // bump ?v= when you rebuild it
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
@@ -1268,6 +1273,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
+            if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'سلامة بيانات مشتريات SF');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
             if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');
             if (_isOwner()) ensureSection('revenueauditSection', 'سجل تعديلات الإيرادات');
