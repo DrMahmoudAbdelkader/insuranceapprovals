@@ -125,6 +125,23 @@
       </div>
       <div id="pbmModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-3" dir="rtl"></div>`;
 
+    const CSS = `#X{--l:#e2e8f0;--a:#4f46e5}
+#X>div:first-child{background:#f8fafc;border:1px solid var(--l);border-radius:20px;box-shadow:none}
+#X h2{font-size:1.4rem}
+#X button{border-radius:10px;transition:filter .15s,box-shadow .15s}#X button:hover{filter:brightness(.95);box-shadow:0 2px 8px #0f172a1a}
+#X input:not([type=checkbox]),#X select{border:1px solid var(--l);border-radius:10px;padding:7px 10px;background:#fff}
+#X input:focus,#X select:focus{outline:2px solid var(--a);outline-offset:1px}
+#X #pbmTabs{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;border:0}
+#X #pbmTabs button{background:#fff;border:1px solid var(--l);padding:10px;color:#475569;display:flex;flex-direction:column-reverse;align-items:center;gap:2px}
+#X #pbmTabs button span{background:none;font-size:1.25rem;font-weight:700;color:#0f172a}
+#X #pbmTabs button[data-on]{background:var(--a);border-color:var(--a);color:#fff}#X #pbmTabs button[data-on] span{color:#fff}
+#X #pbmFilters:not(:empty),#X #pbmBanner>*{background:#fff;border:1px solid var(--l);border-radius:14px;padding:12px}
+#X #pbmBody{background:#fff;border-radius:14px}
+#X #pbmBody>.overflow-x-auto,#X #pbmBody>div>table{max-height:70vh;overflow:auto;border-radius:14px}
+#X #pbmBody table th{position:sticky;top:0;z-index:2;background:#eef2ff;color:#3730a3;padding:10px 8px}
+#X #pbmBody table td{padding-top:10px;padding-bottom:10px}
+#X #pbmBody tbody tr:nth-child(even){background:#f8fafc}#X #pbmBody tbody tr:hover{background:#eef2ff}`.replace(/#X/g, '#' + SECTION_ID);
+
     // Creates (or finds) the section element only; the screen itself is built after the access check passes.
     function ensureSection() {
         let sec = $(SECTION_ID);
@@ -233,7 +250,7 @@
         const el = $('pbmTabs'); if (!el) return;
         el.innerHTML = Object.entries(TABS).map(([k, t]) => {
             const n = t.cnt(S.counts || {});
-            return `<button data-act="tab" data-tab="${k}" class="px-3 py-2 text-sm border-b-2 ${S.tab === k ? 'border-blue-600 text-blue-700 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-800'}">${esc(t.label)}${n != null ? ` <span class="text-xs bg-gray-100 rounded-full px-1.5">${num(n)}</span>` : ''}</button>`;
+            return `<button data-act="tab" data-tab="${k}" ${S.tab === k ? 'data-on' : ''} class="px-3 py-2 text-sm border-b-2 ${S.tab === k ? 'border-blue-600 text-blue-700 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-800'}">${esc(t.label)}${n != null ? ` <span class="text-xs bg-gray-100 rounded-full px-1.5">${num(n)}</span>` : ''}</button>`;
         }).join('');
     }
 
@@ -473,6 +490,14 @@
 
     async function loadMap() {
         ['pbmFilters', 'pbmBulk', 'pbmPager'].forEach(i => { if ($(i)) $(i).innerHTML = ''; });
+        // self-load: a cached old loader.js must not leave the previous tab's rows under this tab
+        if (!global.PBMMapping) {
+            $('pbmBody').textContent = 'جاري التحميل…';
+            try {
+                await new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'modules/pbm-mapping.js?v=20261216b'; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
+            } catch (_) { $('pbmBody').textContent = 'تعذّر تحميل modules/pbm-mapping.js — تأكد من رفع الملف'; return; }
+        }
+        if (S.tab !== 'map') return;
         return global.PBMMapping.render($('pbmBody'), { rest, rpc, toast, canMap: can('mapitems') });
     }
 
@@ -622,6 +647,7 @@
         if (!global.AccessControl) { sec.innerHTML = '<div class="p-6 text-red-600" dir="rtl">تعذّر التحقق من الصلاحيات (access-control.js غير محمّل).</div>'; return; }   // fail closed
         if (!global.AccessControl.guard(SECTION_ID, MODULE_ID, TITLE)) return;
         mountShell(sec);
+        if (!$('pbmStyle')) { const st = document.createElement('style'); st.id = 'pbmStyle'; st.textContent = CSS; document.head.appendChild(st); }
         await Promise.all([loadCounts(), loadFilterLists()]);
         renderBanner(); renderRunBtns(); renderTabs(); renderFilters();
         // land on the first tab that has something, so the page never opens empty
