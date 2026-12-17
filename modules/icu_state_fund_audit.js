@@ -124,6 +124,8 @@
         return n;
     }
     function currentUserName() {
+        const shared = window.RCM && window.RCM.userDisplayName && window.RCM.userDisplayName();   // profile cache survives a session restore
+        if (shared && shared !== 'المستخدم') return shared;
         const u = window.currentUser || window.user;
         return window.currentUserProfile?.full_name
             || window.currentUser?.user?.email?.split('@')[0]
@@ -747,7 +749,7 @@
                     <td class="p-2 whitespace-nowrap text-xs text-gray-500">${fmtDateTime(r.last_checked_at)}</td>
                     <td class="p-2 whitespace-nowrap">
                         <button onclick="ircDetails(${Number(r.admission_id)})" class="text-teal-700 hover:underline text-xs">تفاصيل</button>
-                        ${act ? `<button onclick="ircOverride(${Number(r.admission_id)})" class="text-gray-600 hover:underline text-xs mr-2">إغلاق الحالة / تم التحصيل</button>` : ''}
+                        ${act ? `<button onclick="ircOverride(${Number(r.admission_id)})" class="text-gray-600 hover:underline text-xs mr-2">${r.manual_status ? 'تعديل / إلغاء الإغلاق' : 'إغلاق الحالة / تم التحصيل'}</button>` : ''}
                     </td>
                 </tr>`;
             }).join('')}
@@ -1158,7 +1160,7 @@
             <label class="block text-xs font-semibold mb-1">الإجراء</label>
             <select id="ircOvStatus" class="w-full p-2 border rounded-lg text-sm mb-3">
                 <option value="closed">إغلاق الحالة - تم التحصيل</option>
-                <option value="waived">إيقاف المتابعة (استبعاد هذه الحالة من المتابعة)</option>
+                <option value="waived" ${r.manual_status === 'waived' ? 'selected' : ''}>إيقاف المتابعة (استبعاد هذه الحالة من المتابعة)</option>
                 ${r.manual_status ? '<option value="">إلغاء الإجراء اليدوي</option>' : ''}
             </select>
             <label class="block text-xs font-semibold mb-1">السبب (إلزامي)</label>
@@ -1182,6 +1184,7 @@
             ircCloseModal();
             renderCards();
             ircApplyFilters();
+            if (window.icuRecovery) window.icuRecovery.load();      // a close / undo changes the outdated list
             toast('✅ تم الحفظ', 'success');
         } catch (err) {
             toast('❌ تعذر الحفظ: ' + err.message, 'error');

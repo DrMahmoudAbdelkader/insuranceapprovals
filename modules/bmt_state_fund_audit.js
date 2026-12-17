@@ -135,6 +135,8 @@
         return n;
     }
     function currentUserName() {
+        const shared = window.RCM && window.RCM.userDisplayName && window.RCM.userDisplayName();   // profile cache survives a session restore
+        if (shared && shared !== 'المستخدم') return shared;
         const u = window.currentUser || window.user;
         return window.currentUserProfile?.full_name || window.currentUser?.user?.email?.split('@')[0]
             || (u && (u.name || u.email || u.username)) || 'غير معروف';
