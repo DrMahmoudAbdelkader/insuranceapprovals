@@ -816,6 +816,8 @@
             if ((m = s.match(/^request (\d+) is final but no decree number found yet$/))) return `الطلب ${m[1]} صدر فيه قرار نهائي ولم يُقرأ رقم القرار بعد`;
             if ((m = s.match(/^decree (\d+) details not read yet$/))) return `بيانات القرار ${m[1]} لم تُقرأ بعد`;
             if ((m = s.match(/^decree (\d+) page not readable$/))) return `تعذرت قراءة صفحة القرار ${m[1]}`;
+            if ((m = s.match(/^decree (\d+) is unreachable on SMC \(flagged expired\) - its remaining balance (\S+) is excluded from coverage$/)))
+                return `القرار ${m[1]} غير متاح على المجالس الطبية (مظلل باللون البرتقالي لتخطي فترة الصلاحية) - تم استبعاد رصيده المتبقي ${m[2]} من التغطية`;
             if ((m = s.match(/^receipts of decree (\d+) not readable$/))) return `تعذرت قراءة فواتير القرار ${m[1]}`;
             if ((m = s.match(/^details of request (\d+) not readable$/))) return `تعذرت قراءة تفاصيل الطلب ${m[1]}`;
             if ((m = s.match(/^facility of request (\d+) not readable$/))) return `تعذرت قراءة الجهة المعالجة للطلب ${m[1]}`;
@@ -857,14 +859,22 @@
         const unreadDecs = decs.filter(d => !(d.decree_date && d.decree_value != null));
         let covered = 0;
         const dc = readable.map((d, idx) => {
-            const value = Number(d.decree_value) || 0;
-            const alloc = billTotal ? Math.min(value, Math.max(0, billTotal - covered)) : 0;
-            covered += alloc;
+            const rawValue = Number(d.decree_value) || 0;
             const list = (recsBy[d.decree_number] || []).slice().sort((a, b) => String(a.registered_on || '9999').localeCompare(String(b.registered_on || '9999')) || String(a.receipt_id).localeCompare(String(b.receipt_id)));
             const counted = list.filter(c => c.counted !== false);
+            /* UNREACHABLE decree (orange on SMC: validity exceeded, page cannot be opened, nothing can be billed under it):
+               the balance SMC still shows is never available, so only what was already billed counts (same rule as the script) */
+            const dead = d.unreachable === true;
+            const portalLeft = d.value_left != null && d.value_left !== '' ? Number(d.value_left) : null;
+            const deadUsed = portalLeft != null ? rawValue - portalLeft : (counted.reduce((s, c) => s + (Number(c.value) || 0), 0) || Number(d.receipts_total) || 0);
+            const value = dead ? Math.max(0, Math.min(rawValue, deadUsed)) : rawValue;
+            const deadExcluded = dead ? Math.max(0, rawValue - value) : 0;
+            const alloc = billTotal ? Math.min(value, Math.max(0, billTotal - covered)) : 0;
+            covered += alloc;
             // SMC's own balance is the truth: billed = decree value - value left (receipt statuses do not matter)
-            const hasLeft = d.value_left != null && d.value_left !== '';
-            const consumed = hasLeft ? Math.max(0, Math.min(value, value - Number(d.value_left))) : null;
+            const leftNow = dead ? 0 : portalLeft;
+            const hasLeft = leftNow != null;
+            const consumed = hasLeft ? Math.max(0, Math.min(value, value - leftNow)) : null;
             const billed = hasLeft ? (billTotal ? Math.min(consumed, alloc) : consumed)
                 : (list.length ? counted.reduce((s, c) => s + (Number(c.value) || 0), 0) : (Number(d.receipts_total) || 0));
             let doneOn = null, cum = 0;
@@ -880,7 +890,7 @@
                 const nx = nextOf[d.request_number] || null;
                 cont = { needed: billTotal - covered, due: addWorkDays(d10(d.decree_date), CONTINUATION_DAYS), nextReq: nx, nextDec: nx ? (decByReq[nx.request_number] || null) : null };
             }
-            return { d, idx, value, alloc, list, billed, doneOn, dueBill, left: hasLeft ? Math.max(0, Number(d.value_left)) : Math.max(0, value - billed),
+            return { d, idx, value, rawValue, dead, deadExcluded, portalLeft, alloc, list, billed, doneOn, dueBill, left: hasLeft ? Math.max(0, leftNow) : Math.max(0, value - billed),
                      unbilled: Math.max(0, alloc - billed), excess: Math.max(0, value - alloc), cont, coveredAfter: covered };
         });
         const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
@@ -888,6 +898,8 @@
         const billedTotal = sum(dc, x => x.billed);
         const unusedBalance = sum(dc, x => x.left);
         const excessTotal = sum(dc, x => x.excess);
+        const deadDecs = dc.filter(x => x.dead);
+        const deadExcludedTotal = sum(deadDecs, x => x.deadExcluded);
         const unbilledUnder = sum(dc, x => x.unbilled);
         const remaining = billTotal ? Math.max(0, billTotal - covered) : null;
 
@@ -926,6 +938,7 @@
             r._unchecked ? '<div class="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs">هذه الحالة بانتظار أول مراجعة آلية على المجالس الطبية؛ لذلك لا تتوفر بعد بيانات الطلبات والقرارات، والمعروض هنا بيانات النظام فقط.</div>' : '',
             r._live ? '<div class="bg-teal-50 border border-teal-200 rounded-lg p-2 text-xs">تم تحديث بيانات الإقامة/الفاتورة الآن من النظام بعد آخر مراجعة آلية، وستُؤكَّد في المراجعة الآلية القادمة.</div>' : '',
             notes.length ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs"><div class="font-semibold mb-1">ملاحظات المراجعة الآلية</div><ul class="list-disc pr-5 space-y-0.5">${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>` : '',
+            deadDecs.length ? `<div class="bg-orange-50 border-2 border-orange-400 rounded-lg p-2 text-xs text-orange-900"><div class="font-semibold mb-1"><i class="ri-error-warning-line"></i> ${deadDecs.length === 1 ? 'قرار غير متاح' : deadDecs.length + ' قرارات غير متاحة'} على المجالس الطبية - مستبعد من الرصيد المتبقي والتغطية</div><div>${deadDecs.map(x => `القرار <b>${esc(x.d.decree_number)}</b>: ${x.portalLeft != null ? 'الرصيد الظاهر على البوابة ' + money(x.portalLeft) + ' ' : ''}لا يُحتسب`).join(' · ')}. إجمالي المستبعد <b>${money(deadExcludedTotal)}</b>. السبب: القرار مظلل باللون البرتقالي (تخطى فترة الصلاحية) فلا يمكن فتحه ولا الفوترة عليه، لذلك يُحتسب منه فقط ما سبقت فوترته وتعود قيمة الاستبعاد إلى المبلغ غير المغطى.</div></div>` : '',
             r.manual_status ? `<div class="bg-gray-50 border rounded-lg p-2 text-xs">إجراء يدوي: <b>${r.manual_status === 'waived' ? 'إيقاف المتابعة' : 'إغلاق - تم التحصيل'}</b> بواسطة ${esc(r.manual_by || '')} في ${fmtDateTime(r.manual_at)} - ${esc(r.manual_reason || '')}</div>` : '',
         ].filter(Boolean);
 
@@ -935,10 +948,10 @@
             ${secTitle('ri-scales-3-line', 'الملخص المالي ومقارنة الفاتورة بالقرارات')}
             <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
                 ${statCard('قيمة فاتورة العناية (بالنظام)', billTotal ? money(billTotal) : '—', lb ? 'فاتورة ' + esc(lb.bill_number || '') : 'لا توجد فاتورة', 'bg-indigo-50 border-indigo-200 text-indigo-800')}
-                ${statCard('إجمالي قيم القرارات الصادرة', dc.length ? money(totalDecree) : '—', dc.length + ' قرار', 'bg-sky-50 border-sky-200 text-sky-800')}
+                ${statCard('إجمالي قيم القرارات الصادرة', dc.length ? money(totalDecree) : '—', dc.length + ' قرار' + (deadDecs.length ? ' · ' + deadDecs.length + ' غير متاح (محتسب المُفوتر فقط)' : ''), 'bg-sky-50 border-sky-200 text-sky-800')}
                 ${statCard('المغطى بالقرارات من الفاتورة', billTotal ? money(covered) : '—', billTotal ? pct(covered, billTotal).toFixed(0) + '% من الفاتورة' : '', 'bg-emerald-50 border-emerald-200 text-emerald-800')}
                 ${statCard('المُفوتر على المجالس الطبية تحت القرارات', dc.length ? money(billedTotal) : '—', dc.length ? sum(dc, x => x.list.filter(c => c.counted !== false).length) + ' فاتورة محتسبة' : '', 'bg-teal-50 border-teal-200 text-teal-800')}
-                ${statCard('رصيد القرارات المتبقي (لم يُفوتر)', dc.length ? money(unusedBalance) : '—', excessTotal > MONEY_EPS ? 'منه ' + money(excessTotal) + ' زيادة عن قيمة الفاتورة' : '', 'bg-purple-50 border-purple-200 text-purple-800')}
+                ${statCard('رصيد القرارات المتبقي (لم يُفوتر)', dc.length ? money(unusedBalance) : '—', [excessTotal > MONEY_EPS ? 'منه ' + money(excessTotal) + ' زيادة عن قيمة الفاتورة' : '', deadExcludedTotal > MONEY_EPS ? 'مستبعد ' + money(deadExcludedTotal) + ' (قرار غير متاح)' : ''].filter(Boolean).join(' · '), 'bg-purple-50 border-purple-200 text-purple-800')}
                 ${statCard('المتبقي للتغطية (استكمال)', remaining == null ? '—' : money(remaining), remaining > MONEY_EPS ? 'يلزم طلب استكمال' : (remaining === 0 ? 'لا يلزم استكمال' : ''), remaining > MONEY_EPS ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700')}
             </div>
             <div class="grid md:grid-cols-2 gap-4 mt-3">
@@ -1054,20 +1067,24 @@
             const isCont = x.idx > 0;
             const billSt = x.alloc > MONEY_EPS ? dueBadge(x.dueBill, x.doneOn, today) : pill('bg-gray-200 text-gray-600', 'لا مبلغ مخصص');
             return `
-            <div class="border rounded-xl p-3 mb-3">
+            <div class="${x.dead ? 'border-2 border-orange-400 bg-orange-50' : 'border'} rounded-xl p-3 mb-3">
                 <div class="flex flex-wrap items-center gap-2 mb-2">
                     <span class="font-bold text-sm">قرار رقم ${esc(d.decree_number)}</span>
                     ${pill(isCont ? 'bg-purple-100 text-purple-700' : 'bg-slate-200 text-slate-700', isCont ? 'قرار استكمال' : 'القرار الأول')}
-                    ${billSt}
+                    ${x.dead ? pill('bg-orange-500 text-white', 'قرار غير متاح - مستبعد') : billSt}
                 </div>
+                ${x.dead ? `<div class="mb-2 text-xs text-orange-900 bg-orange-100 border border-orange-300 rounded-lg p-2">
+                    هذا القرار مظلل <b>باللون البرتقالي</b> على المجالس الطبية (تخطى فترة الصلاحية)${d.unreachable_since ? ' منذ ' + fmtDate(d.unreachable_since) : ''}؛ لا يمكن فتحه ولا الفوترة تحته.
+                    ${x.portalLeft != null ? `الرصيد الظاهر على البوابة (<b>${money(x.portalLeft)}</b>) <b>مستبعد</b> من الرصيد المتبقي ومن التغطية،` : ''} والمحتسب فقط ما سبقت فوترته (<b>${money(x.value)}</b> من ${money(x.rawValue)}).
+                </div>` : ''}
                 <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
                     ${fld('تاريخ صدور القرار', fmtDate(d.decree_date))}
-                    ${fld('قيمة القرار', `<b class="text-sky-700">${money(x.value)}</b>`)}
+                    ${fld('قيمة القرار', x.dead ? `<b class="text-sky-700">${money(x.value)}</b><div class="text-[11px] text-orange-700">الأصلية ${money(x.rawValue)} (المحتسب المُفوتر فقط)</div>` : `<b class="text-sky-700">${money(x.value)}</b>`)}
                     ${fld('صادر عن الطلب', d.request_number ? esc(d.request_number) + (src ? ` <span class="text-[11px] text-gray-500">(${fmtDate(src.request_date)})</span>` : '') : '—')}
                     ${fld('الإجراء', esc(d.procedure_text || ''))}
                     ${fld('المخصص من فاتورة العناية', billTotal ? money(x.alloc) : '—')}
                     ${fld('المُفوتر على المجالس الطبية', money(x.billed))}
-                    ${fld('الرصيد المتبقي في القرار', `<b class="${x.left > MONEY_EPS ? 'text-purple-700' : 'text-gray-500'}">${money(x.left)}</b>`)}
+                    ${fld('الرصيد المتبقي في القرار', x.dead ? `<span class="line-through text-gray-400">${x.portalLeft != null ? money(x.portalLeft) : '—'}</span> <span class="text-orange-700 font-semibold">مستبعد</span>` : `<b class="${x.left > MONEY_EPS ? 'text-purple-700' : 'text-gray-500'}">${money(x.left)}</b>`)}
                     ${fld('زيادة عن قيمة الفاتورة', x.excess > MONEY_EPS ? `<span class="text-blue-700">${money(x.excess)}</span>` : '0.00')}
                     ${fld('موعد فوترة الخدمات', fmtDate(x.dueBill))}
                     ${fld('تاريخ اكتمال الفوترة', x.doneOn ? fmtDate(x.doneOn) : (x.alloc > MONEY_EPS ? '<span class="text-amber-600">لم تكتمل</span>' : '—'))}

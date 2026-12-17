@@ -144,17 +144,22 @@
     function details(c) {
         const allocs = D.allocs.filter(a => Number(a.admission_id) === Number(c.admission_id));
         const dec = D.decrees.filter(d => d.patient_nid === c.patient_nid).sort((a, b) => String(b.decree_date).localeCompare(String(a.decree_date)));
+        const deadSet = new Set(dec.filter(d => d.unreachable).map(d => d.decree_number));
         const btn = (txt, call, cls) => `<button class="px-2 py-1 rounded border ${cls || ''}" onclick="${call}">${txt}</button>`;
         return `<div class="flex flex-wrap gap-3 mb-2">${canAllocate(c) ? btn('توزيع استرداد', `irrAllocate(${c.admission_id})`, 'bg-teal-600 text-white') : ''}
-            <span>ICU تحت قرارات لم تُفوتر: <b>${money(c.icu_awaiting_billing)}</b></span><span>آخر فحص كامل: ${cairoDay(c.last_complete_at) || '—'}</span></div>
+            <span>ICU تحت قرارات لم تُفوتر: <b>${money(c.icu_awaiting_billing)}</b></span>
+            ${num(c.unreachable_excluded) > 0 ? `<span class="text-orange-700 font-semibold">⚠ ${c.unreachable_decrees} قرار عناية غير متاح (برتقالي) — مستبعد ${money(c.unreachable_excluded)} من التغطية</span>` : ''}<span>آخر فحص كامل: ${cairoDay(c.last_complete_at) || '—'}</span></div>
           ${allocs.map(a => { const done = linked(l => l.allocation_id === a.id); return `<div class="border rounded p-2 mb-1 bg-white">قرار <b>${esc(a.decree_number)}</b> — مقترح ${money(a.proposed)} — فعلي ${money(done)} — ${esc(a.created_by_name)} ${cairoDay(a.created_at)}
-              ${a.state === 'active' ? btn('تعديل', `irrAmend(${a.id})`) + ' ' + btn('إنهاء/إلغاء المتبقي', `irrRelease(${a.id})`, 'text-red-600') : `(منتهي: ${esc(a.release_reason)})`}</div>`; }).join('')}
+              ${a.state === 'active' && deadSet.has(a.decree_number) ? '<span class="text-orange-700 font-semibold">⚠ القرار غير متاح — لن تصدر عليه فواتير ولا يُحجز منه رصيد؛ ألغِ المتبقي ووزّع على قرار آخر</span> ' : ''}
+              ${a.state === 'active' ? (deadSet.has(a.decree_number) ? '' : btn('تعديل', `irrAmend(${a.id})`) + ' ') + btn('إنهاء/إلغاء المتبقي', `irrRelease(${a.id})`, 'text-red-600') : `(منتهي: ${esc(a.release_reason)})`}</div>`; }).join('')}
           ${dec.length ? dec.map(d => {
               const recs = D.receipts.filter(r => r.decree_number === d.decree_number);
               const icu = D.icu.has(d.decree_number);
-              return `<div class="border rounded-lg bg-white p-2 mb-2"><div><b>${esc(d.decree_number)}</b> ${d10(d.decree_date)} — القيمة ${money(d.decree_value)} — المتبقي <b>${money(d.value_left)}</b> — ${esc(d.expired_text)} ${esc(d.status_text)} [${(d.portals || []).join('+')}]
+              return `<div class="${d.unreachable ? 'border-2 border-orange-400 bg-orange-50' : 'border bg-white'} rounded-lg p-2 mb-2"><div><b>${esc(d.decree_number)}</b> ${d10(d.decree_date)} — القيمة ${money(d.decree_value)} — المتبقي ${d.unreachable ? `<span class="line-through text-gray-400">${money(d.value_left)}</span> <b class="text-orange-700">مستبعد</b>` : `<b>${money(d.value_left)}</b>`} — ${esc(d.expired_text)} ${esc(d.status_text)} [${(d.portals || []).join('+')}]
+                ${d.unreachable ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-500 text-white">قرار غير متاح</span>' : ''}
                 ${icu ? '<span class="text-teal-700">(قرار عناية - محتسب في التغطية)</span>' : ''} ${d.deceased_on ? `<span class="text-red-600">تاريخ وفاة ${d10(d.deceased_on)}</span>` : ''}
                 ${num(d.reconcile_diff) ? `<span class="text-red-600">⚠ فرق مطابقة ${money(d.reconcile_diff)}</span>` : ''} ${d.portal_conflict ? `<span class="text-red-600">⚠ ${esc(d.portal_conflict)}</span>` : ''}</div>
+                ${d.unreachable ? `<div class="text-xs text-orange-900 bg-orange-100 border border-orange-300 rounded p-1 my-1">مظلل باللون البرتقالي على المجالس الطبية (تخطى فترة الصلاحية)${d.unreachable_since ? ' — رُصد ' + cairoDay(d.unreachable_since) : ''}: لا يمكن فتحه ولا الفوترة تحته، لذلك رصيده الظاهر على البوابة مستبعد من الرصيد المتاح ومن التوزيع. الفواتير أدناه آخر ما قُرئ قبل ذلك.</div>` : ''}
                 <div class="text-gray-600">${esc(d.description) || '—'}</div>
                 ${recs.map((r, i) => {
                     const mine = linked(l => l.receipt_id === r.receipt_id && allocs.some(a => a.id === l.allocation_id));
@@ -176,15 +181,17 @@
     window.irrAllocate = function (adm) {
         const c = byAdm.get(adm);
         const room = num(c.uncovered_value - c.recovered - c.reserved);
-        const free = d => num(d.value_left - sum(D.allocs.filter(a => a.decree_number === d.decree_number && a.state === 'active'),
+        const free = d => d.unreachable ? 0 : num(d.value_left - sum(D.allocs.filter(a => a.decree_number === d.decree_number && a.state === 'active'),
             a => Math.max(0, a.proposed - linked(l => l.allocation_id === a.id))));
         const list = D.decrees.filter(d => d.patient_nid === c.patient_nid && !D.icu.has(d.decree_number) && free(d) > 0
             && !D.allocs.some(a => Number(a.admission_id) === adm && a.decree_number === d.decree_number && a.state === 'active'));
+        const hiddenDead = D.decrees.filter(d => d.patient_nid === c.patient_nid && d.unreachable && !D.icu.has(d.decree_number));
         closeModal();
         document.body.insertAdjacentHTML('beforeend', `<div id="irrModal" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" dir="rtl">
           <div class="bg-white rounded-2xl p-5 w-full max-w-3xl max-h-[90vh] overflow-y-auto text-sm">
             <h3 class="font-bold mb-1">توزيع استرداد — ${esc(c.patient_name)}</h3>
             <p class="mb-3">المتاح للتوزيع من رصيد العناية غير المغطى: <b>${money(room)}</b>. المبلغ مقترح فقط ولا يُعد إيراداً قبل صدور فاتورة.</p>
+            ${hiddenDead.length ? `<p class="mb-2 text-xs text-orange-800 bg-orange-50 border border-orange-300 rounded p-2">استُبعد ${hiddenDead.length} قرار غير متاح (مظلل باللون البرتقالي — لا يمكن فتحه ولا الفوترة تحته): ${hiddenDead.map(d => esc(d.decree_number) + ' (' + money(d.value_left) + ')').join('، ')}</p>` : ''}
             ${list.map(d => `<div class="flex gap-2 items-center border-b py-2"><input type="checkbox" class="irrPick" data-d="${esc(d.decree_number)}" data-free="${free(d)}">
               <div class="flex-1"><b>${esc(d.decree_number)}</b> ${d10(d.decree_date)} ${esc(d.expired_text)} — متاح ${money(free(d))}<div class="text-xs text-gray-500">${esc(d.description)}</div></div>
               <input type="number" step="0.01" min="0" class="irrAmt ${inp} w-32" placeholder="المبلغ"></div>`).join('') || '<p>لا توجد قرارات برصيد متاح.</p>'}
@@ -227,9 +234,10 @@
             'فاتورة العناية': num(c.bill_total), 'قيمة قرارات العناية': num(c.decree_total), 'المغطى': num(c.covered_value), 'المُفوتر على قرارات العناية': num(c.billed_value),
             'قرارات عناية بانتظار الفوترة': num(c.icu_awaiting_billing), 'غير مغطى': num(c.uncovered_value), 'مقترح': num(c.proposed), 'مُسترد': num(c.recovered),
             'منه معتمد': num(c.recovered_approved), 'غير مُسترد': num(c.unrecovered), 'الحالة': (STATUS[c.recovery_status] || [c.recovery_status])[0],
-            'فحص الحساب الجديد': c.new_ok ? 'مكتمل' : 'غير مكتمل', 'فحص الحساب القديم': c.old_ok ? 'مكتمل' : 'غير مكتمل', 'فروق مطابقة': c.discrepancies })));
+            'فحص الحساب الجديد': c.new_ok ? 'مكتمل' : 'غير مكتمل', 'فحص الحساب القديم': c.old_ok ? 'مكتمل' : 'غير مكتمل', 'فروق مطابقة': c.discrepancies,
+            'قرارات عناية غير متاحة': c.unreachable_decrees, 'مستبعد لعدم إتاحة القرار': num(c.unreachable_excluded) })));
         sheet('القرارات', D.decrees.filter(d => nids.has(d.patient_nid)).map(d => ({ 'الرقم القومي': d.patient_nid, 'رقم القرار': d.decree_number, 'الحساب': (d.portals || []).join('+'),
-            'التاريخ': d10(d.decree_date), 'الوصف': d.description, 'القيمة الأصلية': d.decree_value, 'المتبقي': d.value_left, 'إجمالي الفواتير': d.receipts_total,
+            'التاريخ': d10(d.decree_date), 'الوصف': d.description, 'القيمة الأصلية': d.decree_value, 'المتبقي (كما على البوابة)': d.value_left, 'المتبقي المتاح': d.unreachable ? 0 : d.value_left, 'قرار غير متاح (برتقالي)': d.unreachable ? 'نعم' : 'لا', 'رُصد منذ': d.unreachable ? cairoDay(d.unreachable_since) : '', 'إجمالي الفواتير': d.receipts_total,
             'فرق المطابقة': d.reconcile_diff, 'منتهي': d.expired_text, 'الحالة': d.status_text, 'قرار عناية': D.icu.has(d.decree_number) ? 'نعم' : 'لا' })));
         sheet('الفواتير', D.decrees.filter(d => nids.has(d.patient_nid)).flatMap(d => D.receipts.filter(r => r.decree_number === d.decree_number).map((r, i) => ({
             'الرقم القومي': r.patient_nid, 'رقم القرار': r.decree_number, 'الحساب': (r.portals || []).join('+'), 'التسلسل': i + 1, 'رقم الفاتورة': r.receipt_id,
