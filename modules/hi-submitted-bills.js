@@ -28,7 +28,7 @@
     // approvalsCol → a column of the approvals table · patientsCol → a column of the patients table.
     const DIAGNOSIS_CFG = { approvalsCol: null, patientsCol: null };
 
-    const PAGE = 1000, MAX_LINES = 30000, ID_CHUNK = 120;
+    const PAGE = 1000, MAX_LINES = 500000, ID_CHUNK = 120;   // MAX_LINES = safety ceiling only (a patient search is never close to it)
 
     // display labels of the service categories (key = service_types.type_name) — same labels the dispensing screen uses
     const CAT_LABEL = {
@@ -134,6 +134,7 @@
         preset: 'today', from: '', to: '', dateBy: 'submitted',
         q: '', user: '', cat: '', law: '', status: '', min: '', max: '',
         group: 'none', sort: 'at', dir: 'desc', page: 1, size: 50,
+        pid: '', note: '', prog: 0,
         bills: [], lineCount: 0, truncated: false, loading: false, seq: 0, loadedAt: null, error: '',
         expanded: new Set(), hidden: new Set(), auto: false, timer: null, built: false,
         dxApprovals: DIAGNOSIS_CFG.approvalsCol, dxPatients: DIAGNOSIS_CFG.patientsCol, probed: false, lineTry: 0
@@ -144,14 +145,44 @@
     let typeNames = {}, typeOrder = {}, view = [];     // service_types id → name / order ; the filtered+sorted bills currently on screen
 
     /* ══════════════ data ══════════════ */
-    async function getAll(url) {                       // pages of 1000 (the API never returns more per request)
-        const rows = [];
-        for (let from = 0; from < MAX_LINES; from += PAGE) {
+    async function getAll(url, cap) {                  // pages of 1000 (the API never returns more per request)
+        const rows = [], max = cap == null ? MAX_LINES : cap;
+        for (let from = 0; from < max; from += PAGE) {
             const r = await axios.get(url, { headers: { ...hdr(), Range: `${from}-${from + PAGE - 1}`, 'Range-Unit': 'items' } });
-            const part = r.data || []; rows.push(...part);
+            const part = r.data || []; rows.push(...part); S.prog += part.length; if (S.loading) renderStatus();
             if (part.length < PAGE) return { rows, truncated: false };
         }
         return { rows, truncated: true };
+    }
+
+    /* patient search done on the SERVER: patient → approvals → every purchase line in the period (no 30k ceiling) */
+    async function patientApprovalIds() {
+        const raw = String(S.pid || '').replace(/[٠-٩]/g, c => AR_DIG.indexOf(c)).replace(/[۰-۹]/g, c => FA_DIG.indexOf(c)).replace(/[,()*"\\%]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!raw) return { ids: [], truncated: false, patients: 0 };
+        const numeric = /^\d+$/.test(raw), ilike = encodeURIComponent('*' + raw.split(' ').join('*') + '*'), eq = encodeURIComponent(raw);
+        const filters = numeric ? [`or=(national_id.eq.${eq},insurance_number.eq.${eq})`]
+                                : [`or=(name.ilike.${ilike},insurance_number.eq.${eq})`, `name=ilike.${ilike}`];   // 2nd = fallback if insurance_number is numeric-typed
+        let pats = null, lastErr = null;
+        for (const f of filters) {
+            try { pats = await getAll(`${SUPABASE_URL}/rest/v1/patients?select=id&${f}`, 2000); break; }
+            catch (e) { if (e?.response?.status !== 400) throw e; lastErr = e; }
+        }
+        if (!pats) throw lastErr;
+        const ids = [];
+        for (const part of chunk([...new Set(pats.rows.map(p => p.id))], ID_CHUNK)) {
+            const r = await getAll(`${SUPABASE_URL}/rest/v1/approvals?select=id&patient_id=in.(${part.map(encodeURIComponent).join(',')})`, 20000);
+            r.rows.forEach(a => ids.push(a.id));
+        }
+        return { ids: [...new Set(ids)], truncated: pats.truncated, patients: pats.rows.length };
+    }
+    async function fetchPatientLines(cols, pat) {
+        const rows = []; let truncated = pat.truncated;
+        for (const part of chunk(pat.ids, 80)) {
+            const budget = MAX_LINES - rows.length; if (budget <= 0) { truncated = true; break; }
+            const res = await getAll(linesUrl(cols, `&approval_id=in.(${part.map(encodeURIComponent).join(',')})`), budget);
+            rows.push(...res.rows); if (res.truncated) truncated = true;
+        }
+        return { rows, truncated };
     }
 
     async function probeDiagnosis() {                  // find the diagnosis column(s) once
@@ -176,19 +207,22 @@
         } catch (e) { console.warn('service types lookup failed', e); }
     }
 
-    function linesUrl(cols) {
+    function linesUrl(cols, extra) {
         let u = `${SUPABASE_URL}/rest/v1/purchases?select=${cols}`;
         if (S.dateBy === 'submitted') u += `&created_at=gte.${cairoDayStartUtc(S.from)}&created_at=lt.${cairoDayStartUtc(addDays(S.to, 1))}`;
         else u += `&service_date=gte.${S.from}&service_date=lte.${S.to}`;
-        return u + '&order=created_at.desc,id.desc';
+        return u + (extra || '') + '&order=created_at.desc,id.desc';
     }
     async function fetchLines() {
         const BASE = 'id,approval_id,service_item_id,quantity,unit_price,service_date,created_by,created_at';
         const STATE = ',claim_id,is_refunded,refund_id', EXT = ',custom_item_name,custom_type_id,stay_from,stay_to', AUDC = ',last_edited_by,last_edited_at';
         const tries = [BASE + STATE + EXT + AUDC, BASE + STATE + EXT, BASE + STATE, BASE];     // columns not migrated yet → next, narrower list
         let lastErr = null;
+        const pat = S.pid ? await patientApprovalIds() : null;
+        if (pat && !pat.ids.length) { S.note = pat.patients ? 'لا توجد موافقات لهذا المريض.' : 'لم يتم العثور على مريض بهذا البحث.'; return { rows: [], truncated: false }; }
+        if (pat) S.note = `🔎 بحث كامل: ${pat.patients.toLocaleString()} مريض · ${pat.ids.length.toLocaleString()} موافقة — كل سجلاتهم في الفترة المختارة.`;
         for (let i = S.lineTry; i < tries.length; i++) {
-            try { const res = await getAll(linesUrl(tries[i])); S.lineTry = i; return res; }
+            try { const res = pat ? await fetchPatientLines(tries[i], pat) : await getAll(linesUrl(tries[i])); S.lineTry = i; return res; }
             catch (e) { if (e?.response?.status !== 400) throw e; lastErr = e; }
         }
         throw lastErr;
@@ -196,9 +230,10 @@
 
     async function lookup(table, select, ids, filterCol) {      // batched `id=in.(…)` lookups
         const out = [];
-        for (const part of chunk([...new Set(ids.filter(x => x != null && x !== ''))], ID_CHUNK)) {
-            const r = await axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=${select}&${filterCol || 'id'}=in.(${part.map(encodeURIComponent).join(',')})&limit=1000`, { headers: hdr() });
-            out.push(...(r.data || []));
+        const parts = chunk([...new Set(ids.filter(x => x != null && x !== ''))], ID_CHUNK);
+        for (let i = 0; i < parts.length; i += 4) {      // 4 requests at a time (big periods have thousands of ids)
+            const rs = await Promise.all(parts.slice(i, i + 4).map(part => axios.get(`${SUPABASE_URL}/rest/v1/${table}?select=${select}&${filterCol || 'id'}=in.(${part.map(encodeURIComponent).join(',')})&limit=1000`, { headers: hdr() })));
+            rs.forEach(r => out.push(...(r.data || [])));
         }
         return out;
     }
@@ -270,7 +305,7 @@
     async function load() {
         if (!S.from || !S.to) { toast('اختر الفترة أولًا', 'error'); return; }
         if (S.from > S.to) { toast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
-        const seq = ++S.seq, rng = { from: S.from, to: S.to, dateBy: S.dateBy }; S.loading = true; S.error = ''; renderStatus();
+        const seq = ++S.seq, rng = { from: S.from, to: S.to, dateBy: S.dateBy }; S.loading = true; S.error = ''; S.note = ''; S.prog = 0; renderStatus();
         try {
             await Promise.all([probeDiagnosis(), loadTypes()]);
             const { rows: lines, truncated } = await fetchLines();
@@ -387,6 +422,7 @@
               <div class="sb-f"><label>من</label><input type="date" id="sbFrom" class="sb-in"></div>
               <div class="sb-f"><label>إلى</label><input type="date" id="sbTo" class="sb-in"></div>
               <div class="sb-f"><label>الفلترة بتاريخ</label><select id="sbDateBy" class="sb-in"><option value="submitted">التسجيل (وقت الحفظ)</option><option value="service">الصرف الفعلي</option></select></div>
+              <div class="sb-f" style="flex:1;min-width:240px"><label>مريض — بحث كامل في الفترة (رقم قومي / تأميني / اسم)</label><input id="sbPid" class="sb-in" placeholder="اكتب ثم Enter لجلب كل صرفيات المريض في الفترة"></div>
               <div class="sb-f"><label>&nbsp;</label><button type="button" class="sb-btn" id="sbLoad" data-sb="load">🔄 تحديث</button></div>
               <div class="sb-f"><label>&nbsp;</label><label style="display:flex;gap:5px;align-items:center;font-weight:600"><input type="checkbox" id="sbAuto"> تحديث تلقائي كل دقيقة</label></div>
             </div>
@@ -416,7 +452,7 @@
           <div id="sbBody"></div>
           <div id="sbPager" class="sb-pager"></div>
         </div>`;
-        $('sbFrom').value = S.from; $('sbTo').value = S.to; $('sbDateBy').value = S.dateBy;
+        $('sbFrom').value = S.from; $('sbTo').value = S.to; $('sbDateBy').value = S.dateBy; $('sbPid').value = S.pid;
         S.built = true; markPreset(); wire();
         return true;
     }
@@ -454,9 +490,10 @@
     function renderStatus() {
         const el = $('sbStatus2'); if (!el) return;
         const btn = $('sbLoad'); if (btn) btn.disabled = S.loading;
-        if (S.loading) el.innerHTML = '<div class="sb-panel" style="color:#0f766e;text-align:center">⏳ جاري تحميل الفواتير…</div>';
+        if (S.loading) el.innerHTML = `<div class="sb-panel" style="color:#0f766e;text-align:center">⏳ جاري تحميل الفواتير… ${S.prog ? S.prog.toLocaleString() + ' سطر' : ''}</div>`;
         else if (S.error) el.innerHTML = `<div class="sb-panel" style="color:#dc2626">تعذر التحميل: ${esc(S.error)}</div>`;
-        else el.innerHTML = (S.truncated ? `<div class="sb-panel" style="background:#fffbeb;color:#92400e">تم عرض أول ${MAX_LINES.toLocaleString()} سطر فقط — ضيّق الفترة للحصول على كل البيانات.</div>` : '');
+        else el.innerHTML = (S.note ? `<div class="sb-panel" style="background:#ecfeff;color:#155e75">${esc(S.note)}</div>` : '') +
+            (S.truncated ? `<div class="sb-panel" style="background:#fffbeb;color:#92400e">تم الوصول للحد الأقصى (${MAX_LINES.toLocaleString()} سطر) — ضيّق الفترة أو استخدم خانة «مريض» للحصول على كل البيانات.</div>` : '');
     }
 
     function detailHtml(b) {
@@ -534,9 +571,10 @@
 
     /* ══════════════ events ══════════════ */
     function resetFilters() {
+        const hadPid = !!S.pid; S.pid = '';
         S.q = S.user = S.cat = S.law = S.status = ''; S.min = S.max = ''; S.page = 1;
-        ['sbQ', 'sbUser', 'sbCat', 'sbLaw', 'sbStatus', 'sbMin', 'sbMax'].forEach(id => { if ($(id)) $(id).value = ''; });
-        render();
+        ['sbPid', 'sbQ', 'sbUser', 'sbCat', 'sbLaw', 'sbStatus', 'sbMin', 'sbMax'].forEach(id => { if ($(id)) $(id).value = ''; });
+        if (hadPid) load(); else render();
     }
     function setAuto(on) {
         S.auto = on; clearInterval(S.timer); S.timer = null;
@@ -563,6 +601,7 @@
             if (t.dataset && t.dataset.sb === 'col') { if (t.checked) S.hidden.delete(t.dataset.k); else S.hidden.add(t.dataset.k); lsSet('sbHiddenCols', JSON.stringify([...S.hidden])); render(); return; }
             if (id === 'sbFrom' || id === 'sbTo') { S[id === 'sbFrom' ? 'from' : 'to'] = t.value; S.preset = ''; markPreset(); if (S.from && S.to) load(); }
             else if (id === 'sbDateBy') { S.dateBy = t.value; load(); }
+            else if (id === 'sbPid') { const v = t.value.trim(); if (v !== S.pid) { S.pid = v; load(); } }
             else if (id === 'sbUser') { S.user = t.value; S.page = 1; render(); }
             else if (id === 'sbCat') { S.cat = t.value; S.page = 1; render(); }
             else if (id === 'sbLaw') { S.law = t.value; S.page = 1; render(); }
