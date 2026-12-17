@@ -79,6 +79,8 @@
     let _generating = false;                    // double-click guard
     // approval-letter wording that older data left in the diagnosis column is NOT a diagnosis → treated as «not recorded» (hi-diagnosis.js cleanDx)
     const dxOf = v => { const s = String(v || '').trim(); return (s && window.HIDiagnosis) ? window.HIDiagnosis.cleanDx(s) : s; };
+    // v30 — no insurance number recorded → the national ID IS the insurance number (printed exactly like a typed one, no remark)
+    const insOf = p => { const ins = String(p?.insurance_number || '').trim(); if (ins && ins !== '-') return ins; const nid = String(p?.national_id || '').trim(); return /^[23]\d{13}$/.test(nid) ? nid : ''; };
     let MC_READY = true;                        // service_items_backup.med_class exists (sql/hi_med_class.sql) — falls back to the name rules when it does not
     let STD_READY = true;                       // service_items_backup.standard_name / administration_route … exist (sql/hi_med_standard_names.sql) — falls back to the drug-name rules when they do not
     const STD_COLS = 'standard_name,active_ingredient,strength,dosage_form,administration_route,route_detail';
@@ -279,7 +281,8 @@
             return c ? c * mul : (a.id - b.id);
         });
     }
-    const incomplete = a => !a.insurance_number || !a.usufruct_law;
+    const missingFields = a => [!a.insurance_number && 'الرقم التأميني', !a.usufruct_law && 'قانون الانتفاع', DX_READY && !cleanName(a.diagnosis) && 'التشخيص'].filter(Boolean);
+    const incomplete = a => missingFields(a).length > 0;
     // v17 — what is still wrong with an approval BEFORE its claim is printed (the same checks the medical-report warning uses, but per line so they can be fixed)
     //   future  = purchase lines dated after today · outside = STAY LINES whose period (stay_from → stay_to) leaves the approval's own frame [issue_date … expiry_date] (or ends before it starts).
     //   v22: dated bills outside a stay are NOT a problem — an approval may hold an inpatient stay and, around it, ordinary outpatient visits.
@@ -630,7 +633,7 @@
                     patient_national_id: patient?.national_id || '-',
                     description: approval?.description || '',
                     diagnosis: dxOf(approval?.diagnosis),
-                    insurance_number: patient?.insurance_number || '',
+                    insurance_number: insOf(patient),
                     usufruct_law: approval?.usufruct_law || patient?.usufruct_law || '',      // v29: the approval's own law first
                     branch: branchOf(approval?.branch),
                     total_value: totalValue,
@@ -707,7 +710,7 @@
         const card = (label, val, cls) => `<div class="rounded-xl border p-3 ${cls || 'bg-gray-50'}"><div class="text-xs text-gray-500">${label}</div><div class="text-lg font-extrabold">${val}</div></div>`;
         summary.innerHTML = `<div class="grid grid-cols-2 md:grid-cols-6 gap-3">
             ${card('الموافقات المعروضة', rows.length)}${card('منتهية', exp, 'bg-red-50')}${card('سارية (استثناء)', act, act ? 'bg-amber-50' : 'bg-gray-50')}
-            ${card('بيانات تأمين ناقصة', miss, miss ? 'bg-amber-50' : 'bg-gray-50')}${card('الإجمالي قبل الخصم', fmt(gross) + ' ج.م', 'bg-blue-50')}${card('الصافي بعد الخصم', fmt(net) + ' ج.م', 'bg-green-50')}</div>
+            ${card('بيانات ناقصة', miss, miss ? 'bg-amber-50' : 'bg-gray-50')}${card('الإجمالي قبل الخصم', fmt(gross) + ' ج.م', 'bg-blue-50')}${card('الصافي بعد الخصم', fmt(net) + ' ج.م', 'bg-green-50')}</div>
             <div class="flex flex-wrap gap-2 mt-3">${Object.entries(byType).sort((a, b) => b[1].net - a[1].net).map(([k, v]) => `<span class="px-3 py-1 rounded-full bg-slate-100 text-xs">${esc(k)}: <b>${fmt(v.net)}</b> <span class="text-gray-400">(قبل الخصم ${fmt(v.gross)})</span></span>`).join('')}</div>`;
 
         actionsPanel.classList.remove('hidden');
@@ -726,7 +729,7 @@
                 <tbody>${rows.length ? rows.map(a => {
                     const bad = incomplete(a);
                     return `<tr class="border-b ${a.isExpired ? '' : 'bg-amber-50'} ${bad ? 'opacity-90' : ''}">
-                        <td class="p-3 border text-center"><input type="checkbox" class="approval-checkbox" data-id="${a.id}" ${selectedApprovalIds.has(a.id) ? 'checked' : ''} ${bad ? 'disabled title="بيانات التأمين ناقصة"' : ''}></td>
+                        <td class="p-3 border text-center"><input type="checkbox" class="approval-checkbox" data-id="${a.id}" ${selectedApprovalIds.has(a.id) ? 'checked' : ''} ${bad ? `disabled title="ناقص: ${missingFields(a).join('، ')}"` : ''}></td>
                         <td class="p-3 border"><div class="font-semibold">${esc(a.patient_name)}</div><div class="text-xs text-gray-500" dir="ltr">${esc(a.patient_national_id)}</div></td>
                         <td class="p-3 border font-mono" dir="ltr">${esc(a.approval_number)}</td>
                         <td class="p-3 border">${esc(a.issue_date)}</td>
@@ -734,7 +737,7 @@
                         <td class="p-3 border"><span class="${a.status_class} font-semibold">${esc(a.status)}</span></td>
                         <td class="p-3 border" style="min-width:120px">${kindBadges(a.kinds)}</td>
                         <td class="p-3 border ${a.insurance_number ? '' : 'text-red-600'}">${esc(a.insurance_number || 'ناقص')}</td>
-                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}${bad && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ إدخال</button>` : ''}</td>
+                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}${(!a.insurance_number || !a.usufruct_law) && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ إدخال</button>` : ''}</td>
                         <td class="p-3 border" style="min-width:170px">${a.diagnosis ? `<span class="text-xs" dir="auto">${esc(a.diagnosis)}</span>` : '<span class="text-amber-700 text-xs font-semibold">⚠ غير مُسجَّل</span>'}${DX_READY ? ` <button type="button" data-hi-edit-dx="${a.id}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️</button>` : ''}</td>
                         <td class="p-3 border text-center">${a.purchases_count}</td>
                         <td class="p-3 border text-xs" style="min-width:150px">${problemBadges(a)}</td>
@@ -1572,7 +1575,7 @@
             const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
             return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
                 patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
-                insurance_number: pt.insurance_number || '', usufruct_law: ap.usufruct_law || pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
+                insurance_number: insOf(pt), usufruct_law: ap.usufruct_law || pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
                 purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, isExpired: false, status: '', status_class: '' };
         });
         applyAsOf(list, asOf);
@@ -1816,6 +1819,21 @@
     // opt = { canFreeze: bool (show «حفظ كنسخة أصلية» on a rebuilt claim), options: print options for a rebuild,
     //         askOptions: true → the options window (type / report / signatures / main cover / covers only / PDF or Excel),
     //         format: 'xlsx' → download the covers as Excel instead of opening the print center · coversOnly: true → print center with the covers only (PDF / print) }
+    // v30 — a reprint must be complete too: ONLY blank values are filled (the stored frozen copy is not changed)
+    async function completeForReprint(list) {
+        list.forEach(a => { if (!a.insurance_number || a.insurance_number === '-') a.insurance_number = insOf({ national_id: a.patient_national_id }); });
+        const gaps = list.filter(a => !a.usufruct_law || !cleanName(a.diagnosis));
+        if (gaps.length) {
+            const now = {}; (await fetchApprovalRows(gaps.map(a => a.id))).forEach(r => { now[r.id] = r; });
+            gaps.forEach(a => { const r = now[a.id]; if (!r) return; if (!a.usufruct_law) a.usufruct_law = r.usufruct_law || ''; if (!cleanName(a.diagnosis)) a.diagnosis = dxOf(r.diagnosis); });
+        }
+        const still = list.filter(incomplete);
+        if (!still.length) return true;
+        const lines = still.slice(0, 10).map(a => `• ${a.patient_name} (${a.approval_number}): ${missingFields(a).join('، ')}`).join('\n');
+        alert(`لا يمكن إعادة الطباعة — بيانات ناقصة في ${still.length} موافقة:\n${lines}${still.length > 10 ? '\n…' : ''}\n\nأكملها في قاعدة البيانات ثم أعد الطباعة.`);
+        return false;
+    }
+
     async function reprintClaimById(claimId, claimNumber, opt) {
         opt = opt || {};
         if (claimId == null || claimId === '') { window.showToast('معرّف المطالبة غير معروف', 'error'); return; }
@@ -1832,6 +1850,7 @@
                 ctx = await rebuildClaimFromDb(claimId, claimNumber, { ...DEFAULT_PRINT_OPTIONS, ...(opt.options || {}), ...(opt.coversOnly ? { coversOnly: true } : {}) });
                 ctx.canFreeze = !!opt.canFreeze;
             }
+            if (!(await completeForReprint(ctx.approvals))) return;
             let output = opt.output || (opt.format === 'xlsx' ? 'xlsx' : 'print');
             if (opt.override) Object.assign(ctx, opt.override);                 // v23: options chosen in the printing center win over the saved ones
             if (opt.askOptions) {
@@ -2261,6 +2280,13 @@
         applyAsOf();
         const selectedApprovals = orderedSelected();           // same order as on screen
         if (!selectedApprovals.length) { window.showToast('لا توجد موافقات مؤهلة ضمن التحديد', 'error'); return; }
+        // v30 — nothing is printed (trial or real) while an approval misses a printed detail
+        const lacking = selectedApprovals.filter(incomplete);
+        if (lacking.length) {
+            const lines = lacking.slice(0, 10).map(a => `• ${a.patient_name} (${a.approval_number}): ${missingFields(a).join('، ')}`).join('\n');
+            alert(`لا يمكن الطباعة — بيانات ناقصة في ${lacking.length} موافقة:\n${lines}${lacking.length > 10 ? '\n…' : ''}\n\nأكملها أو ألغِ تحديد هذه الموافقات.`);
+            return;
+        }
         const activeCount = selectedApprovals.filter(a => !a.isExpired).length;
         if (!preview && activeCount && !confirm(`المطالبة تتضمن ${activeCount} موافقة سارية (لم تنتهِ في تاريخ الاحتساب ${V.asOf}). هل تريد المتابعة؟`)) return;
         const dateFrom = document.getElementById('claimDateFrom').value;
@@ -2309,18 +2335,12 @@
         }
 
         try {
-            // the cover needs both patient values: stop BEFORE anything is created or stamped
-            const incomplete = selectedApprovals.filter(a => !a.insurance_number || !a.usufruct_law);
-            if (incomplete.length) {
-                const names = [...new Set(incomplete.map(a => a.patient_name))].slice(0, 8).join('، ');
-                throw new Error(`بيانات ناقصة (الرقم التأميني / قانون الانتفاع) للمرضى: ${names}${incomplete.length > 8 ? ' ...' : ''} — أكملها أو ألغِ تحديد هذه الموافقات`);
-            }
             // medical reports: nothing is created until the person has seen what is still wrong (missing diagnosis, bad national id, future dates)
             if (withReport) {
                 const bad = selectedApprovals.map(a => ({ a, list: reportIssues(a) })).filter(x => x.list.length);
                 if (bad.length) {
                     const lines = bad.slice(0, 8).map(x => `• ${x.a.patient_name} (${x.a.approval_number}): ${x.list.join(' · ')}`).join('\n');
-                    if (!confirm(`ملاحظات على التقارير الطبية (${bad.length} موافقة):\n${lines}${bad.length > 8 ? '\n…' : ''}\n\nسيُطبع سطر التشخيص فارغًا لمن لا تشخيص له. هل تريد إنشاء المطالبة رغم ذلك؟`)) {
+                    if (!confirm(`ملاحظات على التقارير الطبية (${bad.length} موافقة):\n${lines}${bad.length > 8 ? '\n…' : ''}\n\nهل تريد إنشاء المطالبة رغم ذلك؟`)) {
                         if (printWindow && !printWindow.closed) printWindow.close();
                         _generating = false;
                         return;
