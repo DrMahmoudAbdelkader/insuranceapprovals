@@ -46,6 +46,7 @@
     };
 
     let _rows = [];          // icu_stay_tracking
+    let _pendingReqs = [];    // ICU requests still pending on SMC (icu_stay_requests)
     let _breaches = [];      // icu_stay_breaches
     let _lastRun = null;     // icu_tracker_runs latest
     let _filtered = [];
@@ -563,13 +564,15 @@
         try {
             _stayWarn = '';
             _liveOk = { stays: false, bills: false };
-            const [rows, breaches, runs, stays, bills] = await Promise.all([
+            const [rows, breaches, runs, stays, bills, pendingReqs] = await Promise.all([
                 fetchAll('icu_stay_tracking', '*', 'order=check_out_date.desc.nullsfirst').catch(e => { _stayWarn = 'جداول المتابعة غير جاهزة (' + e.message + ') - يرجى مراجعة مسؤول النظام لتهيئة الجداول.'; return []; }),
                 fetchAll('icu_stay_breaches', '*', 'order=due_date.desc').catch(() => []),
                 fetchWhere('icu_tracker_runs', 'order=started_at.desc&limit=1').catch(() => []),
                 fetchIcuStays().then(x => { _liveOk.stays = true; return x; }).catch(e => { _liveOk.stays = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة حالات الخروج من العناية: ' + e.message; return []; }),
                 fetchIcuBills().then(x => { _liveOk.bills = true; return x; }).catch(e => { _liveOk.bills = false; _stayWarn = (_stayWarn ? _stayWarn + ' | ' : '') + 'تعذر قراءة فواتير العناية: ' + e.message; return []; }),
+                fetchAll('icu_stay_requests', 'request_number,admission_id,request_date,status_text', 'is_icu=eq.true&status_bucket=eq.pending&order=request_number.asc').catch(() => []),
             ]);
+            _pendingReqs = pendingReqs;
             _allStays = _liveOk.stays ? stays : []; _allBills = _liveOk.bills ? bills : [];
             const tracked = new Set(rows.map(r => r.admission_id));
             const liveStays = _liveOk.stays ? stays : [];
@@ -698,6 +701,35 @@
         </div>`;
     }
 
+    /* A patient discharged from ICU more than once has one row per stay. Each row must say what the OTHER stays
+     * are doing, otherwise a pending request on one stay looks missing while reading another stay's flag.   */
+    function pendingText(admId) {
+        const list = _pendingReqs.filter(q => q.admission_id === admId);
+        return list.map(q => `طلب ${esc(q.request_number)} بتاريخ ${fmtDate(q.request_date)} (${esc(q.status_text)})`).join(' ، ');
+    }
+    function otherStaysNote(r) {
+        if (!r.patient_nid) return '';
+        const nid = digitsOnly(r.patient_nid);
+        const others = _rows.filter(x => x.admission_id !== r.admission_id && digitsOnly(x.patient_nid) === nid)
+            .sort((a, b) => String(a.check_in_date).localeCompare(String(b.check_in_date)));
+        if (!others.length) return '';
+        const lines = others.map(x => {
+            const state = x.manual_status === 'waived' ? 'متابعة موقوفة'
+                : (x.manual_status === 'closed' || x.status === 'closed') ? 'مغلقة'
+                : pendingText(x.admission_id) || esc(STAGE_LABELS[normStage(x)] || normStage(x) || '—');
+            return `<div>${fmtDate(x.check_in_date)} ← ${fmtDate(x.check_out_date)}: ${state}</div>`;
+        }).join('');
+        return `<div class="mt-1 p-1 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-800 max-w-[18rem]">
+            <b>للمريض ${others.length + 1} إقامات عناية - هذا الصف لإقامة واحدة فقط</b>${lines}
+            <button onclick="ircShowPatient('${nid}')" class="text-teal-700 hover:underline">عرض كل إقامات المريض</button></div>`;
+    }
+    window.ircShowPatient = function (nid) {
+        ['ircStatus', 'ircStage', 'ircFrom', 'ircTo'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const box = document.getElementById('ircSearch');
+        if (box) box.value = nid;
+        ircApplyFilters();
+    };
+
     function renderStays() {
         renderCoverage();
         const today = todayCairo();
@@ -734,11 +766,11 @@
                 const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ مراجعة غير مكتملة</div>` : '';
                 return `
                 <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
-                    <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(r.patient_nid)}</div></td>
+                    <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(r.patient_nid)}</div>${otherStaysNote(r)}</td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
                     <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وستُؤكَّد في المراجعة الآلية القادمة">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
-                    <td class="p-2 text-xs">${esc(stageTxt)}${failNote}</td>
+                    <td class="p-2 text-xs">${esc(stageTxt)}${pendingText(r.admission_id) ? `<div class="text-blue-700">${pendingText(r.admission_id)}</div>` : ''}${failNote}</td>
                     <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[normDueStage(r)] || '')}</div>` : '—'}</td>
                     <td class="p-2 font-bold ${d ? 'text-red-600' : 'text-gray-400'}">${d || '—'}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.bill_total)}</td>
