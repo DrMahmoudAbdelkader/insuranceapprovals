@@ -1152,6 +1152,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['icuBill',               'modules/icu-bill.js'],
             ['orBill',                'modules/or-bill.js'],
             ['icuRevenueCycle',       'modules/icu_state_fund_audit.js'],
+            ['icuRecovery',           'modules/icu_recovery.js?v=20261217'],   // outdated ICU balances, recovery via other decrees, landing-page coverage alert
             ['bmtRevenueCycle',       'modules/bmt_state_fund_audit.js'],
             ['prescribingDashboard',  'modules/prescribing-dashboard.js'],
             ['mrCodeImporter',        'modules/mr-code-mapping-importer.js'],

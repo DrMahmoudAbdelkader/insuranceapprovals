@@ -414,7 +414,13 @@
                     class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:bg-gray-50 transition">
                     <i class="ri-hand-coin-line"></i> المستحقات (لم تُفوتر بعد)
                 </button>
+                <button onclick="ircSwitchTab('recovery')" id="ircTabRecovery"
+                    class="flex-1 py-3 px-4 text-sm font-semibold border-b-2 border-transparent text-gray-500 hover:bg-gray-50 transition">
+                    <i class="ri-refund-2-line"></i> أرصدة متقادمة واسترداد
+                </button>
             </div>
+
+            <div id="ircPanelRecovery" class="p-5 hidden"></div>
 
             <div id="ircPanelStays" class="p-5">
                 <div class="grid grid-cols-1 md:grid-cols-6 gap-3 mb-4">
@@ -430,6 +436,7 @@
                             <option value="open">مفتوح - ضمن المهلة</option>
                             <option value="closed">مغلق</option>
                             <option value="waived">متابعة موقوفة</option>
+                            <option value="outdated">رصيد متقادم (تجاوز 3 أشهر)</option>
                         </select>
                     </div>
                     <div>
@@ -526,7 +533,7 @@
     /* ─── tabs ──────────────────────────────────────────────────────────────── */
     window.ircSwitchTab = function (tab) {
         _tab = tab;
-        const map = { stays: ['ircPanelStays', 'ircTabStays'], breaches: ['ircPanelBreaches', 'ircTabBreaches'], accruals: ['ircPanelAccruals', 'ircTabAccruals'] };
+        const map = { stays: ['ircPanelStays', 'ircTabStays'], breaches: ['ircPanelBreaches', 'ircTabBreaches'], accruals: ['ircPanelAccruals', 'ircTabAccruals'], recovery: ['ircPanelRecovery', 'ircTabRecovery'] };
         Object.keys(map).forEach(k => {
             const p = document.getElementById(map[k][0]);
             const t = document.getElementById(map[k][1]);
@@ -540,6 +547,7 @@
                 t.classList.toggle('text-gray-500', !on);
             }
         });
+        if (tab === 'recovery' && window.icuRecovery) window.icuRecovery.load();
     };
 
     /* ─── load ──────────────────────────────────────────────────────────────── */
@@ -567,6 +575,7 @@
             _rows = rows.concat(buildPendingRows(stays, bills, tracked));
             _lastRun = (runs && runs[0]) || null;
             renderAll();
+            if (window.icuRecovery) window.icuRecovery.load();      // outdated badges + recovery tab (re-renders the stays when ready)
         } catch (err) {
             console.error('ICU billing load error:', err);
             if (tbl) tbl.innerHTML = `<div class="text-center text-red-500 py-10 text-sm">تعذر التحميل: ${esc(err.message)}<br>يرجى مراجعة مسؤول النظام للتأكد من تهيئة جداول المتابعة.</div>`;
@@ -638,7 +647,8 @@
         const to = document.getElementById('ircTo')?.value || '';
         _filtered = _rows.filter(r => {
             if (q && !`${r.patient_name || ''} ${r.patient_nid || ''} ${r.icu_bill_number || ''}`.toLowerCase().includes(q)) return false;
-            if (st && effective(r, today) !== st) return false;
+            if (st === 'outdated') { if (!(window.icuRecovery && window.icuRecovery.isOutdated(r.admission_id))) return false; }
+            else if (st && effective(r, today) !== st) return false;
             if (sg && normStage(r) !== sg) return false;
             if (from && (!r.check_out_date || r.check_out_date < from)) return false;
             if (to && (!r.check_out_date || r.check_out_date > to)) return false;
@@ -733,7 +743,7 @@
                     <td class="p-2 whitespace-nowrap">${money(r.covered_value)}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.billed_value)}</td>
                     <td class="p-2 whitespace-nowrap ${Number(r.remaining_to_cover) > 0 ? 'text-amber-700 font-semibold' : ''}">${money(r.remaining_to_cover)}</td>
-                    <td class="p-2">${badge(e)}${r.manual_reason ? `<div class="text-xs text-gray-500 max-w-[10rem]" title="${esc(r.manual_reason)}">${esc(r.manual_by || '')}</div>` : ''}</td>
+                    <td class="p-2">${badge(e)}${window.icuRecovery && window.icuRecovery.isOutdated(r.admission_id) ? '<div class="mt-1"><span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-100 text-orange-700" title="تجاوز 3 أشهر من الخروج وما زال غير مغطى بقرار - راجع تبويب أرصدة متقادمة واسترداد">رصيد متقادم</span></div>' : ''}${r.manual_reason ? `<div class="text-xs text-gray-500 max-w-[10rem]" title="${esc(r.manual_reason)}">${esc(r.manual_by || '')}</div>` : ''}</td>
                     <td class="p-2 whitespace-nowrap text-xs text-gray-500">${fmtDateTime(r.last_checked_at)}</td>
                     <td class="p-2 whitespace-nowrap">
                         <button onclick="ircDetails(${Number(r.admission_id)})" class="text-teal-700 hover:underline text-xs">تفاصيل</button>
@@ -1522,6 +1532,7 @@
             await ensureXLSX();
             const today = todayCairo();
             if (_tab === 'accruals') { exportAccruals(today); return; }
+            if (_tab === 'recovery') { if (window.icuRecovery) window.icuRecovery.export(); return; }
             let rows, name;
             if (_tab === 'breaches') {
                 name = 'سجل_تأخيرات_العناية';
