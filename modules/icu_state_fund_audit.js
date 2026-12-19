@@ -860,6 +860,16 @@
             if ((m = s.match(/^(\d+) request\(s\) after discharge not read yet/))) return `${m[1]} طلب بعد الخروج لم تُقرأ تفاصيله بعد - البحث عن طلبات العناية غير مكتمل ولن تُعتبر الحالة «بدون طلب» قبل قراءتها`;
             if ((m = s.match(/^decree request (.+) was found carrying admission date (\S+) while the admission module carries (\S+) \((\d+) day\(s\) apart\)$/)))
                 return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} مسجل${m[1].indexOf(',') >= 0 ? 'ة' : ''} على المجالس الطبية بتاريخ دخول ${fmtDate(m[2])} بينما تاريخ الدخول في النظام ${fmtDate(m[3])} (فرق ${m[4]} يوم)`;
+            if ((m = s.match(/^different registered stay at Care Egypt: decree request (.+) carries SMC stay (\S+) to (\S+) while the admission module carries (\S+) to (\S+) \((.+), (.+)\)$/))) {
+                const gap = t => { let g; if ((g = t.match(/^(\d+) day\(s\) apart at (admission|discharge)$/))) return `فرق ${g[1]} يوم عند ${g[2] === 'admission' ? 'الدخول' : 'الخروج'}`;
+                    return t === 'admission unknown' ? 'تاريخ الدخول غير معروف' : t === 'discharge unknown' ? 'تاريخ الخروج غير معروف' : t; };
+                const dt = x => x === '?' ? '؟' : fmtDate(x), many = m[1].indexOf(',') >= 0;
+                return `إقامة مسجلة بشكل مختلف في «رعاية مصر»: ${many ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} مسجل${many ? 'ة' : ''} على المجالس الطبية بإقامة من ${dt(m[2])} إلى ${dt(m[3])} بينما النظام يحمل إقامة من ${fmtDate(m[4])} إلى ${fmtDate(m[5])} (${gap(m[6])}، ${gap(m[7])})`;
+            }
+            if ((m = s.match(/^decree request (.+) was filed (\d+) day\(s\) before the recorded discharge but within the (\d+)-day margin and is tracked as part of this stay$/)))
+                return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} قُدّم${m[1].indexOf(',') >= 0 ? 'ت' : ''} قبل تاريخ الخروج المسجل بـ ${m[2]} يوم لكن ضمن هامش ${m[3]} يوم، ويُتابع كجزء من هذه الإقامة`;
+            if ((m = s.match(/^decree request (\S+) was filed (\d+) day\(s\) before the recorded discharge and its SMC stay dates could not be read - not counted$/)))
+                return `الطلب ${m[1]} قُدّم قبل تاريخ الخروج المسجل بـ ${m[2]} يوم وتعذرت قراءة تواريخ الإقامة المسجلة عليه في المجالس الطبية - لم يُحتسب`;
             if ((m = s.match(/^SMC holds (\d+) different admission dates for ICU requests but the admission module holds only (\d+) period\(s\)$/)))
                 return `يوجد على المجالس الطبية ${m[1]} تواريخ دخول مختلفة لطلبات العناية بينما النظام يحمل ${m[2]} فترة فقط`;
             return s;
