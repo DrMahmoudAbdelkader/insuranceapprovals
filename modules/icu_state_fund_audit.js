@@ -870,6 +870,8 @@
                 return `${m[1].indexOf(',') >= 0 ? 'الطلبات' : 'الطلب'} ${m[1].replace(/,\s*/g, '، ')} قُدّم${m[1].indexOf(',') >= 0 ? 'ت' : ''} قبل تاريخ الخروج المسجل بـ ${m[2]} يوم لكن ضمن هامش ${m[3]} يوم، ويُتابع كجزء من هذه الإقامة`;
             if ((m = s.match(/^decree request (\S+) was filed (\d+) day\(s\) before the recorded discharge and its SMC stay dates could not be read - not counted$/)))
                 return `الطلب ${m[1]} قُدّم قبل تاريخ الخروج المسجل بـ ${m[2]} يوم وتعذرت قراءة تواريخ الإقامة المسجلة عليه في المجالس الطبية - لم يُحتسب`;
+            if ((m = s.match(/^ONE ICU stay: SMC holds (\S+) to (\S+) \((\d+) day\(s\)\) for the decree requests, while the admission module lists (\d+) periods (.+) \((\d+) day\(s\) altogether, (same length|SMC length differs by (\d+) day\(s\))\) - the requests are tracked under stay #(\d+) and the other period\(s\) are not tracked$/)))
+                return `إقامة عناية واحدة: المجالس الطبية تسجل ${fmtDate(m[1])} إلى ${fmtDate(m[2])} (${m[3]} يوم) لطلبات القرارات، بينما النظام يسرد ${m[4]} فترات ${m[5].replace(/ to /g, ' إلى ')} (${m[6]} يوم إجمالًا، ${m[7] === 'same length' ? 'نفس المدة' : 'فرق المدة ' + m[8] + ' يوم'}) - تُتابع الطلبات على الإقامة رقم ${m[9]} ولا تُتابع الفترات الأخرى`;
             if ((m = s.match(/^SMC holds (\d+) different admission dates for ICU requests but the admission module holds only (\d+) period\(s\)$/)))
                 return `يوجد على المجالس الطبية ${m[1]} تواريخ دخول مختلفة لطلبات العناية بينما النظام يحمل ${m[2]} فترة فقط`;
             return s;
