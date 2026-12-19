@@ -46,6 +46,8 @@
         tab: 'overview', size: 25, loading: false, overview: null, proof: null, stats: null,
         diffs: { page: 0, site: '', ex: 'un', klass: '', q: '', sort: 'dash_total.desc', rows: [], total: 0 },
         look: { q: '', page: 0, data: null },
+        dups: { page: 0, from: new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10), to: new Date().toISOString().slice(0, 10), klass: '', state: 'open', cat: '', q: '', rows: [], total: 0, excess: 0, by: {} },
+        rules: { page: 0, state: 'unreviewed', flag: '', q: '', rows: [], total: 0 },
         notes: { page: 0, kind: '', flag: '', state: 'unreviewed', q: '', from: '', to: '', changed: false, sort: 'main_date.desc', rows: [], total: 0, sel: new Set() },
     };
 
@@ -69,7 +71,7 @@
   <div id="sfiMain"></div>
   <div id="sfiModal" class="hidden fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"></div>
 </div>`;
-    const TABS = [['overview', 'نظرة عامة'], ['diffs', 'الفروقات مع اللوحة'], ['lookup', 'بحث عن فاتورة'], ['notes', 'مراجعة الملاحظات']];
+    const TABS = [['overview', 'نظرة عامة'], ['diffs', 'الفروقات مع اللوحة'], ['lookup', 'بحث عن فاتورة'], ['notes', 'مراجعة الملاحظات'], ['rules', 'قواعد الملاحظات'], ['dups', 'تكرار الفوترة']];
 
     function ensureSection() {
         let sec = $(SECTION_ID);
@@ -263,18 +265,98 @@
         catch (e) { toast(errText(e), 'error'); }
     }
 
+    /* ─── 5. notes rules: decide once for a whole family of notes ─── */
+    const RULE_TXT = { ignore: 'ليست تواريخ صرف (جرعات/تكرار)', dates: 'هي تواريخ صرف' };
+    async function loadRules() {
+        const R = S.rules;
+        try {
+            const r = await rpc('sfi_notes_shapes', { p_state: R.state, p_flag: R.flag || null, p_q: R.q || null, p_limit: S.size, p_offset: R.page * S.size });
+            R.rows = r.rows || []; R.total = r.total || 0;
+        } catch (e) { toast(errText(e), 'error'); }
+        renderRules();
+    }
+    function renderRules() {
+        const R = S.rules, can = canOverride(), pages = Math.max(1, Math.ceil(R.total / S.size));
+        const sel = (id, opts, v) => `<select id="${id}" data-act="rfilter" class="border rounded px-2 py-1 text-sm">${opts.map(([k, l]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+        const btn = (i, a, txt, extra) => `<button data-act="rrule" data-i="${i}" data-action="${a}" class="px-2 py-1 text-xs border rounded ${extra || ''}">${txt}</button>`;
+        const rows = R.rows.map((r, i) => `<tr class="border-t align-top">
+            <td class="p-2 text-xs" dir="auto" style="max-width:300px;white-space:pre-wrap"><div class="font-mono text-gray-500">${esc(r.shape)}</div>${(r.examples || []).slice(0, 3).map(x => `<div class="text-gray-800">${esc(String(x).replace(/_x000D_/g, ' ').slice(0, 120))}</div>`).join('')}</td>
+            <td class="p-2">${fmt(r.lines)}<div class="text-xs text-gray-500">${fmt(r.receipts)} إيصال</div></td><td class="p-2" dir="ltr">${money(r.value)}</td>
+            <td class="p-2">${(r.flags || []).map(f => badge(FLAGS[f] || f, 'bg-amber-100 text-amber-800')).join(' ')}</td>
+            <td class="p-2">${r.rule ? badge(RULE_TXT[r.rule] || r.rule, 'bg-indigo-100 text-indigo-800') : '<span class="text-gray-400">—</span>'}</td>
+            <td class="p-2 whitespace-nowrap">${can ? btn(i, 'dates', RULE_TXT.dates) + ' ' + btn(i, 'ignore', RULE_TXT.ignore) + (r.rule ? ' ' + btn(i, '', 'إلغاء القاعدة', 'text-rose-700') : '') : ''}</td></tr>`).join('');
+        $('sfiMain').innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3">
+          <div class="text-sm text-gray-600">كل صف يمثل <b>عائلة</b> ملاحظات لها نفس الشكل (الأرقام تُكتب #). القرار يُطبَّق على كل الأسطر الحالية والمستقبلية بعد المزامنة الليلية، وتصحيح السطر الفردي يسبقه.</div>
+          <div class="flex flex-wrap gap-2 items-center">${sel('sfiRState', [['unreviewed', 'غير مراجع'], ['', 'الكل']], R.state)}${sel('sfiRFlag', [['', 'كل التنبيهات'], ...Object.entries(FLAGS)], R.flag)}
+            <input id="sfiRQ" data-act="rfilter" value="${esc(R.q)}" placeholder="بحث في نص الملاحظة" class="border rounded px-2 py-1 text-sm"><span class="text-sm text-gray-500">${fmt(R.total)} عائلة</span></div>
+          <div class="overflow-x-auto"><table class="w-full text-sm text-right"><thead><tr class="bg-gray-100"><th class="p-2">الشكل وأمثلة</th><th class="p-2">أسطر</th><th class="p-2">القيمة</th><th class="p-2">تنبيهات</th><th class="p-2">القاعدة</th><th class="p-2"></th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="6" class="p-4 text-gray-500">لا نتائج.</td></tr>'}</tbody></table></div>
+          <div class="flex gap-2 items-center"><button data-act="rpage" data-d="-1" class="px-2 border rounded">السابق</button><span class="text-sm">${R.page + 1} / ${pages}</span><button data-act="rpage" data-d="1" class="px-2 border rounded">التالي</button></div></div>`;
+    }
+    async function setRule(i, action) {
+        const r = S.rules.rows[i]; if (!r) return;
+        const msg = action ? `قاعدة «${RULE_TXT[action]}» على ${fmt(r.lines)} سطر في ${fmt(r.receipts)} إيصال (${money(r.value)} ج).\nستُعاد قراءة الإيصالات القابلة للتعديل في المزامنة الليلية (النهائية لا تُقرأ من جديد).\nمتابعة؟` : 'إلغاء هذه القاعدة؟';
+        if (!global.confirm(msg)) return;
+        try { await rpc('sfi_rule_set', { p_shape: r.shape, p_action: action || null, p_comment: null }); toast('تم حفظ القاعدة', 'success'); loadRules(); }
+        catch (e) { toast(errText(e), 'error'); }
+    }
+
+    /* ─── 6. duplicate billing: same patient + item + service date on more than one line ─── */
+    const DUP_CLASS = { same_decree: ['نفس القرار — إيصالات مختلفة', 'bg-rose-100 text-rose-800'], cross_decree: ['قرارات مختلفة', 'bg-amber-100 text-amber-800'], same_receipt: ['نفس الإيصال', 'bg-gray-100 text-gray-700'] };
+    async function loadDups() {
+        const U = S.dups;
+        try {
+            const r = await rpc('sfi_dup_groups', { p_from: U.from, p_to: U.to, p_class: U.klass, p_state: U.state, p_cat: U.cat, p_q: U.q, p_limit: S.size, p_offset: U.page * S.size });
+            U.rows = r.rows || []; U.total = r.total || 0; U.excess = r.excess_total || 0; U.by = r.by_class || {};
+        } catch (e) { toast(errText(e), 'error'); }
+        renderDups();
+    }
+    function renderDups() {
+        const U = S.dups, can = canReview(), pages = Math.max(1, Math.ceil(U.total / S.size));
+        const sel = (id, opts, v) => `<select id="${id}" data-act="ufilter" class="border rounded px-2 py-1 text-sm">${opts.map(([k, l]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+        const kpi = (t, v) => `<div class="bg-gray-50 rounded-lg p-3"><div class="text-xs text-gray-500">${t}</div><div class="text-lg font-bold" dir="ltr">${v}</div></div>`;
+        const btn = (k, st, txt, cls) => `<button data-act="ureview" data-key="${esc(k)}" data-state="${st}" class="px-2 py-0.5 text-xs border rounded ${cls || ''}">${txt}</button>`;
+        const rows = U.rows.map(r => {
+            const c = DUP_CLASS[r.klass] || [r.klass, 'bg-gray-100'];
+            const mem = (r.members || []).map(m => `<div class="text-xs whitespace-nowrap"><a href="#" data-act="gotolook" data-q="${esc(m.receipt_id)}" class="text-indigo-700 underline" dir="ltr">${esc(m.receipt_id)}</a> · قرار ${esc(m.decree || '—')} · ${esc(m.status || '—')} · كمية ${fmt(m.quantity ?? m.qty)} · <span dir="ltr">${money(m.value)}</span>${m.site === 'old' ? ' · قديم' : ''}</div>`).join('');
+            return `<tr class="border-t align-top"><td class="p-2"><a href="#" data-act="gotolook" data-q="${esc(r.patient_id)}" class="text-indigo-700 underline" dir="ltr">${esc(r.patient_id)}</a></td>
+              <td class="p-2 text-xs" style="max-width:240px">${esc(r.item)}</td><td class="p-2" dir="ltr">${esc(day(r.service_date))}</td><td class="p-2">${badge(c[0], c[1])}${r.state ? '<div class="mt-1">' + badge(r.state === 'legit' ? 'سليم' : 'تكرار مؤكد', r.state === 'legit' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-200 text-rose-900') + '</div>' : ''}</td>
+              <td class="p-2" dir="ltr">${fmt(r.pieces)} / ${fmt(r.receipts)}</td><td class="p-2" dir="ltr">${money(r.total)}</td><td class="p-2 font-bold" dir="ltr">${money(r.excess)}</td><td class="p-2">${mem}</td>
+              <td class="p-2 whitespace-nowrap">${can ? btn(r.key, 'legit', 'سليم (مبرر)', 'text-emerald-700') + ' ' + btn(r.key, 'confirmed', 'تكرار مؤكد', 'text-rose-700') + (r.state ? ' ' + btn(r.key, '', 'إلغاء') : '') : ''}</td></tr>`;
+        }).join('');
+        const by = k => (U.by[k] ? `${fmt(U.by[k].groups)} · ${money(U.by[k].excess)}` : '0');
+        $('sfiMain').innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3">
+          <div class="text-sm text-gray-600">نفس المريض + نفس الصنف + نفس تاريخ الصرف على أكثر من سطر. «الفائض» = إجمالي المجموعة ناقص أغلى سطر (المبلغ المعرّض للخطر إذا كان سطر واحد فقط سليمًا). الأسطر المحذوفة لا تُحسب.</div>
+          <div class="flex flex-wrap gap-2 items-center">من <input type="date" id="sfiUFrom" data-act="ufilter" value="${esc(U.from)}" class="border rounded px-2 py-1 text-sm"> إلى <input type="date" id="sfiUTo" data-act="ufilter" value="${esc(U.to)}" class="border rounded px-2 py-1 text-sm">
+            ${sel('sfiUClass', [['', 'تكرار حقيقي محتمل (نفس القرار + قرارات مختلفة)'], ['same_decree', 'نفس القرار فقط'], ['cross_decree', 'قرارات مختلفة فقط'], ['same_receipt', 'داخل نفس الإيصال'], ['all', 'الكل']], U.klass)}
+            ${sel('sfiUState', [['open', 'غير مراجع'], ['confirmed', 'تكرار مؤكد'], ['legit', 'سليم'], ['all', 'الكل']], U.state)}${sel('sfiUCat', [['', 'دواء وخدمات'], ['drug', 'أدوية'], ['service', 'خدمات']], U.cat)}
+            <input id="sfiUQ" data-act="ufilter" value="${esc(U.q)}" placeholder="مريض / إيصال / قرار / صنف" class="border rounded px-2 py-1 text-sm"></div>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-2">${kpi('مجموعات مكررة', fmt(U.total))}${kpi('الفائض المعرّض للخطر', money(U.excess))}${kpi('نفس القرار', by('same_decree'))}${kpi('قرارات مختلفة', by('cross_decree'))}</div>
+          <div class="overflow-x-auto"><table class="w-full text-sm text-right"><thead><tr class="bg-gray-100"><th class="p-2">المريض</th><th class="p-2">الصنف</th><th class="p-2">تاريخ الصرف</th><th class="p-2">النوع</th><th class="p-2">أسطر / إيصالات</th><th class="p-2">الإجمالي</th><th class="p-2">الفائض</th><th class="p-2">الأسطر</th><th class="p-2"></th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="9" class="p-4 text-gray-500">لا نتائج في هذه الفترة.</td></tr>'}</tbody></table></div>
+          <div class="flex gap-2 items-center"><button data-act="upage" data-d="-1" class="px-2 border rounded">السابق</button><span class="text-sm">${U.page + 1} / ${pages}</span><button data-act="upage" data-d="1" class="px-2 border rounded">التالي</button></div></div>`;
+    }
+    async function reviewDup(key, state) {
+        try { await rpc('sfi_dup_review', { p_keys: [key], p_state: state || null, p_note: null }); toast('تم الحفظ', 'success'); loadDups(); }
+        catch (e) { toast(errText(e), 'error'); }
+    }
+
     /* ─── events ─── */
     function go(tab) {
         S.tab = tab; renderTabs();
-        if (tab === 'overview') loadOverview(); else if (tab === 'diffs') loadDiffs(); else if (tab === 'lookup') renderLookup(); else loadNotes();
+        if (tab === 'overview') loadOverview(); else if (tab === 'diffs') loadDiffs(); else if (tab === 'lookup') renderLookup(); else if (tab === 'rules') loadRules(); else if (tab === 'dups') loadDups(); else loadNotes();
     }
     function wire(sec) {
         sec.addEventListener('click', ev => {
             const t = ev.target.closest('[data-act]'); if (!t) return; const a = t.dataset.act;
-            if (['dfilter', 'nfilter', 'size', 'nsel'].includes(a) && t.tagName !== 'BUTTON' && ev.type === 'click' && t.tagName !== 'A') return;   // inputs act on change
+            if (['dfilter', 'nfilter', 'rfilter', 'ufilter', 'size', 'nsel'].includes(a) && t.tagName !== 'BUTTON' && ev.type === 'click' && t.tagName !== 'A') return;   // inputs act on change
             if (a === 'tab') go(t.dataset.tab);
             else if (a === 'proof') runProof();
             else if (a === 'dpage') { S.diffs.page = Math.max(0, S.diffs.page + Number(t.dataset.d)); loadDiffs(); }
+            else if (a === 'upage') { S.dups.page = Math.max(0, S.dups.page + Number(t.dataset.d)); loadDups(); }
+            else if (a === 'ureview') reviewDup(t.dataset.key, t.dataset.state);
+            else if (a === 'rpage') { S.rules.page = Math.max(0, S.rules.page + Number(t.dataset.d)); loadRules(); }
+            else if (a === 'rrule') setRule(Number(t.dataset.i), t.dataset.action);
             else if (a === 'npage') { S.notes.page = Math.max(0, S.notes.page + Number(t.dataset.d)); loadNotes(); }
             else if (a === 'lpage') { S.look.page = Math.max(0, S.look.page + Number(t.dataset.d)); doLookup(); }
             else if (a === 'lookup') { S.look.q = $('sfiLQ').value; S.look.page = 0; doLookup(); }
@@ -290,9 +372,11 @@
         });
         sec.addEventListener('change', ev => {
             const t = ev.target.closest('[data-act]'); if (!t) return; const a = t.dataset.act;
-            if (a === 'size') { S.size = Number(t.value) || 25; S.diffs.page = S.notes.page = S.look.page = 0; if (S.tab === 'diffs') loadDiffs(); else if (S.tab === 'notes') loadNotes(); else if (S.tab === 'lookup') doLookup(); }
+            if (a === 'size') { S.size = Number(t.value) || 25; S.diffs.page = S.notes.page = S.look.page = S.rules.page = S.dups.page = 0; if (S.tab === 'diffs') loadDiffs(); else if (S.tab === 'notes') loadNotes(); else if (S.tab === 'rules') loadRules(); else if (S.tab === 'dups') loadDups(); else if (S.tab === 'lookup') doLookup(); }
             else if (a === 'dfilter') { const D = S.diffs; D.site = $('sfiDSite').value; D.ex = $('sfiDEx').value; D.klass = $('sfiDClass').value; D.sort = $('sfiDSort').value; D.q = $('sfiDQ').value; D.page = 0; loadDiffs(); }
             else if (a === 'nfilter') { const N = S.notes; N.kind = $('sfiNKind').value; N.flag = $('sfiNFlag').value; N.state = $('sfiNState').value; N.sort = $('sfiNSort').value; N.from = $('sfiNFrom').value; N.to = $('sfiNTo').value; N.q = $('sfiNQ').value; N.page = 0; loadNotes(); }
+            else if (a === 'ufilter') { const U = S.dups; U.from = $('sfiUFrom').value || U.from; U.to = $('sfiUTo').value || U.to; U.klass = $('sfiUClass').value; U.state = $('sfiUState').value; U.cat = $('sfiUCat').value; U.q = $('sfiUQ').value.trim(); U.page = 0; loadDups(); }
+            else if (a === 'rfilter') { const R = S.rules; R.state = $('sfiRState').value; R.flag = $('sfiRFlag').value; R.q = $('sfiRQ').value; R.page = 0; loadRules(); }
             else if (a === 'nsel') { if (t.checked) S.notes.sel.add(t.dataset.key); else S.notes.sel.delete(t.dataset.key); renderNotes(); }
         });
         sec.addEventListener('keydown', ev => { if (ev.key === 'Enter' && ev.target.id === 'sfiLQ') { S.look.q = ev.target.value; S.look.page = 0; doLookup(); } });

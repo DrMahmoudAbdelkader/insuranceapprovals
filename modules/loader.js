@@ -1191,7 +1191,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
-            ['sfIntegrity',            'modules/sf-integrity.js?v=20261216'],   // bump ?v= when you rebuild it
+            ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
             ['smcLive',                'modules/smc-live-dashboard.js?v=20261219'],
             ['patientFiles',           'modules/patient-files.js'],
