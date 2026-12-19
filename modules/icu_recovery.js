@@ -39,11 +39,20 @@
     /* closed by tolerance: (a) the uncovered balance itself is <= TOL, or (b) amounts were already submitted over other decrees
      * (proposed / recovered) and what is still unrecovered is <= TOL. Cases whose decrees could not be read are never auto-closed. */
     function closedBy(c) {
-        if (!c || ['verification_error', 'incomplete_read'].includes(c.recovery_status) || c.manual_status === 'closed') return null;
+        if (!c || ['verification_error', 'incomplete_read'].includes(c.recovery_status)) return null;
         if (num(c.uncovered_value) <= TOL()) return 'small';
         if (num(c.proposed) + num(c.recovered) > 0 && num(c.unrecovered) <= TOL()) return 'claimed';
         return null;
     }
+    const decState = d => !d ? 'unknown' : d.unreachable ? 'dead' : /م[فق]توح/.test(d.expired_text || '') ? 'open' : /مغلق/.test(d.expired_text || '') ? 'closed' : 'unknown';
+    const DEC = { open: ['مفتوح - فوتر مباشرة', 'bg-emerald-600 text-white'], closed: ['مغلق - بانتظار فتح القرار', 'bg-amber-500 text-white'], unknown: ['حالة القرار غير مقروءة', 'bg-gray-300 text-gray-800'], dead: ['غير متاح', 'bg-orange-500 text-white'] };
+    const decBadge = d => { const s = decState(d); return `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${DEC[s][1]}">${DEC[s][0]}</span>`; };
+    const ACT = { open: 'فوتر الآن', closed: 'انتظر فتح القرار ثم فوتر', unknown: 'تحقق من حالة القرار', dead: 'القرار غير متاح' };
+    // what still has to be billed for a case: its active allocations with an unbilled rest. Closed-by-tolerance cases are not listed (a remainder <= 100 is ignored).
+    const toBillOf = c => closedBy(c) ? [] : D.allocs.filter(a => Number(a.admission_id) === Number(c.admission_id) && a.state === 'active').map(a => {
+        const d = D.decrees.find(x => x.decree_number === a.decree_number && x.patient_nid === a.patient_nid) || {};
+        return { a, d, left: Math.max(0, num(a.proposed - linked(l => l.allocation_id === a.id))), st: decState(d) };
+    }).filter(x => x.left > 0);
     const effStatus = c => { const k = closedBy(c); return k ? 'closed_' + k : c.recovery_status; };
     const headers = extra => Object.assign({}, window.getHeaders ? window.getHeaders() : {}, extra || {});
     async function fetchAll(table, filters, order) {
@@ -107,6 +116,7 @@
             <select id="irrPortal" class="${inp}"><option value="">كل الحسابات</option><option value="new">الحساب الجديد</option><option value="old">الحساب القديم</option></select>
             <label>خروج من<br><input type="date" id="irrFrom" class="${inp}"></label><label>إلى<br><input type="date" id="irrTo" class="${inp}"></label>
             <label>فاتورة (قرار) من<br><input type="date" id="irrRFrom" class="${inp}"></label><label>إلى<br><input type="date" id="irrRTo" class="${inp}"></label>
+            <select id="irrDec" class="${inp}"><option value="">كل حالات قرار الفوترة</option><option value="open">لديه فوترة على قرار مفتوح (مباشرة)</option><option value="closed">بانتظار فتح القرار (مغلق)</option><option value="unknown">حالة القرار غير مقروءة</option></select>
             <input type="number" id="irrMin" class="${inp} w-32" placeholder="أقل متبقي">
             <select id="irrSort" class="${inp}"><option value="unrecovered">الأعلى متبقياً</option><option value="check_out_date">أقدم خروج</option><option value="patient_name">اسم المريض</option><option value="recovery_status">الحالة</option><option value="other_available">الأعلى رصيداً متاحاً</option></select>
           </div><div id="irrTable" class="overflow-x-auto"></div>`;
@@ -125,6 +135,7 @@
             if (from && d10(c.check_out_date) < from) return false;
             if (to && d10(c.check_out_date) > to) return false;
             if (num(c.unrecovered) < min) return false;
+            if (v('irrDec') && !toBillOf(c).some(x => x.st === v('irrDec'))) return false;
             if ((rf || rt) && !D.receipts.some(r => r.patient_nid === c.patient_nid && (!rf || cairoDay(r.registered_at) >= rf) && (!rt || cairoDay(r.registered_at) <= rt))) return false;
             return true;
         }).sort((a, b) => ['unrecovered', 'other_available'].includes(key) ? num(b[key]) - num(a[key]) : String(key === 'recovery_status' ? effStatus(a) : a[key]).localeCompare(String(key === 'recovery_status' ? effStatus(b) : b[key]), 'ar'));
@@ -137,6 +148,7 @@
         return [['حالات متقادمة', outdated.length], ['رصيد متقادم غير مغطى', money(sum(outdated, c => c.uncovered_value))],
             ['أرصدة متاحة بقرارات أخرى', money(sum(perPatient, x => x))], ['استرداد مقترح (نشط)', money(sum(live, c => c.proposed))],
             ['مُسترد فعلياً', money(sum(list, c => c.recovered))], ['غير مُسترد', money(sum(live, c => c.unrecovered))], ['مغلقة (متبقي ≤ 100)', list.length - live.length],
+            ...['open', 'closed', 'unknown'].map(k => { const t = list.flatMap(toBillOf).filter(x => x.st === k); return [k === 'open' ? 'للفوترة الآن (قرار مفتوح)' : k === 'closed' ? 'بانتظار فتح القرار (مغلق)' : 'قرار غير مقروء الحالة', `${t.length} · ${money(sum(t, x => x.left))}`]; }),
             ['بانتظار الفحص', n('pending_investigation')], ['فحص غير مكتمل', n('incomplete_read')], ['لا يوجد رصيد بالقرارات', n('no_balance')], ['بانتظار التوزيع', n('pending_allocation')], ['بانتظار الفوترة', n('pending_billing')],
             ['مُسترد جزئياً', n('partially_recovered') + n('billed_other_partial')], ['مُسترد بالكامل', n('fully_recovered')],
             ['حالات بها فرق مطابقة', list.filter(c => c.discrepancies > 0).length]];
@@ -166,14 +178,14 @@
         return `<div class="flex flex-wrap gap-3 mb-2">${canAllocate(c) ? btn('توزيع استرداد', `irrAllocate(${c.admission_id})`, 'bg-teal-600 text-white') : ''}
             <span>ICU تحت قرارات لم تُفوتر: <b>${money(c.icu_awaiting_billing)}</b></span>
             ${num(c.unreachable_excluded) > 0 ? `<span class="text-orange-700 font-semibold">⚠ ${c.unreachable_decrees} قرار عناية غير متاح (برتقالي) — مستبعد ${money(c.unreachable_excluded)} من التغطية</span>` : ''}<span>آخر فحص كامل: ${cairoDay(c.last_complete_at) || '—'}</span></div>
-          ${allocs.map(a => { const done = linked(l => l.allocation_id === a.id); return `<div class="border rounded p-2 mb-1 bg-white">قرار <b>${esc(a.decree_number)}</b> — مقترح ${money(a.proposed)} — فعلي ${money(done)} — ${esc(a.created_by_name)} ${cairoDay(a.created_at)}
+          ${allocs.map(a => { const done = linked(l => l.allocation_id === a.id); return `<div class="border rounded p-2 mb-1 bg-white">قرار <b>${esc(a.decree_number)}</b> ${a.state === 'active' ? decBadge(D.decrees.find(x => x.decree_number === a.decree_number && x.patient_nid === a.patient_nid)) : ''} — مقترح ${money(a.proposed)} — فعلي ${money(done)} — ${esc(a.created_by_name)} ${cairoDay(a.created_at)}
               ${a.state === 'active' && deadSet.has(a.decree_number) ? '<span class="text-orange-700 font-semibold">⚠ القرار غير متاح — لن تصدر عليه فواتير ولا يُحجز منه رصيد؛ ألغِ المتبقي ووزّع على قرار آخر</span> ' : ''}
               ${a.state === 'active' ? (deadSet.has(a.decree_number) ? '' : btn('تعديل', `irrAmend(${a.id})`) + ' ') + btn('إنهاء/إلغاء المتبقي', `irrRelease(${a.id})`, 'text-red-600') : `(منتهي: ${esc(a.release_reason)})`}</div>`; }).join('')}
           ${dec.length ? dec.map(d => {
               const recs = D.receipts.filter(r => r.decree_number === d.decree_number);
               const icu = D.icu.has(d.decree_number);
               return `<div class="${d.unreachable ? 'border-2 border-orange-400 bg-orange-50' : 'border bg-white'} rounded-lg p-2 mb-2"><div><b>${esc(d.decree_number)}</b> ${d10(d.decree_date)} — القيمة ${money(d.decree_value)} — المتبقي ${d.unreachable ? `<span class="line-through text-gray-400">${money(d.value_left)}</span> <b class="text-orange-700">مستبعد</b>` : `<b>${money(d.value_left)}</b>`} — ${esc(d.expired_text)} ${esc(d.status_text)} <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${(d.portals || []).includes('new') ? 'bg-sky-100 text-sky-800' : 'bg-violet-100 text-violet-800'}">${portalName(d)}</span>
-                ${d.unreachable ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-500 text-white">قرار غير متاح</span>' : ''}
+                ${decBadge(d)}
                 ${icu ? '<span class="text-teal-700">(قرار عناية - محتسب في التغطية)</span>' : ''} ${d.deceased_on ? `<span class="text-red-600">تاريخ وفاة ${d10(d.deceased_on)}</span>` : ''}
                 ${num(d.reconcile_diff) ? `<span class="text-red-600">⚠ فرق مطابقة ${money(d.reconcile_diff)}</span>` : ''} ${d.portal_conflict ? `<span class="text-red-600">⚠ ${esc(d.portal_conflict)}</span>` : ''}</div>
                 ${d.unreachable ? `<div class="text-xs text-orange-900 bg-orange-100 border border-orange-300 rounded p-1 my-1">مظلل باللون البرتقالي على المجالس الطبية (تخطى فترة الصلاحية)${d.unreachable_since ? ' — رُصد ' + cairoDay(d.unreachable_since) : ''}: لا يمكن فتحه ولا الفوترة تحته، لذلك رصيده الظاهر على البوابة مستبعد من الرصيد المتاح ومن التوزيع. الفواتير أدناه آخر ما قُرئ قبل ذلك.</div>` : ''}
@@ -202,6 +214,7 @@
             a => Math.max(0, a.proposed - linked(l => l.allocation_id === a.id))));
         const list = D.decrees.filter(d => d.patient_nid === c.patient_nid && !D.icu.has(d.decree_number) && free(d) > 0
             && !D.allocs.some(a => Number(a.admission_id) === adm && a.decree_number === d.decree_number && a.state === 'active'));
+        list.sort((x, y) => ['open', 'unknown', 'closed'].indexOf(decState(x)) - ['open', 'unknown', 'closed'].indexOf(decState(y)));
         const hiddenDead = D.decrees.filter(d => d.patient_nid === c.patient_nid && d.unreachable && !D.icu.has(d.decree_number));
         closeModal();
         document.body.insertAdjacentHTML('beforeend', `<div id="irrModal" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" dir="rtl">
@@ -210,7 +223,7 @@
             <p class="mb-3">المتاح للتوزيع من رصيد العناية غير المغطى: <b>${money(room)}</b>. المبلغ مقترح فقط ولا يُعد إيراداً قبل صدور فاتورة.</p>
             ${hiddenDead.length ? `<p class="mb-2 text-xs text-orange-800 bg-orange-50 border border-orange-300 rounded p-2">استُبعد ${hiddenDead.length} قرار غير متاح (مظلل باللون البرتقالي — لا يمكن فتحه ولا الفوترة تحته): ${hiddenDead.map(d => esc(d.decree_number) + ' (' + money(d.value_left) + ')').join('، ')}</p>` : ''}
             ${list.map(d => `<div class="flex gap-2 items-center border-b py-2"><input type="checkbox" class="irrPick" data-d="${esc(d.decree_number)}" data-free="${free(d)}">
-              <div class="flex-1"><b>${esc(d.decree_number)}</b> (${portalName(d)}) ${d10(d.decree_date)} ${esc(d.expired_text)} — متاح ${money(free(d))}<div class="text-xs text-gray-500">${esc(d.description)}</div></div>
+              <div class="flex-1"><b>${esc(d.decree_number)}</b> (${portalName(d)}) ${d10(d.decree_date)} ${decBadge(d)} — متاح ${money(free(d))}<div class="text-xs text-gray-500">${esc(d.description)}</div></div>
               <input type="number" step="0.01" min="0" class="irrAmt ${inp} w-32" placeholder="المبلغ"></div>`).join('') || '<p>لا توجد قرارات برصيد متاح.</p>'}
             <div id="irrTotal" class="font-bold my-3"></div>
             <button id="irrOk" disabled class="bg-teal-600 text-white px-4 py-2 rounded-lg disabled:opacity-40">تأكيد وإرسال</button>
@@ -249,20 +262,21 @@
         const sheet = (name, rows) => XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), name);
         // Sheet 1: what the billing staff still has to bill. Built from ALL cases so a screen filter never hides a line.
         const caseOf = a => D.cases.find(c => Number(c.admission_id) === Number(a.admission_id)) || {};
-        const toBill = D.allocs.filter(a => a.state === 'active').map(a => {
+        const toBill = D.allocs.filter(a => a.state === 'active' && !closedBy(caseOf(a))).map(a => {
             const c = caseOf(a), d = D.decrees.find(x => x.decree_number === a.decree_number && x.patient_nid === a.patient_nid) || {};
             const done = linked(l => l.allocation_id === a.id);
             return { 'الرقم القومي': a.patient_nid, 'المريض': c.patient_name, 'رقم القرار': a.decree_number, 'الموقع': portalName(d),
+                'حالة القرار': DEC[decState(d)][0], 'الإجراء': ACT[decState(d)],
                 'المطلوب فوترته الآن': Math.max(0, num(a.proposed - done)), 'القيمة المحددة للتوزيع': num(a.proposed), 'المُفوتر منها': done,
                 'المتبقي بالقرار (على الموقع)': d.value_left, 'وصف القرار': d.description, 'تاريخ القرار': d10(d.decree_date), 'صلاحية القرار': d.expired_text,
                 'دخول العناية': d10(c.check_in_date), 'خروج العناية': d10(c.check_out_date), 'وزعها': a.created_by_name, 'تاريخ التوزيع': cairoDay(a.created_at),
                 'تنبيه': d.unreachable ? 'القرار غير متاح على الموقع - لا يمكن الفوترة عليه' : '' };
-        }).filter(r => r['المطلوب فوترته الآن'] > 0).sort((x, y) => String(x['الرقم القومي']).localeCompare(String(y['الرقم القومي'])));
+        }).filter(r => r['المطلوب فوترته الآن'] > 0).sort((x, y) => ['فوتر الآن', 'تحقق من حالة القرار', 'انتظر فتح القرار ثم فوتر', 'القرار غير متاح'].indexOf(x['الإجراء']) - ['فوتر الآن', 'تحقق من حالة القرار', 'انتظر فتح القرار ثم فوتر', 'القرار غير متاح'].indexOf(y['الإجراء']) || String(x['الرقم القومي']).localeCompare(String(y['الرقم القومي'])));
         const listed = new Set(toBill.map(r => r['الرقم القومي'] + '|' + r['رقم القرار']));
         const rest = D.decrees.filter(d => !listed.has(d.patient_nid + '|' + d.decree_number))
             .sort((x, y) => String(x.patient_nid).localeCompare(String(y.patient_nid))).map(d => ({
                 'الرقم القومي': d.patient_nid, 'المريض': (D.cases.find(c => c.patient_nid === d.patient_nid) || {}).patient_name, 'رقم القرار': d.decree_number,
-                'الموقع': portalName(d), 'المتبقي بالقرار': d.unreachable ? 0 : d.value_left, 'القيمة الأصلية': d.decree_value, 'وصف القرار': d.description,
+                'الموقع': portalName(d), 'حالة القرار': DEC[decState(d)][0], 'المتبقي بالقرار': d.unreachable ? 0 : d.value_left, 'القيمة الأصلية': d.decree_value, 'وصف القرار': d.description,
                 'تاريخ القرار': d10(d.decree_date), 'صلاحية القرار': d.expired_text, 'الحالة': d.status_text,
                 'قرار عناية': D.icu.has(d.decree_number) ? 'نعم' : 'لا', 'غير متاح على الموقع': d.unreachable ? 'نعم' : 'لا' }));
         const billSheet = (name, rows, head) => {
@@ -333,7 +347,7 @@
         load, export: () => exportXlsx().catch(e => toast('❌ فشل التصدير: ' + e.message, 'error')),
         caseOf: adm => byAdm.get(Number(adm)),
         isOutdated: adm => { const c = byAdm.get(Number(adm)); return !!c && c.outdated && c.recovery_status !== 'pending_request' && !closedBy(c); },
-        isClosed: adm => !!closedBy(byAdm.get(Number(adm))), closedBy, effStatus,
+        decState, toBillOf, isClosed: adm => !!closedBy(byAdm.get(Number(adm))), closedBy, effStatus,
     };
     function start() {
         const main = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
