@@ -6,7 +6,10 @@
 (function () {
     'use strict';
     const URL_ = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/';
+    const TOL = () => window.ICU_CLOSE_TOLERANCE || 100;     // a balance of this many EGP or less is ignored: the case is closed
     const STATUS = {
+        closed_small: ['مغلق - المتبقي ≤ 100 ج.م (مُتجاوز عنه)', 'bg-emerald-100 text-emerald-700'],
+        closed_claimed: ['مُطالَب بالكامل ومغلق (المتبقي ≤ 100 ج.م)', 'bg-emerald-100 text-emerald-700'],
         verification_error: ['تعذر التحقق', 'bg-red-100 text-red-700'],
         incomplete_read: ['قراءة القرارات غير مكتملة', 'bg-red-50 text-red-700'],
         no_balance: ['لا يوجد رصيد متبقٍ بالقرارات', 'bg-slate-200 text-slate-700'],
@@ -33,6 +36,15 @@
     let D = { cases: [], decrees: [], receipts: [], allocs: [], links: [], excl: [], icu: new Set() };
     let shown = [], open = new Set(), byAdm = new Map(), loadError = '';
 
+    /* closed by tolerance: (a) the uncovered balance itself is <= TOL, or (b) amounts were already submitted over other decrees
+     * (proposed / recovered) and what is still unrecovered is <= TOL. Cases whose decrees could not be read are never auto-closed. */
+    function closedBy(c) {
+        if (!c || ['verification_error', 'incomplete_read'].includes(c.recovery_status) || c.manual_status === 'closed') return null;
+        if (num(c.uncovered_value) <= TOL()) return 'small';
+        if (num(c.proposed) + num(c.recovered) > 0 && num(c.unrecovered) <= TOL()) return 'claimed';
+        return null;
+    }
+    const effStatus = c => { const k = closedBy(c); return k ? 'closed_' + k : c.recovery_status; };
     const headers = extra => Object.assign({}, window.getHeaders ? window.getHeaders() : {}, extra || {});
     async function fetchAll(table, filters, order) {
         const out = [];
@@ -108,22 +120,23 @@
         return D.cases.filter(c => {
             const dec = D.decrees.filter(d => d.patient_nid === c.patient_nid);
             if (q && !`${c.patient_name} ${c.patient_nid} ${dec.map(d => d.decree_number).join(' ')}`.toLowerCase().includes(q)) return false;
-            if (st && c.recovery_status !== st) return false;
+            if (st && effStatus(c) !== st) return false;
             if (po && !dec.some(d => (d.portals || []).includes(po))) return false;
             if (from && d10(c.check_out_date) < from) return false;
             if (to && d10(c.check_out_date) > to) return false;
             if (num(c.unrecovered) < min) return false;
             if ((rf || rt) && !D.receipts.some(r => r.patient_nid === c.patient_nid && (!rf || cairoDay(r.registered_at) >= rf) && (!rt || cairoDay(r.registered_at) <= rt))) return false;
             return true;
-        }).sort((a, b) => ['unrecovered', 'other_available'].includes(key) ? num(b[key]) - num(a[key]) : String(a[key]).localeCompare(String(b[key]), 'ar'));
+        }).sort((a, b) => ['unrecovered', 'other_available'].includes(key) ? num(b[key]) - num(a[key]) : String(key === 'recovery_status' ? effStatus(a) : a[key]).localeCompare(String(key === 'recovery_status' ? effStatus(b) : b[key]), 'ar'));
     }
     function cards(list) {
-        const n = s => list.filter(c => c.recovery_status === s).length;
-        const outdated = list.filter(c => c.outdated && c.recovery_status !== 'pending_request');
-        const perPatient = [...new Map(list.map(c => [c.patient_nid, c.other_available])).values()];
+        const n = s => list.filter(c => effStatus(c) === s).length;
+        const outdated = list.filter(c => c.outdated && c.recovery_status !== 'pending_request' && !closedBy(c));
+        const live = list.filter(c => !closedBy(c));       // the ignored remainder of closed cases is left out of every sum
+        const perPatient = [...new Map(live.map(c => [c.patient_nid, c.other_available])).values()];
         return [['حالات متقادمة', outdated.length], ['رصيد متقادم غير مغطى', money(sum(outdated, c => c.uncovered_value))],
-            ['أرصدة متاحة بقرارات أخرى', money(sum(perPatient, x => x))], ['استرداد مقترح (نشط)', money(sum(list, c => c.proposed))],
-            ['مُسترد فعلياً', money(sum(list, c => c.recovered))], ['غير مُسترد', money(sum(list, c => c.unrecovered))],
+            ['أرصدة متاحة بقرارات أخرى', money(sum(perPatient, x => x))], ['استرداد مقترح (نشط)', money(sum(live, c => c.proposed))],
+            ['مُسترد فعلياً', money(sum(list, c => c.recovered))], ['غير مُسترد', money(sum(live, c => c.unrecovered))], ['مغلقة (متبقي ≤ 100)', list.length - live.length],
             ['بانتظار الفحص', n('pending_investigation')], ['فحص غير مكتمل', n('incomplete_read')], ['لا يوجد رصيد بالقرارات', n('no_balance')], ['بانتظار التوزيع', n('pending_allocation')], ['بانتظار الفوترة', n('pending_billing')],
             ['مُسترد جزئياً', n('partially_recovered') + n('billed_other_partial')], ['مُسترد بالكامل', n('fully_recovered')],
             ['حالات بها فرق مطابقة', list.filter(c => c.discrepancies > 0).length]];
@@ -135,16 +148,16 @@
         if (loadError) { $('irrTable').innerHTML = `<div class="text-red-600 text-sm py-6 text-center">تعذر التحميل: ${esc(loadError)}</div>`; return; }
         const heads = ['المريض', 'الدخول / الخروج', 'فاتورة العناية', 'مغطى بقرارات العناية', 'مُفوتر عليها', 'غير مغطى', 'متاح بقرارات أخرى', 'مقترح', 'مُسترد فعلياً', 'غير مُسترد', 'الحالة'];
         $('irrTable').innerHTML = shown.length ? `<table class="w-full text-xs text-right"><thead class="bg-gray-100"><tr>${heads.map(h => `<th class="p-2">${h}</th>`).join('')}</tr></thead><tbody>${shown.map(c => {
-            const s = STATUS[c.recovery_status] || [c.recovery_status, ''];
+            const s = STATUS[effStatus(c)] || [effStatus(c), ''], cb = closedBy(c);
             const warn = (!c.new_ok || !c.old_ok) && c.last_attempt_at ? `<div class="text-red-600" title="${esc(c.scan_note)}">⚠ فحص غير مكتمل</div>` : '';
             return `<tr class="border-b cursor-pointer hover:bg-slate-50" onclick="irrToggle(${c.admission_id})">
               <td class="p-2"><b>${esc(c.patient_name)}</b>${c.manual_status === 'closed' ? ' <span class="px-1.5 rounded bg-gray-200 text-gray-700">مغلقة يدوياً</span>' : ''}<div class="font-mono">${esc(c.patient_nid)}</div></td><td class="p-2">${d10(c.check_in_date)}<br>${d10(c.check_out_date)}</td>
               ${[c.bill_total, c.covered_value, c.billed_value, c.uncovered_value, c.other_available, c.proposed, c.recovered, c.unrecovered].map(v => `<td class="p-2">${money(v)}</td>`).join('')}
-              <td class="p-2"><span class="px-2 py-0.5 rounded-full ${s[1]}">${s[0]}</span>${c.recovery_status === 'verification_error' ? `<div class="text-gray-500">${c.check_ok ? 'قرار عناية لم تُقرأ قيمته' : 'آخر مراجعة للإقامة بها أخطاء قراءة'}</div>` : ''}${c.recovery_status === 'incomplete_read' ? `<div class="text-gray-500">${esc(c.scan_note)}</div>` : ''}${warn}</td></tr>${open.has(Number(c.admission_id)) ? `<tr><td colspan="11" class="p-3 bg-slate-50">${details(c)}</td></tr>` : ''}`;
+              <td class="p-2"><span class="px-2 py-0.5 rounded-full ${s[1]}">${s[0]}</span>${cb ? `<div class="text-gray-500">المتبقي المُتجاوز عنه: ${money(cb === 'small' ? c.uncovered_value : c.unrecovered)}</div>` : ''}${c.recovery_status === 'verification_error' ? `<div class="text-gray-500">${c.check_ok ? 'قرار عناية لم تُقرأ قيمته' : 'آخر مراجعة للإقامة بها أخطاء قراءة'}</div>` : ''}${c.recovery_status === 'incomplete_read' ? `<div class="text-gray-500">${esc(c.scan_note)}</div>` : ''}${warn}</td></tr>${open.has(Number(c.admission_id)) ? `<tr><td colspan="11" class="p-3 bg-slate-50">${details(c)}</td></tr>` : ''}`;
         }).join('')}</tbody></table>` : '<div class="text-center text-gray-400 py-10 text-sm">لا توجد حالات</div>';
     }
     const linked = f => sum(D.links.filter(f), l => l.amount);
-    const canAllocate = c => c.outdated && !['verification_error', 'pending_request', 'fully_recovered', 'no_balance'].includes(c.recovery_status);
+    const canAllocate = c => c.outdated && !closedBy(c) && !['verification_error', 'pending_request', 'fully_recovered', 'no_balance'].includes(c.recovery_status);
     function details(c) {
         const allocs = D.allocs.filter(a => Number(a.admission_id) === Number(c.admission_id));
         const dec = D.decrees.filter(d => d.patient_nid === c.patient_nid).sort((a, b) => String(b.decree_date).localeCompare(String(a.decree_date)));
@@ -263,7 +276,7 @@
         sheet('الحالات', shown.map(c => ({ 'المريض': c.patient_name, 'الرقم القومي': c.patient_nid, 'الدخول': d10(c.check_in_date), 'الخروج': d10(c.check_out_date),
             'فاتورة العناية': num(c.bill_total), 'قيمة قرارات العناية': num(c.decree_total), 'المغطى': num(c.covered_value), 'المُفوتر على قرارات العناية': num(c.billed_value),
             'قرارات عناية بانتظار الفوترة': num(c.icu_awaiting_billing), 'غير مغطى': num(c.uncovered_value), 'مقترح': num(c.proposed), 'مُسترد': num(c.recovered),
-            'منه معتمد': num(c.recovered_approved), 'غير مُسترد': num(c.unrecovered), 'الحالة': (STATUS[c.recovery_status] || [c.recovery_status])[0],
+            'منه معتمد': num(c.recovered_approved), 'غير مُسترد': num(c.unrecovered), 'الحالة': (STATUS[effStatus(c)] || [effStatus(c)])[0],
             'فحص الحساب الجديد': c.new_ok ? 'مكتمل' : 'غير مكتمل', 'فحص الحساب القديم': c.old_ok ? 'مكتمل' : 'غير مكتمل', 'فروق مطابقة': c.discrepancies,
             'قرارات عناية غير متاحة': c.unreachable_decrees, 'مستبعد لعدم إتاحة القرار': num(c.unreachable_excluded) })));
         sheet('القرارات', D.decrees.filter(d => nids.has(d.patient_nid)).map(d => ({ 'الرقم القومي': d.patient_nid, 'رقم القرار': d.decree_number, 'الموقع': portalName(d),
@@ -300,7 +313,7 @@
         if (!landingVisible() || (!force && token === alertToken && Date.now() - alertAt < 60000)) return;
         alertAt = Date.now(); alertToken = token;
         try {
-            const rows = await fetchAll('icu_coverage_alerts_v', '', 'days_elapsed.desc,admission_id');
+            const rows = (await fetchAll('icu_coverage_alerts_v', '', 'days_elapsed.desc,admission_id')).filter(r => num(r.uncovered_value) > TOL());
             const none = rows.filter(r => r.followup === 'no_request'), pend = rows.filter(r => r.followup !== 'no_request');
             const table = list => `<div class="overflow-x-auto"><table class="w-full text-xs text-right bg-white"><thead class="bg-red-50"><tr>${['المريض', 'الرقم القومي', 'الدخول', 'الخروج', 'الفاتورة', 'المغطى', 'غير المغطى', 'تاريخ الخطاب/القرار', 'الأيام', 'آخر حالة طلب', 'المتابعة'].map(h => `<th class="p-2">${h}</th>`).join('')}</tr></thead><tbody>${list.map(r => `<tr class="border-b">
                 <td class="p-2 font-bold">${esc(r.patient_name)}</td><td class="p-2 font-mono">${esc(r.patient_nid)}</td><td class="p-2">${d10(r.check_in_date)}</td><td class="p-2">${d10(r.check_out_date)}</td>
@@ -319,7 +332,8 @@
     window.icuRecovery = {
         load, export: () => exportXlsx().catch(e => toast('❌ فشل التصدير: ' + e.message, 'error')),
         caseOf: adm => byAdm.get(Number(adm)),
-        isOutdated: adm => { const c = byAdm.get(Number(adm)); return !!c && c.outdated && c.recovery_status !== 'pending_request'; },
+        isOutdated: adm => { const c = byAdm.get(Number(adm)); return !!c && c.outdated && c.recovery_status !== 'pending_request' && !closedBy(c); },
+        isClosed: adm => !!closedBy(byAdm.get(Number(adm))), closedBy, effStatus,
     };
     function start() {
         const main = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');

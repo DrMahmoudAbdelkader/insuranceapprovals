@@ -179,12 +179,32 @@
         return r.stage === 'admin_letter' ? 'continuation_request' : r.stage;
     }
     function normDueStage(r) { return r.next_due_stage === 'admin_letter' ? 'continuation_request' : r.next_due_stage; }
+    // A balance of CLOSE_TOL EGP or less is ignored: the stay counts as closed. Both amounts must be known and small:
+    // what is still uncovered by decrees AND what decrees cover but is not billed yet (a real billing task is never hidden).
+    const CLOSE_TOL = window.ICU_CLOSE_TOLERANCE = 100;
+    function closedByTolerance(r) {
+        if (r.manual_status || r.status === 'closed' || r._unchecked) return false;
+        if (r.bill_total == null || r.covered_value == null || r.remaining_to_cover == null) return false;
+        const covered = Number(r.covered_value) || 0;
+        const unbilled = r.billed_value == null ? (covered > 0 ? Infinity : 0) : Math.max(0, covered - Number(r.billed_value));
+        return Number(r.remaining_to_cover) <= CLOSE_TOL && unbilled <= CLOSE_TOL;
+    }
+    window.icuMainTolerance = { closedByTolerance };
     function effective(r, today) {
         if (r.manual_status === 'waived') return 'waived';
         if (r.manual_status === 'closed' || r.status === 'closed') return 'closed';
+        if (closedByTolerance(r) || (window.icuRecovery && window.icuRecovery.isClosed && window.icuRecovery.isClosed(r.admission_id))) return 'closed';
         if (r.next_due_date && r.next_due_date < today) return 'delayed';
         return 'open';
     }
+    // ── lateness hints: only for ACTIVE stays (not closed, not waived, not outdated). An outdated stay gets no action any more.
+    const isOutdatedStay = r => !!(window.icuRecovery && window.icuRecovery.isOutdated(r.admission_id));
+    const ACTION_NOW = {
+        bill_creation: 'أنشئ فاتورة العناية الآن', first_request: 'قدّم طلب القرار الأول الآن', continuation_request: 'قدّم طلب استكمال الآن',
+        cancelled_request: 'قدّم طلباً جديداً الآن (الطلب السابق ملغي)', bill_under_decree: 'فوتر الخدمات تحت القرار الآن',
+    };
+    const actionText = r => ACTION_NOW[normDueStage(r)] || ('نفّذ المرحلة المتأخرة الآن: ' + (STAGE_LABELS[normDueStage(r)] || '—'));
+    const needsActionNow = (r, today) => effective(r, today) === 'delayed' && !isOutdatedStay(r);
     function delayOf(r, today) {
         return effective(r, today) === 'delayed' ? workDaysAfter(r.next_due_date, today) : 0;
     }
@@ -401,7 +421,7 @@
             </div>
         </div>
 
-        <div id="ircSummaryCards" class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5"></div>
+        <div id="ircSummaryCards" class="grid grid-cols-2 md:grid-cols-6 gap-3 mb-5"></div>
 
         <div class="bg-white rounded-2xl shadow overflow-hidden">
             <div class="flex border-b">
@@ -426,10 +446,19 @@
             <div id="ircPanelRecovery" class="p-5 hidden"></div>
 
             <div id="ircPanelStays" class="p-5">
-                <div class="grid grid-cols-1 md:grid-cols-6 gap-3 mb-4">
+                <div class="grid grid-cols-1 md:grid-cols-7 gap-3 mb-4">
                     <div class="md:col-span-2">
                         <label class="block text-xs font-semibold text-gray-600 mb-1">بحث (اسم / رقم قومي / رقم فاتورة)</label>
                         <input id="ircSearch" oninput="ircApplyFilters()" class="${inp}" placeholder="بحث...">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">الترتيب</label>
+                        <select id="ircSort" onchange="ircApplyFilters()" class="${inp}">
+                            <option value="">الأكثر تأخراً أولاً</option>
+                            <option value="unclosed">غير المغلق أولاً</option>
+                            <option value="out_first">غير المغلق المتقادم أولاً</option>
+                            <option value="active_first">غير المغلق غير المتقادم (النشط) أولاً</option>
+                        </select>
                     </div>
                     <div>
                         <label class="block text-xs font-semibold text-gray-600 mb-1">الحالة</label>
@@ -440,6 +469,9 @@
                             <option value="closed">مغلق</option>
                             <option value="waived">متابعة موقوفة</option>
                             <option value="outdated">رصيد متقادم (تجاوز 3 أشهر)</option>
+                            <option value="unclosed">غير مغلق (مفتوح + متأخر)</option>
+                            <option value="active">نشط: غير مغلق وغير متقادم</option>
+                            <option value="action">مطلوب تنفيذه الآن (متأخر ونشط)</option>
                         </select>
                     </div>
                     <div>
@@ -639,7 +671,8 @@
             card(delayed, 'حالات متأخرة', 'red') +
             card(delayDays, 'إجمالي أيام التأخير الجارية', 'amber') +
             card(closed + waived, 'مغلقة / متابعة موقوفة', 'emerald') +
-            card(openBreaches, 'تأخيرات قائمة غير مبرَّرة', 'purple');
+            card(openBreaches, 'تأخيرات قائمة غير مبرَّرة', 'purple') +
+            `<button onclick="ircToggleActionReport()" class="bg-rose-50 border-2 border-rose-400 rounded-xl p-3 text-center hover:bg-rose-100"><div class="text-2xl font-extrabold text-rose-700">${_rows.filter(r => needsActionNow(r, today)).length}</div><div class="text-xs text-rose-700 mt-1 font-semibold">مطلوب تنفيذه الآن - اضغط للتقرير</div></button>`;
     }
 
     /* ─── stays tab ─────────────────────────────────────────────────────────── */
@@ -652,17 +685,24 @@
         const to = document.getElementById('ircTo')?.value || '';
         _filtered = _rows.filter(r => {
             if (q && !`${r.patient_name || ''} ${r.patient_nid || ''} ${r.icu_bill_number || ''}`.toLowerCase().includes(q)) return false;
-            if (st === 'outdated') { if (!(window.icuRecovery && window.icuRecovery.isOutdated(r.admission_id))) return false; }
-            else if (st && effective(r, today) !== st) return false;
+            const ef = effective(r, today), unclosed = ef === 'open' || ef === 'delayed';
+            if (st === 'outdated') { if (!isOutdatedStay(r)) return false; }
+            else if (st === 'unclosed') { if (!unclosed) return false; }
+            else if (st === 'active') { if (!unclosed || isOutdatedStay(r)) return false; }
+            else if (st === 'action') { if (!needsActionNow(r, today)) return false; }
+            else if (st && ef !== st) return false;
             if (sg && normStage(r) !== sg) return false;
             if (from && (!r.check_out_date || r.check_out_date < from)) return false;
             if (to && (!r.check_out_date || r.check_out_date > to)) return false;
             return true;
         });
         // most delayed first, then oldest due date
-        _filtered.sort((a, b) => (delayOf(b, today) - delayOf(a, today)) || String(a.next_due_date || '9999').localeCompare(String(b.next_due_date || '9999')));
+        const mode = document.getElementById('ircSort')?.value || '';
+        const grp = r => { const e = effective(r, today); if (e !== 'open' && e !== 'delayed') return 2; const o = isOutdatedStay(r); return mode === 'out_first' ? (o ? 0 : 1) : mode === 'active_first' ? (o ? 1 : 0) : 0; };
+        _filtered.sort((a, b) => (mode ? grp(a) - grp(b) : 0) || (delayOf(b, today) - delayOf(a, today)) || String(a.next_due_date || '9999').localeCompare(String(b.next_due_date || '9999')));
         _page = 1;
         renderStays();
+        if (_rows.length && document.getElementById('ircSummaryCards')) renderCards();          // the outdated list arrives after the stays: keep the "do now" count in step
     };
 
     function badge(e) {
@@ -763,21 +803,22 @@
                 const e = effective(r, today);
                 const d = delayOf(r, today);
                 const stageTxt = r.manual_status ? (r.manual_status === 'waived' ? 'متابعة موقوفة (إجراء يدوي)' : 'مغلق (إجراء يدوي) - تم التحصيل') : (STAGE_LABELS[normStage(r)] || normStage(r) || '—') + (r._unchecked ? ' (بانتظار مراجعة المجالس الطبية)' : '');
+                const out = isOutdatedStay(r) && (e === 'open' || e === 'delayed'), now = needsActionNow(r, today), tol = e === 'closed' && closedByTolerance(r);
                 const failNote = r.last_check_ok === false ? `<div class="text-xs text-amber-600" title="${esc(r.last_check_note)}">⚠ مراجعة غير مكتملة</div>` : '';
                 return `
-                <tr class="border-b hover:bg-gray-50 ${e === 'delayed' ? 'bg-red-50/40' : ''}">
+                <tr class="border-b hover:bg-gray-50 ${out ? 'bg-orange-100 border-r-4 border-r-orange-500' : now ? 'bg-red-50 border-r-4 border-r-red-500' : ''}">
                     <td class="p-2"><div class="font-semibold">${esc(r.patient_name || '—')}</div><div class="text-xs text-gray-500">${nidBtn(r.patient_nid)}</div>${otherStaysNote(r)}</td>
                     <td class="p-2 whitespace-nowrap">${fmtDate(r.check_in_date)}<br>${fmtDate(r.check_out_date)}</td>
                     <td class="p-2">${r.icu_bill_number ? `${esc(r.icu_bill_number)}<div class="text-xs text-gray-500">${fmtDate(r.bill_created_on)}</div>${r._live ? '<div class="text-[10px] text-teal-600" title="تم تحديثها من بيانات التطبيق الآن، وستُؤكَّد في المراجعة الآلية القادمة">● محدّثة الآن</div>' : ''}` : '<span class="text-red-600 text-xs">لا توجد</span>'}</td>
                     <td class="p-2 text-xs">${esc(SMC_LABELS[r.smc_summary] || '—')}<div class="text-gray-500">${r.requests_count || 0} طلب</div></td>
                     <td class="p-2 text-xs">${esc(stageTxt)}${pendingText(r.admission_id) ? `<div class="text-blue-700">${pendingText(r.admission_id)}</div>` : ''}${failNote}</td>
                     <td class="p-2 whitespace-nowrap text-xs">${r.next_due_date ? `${fmtDate(r.next_due_date)}<div class="text-gray-500">${esc(STAGE_LABELS[normDueStage(r)] || '')}</div>` : '—'}</td>
-                    <td class="p-2 font-bold ${d ? 'text-red-600' : 'text-gray-400'}">${d || '—'}</td>
+                    <td class="p-2 font-bold ${d && !out ? 'text-red-600' : 'text-gray-400'}" ${out && d ? 'title="رصيد متقادم - لا يُنفَّذ إجراء"' : ''}>${d || '—'}${now ? `<div class="mt-1 text-[11px] font-semibold text-white bg-red-600 rounded px-1.5 py-0.5">⚡ ${esc(actionText(r))}</div>` : ''}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.bill_total)}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.covered_value)}</td>
                     <td class="p-2 whitespace-nowrap">${money(r.billed_value)}</td>
                     <td class="p-2 whitespace-nowrap ${Number(r.remaining_to_cover) > 0 ? 'text-amber-700 font-semibold' : ''}">${money(r.remaining_to_cover)}</td>
-                    <td class="p-2">${badge(e)}${window.icuRecovery && window.icuRecovery.isOutdated(r.admission_id) ? '<div class="mt-1"><span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-100 text-orange-700" title="تجاوز 3 أشهر من الخروج وما زال غير مغطى بقرار - راجع تبويب أرصدة متقادمة واسترداد">رصيد متقادم</span></div>' : ''}${r.manual_reason ? `<div class="text-xs text-gray-500 max-w-[10rem]" title="${esc(r.manual_reason)}">${esc(r.manual_by || '')}</div>` : ''}</td>
+                    <td class="p-2">${badge(e)}${tol ? `<div class="text-[10px] text-emerald-700" title="المتبقي ${money(r.remaining_to_cover)} - يُتجاوز عنه">فرق ≤ ${CLOSE_TOL} ج.م</div>` : ''}${out ? '<div class="mt-1"><span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-100 text-orange-700" title="تجاوز 3 أشهر من الخروج وما زال غير مغطى بقرار - راجع تبويب أرصدة متقادمة واسترداد">رصيد متقادم</span></div>' : ''}${r.manual_reason ? `<div class="text-xs text-gray-500 max-w-[10rem]" title="${esc(r.manual_reason)}">${esc(r.manual_by || '')}</div>` : ''}</td>
                     <td class="p-2 whitespace-nowrap text-xs text-gray-500">${fmtDateTime(r.last_checked_at)}</td>
                     <td class="p-2 whitespace-nowrap">
                         <button onclick="ircDetails(${Number(r.admission_id)})" class="text-teal-700 hover:underline text-xs">تفاصيل</button>
@@ -790,6 +831,35 @@
         </div>`;
         document.getElementById('ircStaysPager').innerHTML = pagerHTML(_page, pages, 'ircPage', _filtered.length);
     }
+
+    /* ─── report: late actions still TO BE DONE now (active stays only). Actions already done late live in the delay-record tab. ─── */
+    function actionList() {
+        const today = todayCairo();
+        return _rows.filter(r => needsActionNow(r, today)).sort((a, b) => delayOf(b, today) - delayOf(a, today))
+            .map(r => ({ r, days: delayOf(r, today), what: actionText(r) }));
+    }
+    window.ircToggleActionReport = function () {
+        let box = document.getElementById('ircActionReport');
+        if (box) { box.remove(); return; }
+        const list = actionList(), groups = {};
+        list.forEach(x => (groups[x.what] = groups[x.what] || []).push(x));
+        box = document.createElement('div'); box.id = 'ircActionReport';
+        box.className = 'mb-4 border-2 border-rose-400 rounded-xl overflow-hidden bg-white'; box.dir = 'rtl';
+        box.innerHTML = `<div class="bg-rose-600 text-white p-3 flex flex-wrap items-center gap-3"><b>الإجراءات المتأخرة المطلوب تنفيذها الآن: ${list.length} حالة</b>
+            <span class="text-xs">حالات نشطة فقط (غير مغلقة وغير متقادمة). ما نُفِّذ متأخراً فعلاً يظهر في «سجل التأخيرات».</span>
+            <button onclick="ircExportActionReport()" class="mr-auto bg-white text-rose-700 rounded px-3 py-1 text-xs font-semibold">تصدير Excel</button>
+            <button onclick="ircToggleActionReport()" class="bg-rose-800 rounded px-3 py-1 text-xs">إغلاق</button></div>
+            ${list.length ? `<div class="p-3 grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">${Object.entries(groups).map(([k, v]) => `<div class="border rounded-lg p-2 bg-rose-50"><div class="font-bold text-rose-800">${esc(k)}</div><div>${v.length} حالة · أقصى تأخير ${Math.max(...v.map(x => x.days))} يوم</div></div>`).join('')}</div>
+            <div class="overflow-x-auto max-h-96 overflow-y-auto"><table class="w-full text-xs text-right"><thead class="bg-gray-100"><tr>${['المريض', 'الرقم القومي', 'الخروج', 'الموعد النهائي', 'التأخير (يوم عمل)', 'المطلوب الآن', 'المتبقي للتغطية'].map(h => `<th class="p-2">${h}</th>`).join('')}</tr></thead><tbody>
+            ${list.map(({ r, days, what }) => `<tr class="border-b"><td class="p-2 font-semibold">${esc(r.patient_name || '—')}</td><td class="p-2">${esc(r.patient_nid || '')}</td><td class="p-2">${fmtDate(r.check_out_date)}</td><td class="p-2">${fmtDate(r.next_due_date)}</td><td class="p-2 font-bold text-red-600">${days}</td><td class="p-2 text-rose-700 font-semibold">${esc(what)}</td><td class="p-2">${money(r.remaining_to_cover)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="p-6 text-center text-emerald-700 text-sm">لا توجد إجراءات متأخرة مطلوبة الآن ✔</div>'}`;
+        document.getElementById('ircSummaryCards').after(box);
+    };
+    window.ircExportActionReport = function () {
+        const rows = actionList().map(({ r, days, what }) => ({ 'المريض': r.patient_name, 'الرقم القومي': r.patient_nid, 'الدخول': r.check_in_date, 'الخروج': r.check_out_date,
+            'الموعد النهائي': r.next_due_date, 'التأخير (يوم عمل)': days, 'المطلوب الآن': what, 'فاتورة العناية': r.icu_bill_number || '', 'المتبقي للتغطية': Number(r.remaining_to_cover) || 0 }));
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'مطلوب الآن');
+        XLSX.writeFile(wb, `إجراءات_العناية_المتأخرة_${todayCairo()}.xlsx`);
+    };
 
     function pagerHTML(page, pages, fn, total) {
         if (pages <= 1) return `<span class="text-gray-500">${total} حالة</span>`;
