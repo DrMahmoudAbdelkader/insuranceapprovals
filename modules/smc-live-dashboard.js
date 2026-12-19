@@ -4,7 +4,14 @@
     'use strict';
     const RPC = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/rpc/', SECTION_ID = 'smcLiveSection', MODULE_ID = 'smclive', TITLE = 'لوحة SMC المباشرة';
     const SITES = { new: 'New_Dashboard', old: 'Old_Dashboard' };
-    const LABEL = { P: 'معلّقة (لم تُرسل)', R01: 'مرتجعة للمستشفى', PAID: 'مسددة' };      // other flags show their code
+    const LABEL = {
+        A0:  'مراجعة مالي وإداري',
+        A01: 'مرحلة المراجعة طبيب',
+        A02: 'مرحلة المراجعة صيدلي',
+        P:   'معلّقة (لم تُرسل)',
+        R01: 'مرتجعة للمستشفى',
+        PAID: 'مسددة'
+    };      // other flags show their code
     const STALE_H = 2.5, POLL_MS = 60000;
     const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const money = v => v == null ? '—' : Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 });
