@@ -45,11 +45,15 @@
     let sec, tab = 'status', page = 0, openId = null; const PAGE = 40;
     const shell = () => `<div dir="rtl" class="space-y-4">
       <div class="bg-white rounded-xl shadow p-4 flex flex-wrap items-center gap-2"><h2 class="text-xl font-bold ml-4">${TITLE}</h2>
-        ${[['status', 'الاستيراد والحالة'], ['findings', 'النتائج'], ['map', 'ربط الأصناف']].map(([k, l]) => `<button data-tab="${k}" class="px-3 py-1.5 rounded-lg text-sm ${tab === k ? 'bg-indigo-600 text-white' : 'bg-gray-100'}">${l}</button>`).join('')}</div>
+        ${[['status', 'الاستيراد والحالة'], ['raw', 'استيراد التصاميم الخام'], ['findings', 'النتائج'], ['map', 'ربط الأصناف']].map(([k, l]) => `<button data-tab="${k}" class="px-3 py-1.5 rounded-lg text-sm ${tab === k ? 'bg-indigo-600 text-white' : 'bg-gray-100'}">${l}</button>`).join('')}</div>
       <div id="paBody" class="space-y-4"></div></div>`;
     const body = () => sec.querySelector('#paBody'), fail = e => { body().innerHTML = `<div class="bg-rose-50 border border-rose-300 rounded-xl p-4 text-sm">${esc((e.response && e.response.data && (e.response.data.message || e.response.data.hint)) || e.message)}</div>`; };
-    function show(t) { tab = t; sec.innerHTML = shell(); sec.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { page = 0; openId = null; show(b.dataset.tab); }); ({ status: viewStatus, findings: viewFindings, map: viewMap })[t]().catch(fail); }
+    function show(t) { tab = t; sec.innerHTML = shell(); sec.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { page = 0; openId = null; show(b.dataset.tab); }); ({ status: viewStatus, raw: viewRaw, findings: viewFindings, map: viewMap })[t]().catch(fail); }
 
+    async function viewRaw() {            // the three raw pharmacy exports -> pha_dispensings (parsers + screen live in pharmacy-raw-import.js)
+        if (!global.PharmacyRawImport) { body().innerHTML = '<div class="bg-amber-50 border border-amber-300 rounded-xl p-4 text-sm">تعذّر تحميل وحدة الاستيراد الخام (pharmacy-raw-import.js) — حدّث الصفحة.</div>'; return; }
+        global.PharmacyRawImport.render(body(), { rpc, get, esc, money });
+    }
     async function viewStatus() {
         const o = await rpc('pha_overview'), run = o.run, d = o.disp;
         const runTxt = !run ? 'لم يتم أي تشغيل بعد' : run.status === 'done' ? 'آخر مطابقة: ' + when(run.finished_at) : run.status === 'error' ? 'فشل آخر تشغيل: ' + esc(run.error) : run.status === 'running' ? 'جارٍ التشغيل…' : 'في الانتظار (تبدأ تلقائياً بعد المزامنة أو خلال 3 ساعات)';
@@ -59,7 +63,7 @@
         <div class="bg-white rounded-xl shadow p-4 space-y-2"><div class="text-sm">${runTxt}</div>
           ${st.unidentified_lines != null ? `<div class="text-xs text-gray-600">سطور بلا رقم قومي (لا تُدقَّق): ${st.unidentified_lines} · سطور بلا سعر: ${st.unpriced_lines} · فواتير أدوية غير مربوطة بصنف: ${st.billed_unmapped_lines} · صرف لمرضى بلا أي فوترة SF: ${money(st.dispensed_no_sf_billing_value)} ج.م</div>` : ''}
           <button id="paRun" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm">مطابقة الآن</button></div>
-        <div class="bg-white rounded-xl shadow p-4 space-y-3"><h3 class="font-bold">استيراد ملف الصرف (التصميم النظيف: 12 عموداً)</h3>
+        <div class="bg-white rounded-xl shadow p-4 space-y-3"><h3 class="font-bold">استيراد ملف الصرف (التصميم النظيف: 12 عموداً) — أو استخدم تبويب «استيراد التصاميم الخام» للملفات الثلاثة الأصلية</h3>
           <p class="text-xs text-gray-600">ارفع الملفات شهرياً (حتى ~150 ألف سطر للملف). إعادة رفع نفس الملف أو فترة متداخلة آمنة: لا يُضاف إلا الجديد. بعد الاستيراد تبدأ المطابقة تلقائياً.</p>
           <input id="paFile" type="file" accept=".xlsx,.xls,.csv" multiple class="text-sm"><div id="paProg" class="text-sm"></div></div>
         <div class="bg-white rounded-xl shadow p-4"><h3 class="font-bold mb-2">آخر عمليات الاستيراد</h3><table class="w-full text-xs text-right"><thead class="bg-gray-100"><tr>${['الملف', 'سطور الملف', 'جديد', 'مكرر', 'من', 'إلى', 'وقت'].map(h => `<th class="p-2">${h}</th>`).join('')}</tr></thead><tbody>
