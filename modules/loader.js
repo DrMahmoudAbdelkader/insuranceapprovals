@@ -71,6 +71,7 @@
         pendingBillingRecon: false,
         sfIntegrity: false,
         pipelineHealth: false,
+        pharmacyAudit: false,
         smcLive: false,
         patientFiles: false,
         accessControl: false,
@@ -480,6 +481,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
         { id: 'sfintegrity', title: 'سلامة بيانات مشتريات SF', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
         { id: 'pipelinehealth', title: 'مراقبة سلامة التشغيل', icon: 'ri-heart-pulse-line', allowedRoles: [] },
+        { id: 'pharmacyaudit', title: 'تدقيق الصيدلية', icon: 'ri-capsule-line', allowedRoles: [] },
         { id: 'smclive', title: 'لوحة SMC المباشرة', icon: 'ri-pulse-line', allowedRoles: [] },   // owner-granted
         // «ملف المريض»: scanned papers -> top of the patient's PDF in R2. The staff who register decree requests need it,
         // so it is open to those roles; the edge function `patient-file` is the real lock (PATIENT_FILE_ROLES).
@@ -572,7 +574,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','sfintegrity','pipelinehealth','smclive','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
+            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','sfintegrity','pipelinehealth','pharmacyaudit','smclive','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
         },
         {
             id: 'settings_group',
@@ -657,6 +659,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             pendingbillingrecon: 'pendingBillingReconSection',
             sfintegrity:      'sfIntegritySection',
             pipelinehealth:   'pipelineHealthSection',
+            pharmacyaudit:    'pharmacyAuditSection',
             smclive:          'smcLiveSection',
             patientfiles: 'patientFilesSection',
             activitymonitor: 'activityMonitorSection',
@@ -818,6 +821,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
         if (id === 'sfintegrity' && window.loadSfIntegrity) window.loadSfIntegrity();
         if (id === 'pipelinehealth' && window.loadPipelineHealth) window.loadPipelineHealth();
+        if (id === 'pharmacyaudit' && window.loadPharmacyAudit) window.loadPharmacyAudit();
         if (id === 'smclive' && window.loadSmcLive) window.loadSmcLive();
         if (id === 'patientfiles' && window.loadPatientFiles) window.loadPatientFiles();
         if (id === 'decreeopentracker' && window.loadDecreeOpenTracker) window.loadDecreeOpenTracker();
@@ -1193,6 +1197,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
+            ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261220a'],
             ['smcLive',                'modules/smc-live-dashboard.js?v=20261219'],
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
@@ -1286,6 +1291,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
             if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'سلامة بيانات مشتريات SF');
             if (window.pipelineHealthReady)         ensureSection('pipelineHealthSection',            'مراقبة سلامة التشغيل');
+            if (window.pharmacyAuditReady)          ensureSection('pharmacyAuditSection',             'تدقيق الصيدلية');
             if (window.smcLiveReady)                ensureSection('smcLiveSection',                   'لوحة SMC المباشرة');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
             if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');

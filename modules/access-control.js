@@ -118,6 +118,7 @@
 
         // Owner-granted only, read-only watchdog
         pipelinehealth: { legacyDefault: false, features: [] },
+        pharmacyaudit: { legacyDefault: false, features: [] },   // owner-granted: imports dispensings, reviews findings, maps items
         smclive: { legacyDefault: false, features: [] },
 
         casemanagementanalytics: {
