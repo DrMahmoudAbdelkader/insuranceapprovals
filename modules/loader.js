@@ -1195,7 +1195,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['leakageMonitor',             'modules/leakage-monitor.js'],
             ['hisMonthlyAudit',            'modules/his-monthly-audit.js'],
             ['revenueCycleClosing',        'modules/revenue-cycle-closing.js'],
-            ['claimsAudit',                'modules/claims-audit.js?v=20261221'],
+            ['claimsAudit',                'modules/claims-audit.js?v=20261221b'],
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],

@@ -205,13 +205,14 @@
         }
         return null;
     }
-    const UHIA_COLS = { month: /شهر الصرف|claim month/i, nid: /الرقم القومي|national/i, inv: /رقم الفاتورة|invoice/i, name: /اسم المريض|patient/i, amount: /صافي المبلغ|net claimed/i, note: /ملاحظات|notes/i, branch: /الفرع|branch/i };
+    const UHIA_COLS = { month: /شهر الصرف|claim month/i, nid: /الرقم القومي|national/i, inv: /رقم الفاتورة|invoice/i, name: /اسم المريض|patient/i, amount: /صافي المبلغ|net claimed/i, note: /ملاحظات|notes/i, branch: /الفرع|branch|^governorate$/i };
     /**
      * UHIA «Claimed values» workbook. The same patient/invoice appears in several sheets (monthly files re-exported), so rows are
      * de-duplicated ACROSS sheets only (same invoice + national id + month + amount) — duplicates inside one sheet are real and kept.
      */
     function parseUhiaSheets(sheets) {
         const rows = [], dropped = [], perSheet = [], seen = new Map();
+        const main = sheets.filter(s => /^claims[_ ]data$/i.test(s.name)); if (main.length) sheets = main;   // dashboard workbook: the other tabs are summaries of this one
         for (const sh of sheets) {
             const H = findHeader(sh.rows || [], UHIA_COLS, ['month', 'amount']);
             if (!H) { perSheet.push({ name: sh.name, rows: 0, error: 'لم أجد عمودي «شهر الصرف» و«صافي المبلغ المطالب»' }); continue; }
@@ -233,6 +234,34 @@
     }
 
     const HIO_COLS = { month: /^month$|^الشهر$/i, name: /^patient|اسم المريض/i, nid: /national/i, ins: /insurance/i, inv: /invoice/i, appr: /approval/i, law: /benefit law/i, issue: /issue date/i, branch: /^branch|الفرع/i, amount: /claim value|قيمة المطالبة/i, source: /^source$|المصدر/i, note: /^note$|ملاحظة/i };
+    /**
+     * HIO claim-cover workbook printed by the hospital («كل الأغطية»): one block per cover, each with its own header row, and no
+     * month column. The claim month is opt.month ('YYYY-MM') or the claim name («رقم المطالبة: DEC-2026»). Amount = value after discount.
+     * Returns null when the workbook is not of this layout.
+     */
+    function parseHioCovers(sheets, opt) {
+        opt = opt || {};
+        const cols = { name: /اسم المريض/, nid: /الرقم القومي/, appr: /رقم الموافقة/, law: /قانون الانتفاع/, inv: /رقم الفاتورة/, amount: /القيمة بعد الخصم/, branch: /اسم الفرع/ };
+        for (const sh of sheets) {
+            let col = null, claim = '', printed = 0; const raw = [];
+            for (const r of sh.rows || []) {
+                const cells = (r || []).map(c => String(c == null ? '' : c).trim());
+                const H = findHeader([r], cols, ['nid', 'inv', 'amount']); if (H) { col = H.col; continue; }
+                const m = /رقم المطالبة\s*:\s*([A-Za-z]{3})[A-Za-z]*[-\s]*(20\d\d)/.exec(cells.join(' '));
+                if (m && MONTHS_EN[m[1].toLowerCase()]) claim = `${m[2]}-${pad(MONTHS_EN[m[1].toLowerCase()])}`;
+                if (/^إجمالي هذا الغطاء/.test(cells[0] || '')) printed += num(r.slice(1).find(c => c !== '' && c != null));
+                if (col && /^\d+$/.test(cells[0] || '') && cells[col.nid]) raw.push(r);
+            }
+            if (!raw.length) continue;
+            const month = opt.month || claim;
+            if (!month) return { rows: [], groups: [], total: 0, error: 'لم أجد «رقم المطالبة» لتحديد شهر المطالبة' };
+            const rows = raw.map(r => { const g = k => (col[k] == null || r[col[k]] == null ? '' : String(r[col[k]]).trim()); return { claim_month: `${month}-01`, combined: false, national_id: g('nid').replace(/\D/g, ''), patient_name: g('name'), invoice_no: g('inv'), approval_no: g('appr'), amount: r2(num(r[col.amount])), branch: g('branch'), note: g('law') }; });
+            const total = r2(rows.reduce((t, r) => t + r.amount, 0));
+            return { rows, total, covers: true, claim, month, printed: r2(printed), skipped: [], groups: [{ claim_month: `${month}-01`, combined: false, label: `HIO ${month}`, from_label: claim, rows: rows.length, total, files: [] }] };
+        }
+        return null;
+    }
+
     const MONTHS_EN = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
     const MONTHS_AR = { 'يناير': 1, 'فبراير': 2, 'مارس': 3, 'ابريل': 4, 'أبريل': 4, 'مايو': 5, 'يونيو': 6, 'يوليو': 7, 'اغسطس': 8, 'أغسطس': 8, 'سبتمبر': 9, 'اكتوبر': 10, 'أكتوبر': 10, 'نوفمبر': 11, 'ديسمبر': 12 };
     function monthsInLabel(label) {
@@ -1495,10 +1524,11 @@
         else if (pv) {
             preview = `${pv.skipped && pv.skipped.length ? notice('تعذّر تحديد الشهر للتسميات: ' + esc(pv.skipped.join('، ')) + ' — تم تجاهل أسطرها.', 'warn') : ''}
               ${pv.groups.some(g => g.combined) ? notice('<b>مطالبة مجمّعة</b> (مثل Sep-Oct PDF) لا يمكن فصلها على شهرين، لذلك تُسجَّل على <b>آخر شهر</b> فيها وتُعلَّم كمجمّعة.', 'info') : ''}
-              <div class="hiu-toolbar"><div class="hiu-field"><label class="hiu-lbl">سنة أول شهر في الملف (للتسميات بدون سنة)</label><select class="hiu-in" onchange="__ca.hioYear(this.value)">${['', ...Array.from({ length: 4 }, (_, i) => String(+D.today.slice(0, 4) - i))].map(y => `<option value="${y}" ${String(pv.firstYear || '') === y ? 'selected' : ''}>${y || 'تلقائي'}</option>`).join('')}</select></div></div>
+              ${pv.covers ? `<div class="hiu-toolbar"><div class="hiu-field"><label class="hiu-lbl">شهر المطالبة (الملف: ${esc(pv.claim || '—')})</label><input type="month" class="hiu-in" value="${pv.month}" onchange="__ca.hioMonth(this.value)"></div></div>
+              ${notice(`${fmt(pv.rows.length)} فاتورة — ${fmt(pv.total)} ج.م بعد الخصم${pv.printed && Math.abs(pv.printed - pv.total) > 1 ? ` — ⚠ مجموع إجماليات الأغطية ${fmt(pv.printed)}` : ' — يطابق إجماليات الأغطية'}`, pv.printed && Math.abs(pv.printed - pv.total) > 1 ? 'warn' : 'info')}` : `<div class="hiu-toolbar"><div class="hiu-field"><label class="hiu-lbl">سنة أول شهر في الملف (للتسميات بدون سنة)</label><select class="hiu-in" onchange="__ca.hioYear(this.value)">${['', ...Array.from({ length: 4 }, (_, i) => String(+D.today.slice(0, 4) - i))].map(y => `<option value="${y}" ${String(pv.firstYear || '') === y ? 'selected' : ''}>${y || 'تلقائي'}</option>`).join('')}</select></div></div>`}
               ${mergeView(D, 'HIO', pv)}`;
         }
-        return `<div class="hiu-card"><div class="hiu-h">استيراد ملف مطالبات HIO (Excel — «HIO Claims Combined»)</div><div class="hiu-sub" style="margin-bottom:8px">يقرأ ورقة «All Claims» (الشهر، المريض، الرقم القومي، الفاتورة، القيمة)، يستنتج سنة كل شهر من بداية فترة المراجعة، وينشئ دفعة لكل شهر بمرضاها. الأشهر قبل أول خطاب (قبل ${monthAr(ym(D.settings.window_start))} ← أول خطاب) تُؤخذ من دفتر الإغلاق.</div>
+        return `<div class="hiu-card"><div class="hiu-h">استيراد ملف مطالبات HIO (Excel — أغطية المطالبة أو «HIO Claims Combined»)</div><div class="hiu-sub" style="margin-bottom:8px">يقرأ ورقة «All Claims» (الشهر، المريض، الرقم القومي، الفاتورة، القيمة)، يستنتج سنة كل شهر من بداية فترة المراجعة، وينشئ دفعة لكل شهر بمرضاها. الأشهر قبل أول خطاب (قبل ${monthAr(ym(D.settings.window_start))} ← أول خطاب) تُؤخذ من دفتر الإغلاق.</div>
           <input type="file" class="hiu-in" accept=".xlsx,.xls" onchange="__ca.hioFile(this.files[0])">${preview}</div>`;
     }
     function mergeView(D, payer, pv) {
@@ -2027,6 +2057,7 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
         }),
         mergeOpt: (payer, k, v) => { const pv = state.letters[payer === 'HIO' ? 'hioPreview' : 'uhiaPreview']; pv.opt[k] = k === 'outside' ? v === 'true' : v; paint(); },
         hioYear: y => { const old = state.letters.hioPreview, pv = parseHioCombined(old.sheets, { windowStart: state.D.settings.window_start, firstYear: y }); state.letters.hioPreview = { ...pv, db: old.db, opt: old.opt, sheets: old.sheets, firstYear: y }; paint(); },
+        hioMonth: m => { const old = state.letters.hioPreview; if (!/^\d{4}-\d{2}$/.test(m)) return; state.letters.hioPreview = { ...parseHioCovers(old.sheets, { month: m }), db: old.db, opt: old.opt, sheets: old.sheets }; paint(); },
         mergeSave: guard(async payer => {
             const key = payer === 'HIO' ? 'hioPreview' : 'uhiaPreview', pv = state.letters[key]; if (!pv || !pv.rows) return;
             let res;
@@ -2055,7 +2086,7 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             if (!(await ensureXLSX())) { state.letters.hioPreview = { error: 'مكتبة XLSX غير محمّلة (تعذّر تحميلها من cdnjs — تحقق من الاتصال)' }; return paint(); }
             const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
             const sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) }));
-            const pv = parseHioCombined(sheets, { windowStart: state.D.settings.window_start });
+            const pv = parseHioCovers(sheets) || parseHioCombined(sheets, { windowStart: state.D.settings.window_start });
             if (pv.rows.length) { pv.db = await storedLines('HIO'); pv.opt = { changed: 'update', totalOnly: 'skip', outside: false }; pv.sheets = sheets; }
             state.letters.hioPreview = pv.rows.length ? pv : { error: pv.error || 'لم أجد أسطراً صالحة' }; paint();
         }),
