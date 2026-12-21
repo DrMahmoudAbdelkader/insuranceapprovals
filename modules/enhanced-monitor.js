@@ -45,6 +45,7 @@
     let emCurrentTab = 'pending';    // 'pending' | 'registered'
     let emSortField = 'created_at';
     let emSortDir = 'desc';          // 'asc' | 'desc'
+    let emStatusFilter = 'all';      // 'all' | 'open' | 'closed'  (pending tab only)
     let emSelectedIds = new Set();   // ids marked/checked by the user for bulk action
     let emViewAllCached = false;
     let emCurrentUserIdCached = null;
@@ -1327,6 +1328,7 @@
 
     function switchEnhancedDecreeTab(tab) {
         emCurrentTab = tab;
+        emStatusFilter = 'all';
         emSelectedIds.clear();
         renderEnhancedDecreesTable();
     }
@@ -1371,6 +1373,22 @@
         renderEnhancedDecreesTable();
     }
 
+    // Status filter: shows only open or only closed entries, so "select all" and the
+    // bulk action apply to exactly that group. Selections that fall out of view are dropped.
+    function emSetStatusFilter(mode) {
+        emStatusFilter = mode;
+        const visible = new Set(emGetCurrentTabOrders().map(o => o.id));
+        [...emSelectedIds].forEach(id => { if (!visible.has(id)) emSelectedIds.delete(id); });
+        renderEnhancedDecreesTable();
+    }
+
+    // Explicit status-sort buttons: dir 'asc' = open first, 'desc' = closed first, 'off' = back to newest first
+    function emSortByStatus(mode) {
+        if (mode === 'off') { emSortField = 'created_at'; emSortDir = 'desc'; }
+        else { emSortField = 'status'; emSortDir = mode; }
+        renderEnhancedDecreesTable();
+    }
+
     function emSortIcon(field) {
         if (emSortField !== field) return '<i class="ri-arrow-up-down-line text-gray-300"></i>';
         return emSortDir === 'asc' ? '<i class="ri-arrow-up-line text-indigo-600"></i>' : '<i class="ri-arrow-down-line text-indigo-600"></i>';
@@ -1378,6 +1396,11 @@
 
     function emGetSortValue(order, field) {
         switch (field) {
+            case 'status':
+                // Rank: open (needs registering) = 0, closed/pending = 1, registered = 2
+                // so ascending puts "open" rows first, descending puts "closed" first.
+                if (order.status === 'completed') return 2;
+                return order.current_status === 'open' ? 0 : 1;
             case 'patient': return (order.patients?.name || '').toString();
             case 'decree_number': return (order.decree_number || '').toString();
             case 'total_value': return order.total_value || 0;
@@ -1395,12 +1418,19 @@
         const userFilter = document.getElementById('enhancedDecreeUserFilter')?.value || '';
         let list = emAllOrders.filter(o => emCurrentTab === 'pending' ? o.status !== 'completed' : o.status === 'completed');
         if (userFilter) list = list.filter(o => o.created_by_name === userFilter);
+        if (emCurrentTab === 'pending' && emStatusFilter !== 'all') {
+            list = list.filter(o => (o.current_status === 'open') === (emStatusFilter === 'open'));
+        }
         list = list.slice().sort((a, b) => {
             const va = emGetSortValue(a, emSortField);
             const vb = emGetSortValue(b, emSortField);
             let cmp;
             if (typeof va === 'number' && typeof vb === 'number') cmp = va - vb;
             else cmp = va.toString().localeCompare(vb.toString(), 'ar');
+            if (cmp === 0 && emSortField === 'status') {
+                // within the same status keep newest registrations first
+                return emGetSortValue(b, 'created_at') - emGetSortValue(a, 'created_at');
+            }
             return emSortDir === 'asc' ? cmp : -cmp;
         });
         return list;
@@ -1505,6 +1535,24 @@
 
         container.innerHTML = `
             <div class="flex flex-wrap justify-between items-center mb-2 gap-2">
+                ${isPendingTab ? `
+                <div class="flex items-center gap-1 text-xs">
+                    <span class="text-gray-500 ml-1">عرض:</span>
+                    ${[['all','الكل'],['open','🟢 مفتوح'],['closed','🔴 مغلق']].map(([m,l]) => {
+                        const uf = document.getElementById('enhancedDecreeUserFilter')?.value || '';
+                        const base = emAllOrders.filter(o => o.status !== 'completed' && (!uf || o.created_by_name === uf));
+                        const n = m === 'all' ? base.length : base.filter(o => (o.current_status === 'open') === (m === 'open')).length;
+                        const active = emStatusFilter === m;
+                        return `<button onclick="emSetStatusFilter('${m}')" class="px-3 py-1.5 rounded-lg border ${active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'}">${l} (${n})</button>`;
+                    }).join('')}
+                </div>` : ''}
+                <div class="flex items-center gap-1 text-xs">
+                    <span class="text-gray-500 ml-1">ترتيب حسب الحالة:</span>
+                    ${[['asc','🟢 مفتوح أولاً'],['desc','🔴 مغلق أولاً'],['off','الأحدث']].map(([m,l]) => {
+                        const active = m === 'off' ? emSortField !== 'status' : (emSortField === 'status' && emSortDir === m);
+                        return `<button onclick="emSortByStatus('${m}')" class="px-3 py-1.5 rounded-lg border ${active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'}">${l}</button>`;
+                    }).join('')}
+                </div>
                 <div class="text-xs text-gray-500">${emScopeLabel} — ${orders.length} قرار في هذا التبويب
                     ${isPendingTab ? `<span class="text-amber-700 font-semibold">— إجمالي القيم المعلقة: ${tabTotalValue.toLocaleString()} ج.م</span>` : `<span class="text-emerald-700 font-semibold">— إجمالي القيم المسجلة: ${tabTotalValue.toLocaleString()} ج.م</span>`}
                 </div>
@@ -1537,7 +1585,7 @@
                             </th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('patient')">المريض ${emSortIcon('patient')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('decree_number')">رقم القرار ${emSortIcon('decree_number')}</th>
-                            <th class="p-3 text-right">الحالة</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('status')" title="ترتيب حسب الحالة (مفتوح / مغلق)">الحالة ${emSortIcon('status')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('item_count')">عدد الخدمات ${emSortIcon('item_count')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('total_value')">القيمة الإجمالية ${emSortIcon('total_value')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('dispensing_date')">تاريخ الصرف ${emSortIcon('dispensing_date')}</th>
@@ -2019,6 +2067,8 @@
             window.switchEnhancedDecreeTab = switchEnhancedDecreeTab;
             window.renderEnhancedDecreesTable = renderEnhancedDecreesTable;
             window.emSortBy = emSortBy;
+            window.emSortByStatus = emSortByStatus;
+            window.emSetStatusFilter = emSetStatusFilter;
             window.emOnSearchInput = emOnSearchInput;
             window.emRunSearchNow = emRunSearchNow;
             window.emClearSearch = emClearSearch;
