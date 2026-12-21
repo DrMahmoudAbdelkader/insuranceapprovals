@@ -90,6 +90,15 @@
             departmentsNote: 'يسري نطاق الأقسام على الإيرادات والخزينة والتحليلات ولوحة التحكم (يُزامَن مع allowed_department_ids)',
         },
 
+        revenueauditentry: { legacyDefault: false, features: [] },
+        revenuereconcile: {
+            legacyDefault: false,
+            features: [
+                { key: 'review', label: 'تسجيل قرارات المراجعة', def: false },
+                { key: 'assign', label: 'إسناد الأقسام للمدققين', def: false },
+            ],
+        },
+
         casemanagement: {
             features: [
                 { key: 'case_manager',  label: 'مدير حالة',          def: false, column: 'is_case_manager' },

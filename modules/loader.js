@@ -429,6 +429,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'revenue',          title: 'الإيرادات اليومية',                icon: 'ri-money-dollar-circle-line', allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'treasurypayslips', title: 'إيصالات الخزينة',                  icon: 'ri-receipt-line',             allowedRoles: ['admin','manager','supervisor','staff','viewer','dept_viewer','rcm_authorizer'] },
         { id: 'revenuestats',     title: 'تحليلات الإيرادات',                icon: 'ri-bar-chart-2-line',         allowedRoles: ['admin','manager','viewer','dept_viewer'] },
+        // Revenue audit: grant-only (empty allowedRoles fails closed).
+        { id: 'revenueauditentry', title: 'تدقيق الإيرادات — إدخال',          icon: 'ri-file-edit-line',           allowedRoles: [] },
+        { id: 'revenuereconcile',  title: 'تدقيق الإيرادات — المطابقة',       icon: 'ri-scales-3-line',            allowedRoles: [] },
         { id: 'icurevenuecycle',  title: 'ICU Audit — تدقيق فوترة العناية',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
         { id: 'bmtrevenuecycle',  title: 'BMT Audit — تدقيق فوترة زرع النخاع', icon: 'ri-heart-pulse-line',         allowedRoles: ['admin','manager','supervisor'] },
         { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
@@ -558,7 +561,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'revenue_group',
             label: 'الإيرادات',
             icon: 'ri-money-dollar-circle-line',
-            ids: ['revenue','treasurypayslips','revenuestats'],
+            ids: ['revenue','treasurypayslips','revenuestats','revenueauditentry','revenuereconcile'],
         },
         {
             id: 'archive_group',
@@ -830,6 +833,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'treasurypayslips' && window.loadTreasuryPayslips) window.loadTreasuryPayslips();
         if (id === 'activitymonitor' && window.loadActivityMonitor) window.loadActivityMonitor();
         if (id === 'revenueaudit' && window.loadRevenueAudit) window.loadRevenueAudit();
+        if (id === 'revenueauditentry' && window.loadRevenueAuditEntry) window.loadRevenueAuditEntry();
+        if (id === 'revenuereconcile' && window.loadRevenueReconcile) window.loadRevenueReconcile();
         _trackOpen(id);
         return id;
     }
@@ -1147,6 +1152,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['hiStatistics',          'modules/hi-statistics.js'],
             ['revenue',               'modules/revenue.js'],
             ['revenueStats',          'modules/revenue-stats.js'],
+            ['revenueAuditEntry',     'modules/revenue-audit-entry.js?v=20261221'],
+            ['revenueReconcileCore',  'modules/revenue-reconcile-core.js?v=20261221'],
+            ['revenueReconcile',      'modules/revenue-reconcile.js?v=20261221'],
             ['patientBalances',       'modules/patient-balances.js'],
             ['treasuryMatching',      'modules/treasury-matching.js?v=20261211'],
             ['archiveDecrees',        'modules/archive-decrees.js'],
@@ -1295,6 +1303,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.pharmacyAuditReady)          ensureSection('pharmacyAuditSection',             'تدقيق الصيدلية');
             if (window.smcLiveReady)                ensureSection('smcLiveSection',                   'لوحة SMC المباشرة');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
+            if (window.revenueAuditEntryReady)      ensureSection('revenueauditentrySection',         'تدقيق الإيرادات — إدخال');
+            if (window.revenueReconcileReady)       ensureSection('revenuereconcileSection',          'تدقيق الإيرادات — المطابقة');
             if (window.activityMonitorReady)        ensureSection('activityMonitorSection',           'سجل نشاط المستخدمين');
             if (_isOwner()) ensureSection('revenueauditSection', 'سجل تعديلات الإيرادات');
 
