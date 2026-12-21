@@ -28,6 +28,17 @@
     const cn = id => cats.find(c => c.id === Number(id))?.category_name || '-';
     const money = v => Number(v || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
 
+    const rpc = async (fn, body, qs = '') => (await axios.post(`${API}/rpc/${fn}${qs}`, body, { headers: hdr() })).data || [];
+    // RCM rows come through a function that checks the module grant, so the user's role does not hide any.
+    async function originals(p_from, p_to) {
+        const out = [];
+        for (let offset = 0; ; offset += 1000) {
+            const page = await rpc('revenue_audit_original_entries', { p_from, p_to }, `?limit=1000&offset=${offset}`);
+            out.push(...page);
+            if (page.length < 1000) return out;
+        }
+    }
+
     async function all(path) {
         const out = [];
         for (let offset = 0; ; offset += 1000) {
@@ -53,7 +64,7 @@
             const range = `revenue_date=gte.${shift(from, -pad)}&revenue_date=lte.${shift(to, pad)}`;
             const [audit, original, sat, saved] = await Promise.all([
                 all(`revenue_audit_entries?select=${COLS}&deleted_at=is.null&${range}`),
-                all(`revenue_entries?select=${COLS}&${range}`),
+                originals(shift(from, -pad), shift(to, pad)),
                 get('patients?select=id&name=eq.Satellite%20Daycare%20Patient&order=id.asc&limit=1'),
                 get('revenue_audit_findings?select=*'),
             ]);
@@ -167,19 +178,16 @@
         try {
             const [d, c, profiles, a] = await Promise.all([
                 get('departments?select=id,name_ar&order=name_ar.asc'), get('financial_categories?select=id,category_name'),
-                get('profiles?select=id,full_name,module_permissions'), get('revenue_audit_assignments?select=user_id,department_id'),
+                rpc('revenue_audit_directory', {}), get('revenue_audit_assignments?select=user_id,department_id'),
             ]);
             depts = d; cats = c; assignments = a;
             users = Object.fromEntries(profiles.map(p => [p.id, p.full_name || p.id]));
-            auditors = new Set(profiles.filter(p => p.module_permissions?.revenueauditentry?.on).map(p => p.id));
+            auditors = new Set(profiles.filter(p => p.is_auditor).map(p => p.id));
         } catch (e) { el.innerHTML = `<div class="p-6 text-red-600">تعذر التحميل: ${esc(e.response?.data?.message || e.message)}</div>`; return; }
         el.dataset.built = '1';
-        const role = window.getSharedRole ? await window.getSharedRole() : null;
-        const partial = !window.AccessControl?.isOwner() && !role?.viewAll;
         const today = new Date();
         el.innerHTML = `<div class="bg-white rounded-xl shadow p-5">
             <h2 class="text-2xl font-bold mb-3">مطابقة تدقيق الإيرادات</h2>
-            ${partial ? '<p class="text-sm text-red-700 bg-red-50 rounded p-2 mb-3">⚠️ دورك قد لا يرى كل قيود RCM، فقد تظهر قيود موجودة على أنها «غير مسجلة».</p>' : ''}
             <div class="flex flex-wrap gap-2 mb-3 text-sm">
                 <input type="date" id="rrFrom" value="${iso(new Date(today.getFullYear(), today.getMonth(), 1))}" class="border rounded p-2">
                 <input type="date" id="rrTo" value="${iso(today)}" class="border rounded p-2">

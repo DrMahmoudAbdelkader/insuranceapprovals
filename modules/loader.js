@@ -1154,7 +1154,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['revenueStats',          'modules/revenue-stats.js'],
             ['revenueAuditEntry',     'modules/revenue-audit-entry.js?v=20261221'],
             ['revenueReconcileCore',  'modules/revenue-reconcile-core.js?v=20261221'],
-            ['revenueReconcile',      'modules/revenue-reconcile.js?v=20261221'],
+            ['revenueReconcile',      'modules/revenue-reconcile.js?v=20261221b'],
             ['patientBalances',       'modules/patient-balances.js'],
             ['treasuryMatching',      'modules/treasury-matching.js?v=20261211'],
             ['archiveDecrees',        'modules/archive-decrees.js'],
