@@ -258,7 +258,7 @@
             const ms = monthsInLabel(label), yr = /(20\d\d)/.exec(label); let res = null;
             if (ms.length) {
                 const m = ms[ms.length - 1]; let y;
-                if (yr) y = +yr[1]; else if (lastY == null) y = m >= sm ? sy : sy + 1; else y = m < lastM ? lastY + 1 : lastY;
+                if (yr) y = +yr[1]; else if (lastY == null) y = opt.firstYear ? +opt.firstYear : m >= sm ? sy : sy + 1; else y = m < lastM ? lastY + 1 : lastY;
                 lastY = y; lastM = m; res = { claim_month: `${y}-${pad(m)}-01`, combined: ms.length > 1, from: ms.length > 1 ? `${yr ? +yr[1] : y}-${pad(ms[0])}` : '' };
             }
             labelMonth.set(label, res); return res;
@@ -298,6 +298,61 @@
         });
         (bs || []).forEach(b => { const k = `${b.payer}|${ym(b.claim_month)}`; if (seen[k] > 1) { out.push({ batch: b, tone: 'info', msg: `يوجد ${seen[k]} دفعات لنفس الشهر — تأكد أنها غير مكررة` }); seen[k] = 0; } });
         return out;
+    }
+
+    /* ── incremental merge of further HIO / UHIA claim files (line by line) ── */
+    const mgWho = l => String(l.national_id || '').replace(/\D/g, '') || String(l.patient_name || '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();
+    const mgRef = l => String(l.invoice_no || '').trim() || String(l.approval_no || '').trim();
+    const mgKey = l => `${mgWho(l)}|${mgRef(l)}|${Math.round(num(l.amount) * 100)}`;
+    /** fileRows carry claim_month; batches carry lines_count; lines = stored lines {id,batch_id,...} of this payer. Identical lines are matched one-for-one, so real repeats survive. */
+    function planMerge(fileRows, batches, lines) {
+        const byId = {}; batches.forEach(b => { byId[b.id] = b; });
+        const stored = lines.filter(l => byId[l.batch_id] && byId[l.batch_id].status !== 'draft').map(l => ({ ...l, m: ym(byId[l.batch_id].claim_month) }));
+        const months = [...new Set(fileRows.map(r => ym(r.claim_month)))].sort();
+        return months.map(m => {
+            const pool = new Map(); stored.filter(l => l.m === m).forEach(l => { const k = mgKey(l); if (!pool.has(k)) pool.set(k, []); pool.get(k).push(l); });
+            const rows = fileRows.filter(r => ym(r.claim_month) === m), rest = []; let same = 0;
+            rows.forEach(r => { const a = pool.get(mgKey(r)); if (a && a.length) { a.shift(); same++; } else rest.push(r); });
+            const left = [...pool.values()].flat(), added = [], changed = [];
+            // pasted cover-letter lines have no invoice number: same patient + same amount is the same claim
+            for (let k = rest.length - 1; k >= 0; k--) { const r = rest[k], j = left.findIndex(l => (!mgRef(l) || !mgRef(r)) && mgWho(l) === mgWho(r) && Math.round(num(l.amount) * 100) === Math.round(num(r.amount) * 100)); if (j >= 0) { left.splice(j, 1); rest.splice(k, 1); same++; } }
+            rest.forEach(r => { const i = mgRef(r) ? left.findIndex(l => mgWho(l) === mgWho(r) && mgRef(l) === mgRef(r)) : -1; if (i >= 0) changed.push({ row: r, old: left.splice(i, 1)[0] }); else added.push(r); });
+            const other = new Set(stored.filter(l => l.m !== m && mgRef(l)).map(mgKey));
+            return { m, rows: rows.length, same, added, changed, elsewhere: added.filter(r => other.has(mgKey(r))).length, totalOnly: batches.find(b => ym(b.claim_month) === m && b.status !== 'draft' && !b.lines_count && b.declared_total != null) || null };
+        });
+    }
+    /** what one month's merge will write. opt: {changed:'update'|'add'|'skip', totalOnly:'skip'|'replace'|'add', outside:boolean} */
+    function mergeOps(payer, p, batches, opt, cutoff) {
+        const ops = { m: p.m, patches: [], rows: [], target: null, newBatch: null, declared: {} };
+        if (p.totalOnly && opt.totalOnly === 'skip') return ops;
+        const manual = payer === 'HIO' && opt.outside && cutoff && p.m >= cutoff;
+        const bump = (id, d) => { const b = batches.find(x => x.id === id); if (b && b.declared_total != null) ops.declared[id] = r2((id in ops.declared ? ops.declared[id] : num(b.declared_total)) + d); };
+        ops.rows = p.added.slice();
+        p.changed.forEach(c => {
+            if (opt.changed === 'update') { ops.patches.push({ id: c.old.id, batch_id: c.old.batch_id, amount: c.row.amount, delta: r2(c.row.amount - num(c.old.amount)) }); bump(c.old.batch_id, c.row.amount - num(c.old.amount)); }
+            else if (opt.changed === 'add') ops.rows.push(c.row);
+        });
+        if (!ops.rows.length) return ops;
+        const list = batches.filter(b => ym(b.claim_month) === p.m && b.status !== 'draft' && (!manual || b.source === 'manual'));
+        if (p.totalOnly && opt.totalOnly === 'replace') { ops.target = p.totalOnly; ops.declared[p.totalOnly.id] = null; return ops; }
+        ops.target = p.totalOnly ? null : (list.find(b => b.source === 'excel_import') || list[0] || null);
+        if (ops.target) bump(ops.target.id, ops.rows.reduce((t, r) => t + r.amount, 0));
+        else {
+            const taken = new Set(batches.map(b => b.label)), base = `${payer} ${p.m}${manual ? ' يدوي' : ''}`; let label = base, n = 2;
+            while (taken.has(label)) label = `${base} #${n++}`;
+            ops.newBatch = { payer, label, claim_month: `${p.m}-01`, status: 'delivered', source: manual ? 'manual' : 'excel_import' };
+        }
+        return ops;
+    }
+    /** counted claimed value of the month now and after the merge */
+    function mergeEffect(D, payer, ops) {
+        const sum = ops.rows.reduce((t, r) => t + r.amount, 0);
+        const batches = D.batches.map(b => {
+            const d = ops.patches.filter(x => x.batch_id === b.id).reduce((t, x) => t + x.delta, 0) + (ops.target && ops.target.id === b.id ? sum : 0);
+            return { ...b, lines_total: r2(num(b.lines_total) + d), lines_count: num(b.lines_count) + (ops.target && ops.target.id === b.id ? ops.rows.length : 0), declared_total: b.id in ops.declared ? ops.declared[b.id] : b.declared_total };
+        });
+        if (ops.newBatch) batches.push({ ...ops.newBatch, lines_total: r2(sum), lines_count: ops.rows.length });
+        return { now: letterClaimed(D, payer, ops.m).total, after: letterClaimed({ ...D, batches }, payer, ops.m).total };
     }
 
     /* ── revenue ── */
@@ -1088,6 +1143,32 @@
         for (let i = 0; i < dels.length; i += 6) await Promise.all(dels.slice(i, i + 6).map(d => write('delete', `audit_monthly_values?period_month=eq.${mStart(d.m)}&kind=eq.${d.kind}&grp=eq.${d.g}&sub=eq.${d.s}`)));
     }
 
+    async function storedLines(payer) {
+        const batches = joinBatchLines(await getAll(`audit_claim_batches?select=*&payer=eq.${payer}&order=id.asc`), []);
+        const lines = [];
+        for (let i = 0; i < batches.length; i += 40) lines.push(...await getAll(`audit_claim_lines?select=id,batch_id,national_id,patient_name,invoice_no,approval_no,amount,flag&batch_id=in.(${batches.slice(i, i + 40).map(b => b.id).join(',')})&order=id.asc`));
+        return { batches: joinBatchLines(batches, lines), lines };
+    }
+    const mergeLine = r => ({ national_id: r.national_id || null, patient_name: r.patient_name || null, invoice_no: r.invoice_no || null, approval_no: r.approval_no || null, amount: r.amount, flag: r.flag || null, note: [r.branch, r.note].filter(Boolean).join(' — ').slice(0, 300) || null });
+    /** adds only the new lines; re-reads the database first so running the same file twice adds nothing */
+    async function saveMerge(payer, pv, cutoff) {
+        const { batches, lines } = await storedLines(payer), res = { added: 0, updated: 0 };
+        for (const p of planMerge(pv.rows, batches, lines)) {
+            const ops = mergeOps(payer, p, batches, pv.opt, cutoff);
+            for (const x of ops.patches) {
+                const r = await write('patch', `audit_claim_lines?id=eq.${x.id}`, { amount: x.amount }, 'return=representation');
+                if (!r.data || !r.data.length) throw new Error('لم يُسمح بتعديل السطر (صلاحيات audit_claim_lines)');
+                res.updated++;
+            }
+            let id = ops.target && ops.target.id;
+            if (ops.newBatch) id = (await write('post', 'audit_claim_batches', [{ ...ops.newBatch, note: `إضافة من ملف ${localToday()}` }], 'return=representation')).data[0].id;
+            for (let i = 0; i < ops.rows.length; i += 500) await write('post', 'audit_claim_lines', ops.rows.slice(i, i + 500).map(r => ({ batch_id: id, ...mergeLine(r) })), 'return=minimal');
+            res.added += ops.rows.length;
+            for (const [bid, v] of Object.entries(ops.declared)) await write('patch', `audit_claim_batches?id=eq.${bid}`, { declared_total: v }, 'return=minimal');
+        }
+        return res;
+    }
+
     /* ═════════════════════════════════════════════════════════════════════════
      *  UI
      * ═════════════════════════════════════════════════════════════════════════ */
@@ -1401,11 +1482,8 @@
         let preview = '';
         if (pv && pv.error) preview = notice(esc(pv.error), 'bad');
         else if (pv) {
-            const ks = Object.keys(pv.byMonth).sort();
-            preview = `${pv.perSheet.map(s => notice(`ورقة <b>${esc(s.name)}</b>: ${s.error ? esc(s.error) : s.rows + ' سطر'}`, s.error ? 'bad' : 'info')).join('')}
-              ${pv.dropped.length ? notice(`<b>تم حذف ${fmt(pv.dropped.length)} سطر مكرر</b> (${fmt(pv.droppedTotal)} ج.م) ظهر في أكثر من ورقة بنفس (الرقم القومي، الفاتورة، الشهر، القيمة) — بدون هذا الحذف كان الإجمالي سيتضاعف.`, 'warn') : ''}
-              <div class="hiu-twrap"><table class="hiu-table"><thead><tr><th>شهر المطالبة</th><th>عدد الأسطر</th><th>الإجمالي بعد إزالة التكرار</th><th>الموجود حالياً</th><th>مبالغ مقطوعة للمراجعة</th></tr></thead><tbody>${ks.map(k => { const ex = existing.get(ym(k)); return `<tr><td>${monthAr(ym(k))}</td><td class="hiu-num">${pv.byMonth[k].rows}</td><td class="hiu-num"><b>${fmt(pv.byMonth[k].total)}</b></td><td class="hiu-num">${ex ? fmt(batchTotal(ex)) + (Math.abs(batchTotal(ex) - pv.byMonth[k].total) > 1 ? ` <span class="cau-gap warn">(فرق ${fmtS(pv.byMonth[k].total - batchTotal(ex))})</span>` : ' ✓') : '—'}</td><td class="hiu-num">${pv.byMonth[k].lump || ''}</td></tr>`; }).join('')}</tbody><tfoot><tr><td>الإجمالي</td><td class="hiu-num">${fmt(pv.rows.length)}</td><td class="hiu-num">${fmt(pv.total)}</td><td></td><td></td></tr></tfoot></table></div>
-              <div class="hiu-toolbar" style="margin-top:10px"><label style="font-size:13px"><input type="checkbox" id="cauU_replace" ${[...existing.keys()].some(k => pv.byMonth[k + '-01']) ? 'checked' : ''}> استبدال الشهور الموجودة</label><button class="hiu-btn hiu-btn-ok" onclick="__ca.uhiaSave()">حفظ ${ks.length} دفعة شهرية</button><button class="hiu-btn hiu-btn-ghost" onclick="__ca.uhiaCancel()">إلغاء</button></div>`;
+            preview = `${pv.perSheet.map(x => notice(`ورقة <b>${esc(x.name)}</b>: ${x.error ? esc(x.error) : x.rows + ' سطر'}`, x.error ? 'bad' : 'info')).join('')}
+              ${pv.dropped.length ? notice(`تم حذف ${fmt(pv.dropped.length)} سطر مكرر بين الأوراق (${fmt(pv.droppedTotal)} ج.م)`, 'warn') : ''}${mergeView(D, 'UHIA', pv)}`;
         }
         return `<div class="hiu-card"><div class="hiu-h">استيراد ملف مطالبات UHIA (Excel)</div><div class="hiu-sub" style="margin-bottom:8px">يقرأ كل الأوراق، يحدد الأعمدة بعناوينها (شهر الصرف، الرقم القومي، رقم الفاتورة، صافي المبلغ المطالب)، يزيل السطور المكررة بين الأوراق، ثم ينشئ دفعة لكل شهر بمرضاها.</div>
           <input type="file" class="hiu-in" accept=".xlsx,.xls" onchange="__ca.uhiaFile(this.files[0])">${preview}</div>`;
@@ -1417,12 +1495,25 @@
         else if (pv) {
             preview = `${pv.skipped && pv.skipped.length ? notice('تعذّر تحديد الشهر للتسميات: ' + esc(pv.skipped.join('، ')) + ' — تم تجاهل أسطرها.', 'warn') : ''}
               ${pv.groups.some(g => g.combined) ? notice('<b>مطالبة مجمّعة</b> (مثل Sep-Oct PDF) لا يمكن فصلها على شهرين، لذلك تُسجَّل على <b>آخر شهر</b> فيها وتُعلَّم كمجمّعة.', 'info') : ''}
-              <div class="hiu-twrap"><table class="hiu-table"><thead><tr><th>الدفعة</th><th>شهر المطالبة</th><th>عدد المرضى</th><th>الإجمالي</th><th>الموجود حالياً</th><th>الأثر</th></tr></thead><tbody>${pv.groups.map(g => { const ex = existing.get(g.label), cmp = !!cutoff && ym(g.claim_month) >= cutoff;
-                return `<tr><td>${esc(g.label)}${g.combined ? ' ' + B('مجمّعة', 'warn') : ''}<span class="cau-sub">${esc(g.from_label)} — ${esc(g.files.join('، '))}</span></td><td>${monthAr(ym(g.claim_month))}</td><td class="hiu-num">${fmt(g.rows)}</td><td class="hiu-num"><b>${fmt(g.total)}</b></td><td class="hiu-num">${ex ? fmt(batchTotal(ex)) + (Math.abs(batchTotal(ex) - g.total) > 1 ? ` <span class="cau-gap warn">(فرق ${fmtS(g.total - batchTotal(ex))})</span>` : ' ✓') : '—'}</td><td>${cmp ? B('للمقارنة مع التطبيق فقط', 'mute') : B('دليل مطالبات', 'ok')}</td></tr>`; }).join('')}</tbody><tfoot><tr><td>الإجمالي</td><td></td><td class="hiu-num">${fmt(pv.rows.length)}</td><td class="hiu-num">${fmt(pv.total)}</td><td></td><td></td></tr></tfoot></table></div>
-              <div class="hiu-toolbar" style="margin-top:10px"><label style="font-size:13px"><input type="checkbox" id="cauH_replace" ${pv.groups.some(g => existing.has(g.label)) ? 'checked' : ''}> استبدال الدفعات الموجودة</label><button class="hiu-btn hiu-btn-ok" onclick="__ca.hioSave()">حفظ ${pv.groups.length} دفعة</button><button class="hiu-btn hiu-btn-ghost" onclick="__ca.hioCancel()">إلغاء</button></div>`;
+              <div class="hiu-toolbar"><div class="hiu-field"><label class="hiu-lbl">سنة أول شهر في الملف (للتسميات بدون سنة)</label><select class="hiu-in" onchange="__ca.hioYear(this.value)">${['', ...Array.from({ length: 4 }, (_, i) => String(+D.today.slice(0, 4) - i))].map(y => `<option value="${y}" ${String(pv.firstYear || '') === y ? 'selected' : ''}>${y || 'تلقائي'}</option>`).join('')}</select></div></div>
+              ${mergeView(D, 'HIO', pv)}`;
         }
         return `<div class="hiu-card"><div class="hiu-h">استيراد ملف مطالبات HIO (Excel — «HIO Claims Combined»)</div><div class="hiu-sub" style="margin-bottom:8px">يقرأ ورقة «All Claims» (الشهر، المريض، الرقم القومي، الفاتورة، القيمة)، يستنتج سنة كل شهر من بداية فترة المراجعة، وينشئ دفعة لكل شهر بمرضاها. الأشهر قبل أول خطاب (قبل ${monthAr(ym(D.settings.window_start))} ← أول خطاب) تُؤخذ من دفتر الإغلاق.</div>
           <input type="file" class="hiu-in" accept=".xlsx,.xls" onchange="__ca.hioFile(this.files[0])">${preview}</div>`;
+    }
+    function mergeView(D, payer, pv) {
+        const cutoff = D.settings.hi_app_cutoff, plan = planMerge(pv.rows, pv.db.batches, pv.db.lines), view = { ...D, batches: pv.db.batches };
+        const sel = (k, label, opts) => `<div class="hiu-field"><label class="hiu-lbl">${label}</label><select class="hiu-in" onchange="__ca.mergeOpt('${payer}','${k}',this.value)">${opts.map(([v, t]) => `<option value="${v}" ${String(pv.opt[k]) === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
+        let nAdd = 0, nUpd = 0;
+        const body = plan.map(p => {
+            const ops = mergeOps(payer, p, pv.db.batches, pv.opt, cutoff), e = mergeEffect(view, payer, ops); nAdd += ops.rows.length; nUpd += ops.patches.length;
+            const warn = [p.totalOnly ? 'خطاب بإجمالي بلا مرضى: لا يمكن كشف المكرر' : '', p.elsewhere ? `${p.elsewhere} سطر جديد موجود بشهر آخر` : '', e.after < e.now - 1 ? '⚠ المحتسب سينخفض (الملف يحل محل قيمة دفتر الإغلاق)' : '', payer === 'HIO' && cutoff && p.m >= cutoff && !pv.opt.outside ? 'بعد بدء التطبيق: للمقارنة فقط' : ''].filter(Boolean).join(' · ');
+            return `<tr><td>${monthAr(p.m)}${warn ? `<span class="cau-sub">${warn}</span>` : ''}</td><td class="hiu-num">${p.rows}</td><td class="hiu-num">${p.same}</td><td class="hiu-num"><b>${p.added.length}</b><span class="cau-sub">${fmt(p.added.reduce((t, r) => t + r.amount, 0))}</span></td><td class="hiu-num">${p.changed.length || '—'}</td><td class="hiu-num">${fmt(e.now)} ← <b>${fmt(e.after)}</b></td></tr>`;
+        }).join('');
+        const has = k => plan.some(k);
+        return `${has(p => p.changed.length) || has(p => p.totalOnly) || payer === 'HIO' ? `<div class="hiu-toolbar">${has(p => p.changed.length) ? sel('changed', 'نفس المريض والفاتورة بقيمة مختلفة', [['update', 'تحديث القيمة'], ['add', 'إضافة كسطر جديد'], ['skip', 'تجاهل']]) : ''}${has(p => p.totalOnly) ? sel('totalOnly', 'أشهر بها إجمالي خطاب فقط', [['skip', 'تجاهل الشهر'], ['replace', 'أسطر الملف تحل محل الإجمالي'], ['add', 'إضافة فوق الإجمالي']]) : ''}${payer === 'HIO' ? sel('outside', 'أشهر بعد بدء التطبيق', [['false', 'للمقارنة فقط'], ['true', 'مطالبات خارج التطبيق (تُحتسب)']]) : ''}</div>` : ''}
+          <div class="hiu-twrap"><table class="hiu-table"><thead><tr><th>شهر المطالبة</th><th>أسطر الملف</th><th>مسجّل سابقاً</th><th>جديد</th><th>قيمة مختلفة</th><th>المحتسب: الآن ← بعد</th></tr></thead><tbody>${body}</tbody></table></div>
+          <div class="hiu-toolbar" style="margin-top:10px"><button class="hiu-btn hiu-btn-ok" ${nAdd + nUpd ? '' : 'disabled'} onclick="__ca.mergeSave('${payer}')">إضافة الجديد فقط (${nAdd} جديد، ${nUpd} تحديث)</button><button class="hiu-btn hiu-btn-danger" onclick="__ca.${payer === 'HIO' ? 'hio' : 'uhia'}Save()">استبدال الشهور بالكامل</button><button class="hiu-btn hiu-btn-ghost" onclick="__ca.${payer === 'HIO' ? 'hio' : 'uhia'}Cancel()">إلغاء</button></div>`;
     }
     function linesModalHtml() {
         const m = state.linesModal; if (!m) return '';
@@ -1931,12 +2022,23 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
             const sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) }));
             const pv = parseUhiaSheets(sheets);
+            if (pv.rows.length) { pv.db = await storedLines('UHIA'); pv.opt = { changed: 'update', totalOnly: 'skip' }; }
             state.letters.uhiaPreview = pv.rows.length ? pv : { error: 'لم أجد أسطراً صالحة — تأكد من وجود عمودي «شهر الصرف» و«صافي المبلغ المطالب»' }; paint();
+        }),
+        mergeOpt: (payer, k, v) => { const pv = state.letters[payer === 'HIO' ? 'hioPreview' : 'uhiaPreview']; pv.opt[k] = k === 'outside' ? v === 'true' : v; paint(); },
+        hioYear: y => { const old = state.letters.hioPreview, pv = parseHioCombined(old.sheets, { windowStart: state.D.settings.window_start, firstYear: y }); state.letters.hioPreview = { ...pv, db: old.db, opt: old.opt, sheets: old.sheets, firstYear: y }; paint(); },
+        mergeSave: guard(async payer => {
+            const key = payer === 'HIO' ? 'hioPreview' : 'uhiaPreview', pv = state.letters[key]; if (!pv || !pv.rows) return;
+            let res;
+            try { res = await saveMerge(payer, pv, state.D.settings.hi_app_cutoff); }
+            catch (e) { await afterWrite(); throw e; }
+            state.letters[key] = null; await afterWrite(); toast(`تمت إضافة ${res.added} سطر وتحديث ${res.updated}`, 'success');
         }),
         uhiaCancel: () => { state.letters.uhiaPreview = null; paint(); },
         uhiaSave: guard(async () => {
             const pv = state.letters.uhiaPreview; if (!pv || !pv.rows) return;
-            const replace = !!(document.getElementById('cauU_replace') || {}).checked, ks = Object.keys(pv.byMonth).sort();
+            if (!confirm('سيتم مسح أسطر دفعات الشهور الموجودة واستبدالها بالملف. متابعة؟')) return;
+            const replace = true, ks = Object.keys(pv.byMonth).sort();
             const existing = new Set(state.D.batches.filter(b => b.payer === 'UHIA').map(b => b.label));
             let done = 0, skipped = 0;
             for (const k of ks) {
@@ -1954,12 +2056,14 @@ const val = id => { const e = document.getElementById(id); return e ? e.value : 
             const wb = XLSX.read(await readFile(f, 'buf'), { type: 'array' });
             const sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, blankrows: false }) }));
             const pv = parseHioCombined(sheets, { windowStart: state.D.settings.window_start });
+            if (pv.rows.length) { pv.db = await storedLines('HIO'); pv.opt = { changed: 'update', totalOnly: 'skip', outside: false }; pv.sheets = sheets; }
             state.letters.hioPreview = pv.rows.length ? pv : { error: pv.error || 'لم أجد أسطراً صالحة' }; paint();
         }),
         hioCancel: () => { state.letters.hioPreview = null; paint(); },
         hioSave: guard(async () => {
             const pv = state.letters.hioPreview; if (!pv || !pv.groups) return;
-            const replace = !!(document.getElementById('cauH_replace') || {}).checked, existing = new Set(state.D.batches.filter(b => b.payer === 'HIO').map(b => b.label));
+            if (!confirm('سيتم مسح أسطر الدفعات الموجودة بنفس الاسم واستبدالها بالملف. متابعة؟')) return;
+            const replace = true, existing = new Set(state.D.batches.filter(b => b.payer === 'HIO').map(b => b.label));
             let done = 0, skipped = 0;
             for (const g of pv.groups) {
                 if (existing.has(g.label) && !replace) { skipped++; continue; }
