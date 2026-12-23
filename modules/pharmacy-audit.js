@@ -138,6 +138,30 @@
 #S .pa-bar{display:flex;height:22px;border-radius:999px;overflow:hidden;background:#e2e8f0}#S .pa-bar button{min-width:3px}
 #S #pfDrill:not(:empty),#S #ppDrill:not(:empty){position:fixed;top:0;bottom:0;right:0;width:min(920px,96vw);overflow:auto;z-index:60;background:#f8fafc;padding:12px;box-shadow:0 0 0 100vmax rgba(15,23,42,.45)}`.replace(/#S/g, '#' + SECTION_ID);
 
+    /* ───── quantity-first outcomes (computed by ph_audit_core.py) ───── */
+    const OUTCOME = { unclaimed: ['Unclaimed dispensing', 'bg-rose-100 text-rose-800'], wrong_item: ['Claimed under wrong item name', 'bg-purple-100 text-purple-800'],
+        wrong_qty: ['Wrong quantity, value matches', 'bg-amber-100 text-amber-800'], value_diff: ['Quantity matches, value differs', 'bg-sky-100 text-sky-800'], overclaimed: ['Claimed more than dispensed', 'bg-gray-200 text-gray-700'] };
+    const outName = k => (OUTCOME[k] || [k || '—'])[0];
+    const LIST_COLS = 'id,national_id,med_key,patient_name,patient_code,fin_category,pharmacies,first_date,last_date,dispensed_lines,max_single_value,dispensed_qty,billed_qty,qty_gap,dispensed_value,billed_value,value_gap,billed_lines,last_billed_date,outcome,confirmed_qty,unbilled_value,review_value,unbilled_events,status,note';
+    const UNCLAIMED_HEAD = ['Patient', 'National ID', 'Pharmacy code', 'Financial category', 'Medication', 'Item as dispensed', 'Dispensing date', 'Pharmacy', 'Dispensed qty', 'Claimed qty', 'Unclaimed qty', 'Unclaimed value (EGP)'];
+    /** findings (with detail) -> one row per CONFIRMED unclaimed dispensing. A finding a reviewer has closed (justified, recovered ...) is left out. */
+    function unclaimedRows(findings) {
+        const out = [];
+        for (const f of findings) {
+            if (f.status !== 'open') continue;
+            for (const e of (f.detail && f.detail.disp) || []) if (e.confirmed)
+                out.push([f.patient_name, f.national_id, f.patient_code || '', catName(f.fin_category) || '', f.med_key, e.item || '', e.date, e.pharmacy || '', e.qty, e.claimed_qty, e.unclaimed_qty, e.unclaimed_value]);
+        }
+        return out.sort((a, b) => String(a[0]).localeCompare(String(b[0]), 'ar') || String(a[4]).localeCompare(String(b[4])) || String(a[6]).localeCompare(String(b[6])));
+    }
+    async function downloadUnclaimed() {
+        const rows = unclaimedRows(await pageAll('pha_findings?select=id,national_id,med_key,patient_name,patient_code,fin_category,status,detail&active=eq.true&status=eq.open&confirmed_qty=gt.0&order=id.asc'));
+        if (!rows.length) { global.alert && global.alert('No confirmed unclaimed items.'); return; }
+        const X = global.XLSX, wb = X.utils.book_new(), ws = X.utils.aoa_to_sheet([UNCLAIMED_HEAD, ...rows]);
+        ws['!cols'] = [30, 17, 13, 24, 28, 36, 14, 18, 12, 11, 13, 18].map(wch => ({ wch })); ws['!autofilter'] = { ref: ws['!ref'] };
+        X.utils.book_append_sheet(wb, ws, 'Unclaimed items'); X.writeFile(wb, 'unclaimed_items_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+    }
+
     /* ───── screen ───── */
     let sec, tab = 'status', openId = null;
     const TABS = [['status', 'Status & import'], ['coverage', 'Coverage (SF patients)'], ['findings', 'Findings'], ['patients', 'Patients'], ['items', 'Medications'], ['months', 'Months & pharmacies'], ['map', 'Item mapping'], ['raw', 'Raw design import']];
@@ -259,17 +283,20 @@
         const cats = await categories();
         body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="pfBar">
             <label>Status ${sel('pfS', [['', 'All'], ...FSTATUS], pre.status != null ? pre.status : 'open')}</label>
+            <label>Outcome ${sel('pfO', [['', 'All'], ...Object.entries(OUTCOME).map(([k, m]) => [k, m[0]])], pre.outcome || '')}</label>
             <label>Financial category ${sel('pfC', [['', 'All'], ...cats.map(c => [c, catName(c)])], pre.cat || '')}</label>
             <label>Pharmacy <input id="pfP" class="border rounded p-1 w-28" value="${esc(pre.pharmacy || '')}"></label>
             <label>Medication <input id="pfD" class="border rounded p-1 w-36" value="${esc(pre.med || '')}" dir="ltr"></label>
-            <label>Unbilled ≥ <input id="pfM" type="number" value="${pre.min != null ? pre.min : 200}" class="border rounded p-1 w-24"></label>
+            <label>Confirmed unclaimed ≥ <input id="pfM" type="number" value="${pre.min || ''}" class="border rounded p-1 w-24"></label>
             <label>Dispensed ≥ <input id="pfMD" type="number" value="" class="border rounded p-1 w-24"></label>
             <label>Last dispensed from ${dateIn('pfF')}</label><label>to ${dateIn('pfT')}</label>
-            <label><input id="pfZ" type="checkbox"> No billing at all</label><label><input id="pfR" type="checkbox"> Has amount to review</label>
-            <button id="pfGo" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">Apply</button></div>
+            <label><input id="pfZ" type="checkbox"> No billing at all</label><label><input id="pfR" type="checkbox"> Has doubtful unclaimed amount</label>
+            <button id="pfGo" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">Apply</button>
+            <button id="pfXl" class="px-3 py-1.5 bg-emerald-600 text-white rounded-lg" title="Every open, confirmed unclaimed dispensing. The filters above do not apply.">Download unclaimed items (Excel)</button></div>
           <div id="pfTbl"></div><div id="pfDrill"></div>`;
         const v = id => body().querySelector('#' + id), filt = () => {
-            let p = `pha_findings?select=*&active=eq.true&unbilled_value=gte.${Number(v('pfM').value) || 0}`;
+            let p = `pha_findings?select=${LIST_COLS}&active=eq.true`;
+            if (Number(v('pfM').value)) p += '&unbilled_value=gte.' + Number(v('pfM').value); if (v('pfO').value) p += '&outcome=eq.' + v('pfO').value;
             if (v('pfS').value) p += '&status=eq.' + v('pfS').value; if (v('pfC').value) p += '&fin_category=eq.' + enc(v('pfC').value);
             if (clean(v('pfP').value)) p += '&pharmacies=ilike.*' + enc(clean(v('pfP').value)) + '*'; if (clean(v('pfD').value)) p += '&med_key=ilike.*' + enc(clean(v('pfD').value)) + '*';
             if (Number(v('pfMD').value)) p += '&dispensed_value=gte.' + Number(v('pfMD').value); if (v('pfF').value) p += '&last_date=gte.' + v('pfF').value; if (v('pfT').value) p += '&first_date=lte.' + v('pfT').value;
@@ -283,29 +310,43 @@
                 try { const r = await get(p, range(page, size)); return { rows: r.data, total: totalOf(r) }; } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
             cols: [
                 { k: 'patient_name', label: 'Patient', render: x => `<b>${esc(x.patient_name)}</b><div class="text-gray-500" dir="ltr">${esc(x.national_id)}</div>` }, { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'med_key', label: 'Medication', ltr: true },
+                { k: 'outcome', label: 'Outcome', render: x => badge(OUTCOME, x.outcome), get: x => outName(x.outcome) },
                 { k: 'pharmacies', label: 'Pharmacy', hidden: true }, { k: 'first_date', label: 'First dispensed', ltr: true }, { k: 'last_date', label: 'Last dispensed', ltr: true },
-                { k: 'dispensed_lines', label: 'Dispensing lines', type: 'num', hidden: true }, { k: 'dispensed_qty', label: 'Quantity', type: 'num', hidden: true }, { k: 'max_single_value', label: 'Largest dispensing', type: 'money', hidden: true },
+                { k: 'dispensed_lines', label: 'Dispensing lines', type: 'num', hidden: true }, { k: 'dispensed_qty', label: 'Dispensed qty', type: 'num' }, { k: 'billed_qty', label: 'Claimed qty', type: 'num' }, { k: 'qty_gap', label: 'Qty gap', type: 'num' }, { k: 'max_single_value', label: 'Largest dispensing', type: 'money', hidden: true },
                 { k: 'dispensed_value', label: 'Dispensed', type: 'money', sum: true }, { k: 'billed_value', label: 'Billed', type: 'money', sum: true }, { k: 'billed_lines', label: 'Billed lines', type: 'num', hidden: true },
                 { k: 'last_billed_date', label: 'Last bill', ltr: true, hidden: true },
-                { k: 'unbilled_value', label: 'Unbilled', type: 'money', sum: true, cls: 'font-bold text-rose-700' }, { k: 'review_value', label: 'Review 15–60 days', type: 'money', sum: true },
-                { k: 'unbilled_events', label: 'Events', type: 'num' }, { k: 'cover', label: 'Coverage %', sortable: false, get: x => +x.dispensed_value ? Math.round(100 * (+x.billed_value) / (+x.dispensed_value)) : null, type: 'num', hidden: true },
+                { k: 'value_gap', label: 'Value gap', type: 'money', sum: true },
+                { k: 'unbilled_value', label: 'Confirmed unclaimed', type: 'money', sum: true, cls: 'font-bold text-rose-700' }, { k: 'review_value', label: 'Doubtful unclaimed', type: 'money', sum: true },
+                { k: 'unbilled_events', label: 'Unclaimed entries', type: 'num' }, { k: 'cover', label: 'Coverage %', sortable: false, get: x => +x.dispensed_value ? Math.round(100 * (+x.billed_value) / (+x.dispensed_value)) : null, type: 'num', hidden: true },
                 { k: 'status', label: 'Status', render: x => esc(STATUS[x.status] || x.status), get: x => STATUS[x.status] || x.status }, { k: 'note', label: 'Note', hidden: true, sortable: false }] });
-        v('pfGo').onclick = () => ctl.reload(); body().querySelectorAll('#pfBar select,#pfBar input[type=checkbox]').forEach(e => e.onchange = () => ctl.reload());
+        v('pfGo').onclick = () => ctl.reload(); v('pfXl').onclick = guard(async () => { v('pfXl').disabled = true; try { await downloadUnclaimed(); } finally { v('pfXl').disabled = false; } }); body().querySelectorAll('#pfBar select,#pfBar input[type=checkbox]').forEach(e => e.onchange = () => ctl.reload());
         if (pre.q) { const qi = body().querySelector('[data-q]'); if (qi) { qi.value = pre.q; qi.dispatchEvent(new global.Event('input')); } }
     }
     async function drill(x) {
         const box = body().querySelector('#pfDrill'); box.innerHTML = '<div class="p-3 text-sm">Loading…</div>';
-        const [ev, bl] = await Promise.all([get(`pha_events?select=*&national_id=eq.${enc(x.national_id)}&med_key=eq.${enc(x.med_key)}&order=disp_date&limit=5000`), rpc('pha_billed_lines', { p_nid: x.national_id, p_med_key: x.med_key })]);
+        const det = ((await get('pha_findings?select=detail&id=eq.' + x.id)).data[0] || {}).detail || { disp: [], bills: [], notes: [] };
+        const flag = e => e.confirmed ? 'UNCLAIMED' : e.wrong_item ? `Claimed as "${e.wrong_item.item}" on ${e.wrong_item.date} (${money(e.wrong_item.value)})`
+            : e.unclaimed_qty > 0 ? (x.outcome === 'unclaimed' ? 'Doubtful: ' + e.doubts.join('; ') : 'Quantity not claimed') : x.outcome === 'value_diff' && Math.abs(e.value_diff) > 100 ? 'Value differs'
+            : e.max_date_gap > 2 ? `Claimed ${e.max_date_gap} days apart` : '';
+        const data = det.disp.map(e => ({ ...e, claim_dates: e.claim_dates.join(', '), receipts: e.receipts.join(', '), finding: flag(e) }));
+        const why = { value_diff: 'Quantities agree but the total value differs by more than 100 EGP. The entries with a value difference are highlighted.', wrong_qty: 'The quantity claimed is wrong, but the total value agrees (within 100 EGP).',
+            unclaimed: 'Quantity claimed is less than dispensed. Highlighted rows are the dispensings that were not claimed.', wrong_item: 'The missing quantity was claimed under another item name with a matching value.', overclaimed: 'More was claimed than dispensed.' }[x.outcome] || '';
         box.innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3 border-2 border-indigo-300"><div class="flex flex-wrap gap-4 items-baseline"><div class="font-bold">${esc(x.patient_name)} — <span dir="ltr">${esc(x.med_key)}</span></div>
             <div class="text-xs text-gray-600">Category: ${esc(catName(x.fin_category) || '—')} · National ID <span dir="ltr">${esc(x.national_id)}</span> · Pharmacy code <span dir="ltr">${esc(x.patient_code || '—')}</span></div></div>
-          <div class="grid md:grid-cols-2 gap-4"><div><div class="font-semibold text-sm mb-1">Uncovered / to review</div><div id="dvEv"></div></div><div><div class="font-semibold text-sm mb-1">Billed lines for this medication (SF)</div><div id="dvBl"></div></div></div>
+          <div class="text-sm">${badge(OUTCOME, x.outcome)} ${esc(why)}</div>
+          <div class="text-xs">Quantity: dispensed <b>${esc(x.dispensed_qty)}</b>, claimed <b>${esc(x.billed_qty)}</b> · Value: dispensed <b>${money(x.dispensed_value)}</b>, claimed <b>${money(x.billed_value)}</b></div>
+          ${det.notes.length ? `<div class="text-xs bg-purple-50 border border-purple-200 rounded p-2" dir="ltr">${det.notes.map(esc).join('<br>')}</div>` : ''}
+          <div><div class="font-semibold text-sm mb-1">Dispensing entries</div><div id="dvEv"></div></div><div><div class="font-semibold text-sm mb-1">Claimed lines for this medication (SF)</div><div id="dvBl"></div></div>
           <div class="flex flex-wrap gap-2 items-center text-sm"><select id="pdS" class="border rounded p-1">${FSTATUS.map(([k, l]) => `<option value="${k}" ${x.status === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
             <input id="pdN" value="${esc(x.note || '')}" placeholder="Note" class="border rounded p-1 flex-1"><button id="pdSave" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">Save decision</button>
             <button id="pdClose" class="px-3 py-1.5 bg-gray-100 rounded-lg">Close</button></div></div>`;
-        T().create(box.querySelector('#dvEv'), { id: 'dv_ev', size: 25, sizes: [10, 25, 100], search: false, exportName: 'dispensings_' + x.med_key, data: ev.data, sort: [{ k: 'disp_date', dir: 'asc' }], cols: [
-            { k: 'disp_date', label: 'Date', ltr: true }, { k: 'pharmacy', label: 'Pharmacy' }, { k: 'quantity', label: 'Quantity', type: 'num' }, { k: 'value', label: 'Value', type: 'money', sum: true }, { k: 'unbilled', label: 'Unbilled', type: 'money', sum: true }, { k: 'review', label: 'Review', type: 'money', sum: true }] });
-        T().create(box.querySelector('#dvBl'), { id: 'dv_bl', size: 25, sizes: [10, 25, 100], search: false, exportName: 'billed_' + x.med_key, data: bl, sort: [{ k: 'service_date', dir: 'asc' }], cols: [
-            { k: 'service_date', label: 'Date', ltr: true }, { k: 'receipt_id', label: 'Receipt', ltr: true }, { k: 'item_name', label: 'Item', ltr: true }, { k: 'quantity', label: 'Quantity', type: 'num' }, { k: 'value', label: 'Value', type: 'money', sum: true }] });
+        T().create(box.querySelector('#dvEv'), { id: 'dv_qty_ev', size: 100, sizes: [25, 100, 500], search: false, exportName: 'dispensings_' + x.med_key, data, sort: [{ k: 'date', dir: 'asc' }],
+            rowClass: r => r.finding && !r.finding.startsWith('Claimed ') ? 'bg-rose-100' : '', cols: [
+            { k: 'date', label: 'Dispensing date', ltr: true }, { k: 'finding', label: 'Finding' }, { k: 'qty', label: 'Dispensed qty', type: 'num', sum: true }, { k: 'claimed_qty', label: 'Claimed qty', type: 'num', sum: true }, { k: 'unclaimed_qty', label: 'Unclaimed qty', type: 'num', sum: true },
+            { k: 'value', label: 'Dispensed value', type: 'money', sum: true }, { k: 'claimed_value', label: 'Claimed value', type: 'money', sum: true }, { k: 'value_diff', label: 'Difference', type: 'money', sum: true }, { k: 'claim_dates', label: 'Claim date(s)', ltr: true },
+            { k: 'receipts', label: 'Receipt(s)', ltr: true, hidden: true }, { k: 'pharmacy', label: 'Pharmacy' }, { k: 'item', label: 'Item', ltr: true, hidden: true }] });
+        T().create(box.querySelector('#dvBl'), { id: 'dv_qty_bl', size: 25, sizes: [10, 25, 100], search: false, exportName: 'billed_' + x.med_key, data: det.bills, sort: [{ k: 'date', dir: 'asc' }], cols: [
+            { k: 'date', label: 'Date', ltr: true }, { k: 'receipt', label: 'Receipt', ltr: true }, { k: 'item', label: 'Item', ltr: true }, { k: 'qty', label: 'Quantity', type: 'num', sum: true }, { k: 'value', label: 'Value', type: 'money', sum: true }, { k: 'unused_qty', label: 'Not used by a dispensing', type: 'num' }] });
         box.querySelector('#pdClose').onclick = () => { box.innerHTML = ''; };
         box.querySelector('#pdSave').onclick = guard(async () => { await rpc('pha_review', { p_id: x.id, p_status: box.querySelector('#pdS').value, p_note: box.querySelector('#pdN').value }); x.status = box.querySelector('#pdS').value; x.note = box.querySelector('#pdN').value; box.innerHTML = '<div class="p-2 text-sm text-emerald-700">✔ Decision saved</div>'; });
         box.scrollIntoView && box.scrollIntoView({ behavior: 'smooth' });
@@ -330,8 +371,8 @@
                 try { const r = await get(p, range(page, size)); return { rows: r.data, total: totalOf(r) }; } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
             cols: [{ k: 'patient_name', label: 'Patient', render: x => `<b>${esc(x.patient_name)}</b><div class="text-gray-500" dir="ltr">${esc(x.national_id || '')}</div>` }, { k: 'patient_code', label: 'Pharmacy code', ltr: true },
                 { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'scope', label: 'Scope', render: x => badge(SCOPE, x.id_type || x.scope), get: x => (SCOPE[x.id_type || x.scope] || [x.scope])[0] }, { k: 'lines', label: 'Lines', type: 'num', sum: true }, { k: 'items', label: 'Medications', type: 'num' },
-                { k: 'dispensed_value', label: 'Dispensed', type: 'money', sum: true }, { k: 'billed_value', label: 'Billed (same medications)', type: 'money', sum: true }, { k: 'unbilled_value', label: 'Unbilled', type: 'money', sum: true, cls: 'text-rose-700 font-bold' },
-                { k: 'review_value', label: 'Review', type: 'money', sum: true, hidden: true }, { k: 'findings', label: 'Findings', type: 'num', sum: true }, { k: 'first_date', label: 'First dispensed', ltr: true, hidden: true }, { k: 'last_date', label: 'Last dispensed', ltr: true }, { k: 'pharmacies', label: 'Pharmacies', hidden: true }] });
+                { k: 'dispensed_value', label: 'Dispensed', type: 'money', sum: true }, { k: 'billed_value', label: 'Billed (same medications)', type: 'money', sum: true }, { k: 'unbilled_value', label: 'Confirmed unclaimed', type: 'money', sum: true, cls: 'text-rose-700 font-bold' },
+                { k: 'review_value', label: 'Doubtful unclaimed', type: 'money', sum: true, hidden: true }, { k: 'findings', label: 'Findings', type: 'num', sum: true }, { k: 'first_date', label: 'First dispensed', ltr: true, hidden: true }, { k: 'last_date', label: 'Last dispensed', ltr: true }, { k: 'pharmacies', label: 'Pharmacies', hidden: true }] });
         v('ppGo').onclick = () => ctl.reload(); body().querySelectorAll('#ppBar select,#ppBar input[type=checkbox]').forEach(e => e.onchange = () => ctl.reload());
     }
     async function patientDrill(x) {
@@ -343,7 +384,7 @@
           <div id="pdWhy" class="text-xs bg-white border rounded p-2">Checking why…</div>
           ${fi.data.length ? '<div class="font-semibold text-sm">Findings</div><div id="pdF"></div>' : ''}<div class="font-semibold text-sm">All dispensing lines (${dl.data.length})</div><div id="pdL"></div><button id="ppClose" class="px-3 py-1.5 bg-gray-100 rounded-lg text-sm">Close</button></div>`;
         if (fi.data.length) T().create(box.querySelector('#pdF'), { id: 'pd_f', size: 25, search: false, export: false, data: fi.data, sort: [{ k: 'unbilled_value', dir: 'desc' }], onRow: r => { viewFindings.preset = { med: r.med_key, status: '', min: 0, q: r.patient_name }; show('findings'); }, cols: [
-            { k: 'med_key', label: 'Medication', ltr: true }, { k: 'dispensed_value', label: 'Dispensed', type: 'money' }, { k: 'billed_value', label: 'Billed', type: 'money' }, { k: 'unbilled_value', label: 'Unbilled', type: 'money' }, { k: 'status', label: 'Status', render: r => esc(STATUS[r.status] || r.status) }] });
+            { k: 'med_key', label: 'Medication', ltr: true }, { k: 'outcome', label: 'Outcome', get: r => outName(r.outcome) }, { k: 'dispensed_value', label: 'Dispensed', type: 'money' }, { k: 'billed_value', label: 'Billed', type: 'money' }, { k: 'unbilled_value', label: 'Confirmed unclaimed', type: 'money' }, { k: 'status', label: 'Status', render: r => esc(STATUS[r.status] || r.status) }] });
         T().create(box.querySelector('#pdL'), { id: 'pd_l', size: 50, exportName: 'patient_dispensings', data: dl.data, sort: [{ k: 'disp_date', dir: 'desc' }], cols: [
             { k: 'disp_date', label: 'Date', ltr: true }, { k: 'pharmacy', label: 'Pharmacy' }, { k: 'item', label: 'Item (as dispensed)', ltr: true }, { k: 'unique_name', label: 'Unified name', ltr: true }, { k: 'quantity', label: 'Quantity', type: 'num' }, { k: 'price', label: 'Price', type: 'money' }, { k: 'total', label: 'Value', type: 'money', sum: true }, { k: 'src', label: 'Source' }] });
         rpc('pha_explain_patient', { p_nid: x.national_id || '', p_code: x.patient_code || '' }).then(w => { box.querySelector('#pdWhy').innerHTML = [['National ID on dispensing lines', w.row_nids], ['ID from code mapping', w.map_nids], ['ID from patient records (BConnect)', w.patient_nids], ['Active SF receipts for these IDs', w.receipts]].map(([l, v]) => `<div>${l}: <b dir="ltr">${esc(v || v === 0 ? v : '—')}</b></div>`).join(''); })
@@ -362,7 +403,7 @@
                 try { const r = await get(p, range(page, size)); return { rows: r.data, total: totalOf(r) }; } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
             cols: [{ k: 'med_key', label: 'Medication (key)', ltr: true }, { k: 'example', label: 'Unified name example', ltr: true }, { k: 'patients', label: 'Patients', type: 'num' }, { k: 'lines', label: 'Dispensing lines', type: 'num', sum: true },
                 { k: 'dispensed_value', label: 'Dispensed', type: 'money', sum: true }, { k: 'billed_value', label: 'Billed', type: 'money', sum: true }, { k: 'billed_lines', label: 'Billed lines', type: 'num', hidden: true },
-                { k: 'unbilled_value', label: 'Unbilled', type: 'money', sum: true, cls: 'font-bold text-rose-700' }, { k: 'review_value', label: 'Review', type: 'money', sum: true }, { k: 'findings', label: 'Findings', type: 'num', sum: true }] });
+                { k: 'unbilled_value', label: 'Confirmed unclaimed', type: 'money', sum: true, cls: 'font-bold text-rose-700' }, { k: 'review_value', label: 'Doubtful unclaimed', type: 'money', sum: true }, { k: 'findings', label: 'Findings', type: 'num', sum: true }] });
         v('piGo').onclick = () => ctl.reload();
     }
 
@@ -378,7 +419,7 @@
             const data = [...agg.values()].map(o => ({ ...o, value: +o.value.toFixed(2), unbilled: +o.unbilled.toFixed(2), review: +o.review.toFixed(2) }));
             T().create(body().querySelector('#pmTbl'), { id: 'months_' + gs.join('_'), size: 100, exportName: 'pharmacy_audit_months', data, sort: gs.includes('month') ? [{ k: 'month', dir: 'desc' }] : [{ k: 'value', dir: 'desc' }], cols: [
                 ...gs.map(k => ({ k, label: G[k], ltr: k === 'month', render: k === 'status' ? r => badge(SCOPE, r.status) : undefined, get: k === 'status' ? r => (SCOPE[r.status] || [r.status])[0] : undefined })),
-                { k: 'lines', label: 'Lines', type: 'num', sum: true }, { k: 'value', label: 'Dispensed value', type: 'money', sum: true }, { k: 'unbilled', label: 'Unbilled (audited)', type: 'money', sum: true, cls: 'text-rose-700' }, { k: 'review', label: 'Review', type: 'money', sum: true }] });
+                { k: 'lines', label: 'Lines', type: 'num', sum: true }, { k: 'value', label: 'Dispensed value', type: 'money', sum: true }, { k: 'unbilled', label: 'Unbilled (audited)', type: 'money', sum: true, cls: 'text-rose-700' }, { k: 'review', label: 'Doubtful unclaimed', type: 'money', sum: true }] });
         };
         body().querySelectorAll('[data-g],#pmS').forEach(e => e.onchange = draw); draw();
     }
@@ -441,6 +482,6 @@
             d.addEventListener('keydown', e => { if (e.key === 'Escape') sec.querySelectorAll('#pfDrill,#ppDrill').forEach(x => { x.innerHTML = ''; }); }); }
         sec.classList.remove('hidden'); show(tab);
     }
-    global.PharmacyAudit = { parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap, numberRows, checkRows };
+    global.PharmacyAudit = { unclaimedRows, parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap, numberRows, checkRows };
     global.loadPharmacyAudit = open; global.pharmacyAuditReady = true;
 })(typeof window !== 'undefined' ? window : globalThis);
