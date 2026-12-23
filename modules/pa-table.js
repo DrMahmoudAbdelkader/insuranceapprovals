@@ -53,22 +53,22 @@
         const persist = () => store.set(id, { sort: S.sort, size: S.size, hidden: [...S.hidden] });
         host.innerHTML = `<div class="pa-t space-y-2">
           <div class="flex flex-wrap items-center gap-2 text-sm" data-bar>
-            ${opt.search === false ? '' : '<input data-q placeholder="بحث في كل الأعمدة…" class="border rounded p-1 w-56">'}
+            ${opt.search === false ? '' : '<input data-q placeholder="Search all columns…" class="border rounded p-1 w-56">'}
             <span data-extra></span>
-            <details class="relative"><summary class="px-2 py-1 bg-gray-100 rounded cursor-pointer select-none">الأعمدة</summary>
+            <details class="relative"><summary class="px-2 py-1 bg-gray-100 rounded cursor-pointer select-none">Columns</summary>
               <div class="absolute z-20 bg-white border rounded shadow p-2 mt-1 max-h-72 overflow-auto min-w-[12rem]" data-colmenu>${cols.map(c => `<label class="block whitespace-nowrap"><input type="checkbox" data-col="${esc(c.k)}" ${S.hidden.has(c.k) ? '' : 'checked'}> ${esc(c.label)}</label>`).join('')}</div></details>
-            <label>الصفوف <select data-size class="border rounded p-1">${sizes.map(n => `<option ${n === S.size ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
-            <button data-reset class="px-2 py-1 bg-gray-100 rounded" title="إلغاء الفرز والبحث">إعادة ضبط</button>
-            ${opt.export === false ? '' : '<button data-export class="px-2 py-1 bg-emerald-600 text-white rounded">تصدير Excel</button>'}
-            <span data-info class="text-xs text-gray-600 mr-auto"></span></div>
-          <div class="overflow-x-auto bg-white rounded-xl shadow max-h-[70vh]"><table class="w-full text-xs text-right"><thead class="bg-gray-100 sticky top-0 z-10" data-head></thead><tbody data-body></tbody><tfoot data-foot class="bg-gray-50 font-semibold"></tfoot></table></div>
+            <label>Rows <select data-size class="border rounded p-1">${sizes.map(n => `<option ${n === S.size ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+            <button data-reset class="px-2 py-1 bg-gray-100 rounded" title="Clear sorting and search">Reset</button>
+            ${opt.export === false ? '' : '<button data-export class="px-2 py-1 bg-emerald-600 text-white rounded">Export Excel</button>'}
+            <span data-info class="text-xs text-gray-600 ml-auto"></span></div>
+          <div class="overflow-x-auto bg-white rounded-xl shadow max-h-[70vh]"><table class="w-full text-xs text-left"><thead class="bg-gray-100 sticky top-0 z-10" data-head></thead><tbody data-body></tbody><tfoot data-foot class="bg-gray-50 font-semibold"></tfoot></table></div>
           <div class="flex flex-wrap items-center gap-1 text-sm" data-pager></div></div>`;
         const $ = s => host.querySelector(s);
 
         const sortMark = k => { const i = S.sort.findIndex(s => s.k === k); if (i < 0) return '<span class="text-gray-300">⇅</span>'; return (S.sort[i].dir === 'asc' ? '▲' : '▼') + (S.sort.length > 1 ? `<sup>${i + 1}</sup>` : ''); };
         function head() {
-            $('[data-head]').innerHTML = '<tr>' + vis().map(c => `<th class="p-2 whitespace-nowrap ${c.sortable === false ? '' : 'cursor-pointer select-none hover:bg-gray-200'}" data-k="${esc(c.k)}" title="${c.sortable === false ? '' : 'انقر للفرز — Shift لفرز ثانوي'}">${esc(c.label)} ${c.sortable === false ? '' : sortMark(c.k)}</th>`).join('') + '</tr>' +
-                (opt.colFilters ? '<tr>' + vis().map(c => `<th class="p-1"><input data-cf="${esc(c.k)}" value="${esc(S.cf[c.k] || '')}" class="border rounded p-0.5 w-full min-w-[4rem] font-normal" placeholder="تصفية"></th>`).join('') + '</tr>' : '');
+            $('[data-head]').innerHTML = '<tr>' + vis().map(c => `<th class="p-2 whitespace-nowrap ${c.sortable === false ? '' : 'cursor-pointer select-none hover:bg-gray-200'}" data-k="${esc(c.k)}" title="${c.sortable === false ? '' : 'Click to sort, Shift+click for a second sort'}">${esc(c.label)} ${c.sortable === false ? '' : sortMark(c.k)}</th>`).join('') + '</tr>' +
+                (opt.colFilters ? '<tr>' + vis().map(c => `<th class="p-1"><input data-cf="${esc(c.k)}" value="${esc(S.cf[c.k] || '')}" class="border rounded p-0.5 w-full min-w-[4rem] font-normal" placeholder="Filter"></th>`).join('') + '</tr>' : '');
             $('[data-head]').querySelectorAll('th[data-k]').forEach(th => th.onclick = e => {
                 const c = cols.find(x => x.k === th.dataset.k); if (c.sortable === false) return;
                 const i = S.sort.findIndex(s => s.k === c.k), cur = i < 0 ? null : S.sort[i].dir, first = c.firstDir || (NUM[c.type] ? 'desc' : 'asc'), other = first === 'asc' ? 'desc' : 'asc', next = cur == null ? first : cur === first ? other : null;
@@ -81,25 +81,25 @@
         const cell = (c, r) => c.render ? c.render(r) : c.type === 'money' ? money(raw(c, r)) : c.type === 'num' ? intf(raw(c, r)) : esc(raw(c, r) == null || raw(c, r) === '' ? '—' : raw(c, r));
         function body(rows, total) {
             const vs = vis();
-            $('[data-body]').innerHTML = rows.map((r, i) => `<tr class="border-t ${opt.onRow ? 'hover:bg-indigo-50 cursor-pointer' : ''} ${opt.rowClass ? opt.rowClass(r) : ''}" data-i="${i}">${vs.map(c => `<td class="p-2 ${c.cls || ''}" ${c.ltr ? 'dir="ltr"' : ''}>${cell(c, r)}</td>`).join('')}</tr>`).join('') ||
-                `<tr><td class="p-4 text-gray-500 text-center" colspan="${vs.length}">${opt.empty || 'لا توجد بيانات'}</td></tr>`;
-            const sums = vs.filter(c => c.sum), where = remote ? 'الصفحة' : 'المعروض';
-            $('[data-foot]').innerHTML = sums.length ? `<tr>${vs.map((c, i) => c.sum ? `<td class="p-2">${c.type === 'money' ? money(rows.reduce((s, r) => s + (Number(raw(c, r)) || 0), 0)) : intf(rows.reduce((s, r) => s + (Number(raw(c, r)) || 0), 0))}</td>` : `<td class="p-2 text-gray-500">${i === 0 ? 'مجموع ' + where : ''}</td>`).join('')}</tr>` : '';
+            $('[data-body]').innerHTML = rows.map((r, i) => `<tr class="border-t ${opt.onRow ? 'hover:bg-indigo-50 cursor-pointer' : ''} ${opt.rowClass ? opt.rowClass(r) : ''}" data-i="${i}">${vs.map(c => `<td class="p-2 ${c.cls || ''}" dir="${c.ltr ? 'ltr' : 'auto'}">${cell(c, r)}</td>`).join('')}</tr>`).join('') ||
+                `<tr><td class="p-4 text-gray-500 text-center" colspan="${vs.length}">${opt.empty || 'No data'}</td></tr>`;
+            const sums = vs.filter(c => c.sum), where = remote ? 'page' : 'shown';
+            $('[data-foot]').innerHTML = sums.length ? `<tr>${vs.map((c, i) => c.sum ? `<td class="p-2">${c.type === 'money' ? money(rows.reduce((s, r) => s + (Number(raw(c, r)) || 0), 0)) : intf(rows.reduce((s, r) => s + (Number(raw(c, r)) || 0), 0))}</td>` : `<td class="p-2 text-gray-500">${i === 0 ? 'Total ' + where : ''}</td>`).join('')}</tr>` : '';
             if (opt.onRow) $('[data-body]').querySelectorAll('tr[data-i]').forEach(tr => tr.onclick = e => { if (!e.target.closest('input,button,select,a,label')) opt.onRow(rows[+tr.dataset.i], e); });
             if (opt.afterRender) opt.afterRender($('[data-body]'), rows, ctl);
         }
         function pager(total) {
             const n = pageCount(total, S.size); if (S.page >= n) S.page = n - 1; const p = S.page, b = (l, t, d) => `<button data-pg="${t}" class="px-2 py-1 bg-gray-100 rounded ${d ? 'opacity-40' : ''}" ${d ? 'disabled' : ''}>${l}</button>`;
-            $('[data-pager]').innerHTML = b('«', 'first', p === 0) + b('السابق', 'prev', p === 0) + `<span class="px-2">صفحة <input data-jump type="number" min="1" max="${n}" value="${p + 1}" class="border rounded p-0.5 w-16"> من ${n}</span>` + b('التالي', 'next', p >= n - 1) + b('»', 'last', p >= n - 1);
+            $('[data-pager]').innerHTML = b('«', 'first', p === 0) + b('Previous', 'prev', p === 0) + `<span class="px-2">Page <input data-jump type="number" min="1" max="${n}" value="${p + 1}" class="border rounded p-0.5 w-16"> of ${n}</span>` + b('Next', 'next', p >= n - 1) + b('»', 'last', p >= n - 1);
             $('[data-pager]').querySelectorAll('[data-pg]').forEach(x => x.onclick = () => { S.page = { first: 0, prev: p - 1, next: p + 1, last: n - 1 }[x.dataset.pg]; refresh(!remote); });
             const j = $('[data-jump]'); j.onchange = () => { S.page = Math.min(n, Math.max(1, +j.value || 1)) - 1; refresh(!remote); };
         }
-        function info(total, shown, extra) { $('[data-info]').textContent = `${Number(total).toLocaleString('en-US')} صف` + (shown !== total ? ` من ${Number(shown).toLocaleString('en-US')}` : '') + (extra ? ' · ' + extra : ''); }
+        function info(total, shown, extra) { $('[data-info]').textContent = `${Number(total).toLocaleString('en-US')} rows` + (shown !== total ? ` of ${Number(shown).toLocaleString('en-US')}` : '') + (extra ? ' · ' + extra : ''); }
         const view = () => { const f = filterRows(S.rows, vis().concat(cols.filter(c => S.hidden.has(c.k) && S.cf[c.k])), S.q, S.cf), s = sortRows(f, cols, S.sort); return { all: S.rows.length, rows: s }; };
         async function refresh(localOnly) {
             const my = ++S.seq;
             if (!remote) { head(); const v = view(), n = v.rows.length; S.page = Math.min(S.page, pageCount(n, S.size) - 1); body(v.rows.slice(S.page * S.size, (S.page + 1) * S.size), n); pager(n); info(n, v.all); return; }
-            head(); $('[data-info]').textContent = 'جارٍ التحميل…';
+            head(); $('[data-info]').textContent = 'Loading…';
             try {
                 const r = await opt.fetch({ sort: S.sort.slice(), q: S.q, cf: { ...S.cf }, page: S.page, size: S.size });
                 if (my !== S.seq) return;                                                       // an older answer arriving late must not overwrite a newer one
@@ -112,13 +112,13 @@
         host.querySelectorAll('[data-col]').forEach(cb => cb.onchange = () => { cb.checked ? S.hidden.delete(cb.dataset.col) : S.hidden.add(cb.dataset.col); persist(); refresh(true); });
         const ex = $('[data-export]');
         if (ex) ex.onclick = async () => {
-            ex.disabled = true; const old = ex.textContent; ex.textContent = 'جارٍ التجهيز…';
+            ex.disabled = true; const old = ex.textContent; ex.textContent = 'Preparing…';
             try {
                 let rows; if (!remote) rows = view().rows; else { rows = []; for (let p = 0; p < 40; p++) { const r = await opt.fetch({ sort: S.sort.slice(), q: S.q, cf: { ...S.cf }, page: p, size: 1000 }); rows = rows.concat(r.rows); if (rows.length >= r.total || !r.rows.length) break; } }
                 const vs = cols.filter(c => !c.noExport), out = rows.map(r => Object.fromEntries(vs.map(c => [c.label, c.exportValue ? c.exportValue(r) : (NUM[c.type] ? (raw(c, r) == null || raw(c, r) === '' ? null : Number(raw(c, r))) : (raw(c, r) == null ? '' : raw(c, r)))])));
-                const X = global.XLSX; if (!X) throw new Error('مكتبة Excel غير محمّلة');
+                const X = global.XLSX; if (!X) throw new Error('Excel library not loaded');
                 const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, X.utils.json_to_sheet(out), 'data'); X.writeFile(wb, (opt.exportName || 'pharmacy_audit') + '.xlsx');
-            } catch (e) { global.alert && global.alert('تعذّر التصدير: ' + e.message); } finally { ex.disabled = false; ex.textContent = old; }
+            } catch (e) { global.alert && global.alert('Export failed: ' + e.message); } finally { ex.disabled = false; ex.textContent = old; }
         };
         const ctl = { reload: () => refresh(), setData(rows) { S.rows = rows; S.page = 0; refresh(); }, state: () => ({ sort: S.sort.slice(), size: S.size, page: S.page, q: S.q, hidden: [...S.hidden] }), extra: () => $('[data-extra]'), rows: () => S.rows };
         if (opt.extra) opt.extra($('[data-extra]'), ctl);
