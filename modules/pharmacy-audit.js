@@ -53,7 +53,7 @@
         no_key: ['صنف بلا اسم موحّد', 'bg-gray-200 text-gray-700'], unpriced: ['بلا سعر', 'bg-gray-200 text-gray-700'] };
     const badge = (map, k) => { const m = map[k]; return m ? `<span class="px-2 py-0.5 rounded ${m[1]}">${m[0]}</span>` : esc(k); };
     const SRC = { none: ['غير مربوط', 'bg-rose-100 text-rose-800'], auto: ['تلقائي', 'bg-sky-100 text-sky-800'], manual: ['يدوي', 'bg-indigo-100 text-indigo-800'] };
-    const card = (t, v, c, sub) => `<div class="rounded-xl border p-3 bg-white"><div class="text-xs text-gray-500">${t}</div><div class="text-lg font-bold ${c || ''}">${v}</div>${sub ? `<div class="text-xs text-gray-500">${sub}</div>` : ''}</div>`;
+    const card = (t, v, c, sub, go) => `<${go ? 'button' : 'div'} class="pa-card" ${go ? `data-go="${go}"` : ''}><div class="text-xs text-gray-500">${t}</div><div class="text-2xl font-bold ${c || ''}">${v}</div>${sub ? `<div class="text-xs text-gray-500">${sub}</div>` : ''}</${go ? 'button' : 'div'}>`;
     const sel = (id, opts, cur) => `<select id="${id}" class="border rounded p-1">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
     const dateIn = (id, v) => `<input id="${id}" type="date" value="${esc(v || '')}" class="border rounded p-1">`;
 
@@ -110,12 +110,38 @@
         return new Map(rows.filter(r => r.unique_name).map(r => [norm(r.item || r.item_name), r]));
     }
 
+    /* ───── duplicate check against the database (nothing is uploaded before the user confirms) ───── */
+    const fpOf = r => [r.patient_code || r.national_id, norm(r.item), r.disp_date, r.quantity, r.total, norm(r.pharmacy)].join('|');
+    function numberRows(rows) { const n = new Map(); return rows.map((r, i) => { const f = fpOf(r); n.set(f, (n.get(f) || 0) + 1); return { i, n: n.get(f), code: r.patient_code, nid: r.national_id, item: r.item, uniq: r.unique_name, date: r.disp_date, qty: r.quantity, total: r.total, pharmacy: r.pharmacy }; }); }
+    async function checkRows(rows, progress) {
+        const probe = numberRows(rows), st = new Array(rows.length).fill('new');
+        for (let i = 0; i < probe.length; i += 1500) { for (const x of await rpc('pha_dup_check', { p_rows: probe.slice(i, i + 1500) })) st[x.i] = x.state; if (progress) progress(Math.min(i + 1500, probe.length), probe.length); }
+        return { fresh: rows.filter((_, i) => st[i] === 'new'), similar: rows.filter((_, i) => st[i] === 'similar'), dup: rows.filter((_, i) => st[i] === 'dup') };
+    }
+    function downloadRows(rows, name) { const X = global.XLSX, wb = X.utils.book_new(); X.utils.book_append_sheet(wb, X.utils.json_to_sheet(rows.map(({ k, ...r }) => r)), 'rows'); X.writeFile(wb, name + '.xlsx'); }
+
+    const CSS = `#S{--ink:#14213d;--brand:#0f766e;--line:#e2e8f0;color:var(--ink)}
+#S .rounded-xl{border:1px solid var(--line);box-shadow:none;border-radius:14px}
+#S input:not([type=checkbox]):not([type=file]),#S select{border-color:var(--line);border-radius:8px;padding:6px 9px;background:#fff}
+#S :focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+#S button:not([disabled]):hover{filter:brightness(.94)}
+#S .bg-indigo-600{background:var(--brand)}
+#S thead th{background:#f1f5f9;border-bottom:2px solid var(--line);padding:10px 8px}
+#S tbody tr:nth-child(even){background:#f8fafc}#S tbody tr[data-i]:hover{background:#ecfdf5}
+#S td{padding:9px 8px;font-variant-numeric:tabular-nums}
+#S .pa-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--line)}
+#S .pa-tabs button{white-space:nowrap;padding:10px 14px;border-bottom:3px solid transparent;color:#64748b}
+#S .pa-tabs button[aria-selected=true]{border-color:var(--brand);color:var(--ink);font-weight:700}
+#S .pa-card{text-align:start;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px}
+#S .pa-card[data-go]{cursor:pointer}#S .pa-card[data-go]:hover{border-color:var(--brand)}
+#S .pa-bar{display:flex;height:22px;border-radius:999px;overflow:hidden;background:#e2e8f0}#S .pa-bar button{min-width:3px}
+#S #pfDrill:not(:empty),#S #ppDrill:not(:empty){position:fixed;top:0;bottom:0;left:0;width:min(920px,96vw);overflow:auto;z-index:60;background:#f8fafc;padding:12px;box-shadow:0 0 0 100vmax rgba(15,23,42,.45)}`.replace(/#S/g, '#' + SECTION_ID);
+
     /* ───── screen ───── */
     let sec, tab = 'status', openId = null;
     const TABS = [['status', 'الحالة والاستيراد'], ['coverage', 'التغطية (مرضى SF)'], ['findings', 'النتائج'], ['patients', 'المرضى'], ['items', 'الأدوية'], ['months', 'الأشهر والصيدليات'], ['map', 'ربط الأصناف'], ['raw', 'استيراد التصاميم الخام']];
-    const shell = () => `<div dir="rtl" class="space-y-4">
-      <div class="bg-white rounded-xl shadow p-4 flex flex-wrap items-center gap-2"><h2 class="text-xl font-bold ml-4">${TITLE}</h2>
-        ${TABS.map(([k, l]) => `<button data-tab="${k}" class="px-3 py-1.5 rounded-lg text-sm ${tab === k ? 'bg-indigo-600 text-white' : 'bg-gray-100'}">${l}</button>`).join('')}</div>
+    const shell = () => `<div dir="rtl" class="space-y-4"><h2 class="text-2xl font-bold">${TITLE}</h2>
+      <nav class="pa-tabs" role="tablist">${TABS.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${tab === k}">${l}</button>`).join('')}</nav>
       <div id="paBody" class="space-y-4"></div></div>`;
     const body = () => sec.querySelector('#paBody'), fail = e => { body().innerHTML = `<div class="bg-rose-50 border border-rose-300 rounded-xl p-4 text-sm">${esc((e.response && e.response.data && (e.response.data.message || e.response.data.hint)) || e.message)}</div>`; };
     function show(t) {
@@ -150,31 +176,46 @@
           <input id="paFile" type="file" accept=".xlsx,.xls,.csv" multiple class="text-sm"><div id="paProg" class="text-sm"></div></div>
         <div class="bg-white rounded-xl shadow p-4"><h3 class="font-bold mb-2">آخر عمليات الاستيراد</h3><div id="paBatches"></div></div>`;
         body().querySelector('#paRun').onclick = async e => { e.target.disabled = true; try { await rpc('pha_request_run', { p_trigger: 'button' }); show('status'); } catch (x) { fail(x); } };
-        body().querySelector('#paFile').onchange = async e => { for (const f of e.target.files) await importFile(f); e.target.value = ''; };
+        body().querySelector('#paFile').onchange = async e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) await importFiles(files); };
         T().create(body().querySelector('#paBatches'), { id: 'batches', size: 25, sizes: [10, 25, 50], search: false, export: false, data: o.batches || [], cols: [
             { k: 'filename', label: 'الملف' }, { k: 'rows_in_file', label: 'سطور الملف', type: 'num' }, { k: 'rows_new', label: 'جديد', type: 'num' }, { k: 'rows_dup', label: 'مكرر', type: 'num' },
             { k: 'date_min', label: 'من', ltr: true }, { k: 'date_max', label: 'إلى', ltr: true }, { k: 'created_at', label: 'وقت', render: r => when(r.created_at) }], sort: [{ k: 'created_at', dir: 'desc' }] });
     }
-    async function importFile(file) {
-        const prog = body().querySelector('#paProg'), say = t => { const d = global.document.createElement('div'); d.textContent = t; prog.appendChild(d); return d; };
+    async function importFiles(files) {
+        const prog = body().querySelector('#paProg'), say = t => { prog.textContent = t; };
         try {
-            const line = say('قراءة ' + file.name + ' …'), wb = global.XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false }), ws = wb.Sheets[wb.SheetNames[0]];
-            const res = parseRows(global.XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null }));
-            if (res.error) { line.textContent = '✘ ' + res.error; return; }
-            if (res.rows.length > 200000) { line.textContent = '✘ الملف كبير (' + res.rows.length + ' سطر): قسّمه إلى ملفات شهرية.'; return; }
-            let noName = 0;
-            if (res.rows.some(r => !r.unique_name)) {
-                const cat = await catalog();
-                for (const r of res.rows) if (!r.unique_name) { const c = cat.get(norm(r.item)); if (c) { r.unique_name = c.unique_name; r.form = r.form || c.form || ''; } else noName++; }
+            const all = new Map(); let bad = 0, inFiles = 0;
+            for (const f of files) {
+                say('قراءة ' + f.name + ' …');
+                const wb = global.XLSX.read(await f.arrayBuffer(), { type: 'array', cellDates: false }), res = parseRows(global.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null }));
+                if (res.error) return say('✘ ' + f.name + ': ' + res.error);
+                bad += res.bad; for (const r of res.rows) { if (all.has(r.k)) inFiles++; else all.set(r.k, r); }
             }
-            const id = await rpc('pha_import_begin', { p_file: file.name, p_rows: res.rows.length }); let n = 0, dup = 0;
-            for (let i = 0; i < res.rows.length; i += 1500) {
-                const r = await rpc('pha_import_rows', { p_batch: id, p_rows: res.rows.slice(i, i + 1500) }); n += r.new; dup += r.dup;
-                line.textContent = `${file.name}: ${Math.min(i + 1500, res.rows.length)} / ${res.rows.length}`;
-            }
-            await rpc('pha_import_end', { p_batch: id });
-            line.textContent = `✔ ${file.name}: جديد ${n} · مكرر ${dup}` + (res.bad ? ` · سطور غير صالحة ${res.bad}` : '') + (noName ? ` · بلا اسم موحّد ${noName} (سمِّ أصنافها في تبويب «استيراد التصاميم الخام»)` : '') + ' — تمت جدولة المطابقة';
-        } catch (e) { say('✘ ' + ((e.response && e.response.data && e.response.data.message) || e.message)); }
+            const rows = [...all.values()]; if (!rows.length) return say('لا توجد سطور صالحة.' + (bad ? ` (${bad} غير صالحة)` : ''));
+            if (rows.length > 200000) return say('✘ أكثر من 200 ألف سطر: قسّم الملفات.');
+            if (rows.some(r => !r.unique_name)) { const cat = await catalog(); for (const r of rows) if (!r.unique_name) { const c = cat.get(norm(r.item)); if (c) { r.unique_name = c.unique_name; r.form = r.form || c.form || ''; } } }
+            const res = await checkRows(rows, (d, t) => say(`فحص قاعدة البيانات ${d} / ${t}`));
+            prog.innerHTML = `<div class=\"space-y-3 mt-2\"><div class=\"font-bold\">نتيجة الفحص — لم يُرفع شيء بعد</div>
+              <div class=\"grid grid-cols-2 md:grid-cols-4 gap-3\">${card('سطور الملفات', rows.length.toLocaleString('en-US'), '', [inFiles && `${inFiles} مكرر بين الملفات`, bad && `${bad} غير صالح`].filter(Boolean).join(' · '))}
+              ${card('جديدة', res.fresh.length.toLocaleString('en-US'), 'text-emerald-700')}${card('محفوظة مسبقاً (تُستبعد)', res.dup.length.toLocaleString('en-US'), 'text-rose-700')}${card('متشابهة (راجعها)', res.similar.length.toLocaleString('en-US'), 'text-amber-700', 'نفس المريض والصنف والتاريخ والكمية، وتختلف القيمة أو الصيدلية أو كتابة الصنف')}</div>
+              <label class=\"block\"><input type=\"checkbox\" data-inc> ارفع المتشابهة أيضاً</label>
+              <div class=\"flex flex-wrap gap-2\"><button data-up class=\"px-4 py-2 bg-indigo-600 text-white rounded-lg\"></button>
+              ${res.dup.length ? '<button data-dl=\"dup\" class=\"px-3 py-2 bg-gray-100 rounded-lg\">تنزيل المستبعدة</button>' : ''}${res.similar.length ? '<button data-dl=\"similar\" class=\"px-3 py-2 bg-gray-100 rounded-lg\">تنزيل المتشابهة</button>' : ''}
+              <button data-no class=\"px-3 py-2 bg-gray-100 rounded-lg\">إلغاء</button></div></div>`;
+            const up = prog.querySelector('[data-up]'), inc = prog.querySelector('[data-inc]'), chosen = () => inc.checked ? res.fresh.concat(res.similar) : res.fresh;
+            const label = () => { const n = chosen().length; up.textContent = n ? `رفع ${n.toLocaleString('en-US')} سطر` : 'لا جديد للرفع'; up.disabled = !n; }; inc.onchange = label; label();
+            prog.querySelectorAll('[data-dl]').forEach(x => x.onclick = () => downloadRows(res[x.dataset.dl], 'pharmacy_' + x.dataset.dl));
+            prog.querySelector('[data-no]').onclick = () => say('أُلغي الرفع.');
+            up.onclick = async () => {
+                const send = chosen(); up.disabled = true;
+                try {
+                    const id = await rpc('pha_import_begin', { p_file: [...files].map(f => f.name).join(' + '), p_rows: send.length }); let n = 0, dup = 0;
+                    for (let i = 0; i < send.length; i += 1500) { const r = await rpc('pha_import_rows', { p_batch: id, p_rows: send.slice(i, i + 1500) }); n += r.new; dup += r.dup; up.textContent = `${Math.min(i + 1500, send.length)} / ${send.length}`; }
+                    await rpc('pha_import_end', { p_batch: id });
+                    say(`✔ أُضيف ${n} · رفضه الخادم كمكرر ${dup} · استُبعد قبل الرفع ${rows.length - send.length} — تمت جدولة المطابقة`);
+                } catch (e) { say('✘ توقف الرفع: ' + ((e.response && e.response.data && e.response.data.message) || e.message) + ' — أعد اختيار الملف وسيُستبعد ما حُفظ.'); }
+            };
+        } catch (e) { say('✘ لم يُرفع شيء: ' + ((e.response && e.response.data && e.response.data.message) || e.message)); }
     }
 
     /* ── coverage: who is a State Fund patient (has receipts) and who is not; the financial category is shown for information only ── */
@@ -185,11 +226,20 @@
         const rows = Object.values(by), tot = k => rows.reduce((s, r) => s + (r[k] || 0), 0);
         body().innerHTML = `<div class="bg-sky-50 border border-sky-300 rounded-xl p-3 text-sm space-y-1"><div><b>من هو مريض صندوق الدولة؟</b> كل من يظهر رقمه القومي في إيصالات صندوق الدولة المحفوظة. يُطابَق صرفه مع الإيصالات؛ أي صرف لرقم قومي ليس له أي إيصال يُعدّ خارج النطاق ولا يُقارن.</div>
             <div class="text-xs text-gray-600">الفئة المالية في بيانات المريض معروضة للمعلومة فقط ولا تُغيّر النطاق. لا حاجة لأي تفعيل يدوي: بمجرد ظهور إيصال لمريض يُختبر في المطابقة التالية.</div></div>
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">${card('مُدقَّق (له إيصالات)', money(tot('v_audited')) + ' ج.م', 'text-emerald-700', tot('p_audited') + ' مريض')}${card('خارج النطاق (بلا إيصالات)', money(tot('v_out_of_scope')) + ' ج.م', 'text-amber-700', tot('p_out_of_scope') + ' مريض')}
-            ${card('غير معرّف الهوية', money(tot('v_unidentified')) + ' ج.م', '', tot('l_unidentified') + ' سطر')}${card('بلا اسم موحّد / بلا سعر', (tot('l_no_key') + tot('l_unpriced')).toLocaleString('en-US') + ' سطر')}</div>
-          <div id="paCov"></div>`;
+          <div class="pa-bar">${[['audited', '#0f766e'], ['out_of_scope', '#d97706'], ['unidentified', '#94a3b8']].map(([k, c]) => `<button data-go="${k}" title="${SCOPE[k][0]}: ${money(tot('v_' + k))}" style="background:${c};flex:${Math.max(0, tot('v_' + k))} 0 0"></button>`).join('')}</div>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">${card('مُدقَّق (له إيصالات)', money(tot('v_audited')) + ' ج.م', 'text-emerald-700', tot('p_audited') + ' مريض — اعرضهم', 'audited')}${card('خارج النطاق (بلا إيصالات)', money(tot('v_out_of_scope')) + ' ج.م', 'text-amber-700', tot('p_out_of_scope') + ' مريض — اعرضهم', 'out_of_scope')}
+            ${card('غير معرّف الهوية', money(tot('v_unidentified')) + ' ج.م', '', tot('l_unidentified') + ' سطر — اعرضهم', 'unidentified')}${card('بلا اسم موحّد / بلا سعر', (tot('l_no_key') + tot('l_unpriced')).toLocaleString('en-US') + ' سطر')}</div>
+          <div class="rounded-xl bg-white p-3 text-sm space-y-2"><button id="paChk" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">فحص صحة التصنيف</button> <span class="text-xs text-gray-500">يبحث عن مرضى كان يجب أن يُدقَّقوا، وأكواد متعارضة</span><div id="paChkTbl"></div></div>
+          <p class="text-xs text-gray-500">انقر أي فئة في الجدول لعرض مرضاها.</p><div id="paCov"></div>`;
+        const openPatients = pre => { viewPatients.preset = pre; show('patients'); };
+        body().querySelectorAll('[data-go]').forEach(x => x.onclick = () => openPatients({ scope: x.dataset.go }));
+        body().querySelector('#paChk').onclick = guard(async () => {
+            const data = await rpc('pha_scope_check'), box = body().querySelector('#paChkTbl');
+            if (!data.length) { box.textContent = '✔ لا تعارضات ظاهرة.'; return; }
+            T().create(box, { id: 'scope_chk', size: 25, exportName: 'classification_check', data, cols: [{ k: 'issue', label: 'المشكلة' }, { k: 'patient_name', label: 'المريض' }, { k: 'patient_code', label: 'كود الصيدلية', ltr: true }, { k: 'national_id', label: 'الرقم القومي', ltr: true }, { k: 'detail', label: 'تفاصيل', ltr: true }, { k: 'value', label: 'قيمة الصرف', type: 'money', sum: true }] });
+        });
         const money0 = r => ({ type: 'money', sum: true, ...r });
-        T().create(body().querySelector('#paCov'), { id: 'coverage', size: 50, exportName: 'pharmacy_audit_coverage', data: rows, sort: [{ k: 'value', dir: 'desc' }], colFilters: true, cols: [
+        T().create(body().querySelector('#paCov'), { id: 'coverage', size: 50, exportName: 'pharmacy_audit_coverage', data: rows, sort: [{ k: 'value', dir: 'desc' }], colFilters: true, onRow: r => openPatients({ cat: r.category }), cols: [
             { k: 'category', label: 'الفئة المالية (معلومة فقط)' },
             money0({ k: 'lines', label: 'سطور', type: 'num' }), money0({ k: 'value', label: 'القيمة' }),
             money0({ k: 'v_audited', label: 'قيمة مُدقَّقة' }), { k: 'p_audited', label: 'مرضى مُدقَّقون', type: 'num', sum: true },
@@ -258,10 +308,11 @@
 
     /* ── patients (every dispensed patient, tested or not) ── */
     async function viewPatients() {
+        const pre = viewPatients.preset || {}; viewPatients.preset = null;
         const cats = await categories();
         body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="ppBar">
-            <label>النطاق ${sel('ppS', [['', 'الكل'], ['audited', 'مُدقَّق'], ['out_of_scope', 'خارج النطاق'], ['unidentified', 'غير معرّف']], '')}</label>
-            <label>الفئة المالية ${sel('ppC', [['', 'الكل'], ...cats.map(c => [c, c])], '')}</label>
+            <label>النطاق ${sel('ppS', [['', 'الكل'], ['audited', 'مُدقَّق'], ['out_of_scope', 'خارج النطاق'], ['unidentified', 'غير معرّف']], pre.scope || '')}</label>
+            <label>الفئة المالية ${sel('ppC', [['', 'الكل'], ...cats.map(c => [c, c])], pre.cat || '')}</label>
             <label>مصروف ≥ <input id="ppM" type="number" class="border rounded p-1 w-24"></label><label>غير مفوتر ≥ <input id="ppU" type="number" class="border rounded p-1 w-24"></label>
             <label><input id="ppF" type="checkbox"> لديهم نتائج فقط</label><button id="ppGo" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">تطبيق</button></div><div id="ppTbl"></div><div id="ppDrill"></div>`;
         const v = id => body().querySelector('#' + id);
@@ -284,11 +335,14 @@
         const [dl, fi] = await Promise.all([conds ? get(`pha_dispensings?select=disp_date,pharmacy,item,unique_name,quantity,price,total,src&or=(${conds})&order=disp_date.desc&limit=5000`) : { data: [] }, x.national_id ? get(`pha_findings?select=*&national_id=eq.${enc(x.national_id)}&active=eq.true&order=unbilled_value.desc`) : { data: [] }]);
         box.innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3 border-2 border-indigo-300"><div class="font-bold">${esc(x.patient_name)} <span class="text-xs text-gray-500" dir="ltr">${esc(x.national_id || '')}</span> ${badge(SCOPE, x.scope)}</div>
           ${x.scope === 'out_of_scope' ? `<div class="text-xs bg-amber-50 border border-amber-300 rounded p-2">هذا الرقم القومي ليس له أي إيصال في إيصالات صندوق الدولة المحفوظة، فلا يُعدّ مريض صندوق دولة ولا تُختبر صرفياته. إن ظهر له إيصال بعد المزامنة القادمة يُختبر تلقائياً في المطابقة التالية.</div>` : ''}
+          <div id="pdWhy" class="text-xs bg-white border rounded p-2">جارٍ فحص سبب التصنيف…</div>
           ${fi.data.length ? '<div class="font-semibold text-sm">نتائجه</div><div id="pdF"></div>' : ''}<div class="font-semibold text-sm">كل سطور الصرف (${dl.data.length})</div><div id="pdL"></div><button id="ppClose" class="px-3 py-1.5 bg-gray-100 rounded-lg text-sm">إغلاق</button></div>`;
         if (fi.data.length) T().create(box.querySelector('#pdF'), { id: 'pd_f', size: 25, search: false, export: false, data: fi.data, sort: [{ k: 'unbilled_value', dir: 'desc' }], onRow: r => { viewFindings.preset = { med: r.med_key, status: '', min: 0, q: r.patient_name }; show('findings'); }, cols: [
             { k: 'med_key', label: 'الدواء', ltr: true }, { k: 'dispensed_value', label: 'المصروف', type: 'money' }, { k: 'billed_value', label: 'المفوتر', type: 'money' }, { k: 'unbilled_value', label: 'غير مفوتر', type: 'money' }, { k: 'status', label: 'الحالة', render: r => esc(STATUS[r.status] || r.status) }] });
         T().create(box.querySelector('#pdL'), { id: 'pd_l', size: 50, exportName: 'patient_dispensings', data: dl.data, sort: [{ k: 'disp_date', dir: 'desc' }], cols: [
             { k: 'disp_date', label: 'التاريخ', ltr: true }, { k: 'pharmacy', label: 'الصيدلية' }, { k: 'item', label: 'الصنف (كما صُرف)', ltr: true }, { k: 'unique_name', label: 'الاسم الموحّد', ltr: true }, { k: 'quantity', label: 'الكمية', type: 'num' }, { k: 'price', label: 'السعر', type: 'money' }, { k: 'total', label: 'القيمة', type: 'money', sum: true }, { k: 'src', label: 'المصدر' }] });
+        rpc('pha_explain_patient', { p_nid: x.national_id || '', p_code: x.patient_code || '' }).then(w => { box.querySelector('#pdWhy').innerHTML = [['الرقم القومي على سطور الصرف', w.row_nids], ['الرقم حسب ربط الأكواد', w.map_nids], ['الرقم حسب بيانات المرضى (BConnect)', w.patient_nids], ['إيصالات SF سارية لهذه الأرقام', w.receipts]].map(([l, v]) => `<div>${l}: <b dir="ltr">${esc(v || v === 0 ? v : '—')}</b></div>`).join(''); })
+            .catch(() => { const el = box.querySelector('#pdWhy'); if (el) el.textContent = 'تعذّر فحص السبب (هل نُفِّذ ملف SQL؟)'; });
         box.querySelector('#ppClose').onclick = () => { box.innerHTML = ''; }; box.scrollIntoView && box.scrollIntoView({ behavior: 'smooth' });
     }
 
@@ -378,8 +432,10 @@
         if (!sec) { sec = d.createElement('div'); sec.id = SECTION_ID; sec.className = 'section hidden'; (d.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen') || d.querySelector('main') || d.body).appendChild(sec); }
         const AC = global.AccessControl; if (!AC) { sec.textContent = 'تعذّر التحقق من الصلاحيات.'; return; }      // fail closed
         if (!AC.guard(SECTION_ID, MODULE_ID, TITLE)) return;
+        if (!d.getElementById('paCss')) { const st = d.createElement('style'); st.id = 'paCss'; st.textContent = CSS; d.head.appendChild(st);
+            d.addEventListener('keydown', e => { if (e.key === 'Escape') sec.querySelectorAll('#pfDrill,#ppDrill').forEach(x => { x.innerHTML = ''; }); }); }
         sec.classList.remove('hidden'); show(tab);
     }
-    global.PharmacyAudit = { parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap };
+    global.PharmacyAudit = { parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap, numberRows, checkRows };
     global.loadPharmacyAudit = open; global.pharmacyAuditReady = true;
 })(typeof window !== 'undefined' ? window : globalThis);
