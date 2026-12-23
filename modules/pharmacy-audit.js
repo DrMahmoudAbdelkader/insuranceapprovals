@@ -26,7 +26,7 @@
     function parseRows(aoa) {
         const head = (aoa[0] || []).map(h => String(h == null ? '' : h).trim()), idx = {};
         for (const [k, re] of Object.entries(COLS)) idx[k] = head.findIndex(h => re.test(h));
-        const need = ['patient_code', 'item', 'quantity', 'disp_date', 'pharmacy', 'unique_name', 'total'], missing = need.filter(k => idx[k] < 0);
+        const need = ['patient_code', 'item', 'quantity', 'disp_date', 'pharmacy', 'total'], missing = need.filter(k => idx[k] < 0);
         if (missing.length) return { error: 'أعمدة ناقصة في الملف: ' + missing.join('، ') };
         const seen = new Map(), rows = []; let bad = 0;
         for (const r of aoa.slice(1)) {
@@ -68,6 +68,46 @@
             if (sc > 0.5 && (!best || sc > best.score || (sc === best.score && kw.length > best.key.split(' ').length))) best = { key: k, score: Math.round(sc * 100) / 100 };
         }
         return best;
+    }
+
+    /* ───── unified names: the same key the engine builds (med_key in ph_audit_core.py) ───── */
+    const KEYSTOP = new Set('MG ML MCG G GM IU L TABLET TABLETS TAB TABS CAPSULE CAPSULES CAP CAPS VIAL VIALS AMPOULE AMPOULES AMP AMPS INJ INJECTION INJECTIONS SYRINGE SYRINGES SOLUTION INFUSION IV I V ORAL SYRUP SUSPENSION CREAM BAG BOTTLE OINTMENT DROPS PRE FILLED PEN S C SR XR FILM COATED SUPPOSITORY PRICE PACK OF X FOR USE POWDER SOLN DISPERSIBLE'.split(' '));
+    const medKey = n => (String(n == null ? '' : n).toUpperCase().replace(/\+/g, ' ').match(/[A-Z]+/g) || []).filter(t => t.length > 1 && !KEYSTOP.has(t)).slice(0, 3).join(' ') || null;
+    const norm = s => String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
+
+    /** a mapping sheet -> {kind:'sf'} (SF item -> unified name) or {kind:'catalog'} (pharmacy item -> unified name) */
+    function readMapping(aoa) {
+        const head = (aoa[0] || []).map(norm), find = re => head.findIndex(h => re.test(h));
+        const sf = find(/^original name$/), target = find(/^matched modified name$/), item = find(/^item$/), uniq = find(/^unique name/), form = find(/^form$/);
+        const kind = sf >= 0 && target >= 0 ? 'sf' : item >= 0 && uniq >= 0 ? 'catalog' : null;
+        if (!kind) return { error: 'المطلوب عمودا Original Name + Matched Modified Name أو Item + Unique Name' };
+        const a = kind === 'sf' ? sf : item, b = kind === 'sf' ? target : uniq, out = new Map();
+        for (const r of aoa.slice(1)) {
+            const from = String((r && r[a]) == null ? '' : r[a]).trim(), to = String((r && r[b]) == null ? '' : r[b]).trim();
+            if (from && to) out.set(norm(from), { item: from, unique_name: to, form: form < 0 ? '' : String(r[form] == null ? '' : r[form]).trim() });
+        }
+        return { kind, rows: [...out.values()] };
+    }
+    /** which SF rows to save. billed: rows of pha_map_list; known: Set of medication keys that exist in the dispensings / catalogue */
+    function planSfMap(pairs, billed, known, replace) {
+        const by = new Map(); for (const b of billed) { const k = norm(b.item_name); by.set(k, [...(by.get(k) || []), b]); }
+        const rows = [], unknown = [], kept = [];
+        for (const p of pairs) {
+            const key = medKey(p.unique_name);
+            if (!key || !known.has(key)) { unknown.push(p); continue; }          // saving it would hide the automatic match and flag everything as unbilled
+            for (const b of by.get(norm(p.item)) || [{ item_name: p.item }]) {
+                if (!replace && b.source === 'manual' && b.med_key !== key) { kept.push(p); continue; }
+                rows.push({ item: b.item_name, med_key: key });
+            }
+        }
+        return { rows, unknown, kept };
+    }
+    async function pageAll(path) {
+        const out = []; for (;;) { const r = (await get(`${path}&limit=1000&offset=${out.length}`)).data; out.push(...r); if (r.length < 1000) return out; }
+    }
+    async function catalog() {
+        let rows; try { rows = await pageAll('pha_item_catalog?select=*&order=item.asc'); } catch (e) { rows = await pageAll('pha_item_catalog?select=*'); }
+        return new Map(rows.filter(r => r.unique_name).map(r => [norm(r.item || r.item_name), r]));
     }
 
     /* ───── screen ───── */
@@ -122,13 +162,18 @@
             const res = parseRows(global.XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null }));
             if (res.error) { line.textContent = '✘ ' + res.error; return; }
             if (res.rows.length > 200000) { line.textContent = '✘ الملف كبير (' + res.rows.length + ' سطر): قسّمه إلى ملفات شهرية.'; return; }
+            let noName = 0;
+            if (res.rows.some(r => !r.unique_name)) {
+                const cat = await catalog();
+                for (const r of res.rows) if (!r.unique_name) { const c = cat.get(norm(r.item)); if (c) { r.unique_name = c.unique_name; r.form = r.form || c.form || ''; } else noName++; }
+            }
             const id = await rpc('pha_import_begin', { p_file: file.name, p_rows: res.rows.length }); let n = 0, dup = 0;
             for (let i = 0; i < res.rows.length; i += 1500) {
                 const r = await rpc('pha_import_rows', { p_batch: id, p_rows: res.rows.slice(i, i + 1500) }); n += r.new; dup += r.dup;
                 line.textContent = `${file.name}: ${Math.min(i + 1500, res.rows.length)} / ${res.rows.length}`;
             }
             await rpc('pha_import_end', { p_batch: id });
-            line.textContent = `✔ ${file.name}: جديد ${n} · مكرر ${dup}` + (res.bad ? ` · سطور غير صالحة ${res.bad}` : '') + ' — تمت جدولة المطابقة';
+            line.textContent = `✔ ${file.name}: جديد ${n} · مكرر ${dup}` + (res.bad ? ` · سطور غير صالحة ${res.bad}` : '') + (noName ? ` · بلا اسم موحّد ${noName} (سمِّ أصنافها في تبويب «استيراد التصاميم الخام»)` : '') + ' — تمت جدولة المطابقة';
         } catch (e) { say('✘ ' + ((e.response && e.response.data && e.response.data.message) || e.message)); }
     }
 
@@ -281,11 +326,13 @@
 
     /* ── mapping of billed items to dispensed medications (server-side list: no more timeout) ── */
     async function viewMap() {
-        const keys = (await get('pha_med_keys?select=med_key&order=value.desc&limit=1500')).data.map(k => k.med_key), F = viewMap.f = viewMap.f || 'unmapped';
+        const keys = (await pageAll('pha_med_keys?select=med_key&order=value.desc,med_key.asc')).map(k => k.med_key), cat = await catalog(), names = [...new Set([...cat.values()].map(c => c.unique_name))].sort(), F = viewMap.f = viewMap.f || 'unmapped';
         body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 space-y-2 text-sm"><p class="text-xs text-gray-600">أصناف الفواتير (أدوية) وما يقابلها من أسماء الصرف. اختر/اكتب اسم الدواء، أو <b>-</b> إن لم يكن دواءً صيدلياً. «اقتراح» تخمين لا يُحفظ إلا بضغطك.
             الفرز هنا بعمود واحد (على الخادم).</p><div class="flex flex-wrap gap-3 items-end"><label>العرض ${sel('pmF', [['unmapped', 'غير المربوط'], ['auto', 'مربوط تلقائياً'], ['manual', 'مربوط يدوياً'], ['not_drug', 'ليس دواءً (-)'], ['all', 'الكل']], F)}</label>
             <button id="pmAcc" class="px-3 py-1.5 bg-emerald-600 text-white rounded-lg">قبول الاقتراحات القوية (≥ 90%) في هذه الصفحة</button><span id="pmMsg" class="text-xs"></span></div>
-            <datalist id="paKeys">${keys.map(k => `<option value="${esc(k)}">`).join('')}</datalist></div><div id="pmTbl"></div>`;
+            <datalist id="paKeys">${[...names, ...keys].map(k => `<option value="${esc(k)}">`).join('')}</datalist>
+            <div class="border-t pt-2 space-y-1"><div class="font-semibold">رفع ملف ربط</div><div class="text-xs text-gray-600">ملف أصناف الصيدلية (Item + Unique Name) أولاً، ثم ملف أصناف صندوق الدولة (Original Name + Matched Modified Name).</div>
+            <input id="pmFile" type="file" accept=".xlsx,.xls,.csv"><label class="text-xs"><input id="pmRep" type="checkbox"> استبدال الربط اليدوي الموجود</label><div id="pmOut" class="text-xs"></div></div></div><div id="pmTbl"></div>`;
         const sug = {}; let last = [];
         const ctl = T().create(body().querySelector('#pmTbl'), { id: 'map', size: 50, exportName: 'pharmacy_audit_item_map', sort: [{ k: 'value', dir: 'desc' }],
             fetch: async ({ sort, q, page, size }) => { const s = sort[0] || { k: 'value', dir: 'desc' }; const r = await rpc('pha_map_list', { p_q: clean(q), p_filter: body().querySelector('#pmF').value, p_sort: s.k, p_dir: s.dir, p_limit: size, p_offset: page * size }); last = r.rows; return { rows: r.rows, total: r.total, note: sort.length > 1 ? 'الفرز بأول عمود فقط' : '' }; },
@@ -294,11 +341,32 @@
                     cell.innerHTML = `<input list="paKeys" data-in class="border rounded p-1 w-56" dir="ltr" value="${esc(r.med_key && r.med_key !== '-' ? r.med_key : '')}">` + (s ? ` <button data-sug="${esc(s.key)}" class="px-2 py-0.5 rounded bg-amber-100 text-amber-900" title="ثقة ${Math.round(s.score * 100)}%">اقتراح: <span dir="ltr">${esc(s.key)}</span> (${Math.round(s.score * 100)}%)</button>` : '') +
                         ` <button data-save class="px-2 py-1 bg-indigo-600 text-white rounded">حفظ</button> <button data-nd class="px-2 py-1 bg-gray-200 rounded" title="ليس دواءً">-</button>`;
                     const inp = cell.querySelector('[data-in]'), done = txt => { const tr = cell.closest('tr'); tr.classList.add('bg-emerald-50'); cell.innerHTML = `<span class="text-emerald-700">✔ ${esc(txt)}</span>`; };
-                    const save = guard(async v => { if (!v) return; await rpc('pha_map_item', { p_item: r.item_name, p_med_key: v }); done(v); });
+                    const save = guard(async v => { if (!v) return; const k = v === '-' ? '-' : medKey(v); if (!k) { body().querySelector('#pmMsg').textContent = 'اسم غير صالح'; return; } await rpc('pha_map_item', { p_item: r.item_name, p_med_key: k }); done(k); });
                     cell.querySelector('[data-save]').onclick = () => save(inp.value.trim()); cell.querySelector('[data-nd]').onclick = () => save('-'); const sb = cell.querySelector('[data-sug]'); if (sb) sb.onclick = () => { inp.value = sb.dataset.sug; }; });
             },
             cols: [{ k: 'item_name', label: 'الصنف المفوتر', ltr: true }, { k: 'lines', label: 'سطور', type: 'num', sum: true }, { k: 'value', label: 'القيمة', type: 'money', sum: true }, { k: 'last_date', label: 'آخر فاتورة', ltr: true },
                 { k: 'med_key', label: 'الدواء الحالي', ltr: true }, { k: 'source', label: 'الحالة', render: r => badge(SRC, r.source), get: r => (SRC[r.source] || [r.source])[0] }, { k: 'act', label: 'الدواء المقابل', sortable: false, noSearch: true, noExport: true, render: () => '<span data-act></span>' }] });
+        body().querySelector('#pmFile').onchange = async e => {
+            const file = e.target.files[0], out = body().querySelector('#pmOut'); if (!file) return;
+            try {
+                out.textContent = 'قراءة ' + file.name + ' …';
+                const wb = global.XLSX.read(await file.arrayBuffer(), { type: 'array' }), m = readMapping(global.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null }));
+                if (m.error) { out.textContent = '✘ ' + m.error; return; }
+                if (m.kind === 'catalog') {
+                    let saved = 0, applied = 0;
+                    for (let i = 0; i < m.rows.length; i += 500) { const r = await rpc('pha_catalog_save', { p_rows: m.rows.slice(i, i + 500) }); saved += r.saved; applied = r.applied; while (applied === 20000) applied = await rpc('pha_apply_catalog', { p_limit: 20000 }); out.textContent = `${saved} / ${m.rows.length}`; }
+                    await rpc('pha_request_run', { p_trigger: 'item catalogue' }); out.textContent = `✔ حُفظ ${saved} صنف صيدلية باسمه الموحّد`;
+                } else {
+                    const billed = []; for (;;) { const r = await rpc('pha_map_list', { p_q: '', p_filter: 'all', p_sort: 'value', p_dir: 'desc', p_limit: 500, p_offset: billed.length }); billed.push(...r.rows); if (!r.rows.length || billed.length >= r.total) break; }
+                    const known = new Set([...keys, ...names.map(medKey)].filter(Boolean)), plan = planSfMap(m.rows, billed, known, body().querySelector('#pmRep').checked); let n = 0;
+                    for (let i = 0; i < plan.rows.length; i += 500) n += await rpc('pha_map_bulk', { p_rows: plan.rows.slice(i, i + 500) });
+                    out.textContent = `✔ حُفظ ${n} ربط · اسم موحّد غير موجود في الصرف (لم يُحفظ) ${plan.unknown.length} · ربط يدوي مختلف تُرك كما هو ${plan.kept.length}`;
+                    if (plan.unknown.length && global.XLSX.writeFile) { const nb = global.XLSX.utils.book_new(); global.XLSX.utils.book_append_sheet(nb, global.XLSX.utils.aoa_to_sheet([['Original Name', 'Matched Modified Name'], ...plan.unknown.map(x => [x.item, x.unique_name])]), 'unknown'); global.XLSX.writeFile(nb, 'sf_mapping_unrecognized.xlsx'); }
+                    ctl.reload();
+                }
+            } catch (x) { out.textContent = '✘ ' + ((x.response && x.response.data && x.response.data.message) || x.message); }
+            e.target.value = '';
+        };
         body().querySelector('#pmF').onchange = e => { viewMap.f = e.target.value; ctl.reload(); };
         body().querySelector('#pmAcc').onclick = guard(async () => {
             const rows = last.filter(r => !r.med_key && sug[r.item_name] && sug[r.item_name].score >= 0.9).map(r => ({ item: r.item_name, med_key: sug[r.item_name].key })), m = body().querySelector('#pmMsg');
@@ -312,6 +380,6 @@
         if (!AC.guard(SECTION_ID, MODULE_ID, TITLE)) return;
         sec.classList.remove('hidden'); show(tab);
     }
-    global.PharmacyAudit = { parseRows, isoDate, suggestKey };
+    global.PharmacyAudit = { parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap };
     global.loadPharmacyAudit = open; global.pharmacyAuditReady = true;
 })(typeof window !== 'undefined' ? window : globalThis);
