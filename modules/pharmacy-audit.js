@@ -1,6 +1,6 @@
 /** pharmacy-audit.js — pharmacy dispensings vs State Fund receipts. Import the dispensing data here; the engine (GitHub workflow ph-audit.yml) matches it
- *  to the saved receipts after every sync and whenever something is imported, mapped or a financial category is switched. Nothing is matched in the browser.
- *  Screens: status · coverage by financial category · findings · patients · medications · months/pharmacies · item mapping · raw import. Tables come from pa-table.js. */
+ *  to the saved receipts after every sync and whenever something is imported, mapped or mapped. Nothing is matched in the browser.
+ *  Screens: status · coverage (State Fund patients = those with receipts) · findings · patients · medications · months/pharmacies · item mapping · raw import. Tables come from pa-table.js. */
 (function (global) {
     'use strict';
     const BASE = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SECTION_ID = 'pharmacyAuditSection', MODULE_ID = 'pharmacyaudit', TITLE = 'تدقيق الصيدلية';
@@ -49,7 +49,7 @@
     const range = (page, size) => ({ Range: `${page * size}-${page * size + size - 1}`, Prefer: 'count=exact' });
     const totalOf = r => +((r.headers && r.headers['content-range'] || '0/0').split('/')[1]) || 0;
     const order = (sort, dflt) => 'order=' + ((sort && sort.length ? sort : dflt).map(s => `${s.k}.${s.dir}.nullslast`).join(',') || 'id.asc');
-    const SCOPE = { audited: ['مُدقَّق مقابل إيصالات SF', 'bg-emerald-100 text-emerald-800'], out_of_scope: ['خارج النطاق (فئة غير مفعّلة)', 'bg-amber-100 text-amber-800'], unidentified: ['غير معرّف الهوية', 'bg-gray-200 text-gray-700'],
+    const SCOPE = { audited: ['مُدقَّق مقابل إيصالات SF', 'bg-emerald-100 text-emerald-800'], out_of_scope: ['خارج النطاق (بلا إيصالات SF)', 'bg-amber-100 text-amber-800'], unidentified: ['غير معرّف الهوية', 'bg-gray-200 text-gray-700'],
         no_key: ['صنف بلا اسم موحّد', 'bg-gray-200 text-gray-700'], unpriced: ['بلا سعر', 'bg-gray-200 text-gray-700'] };
     const badge = (map, k) => { const m = map[k]; return m ? `<span class="px-2 py-0.5 rounded ${m[1]}">${m[0]}</span>` : esc(k); };
     const SRC = { none: ['غير مربوط', 'bg-rose-100 text-rose-800'], auto: ['تلقائي', 'bg-sky-100 text-sky-800'], manual: ['يدوي', 'bg-indigo-100 text-indigo-800'] };
@@ -72,7 +72,7 @@
 
     /* ───── screen ───── */
     let sec, tab = 'status', openId = null;
-    const TABS = [['status', 'الحالة والاستيراد'], ['coverage', 'التغطية والفئات المالية'], ['findings', 'النتائج'], ['patients', 'المرضى'], ['items', 'الأدوية'], ['months', 'الأشهر والصيدليات'], ['map', 'ربط الأصناف'], ['raw', 'استيراد التصاميم الخام']];
+    const TABS = [['status', 'الحالة والاستيراد'], ['coverage', 'التغطية (مرضى SF)'], ['findings', 'النتائج'], ['patients', 'المرضى'], ['items', 'الأدوية'], ['months', 'الأشهر والصيدليات'], ['map', 'ربط الأصناف'], ['raw', 'استيراد التصاميم الخام']];
     const shell = () => `<div dir="rtl" class="space-y-4">
       <div class="bg-white rounded-xl shadow p-4 flex flex-wrap items-center gap-2"><h2 class="text-xl font-bold ml-4">${TITLE}</h2>
         ${TABS.map(([k, l]) => `<button data-tab="${k}" class="px-3 py-1.5 rounded-lg text-sm ${tab === k ? 'bg-indigo-600 text-white' : 'bg-gray-100'}">${l}</button>`).join('')}</div>
@@ -95,12 +95,12 @@
         const o = await rpc('pha_overview'), run = o.run, d = o.disp;
         const runTxt = !run ? 'لم يتم أي تشغيل بعد' : run.status === 'done' ? 'آخر مطابقة: ' + when(run.finished_at) : run.status === 'error' ? 'فشل آخر تشغيل: ' + esc(run.error) : run.status === 'running' ? 'جارٍ التشغيل…' : 'في الانتظار (تبدأ تلقائياً بعد المزامنة أو خلال 3 ساعات)';
         const st = run && run.stats || {};
-        body().innerHTML = `<div class="bg-sky-50 border border-sky-300 rounded-xl p-3 text-sm">⚠ المطابقة تتم <b>فقط مقابل إيصالات صندوق الدولة (State Fund) المحفوظة</b>. يُختبر المريض إذا كانت فئته المالية مفعّلة للتدقيق أو إذا كان له أي فاتورة دواء في الصندوق؛ باقي الفئات
-            (خاص، تأمين صحي…) لا تُقارن ويظهر حجمها في تبويب «التغطية والفئات المالية» حيث تستطيع تفعيل أي فئة.</div>
+        body().innerHTML = `<div class="bg-sky-50 border border-sky-300 rounded-xl p-3 text-sm">⚠ المطابقة تتم <b>فقط مقابل إيصالات صندوق الدولة (State Fund) المحفوظة</b>. مريض الصندوق = كل من يظهر رقمه القومي في الإيصالات المحفوظة؛ أي صرف لرقم قومي
+            ليس له إيصال (خاص، تأمين صحي…) لا يُقارن ويظهر حجمه في تبويب «التغطية».</div>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-3">${card('سطور الصرف المستوردة', Number(d.lines).toLocaleString('en-US'))}${card('الفترة', d.min ? d.min + ' → ' + d.max : '—')}
           ${card('نتائج مفتوحة', o.findings.n)}${card('قيمة غير مفوترة (مفتوحة)', money(o.findings.unbilled), 'text-rose-700')}
-          ${st.out_of_scope_patients != null ? card('خارج نطاق الاختبار', money(st.dispensed_no_sf_billing_value) + ' ج.م', 'text-amber-700', `${st.out_of_scope_patients} مريض · ${st.out_of_scope_lines} سطر`) : ''}
-          ${st.sf_category_without_billing_patients != null ? card('فئة SF بلا أي فاتورة دواء', st.sf_category_without_billing_patients + ' مريض', st.sf_category_without_billing_patients ? 'text-rose-700' : '', 'يُختبرون رغم عدم وجود فواتير') : ''}
+          ${st.out_of_scope_patients != null ? card('خارج النطاق (بلا إيصالات)', money(st.dispensed_non_sf_value) + ' ج.م', 'text-amber-700', `${st.out_of_scope_patients} مريض · ${st.out_of_scope_lines} سطر`) : ''}
+          ${st.sf_patients_without_drug_billing != null ? card('مرضى SF بلا أي فاتورة دواء', st.sf_patients_without_drug_billing + ' مريض', st.sf_patients_without_drug_billing ? 'text-rose-700' : '', 'لهم إيصالات ولا دواء مفوتر — يُختبرون') : ''}
           ${st.unidentified_lines != null ? card('سطور بلا هوية', Number(st.unidentified_lines).toLocaleString('en-US'), '', 'لا تُدقَّق') : ''}${st.unpriced_lines != null ? card('سطور بلا سعر', Number(st.unpriced_lines).toLocaleString('en-US')) : ''}</div>
         <div class="bg-white rounded-xl shadow p-4 space-y-2"><div class="text-sm">${runTxt}</div>
           ${st.billed_unmapped_lines != null ? `<div class="text-xs text-gray-600">فواتير أدوية غير مربوطة بصنف: ${Number(st.billed_unmapped_lines).toLocaleString('en-US')} · سطور بلا اسم موحّد: ${st.no_unique_name_lines || 0}</div>` : ''}
@@ -132,37 +132,31 @@
         } catch (e) { say('✘ ' + ((e.response && e.response.data && e.response.data.message) || e.message)); }
     }
 
-    /* ── coverage by financial category ── */
+    /* ── coverage: who is a State Fund patient (has receipts) and who is not; the financial category is shown for information only ── */
+    const categories = async () => [...new Set((await get('pha_coverage?select=category&limit=5000')).data.map(x => x.category))].sort((a, b) => String(a).localeCompare(String(b), 'ar'));
     async function viewCoverage() {
-        const [cv, sc] = await Promise.all([get('pha_coverage?select=*&limit=5000'), get('pha_category_scope?select=*&limit=500')]);
-        const scope = Object.fromEntries(sc.data.map(x => [x.category, x])), by = {};
+        const cv = await get('pha_coverage?select=*&limit=5000'), by = {};
         for (const r of cv.data) { const c = by[r.category] = by[r.category] || { category: r.category, lines: 0, value: 0 }; c['p_' + r.status] = +r.patients; c['l_' + r.status] = +r.lines; c['v_' + r.status] = +r.value; c.lines += +r.lines; c.value += +r.value; }
-        const rows = Object.values(by).map(c => ({ ...c, audit: scope[c.category] ? !!scope[c.category].audit : null, source: scope[c.category] ? scope[c.category].source : null, fixed: c.category === 'غير معرّف الهوية' }));
-        const tot = k => rows.reduce((s, r) => s + (r[k] || 0), 0);
-        body().innerHTML = `<div class="bg-sky-50 border border-sky-300 rounded-xl p-3 text-sm space-y-1"><div><b>ما الذي يُختبر؟</b> فقط المرضى الذين فئتهم المالية مفعّلة هنا، أو لهم أي فاتورة دواء في إيصالات صندوق الدولة. الفئات غير المفعّلة لا تُقارن بأي إيصال لأن الإيصالات المحفوظة خاصة بالصندوق.</div>
-            <div class="text-xs text-gray-600">التخمين الأولي للفئات الجديدة تلقائي (الاسم يحوي «دولة / نفقة / State…») وتأكيدك اليدوي لا يُستبدل أبداً. التغيير يُطبَّق في المطابقة التالية (يُطلب تشغيل تلقائياً).</div></div>
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">${card('مُدقَّق', money(tot('v_audited')) + ' ج.م', 'text-emerald-700', tot('p_audited') + ' مريض (مجموع الفئات)')}${card('خارج النطاق', money(tot('v_out_of_scope')) + ' ج.م', 'text-amber-700')}
+        const rows = Object.values(by), tot = k => rows.reduce((s, r) => s + (r[k] || 0), 0);
+        body().innerHTML = `<div class="bg-sky-50 border border-sky-300 rounded-xl p-3 text-sm space-y-1"><div><b>من هو مريض صندوق الدولة؟</b> كل من يظهر رقمه القومي في إيصالات صندوق الدولة المحفوظة. يُطابَق صرفه مع الإيصالات؛ أي صرف لرقم قومي ليس له أي إيصال يُعدّ خارج النطاق ولا يُقارن.</div>
+            <div class="text-xs text-gray-600">الفئة المالية في بيانات المريض معروضة للمعلومة فقط ولا تُغيّر النطاق. لا حاجة لأي تفعيل يدوي: بمجرد ظهور إيصال لمريض يُختبر في المطابقة التالية.</div></div>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">${card('مُدقَّق (له إيصالات)', money(tot('v_audited')) + ' ج.م', 'text-emerald-700', tot('p_audited') + ' مريض')}${card('خارج النطاق (بلا إيصالات)', money(tot('v_out_of_scope')) + ' ج.م', 'text-amber-700', tot('p_out_of_scope') + ' مريض')}
             ${card('غير معرّف الهوية', money(tot('v_unidentified')) + ' ج.م', '', tot('l_unidentified') + ' سطر')}${card('بلا اسم موحّد / بلا سعر', (tot('l_no_key') + tot('l_unpriced')).toLocaleString('en-US') + ' سطر')}</div>
-          <div id="paCov"></div><div id="paCovMsg" class="text-sm"></div>`;
+          <div id="paCov"></div>`;
         const money0 = r => ({ type: 'money', sum: true, ...r });
         T().create(body().querySelector('#paCov'), { id: 'coverage', size: 50, exportName: 'pharmacy_audit_coverage', data: rows, sort: [{ k: 'value', dir: 'desc' }], colFilters: true, cols: [
-            { k: 'category', label: 'الفئة المالية' },
-            { k: 'audit', label: 'اختبار مقابل SF', get: r => r.fixed ? null : r.audit == null ? null : r.audit ? 1 : 0, render: r => r.fixed ? '<span class="text-gray-400">—</span>' : `<button data-cat="${esc(r.category)}" data-to="${r.audit ? 0 : 1}" class="px-2 py-1 rounded ${r.audit ? 'bg-emerald-600 text-white' : 'bg-gray-200'}">${r.audit ? 'نعم — إيقاف' : 'لا — تفعيل'}</button>`, exportValue: r => r.audit ? 'نعم' : 'لا' },
-            { k: 'source', label: 'المصدر', render: r => r.source ? (r.source === 'manual' ? '<span class="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800">يدوي</span>' : '<span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800">تخمين</span>') : '—' },
+            { k: 'category', label: 'الفئة المالية (معلومة فقط)' },
             money0({ k: 'lines', label: 'سطور', type: 'num' }), money0({ k: 'value', label: 'القيمة' }),
             money0({ k: 'v_audited', label: 'قيمة مُدقَّقة' }), { k: 'p_audited', label: 'مرضى مُدقَّقون', type: 'num', sum: true },
             money0({ k: 'v_out_of_scope', label: 'قيمة خارج النطاق' }), { k: 'p_out_of_scope', label: 'مرضى خارج النطاق', type: 'num', sum: true },
-            { k: 'l_no_key', label: 'بلا اسم موحّد', type: 'num', sum: true, hidden: true }, { k: 'l_unpriced', label: 'بلا سعر', type: 'num', sum: true, hidden: true }, money0({ k: 'v_unidentified', label: 'غير معرّف', hidden: true })],
-            afterRender: tb => tb.querySelectorAll('button[data-cat]').forEach(b => b.onclick = guard(async () => {
-                b.disabled = true; await rpc('pha_category_set', { p_category: b.dataset.cat, p_audit: b.dataset.to === '1' });
-                body().querySelector('#paCovMsg').innerHTML = `<span class="text-emerald-700">✔ حُفظ اختيار «${esc(b.dataset.cat)}» وطُلبت مطابقة جديدة — تظهر النتائج بعد انتهاء سير العمل.</span>`; viewCoverage().catch(fail); })) });
+            { k: 'l_no_key', label: 'بلا اسم موحّد', type: 'num', sum: true, hidden: true }, { k: 'l_unpriced', label: 'بلا سعر', type: 'num', sum: true, hidden: true }, money0({ k: 'v_unidentified', label: 'غير معرّف', hidden: true })] });
     }
 
     /* ── findings (server-side filter / sort / page) ── */
     const FSTATUS = Object.entries(STATUS);
     async function viewFindings() {
         const pre = viewFindings.preset || {}; viewFindings.preset = null;
-        const cats = (await get('pha_category_scope?select=category&order=category.asc&limit=500')).data.map(x => x.category);
+        const cats = await categories();
         body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="pfBar">
             <label>الحالة ${sel('pfS', [['', 'الكل'], ...FSTATUS], pre.status != null ? pre.status : 'open')}</label>
             <label>الفئة المالية ${sel('pfC', [['', 'الكل'], ...cats.map(c => [c, c])], pre.cat || '')}</label>
@@ -219,7 +213,7 @@
 
     /* ── patients (every dispensed patient, tested or not) ── */
     async function viewPatients() {
-        const cats = (await get('pha_category_scope?select=category&order=category.asc&limit=500')).data.map(x => x.category);
+        const cats = await categories();
         body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="ppBar">
             <label>النطاق ${sel('ppS', [['', 'الكل'], ['audited', 'مُدقَّق'], ['out_of_scope', 'خارج النطاق'], ['unidentified', 'غير معرّف']], '')}</label>
             <label>الفئة المالية ${sel('ppC', [['', 'الكل'], ...cats.map(c => [c, c])], '')}</label>
@@ -244,7 +238,7 @@
         const conds = [x.patient_code ? `patient_code.eq.${enc(clean(x.patient_code))}` : '', x.national_id ? `national_id.eq.${enc(x.national_id)}` : ''].filter(Boolean).join(',');
         const [dl, fi] = await Promise.all([conds ? get(`pha_dispensings?select=disp_date,pharmacy,item,unique_name,quantity,price,total,src&or=(${conds})&order=disp_date.desc&limit=5000`) : { data: [] }, x.national_id ? get(`pha_findings?select=*&national_id=eq.${enc(x.national_id)}&active=eq.true&order=unbilled_value.desc`) : { data: [] }]);
         box.innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3 border-2 border-indigo-300"><div class="font-bold">${esc(x.patient_name)} <span class="text-xs text-gray-500" dir="ltr">${esc(x.national_id || '')}</span> ${badge(SCOPE, x.scope)}</div>
-          ${x.scope === 'out_of_scope' ? `<div class="text-xs bg-amber-50 border border-amber-300 rounded p-2">فئته المالية «${esc(x.fin_category)}» غير مفعّلة للمقارنة مع إيصالات SF، لذلك لا نتائج له. فعّل الفئة من تبويب «التغطية» إن كان يجب اختبارها.</div>` : ''}
+          ${x.scope === 'out_of_scope' ? `<div class="text-xs bg-amber-50 border border-amber-300 rounded p-2">هذا الرقم القومي ليس له أي إيصال في إيصالات صندوق الدولة المحفوظة، فلا يُعدّ مريض صندوق دولة ولا تُختبر صرفياته. إن ظهر له إيصال بعد المزامنة القادمة يُختبر تلقائياً في المطابقة التالية.</div>` : ''}
           ${fi.data.length ? '<div class="font-semibold text-sm">نتائجه</div><div id="pdF"></div>' : ''}<div class="font-semibold text-sm">كل سطور الصرف (${dl.data.length})</div><div id="pdL"></div><button id="ppClose" class="px-3 py-1.5 bg-gray-100 rounded-lg text-sm">إغلاق</button></div>`;
         if (fi.data.length) T().create(box.querySelector('#pdF'), { id: 'pd_f', size: 25, search: false, export: false, data: fi.data, sort: [{ k: 'unbilled_value', dir: 'desc' }], onRow: r => { viewFindings.preset = { med: r.med_key, status: '', min: 0, q: r.patient_name }; show('findings'); }, cols: [
             { k: 'med_key', label: 'الدواء', ltr: true }, { k: 'dispensed_value', label: 'المصروف', type: 'money' }, { k: 'billed_value', label: 'المفوتر', type: 'money' }, { k: 'unbilled_value', label: 'غير مفوتر', type: 'money' }, { k: 'status', label: 'الحالة', render: r => esc(STATUS[r.status] || r.status) }] });
