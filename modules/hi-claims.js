@@ -231,7 +231,7 @@
     //     insurance no., law, purchases count — either direction. The printed invoices / covers follow the chosen order.
     //   • Selection survives sorting / filtering; patients with missing insurance data cannot be ticked (edit button on the row).
     // ═══════════════════════════════════════════════════════════════════════════
-    const V = { q: '', law: '', data: 'all', includeActive: false, sort: 'expiry_date', dir: 'asc', asOf: '', asOfTouched: false };
+    const V = { q: '', law: '', data: 'all', includeActive: false, sort: 'expiry_date', dir: 'asc', asOf: '', asOfTouched: false, svc: { on: false, from: '', to: '' }, svcOut: [] };
     const SORTS = {
         expiry_date:      { label: 'تاريخ انتهاء الموافقة',       get: a => a.expiry_raw || '' },
         issue_date:       { label: 'تاريخ بدء (إصدار) الموافقة',  get: a => a.issue_raw || '' },
@@ -261,6 +261,7 @@
     }
     // the real upper bound of the claim = the earlier of «إلى تاريخ» and «تاريخ الاحتساب» (both inclusive)
     function claimUpper() {
+        if (V.svc.on) return V.asOf || $('claimAsOf')?.value || '';
         const to = $('claimDateTo')?.value || '', as = V.asOf || $('claimAsOf')?.value || '';
         return (to && as) ? (to < as ? to : as) : (to || as);
     }
@@ -333,6 +334,76 @@
     // (a review sort such as «بدون تشخيص أولًا» is for finding problems — it never changes the printed order)
     function orderedSelected() { const rev = SORTS[V.sort]?.diag; return sortApprovals(currentApprovals.filter(a => selectedApprovalIds.has(a.id) && eligible(a)), rev ? 'expiry_date' : V.sort, rev ? 'asc' : V.dir); }
 
+    // ═══ service-period selection: an approval enters the claim only when EVERY unclaimed line was dispensed inside [from … to] (both inclusive) ═══
+    // A stay line counts with its whole period (stay_from → stay_to); a line with no date can never be proven inside, so it keeps the approval out.
+    const isoDay = v => /^\d{4}-\d{2}-\d{2}/.test(String(v || '')) ? String(v).slice(0, 10) : '';
+    function periodCheck(purchases, from, to) {
+        const r = { inLines: 0, outLines: 0, noDate: 0, before: 0, after: 0, inValue: 0, outValue: 0, first: '', last: '' };
+        for (const p of purchases) {
+            const days = [p.service_date, p.stay_from, p.stay_to].map(isoDay).filter(Boolean).sort();
+            const value = U.round2(U.num(p.quantity) * U.num(p.unit_price));
+            const lo = days[0], hi = days[days.length - 1];
+            if (lo && (!r.first || lo < r.first)) r.first = lo;
+            if (hi && (!r.last || hi > r.last)) r.last = hi;
+            if (lo && lo >= from && hi <= to) { r.inLines++; r.inValue = U.round2(r.inValue + value); continue; }
+            r.outLines++; r.outValue = U.round2(r.outValue + value);
+            if (!lo) r.noDate++; else { if (lo < from) r.before++; if (hi > to) r.after++; }
+        }
+        r.ok = r.outLines === 0 && r.inLines > 0;
+        return r;
+    }
+    const LEFT_REASONS = {
+        partial: 'جزء من الصرف داخل الفترة وجزء خارجها',
+        before:  'كل الصرف قبل الفترة',
+        after:   'كل الصرف بعد الفترة',
+        outside: 'كل الصرف خارج الفترة (قبلها وبعدها)',
+        nodate:  'صرف بدون تاريخ',
+        active:  'داخل الفترة لكن الموافقة لم تنتهِ'
+    };
+    function leftReason(a) {
+        const c = a.period;
+        if (c.ok) return 'active';
+        if (c.inLines) return 'partial';
+        if (c.noDate) return 'nodate';
+        return (c.before && c.after) ? 'outside' : c.before ? 'before' : 'after';
+    }
+    // everything found but NOT listed: outside the period + (inside the period but still active and not included)
+    const leftovers = () => V.svc.on ? V.svcOut.concat(currentApprovals.filter(a => !eligible(a))) : [];
+    function renderLeftovers() {
+        const box = $('claimLeftovers'); if (!box) return;
+        const list = leftovers().sort((x, y) => y.net_total - x.net_total);
+        if (!V.svc.on) { box.innerHTML = ''; return; }
+        const sum = (l, f) => U.round2(l.reduce((s, a) => s + f(a), 0));
+        const head = `<h3 class="text-lg font-extrabold mb-1">الموافقات المتبقية خارج فترة الخدمة <span dir="ltr">${esc(V.svc.from)} → ${esc(V.svc.to)}</span></h3>`;
+        if (!list.length) { box.innerHTML = head + '<div class="text-green-700 font-bold">✓ لا توجد موافقات متبقية</div>'; return; }
+        const td = (v, cls) => `<td class="p-2 border ${cls || 'text-center'}">${v}</td>`;
+        const th = v => `<th class="p-2 border text-right">${v}</th>`;
+        const groups = Object.keys(LEFT_REASONS).map(k => [k, list.filter(a => leftReason(a) === k)]).filter(g => g[1].length);
+        const sumRow = (label, l, cls) => `<tr class="${cls || ''}">${td(label, 'text-right')}${td(l.length)}${td(fmt(sum(l, a => a.period.inValue)))}${td(fmt(sum(l, a => a.period.outValue)))}${td(fmt(sum(l, a => a.total_value)))}${td(fmt(sum(l, a => a.net_total)))}</tr>`;
+        box.innerHTML = head + `
+            <p class="text-sm text-gray-600 mb-3">العدد <b>${list.length}</b> — الإجمالي قبل الخصم <b>${fmt(sum(list, a => a.total_value))}</b> ج.م — الصافي <b>${fmt(sum(list, a => a.net_total))}</b> ج.م</p>
+            <table class="w-full text-sm border mb-3"><thead class="bg-gray-100"><tr>${['السبب', 'العدد', 'قيمة صرف داخل الفترة', 'قيمة صرف خارج الفترة', 'الإجمالي', 'الصافي'].map(th).join('')}</tr></thead>
+                <tbody>${groups.map(([k, l]) => sumRow(LEFT_REASONS[k], l)).join('')}${sumRow('الإجمالي', list, 'font-extrabold bg-gray-50')}</tbody></table>
+            <button type="button" data-hi-left-csv class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold mb-3">⬇ تنزيل قائمة المتبقي (Excel / CSV)</button>
+            <details><summary class="cursor-pointer font-bold">عرض الموافقات المتبقية (${list.length})</summary>
+            <div class="overflow-auto mt-2" style="max-height:480px"><table class="w-full text-sm border"><thead class="bg-gray-100"><tr>${['المريض', 'رقم الموافقة', 'انتهاء الموافقة', 'أول صرف', 'آخر صرف', 'بنود داخل / خارج', 'قيمة داخل', 'قيمة خارج', 'الإجمالي', 'الصافي', 'السبب'].map(th).join('')}</tr></thead>
+                <tbody>${list.map(a => `<tr>${td(`<b>${esc(a.patient_name)}</b><div class="text-xs text-gray-500" dir="ltr">${esc(a.patient_national_id)}</div>`, 'text-right')}${td(esc(a.approval_number))}${td(esc(a.expiry_date))}${td(esc(a.period.first || '—'))}${td(esc(a.period.last || '—'))}${td(`${a.period.inLines} / ${a.period.outLines}`)}${td(fmt(a.period.inValue))}${td(fmt(a.period.outValue))}${td(fmt(a.total_value))}${td(fmt(a.net_total))}${td(LEFT_REASONS[leftReason(a)], 'text-right text-xs')}</tr>`).join('')}</tbody></table></div></details>`;
+    }
+    function downloadLeftoversCsv() {
+        const q = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+        const id = v => q(v && v !== '-' ? '\t' + v : '');       // keeps Excel from turning long ids into 2.9E+13
+        const rows = [['المريض', 'الرقم القومي', 'رقم الموافقة', 'تاريخ الإصدار', 'تاريخ الانتهاء', 'أول صرف', 'آخر صرف', 'بنود داخل الفترة', 'بنود خارج الفترة', 'قيمة داخل الفترة', 'قيمة خارج الفترة', 'الإجمالي', 'الصافي', 'السبب'].map(q)]
+            .concat(leftovers().map(a => [q(a.patient_name), id(a.patient_national_id), id(a.approval_number), q(a.issue_date), q(a.expiry_date), q(a.period.first), q(a.period.last), a.period.inLines, a.period.outLines, a.period.inValue, a.period.outValue, a.total_value, a.net_total, q(LEFT_REASONS[leftReason(a)])]));
+        downloadBytes('\ufeff' + rows.map(r => r.join(',')).join('\r\n'), `leftover_approvals_${V.svc.from}_${V.svc.to}.csv`, 'text/csv;charset=utf-8');
+    }
+    // the screen's results are stale as soon as the selection rule changes
+    function resetClaimResults() {
+        currentApprovals = []; selectedApprovalIds = new Set(); V.svcOut = [];
+        V.svc = { on: false, from: '', to: '' };
+        renderClaimsView();
+        const res = $('approvalsForClaimResults'); if (res) res.innerHTML = '<div class="text-center text-gray-400 py-8">اختر الفترة الزمنية ثم اضغط بحث</div>';
+    }
+
     function createClaimsSection() {
         const mainContainer = document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen');
         if (!mainContainer) { console.error('Main container not found'); return false; }
@@ -367,6 +438,14 @@
                             <option value="none">بدون فواتير (من مركز الطباعة)</option>
                         </select></div>
                     <div class="flex items-end"><button onclick="searchApprovalsForClaim()" class="bg-indigo-600 text-white px-6 py-2.5 rounded-xl w-full hover:bg-indigo-700 font-bold"><i class="ri-search-line"></i> بحث</button></div>
+                </div>
+                <div class="p-3 rounded-xl border-2 border-emerald-300 bg-emerald-50 mb-2">
+                    <label class="flex items-start gap-2 cursor-pointer"><input type="checkbox" id="claimSvcOn" class="mt-1">
+                        <span class="text-sm"><b>الاختيار حسب فترة تقديم الخدمة (تاريخ الصرف)</b> — تُدرج الموافقة فقط إذا كان <b>كل</b> صرفها غير المُطالَب به داخل الفترة. بند واحد خارجها يستبعد الموافقة كلها، وتظهر في جدول «المتبقي». عند التفعيل لا تُستخدم خانتا انتهاء الموافقة.</span></label>
+                    <div class="grid md:grid-cols-2 gap-4 mt-2">
+                        <div><label class="block text-xs font-bold text-gray-600 mb-1">فترة الخدمة من (شامل)</label><input type="date" id="claimSvcFrom" class="w-full p-2.5 border rounded-xl" disabled></div>
+                        <div><label class="block text-xs font-bold text-gray-600 mb-1">فترة الخدمة إلى (شامل)</label><input type="date" id="claimSvcTo" class="w-full p-2.5 border rounded-xl" disabled></div>
+                    </div>
                 </div>
                 <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50 text-sm mb-2">المطالبة الحقيقية تُطبع <b>مرة واحدة كل شهر</b> وتُسمّى باسم شهر الطباعة: المطالبة القادمة ستحمل الاسم <b id="claimMonthLabel" dir="ltr">${monthClaimLabel()}</b>.
                     استخدم زر «معاينة» لتجربة الطباعة دون تسجيل مطالبة.</div>
@@ -444,6 +523,7 @@
                 <div id="approvalsForClaimResults" class="overflow-x-auto">
                     <div class="text-center text-gray-400 py-8">اختر الفترة الزمنية ثم اضغط بحث</div>
                 </div>
+                <div id="claimLeftovers" class="mt-6"></div>
             </div>
             </div>
             <div id="claimsTabPrint" class="hidden" dir="rtl">
@@ -482,6 +562,7 @@
                     <div class="flex flex-wrap items-center gap-3 mt-4">
                         <button type="button" id="pctRunPrev" class="bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold hover:bg-emerald-700">🖨 تجهيز الطباعة للمطالبة المختارة</button>
                         <button type="button" id="pctFixSerials" class="bg-white border border-amber-500 text-amber-700 px-5 py-2.5 rounded-xl font-bold hover:bg-amber-50">🛠 تصحيح أرقام الفواتير النهائية وحفظ نسخة مصححة</button>
+                        <button type="button" id="pctFixBranches" class="bg-white border border-sky-500 text-sky-700 px-5 py-2.5 rounded-xl font-bold hover:bg-sky-50">🏢 تحديث الفروع في المطالبة المختارة</button>
                         <button type="button" id="pctRunPreview" class="hidden bg-amber-500 text-white px-5 py-2.5 rounded-xl font-bold">👁 معاينة (بدون تسجيل)</button>
                         <button type="button" id="pctRunCur" class="hidden bg-emerald-600 text-white px-6 py-2.5 rounded-xl font-bold">إنشاء المطالبة وطباعتها</button>
                         <button type="button" id="pctRunCoversPdf" class="bg-fuchsia-700 text-white px-5 py-2.5 rounded-xl font-bold hover:bg-fuchsia-800" title="الغطاء الرئيسي + كل الأغطية فقط في ملف PDF واحد (للمطالبة المختارة، أو معاينة بدون تسجيل للمطالبة الحالية)">🗂 الأغطية فقط — ملف PDF واحد</button>
@@ -509,6 +590,16 @@
         $('claimFilterData')?.addEventListener('change', () => { V.data = $('claimFilterData').value; renderClaimsView(); });
         $('claimSort')?.addEventListener('change', () => { V.sort = $('claimSort').value; if (SORTS[V.sort]?.dir) V.dir = SORTS[V.sort].dir; else if (SORTS[V.sort]?.diag) V.dir = 'asc'; renderClaimsView(); });
         $('claimDir')?.addEventListener('click', () => { V.dir = V.dir === 'asc' ? 'desc' : 'asc'; renderClaimsView(); });
+        $('claimSvcOn')?.addEventListener('change', () => {
+            const on = $('claimSvcOn').checked;
+            ['claimSvcFrom', 'claimSvcTo'].forEach(i => { $(i).disabled = !on; });
+            ['claimDateFrom', 'claimDateTo'].forEach(i => { $(i).disabled = on; });
+            // a finished approval may end after the service period, so the cut-off defaults to yesterday here
+            if (!V.asOfTouched) { V.asOf = defaultAsOf(on ? '' : $('claimDateTo').value); $('claimAsOf').value = V.asOf; }
+            resetClaimResults();
+        });
+        ['claimSvcFrom', 'claimSvcTo'].forEach(i => $(i)?.addEventListener('change', resetClaimResults));
+        $('claimLeftovers')?.addEventListener('click', ev => { if (ev.target.closest('[data-hi-left-csv]')) downloadLeftoversCsv(); });
         const res = $('approvalsForClaimResults');
         res?.addEventListener('change', ev => {
             const cb = ev.target.closest && ev.target.closest('.approval-checkbox');
@@ -576,9 +667,16 @@
         const dateFrom = $('claimDateFrom').value;
         const dateTo = $('claimDateTo').value;
         const resultsEl = $('approvalsForClaimResults');
-        if (!dateTo) { window.showToast('الرجاء اختيار تاريخ نهاية الفترة', 'error'); return; }
-        if (dateFrom && dateFrom > dateTo) { window.showToast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
-        V.asOf = $('claimAsOf').value || defaultAsOf(dateTo);
+        const svc = { on: !!$('claimSvcOn')?.checked, from: $('claimSvcFrom')?.value || '', to: $('claimSvcTo')?.value || '' };
+        if (svc.on) {
+            if (!svc.from || !svc.to) { window.showToast('اختر تاريخي فترة الخدمة (من / إلى)', 'error'); return; }
+            if (svc.from > svc.to) { window.showToast('بداية فترة الخدمة بعد نهايتها', 'error'); return; }
+        } else {
+            if (!dateTo) { window.showToast('الرجاء اختيار تاريخ نهاية الفترة', 'error'); return; }
+            if (dateFrom && dateFrom > dateTo) { window.showToast('تاريخ البداية بعد تاريخ النهاية', 'error'); return; }
+        }
+        V.svc = svc; V.svcOut = [];
+        V.asOf = $('claimAsOf').value || defaultAsOf(svc.on ? '' : dateTo);
         V.includeActive = $('claimIncludeActive').checked;
 
         resultsEl.innerHTML = '<div class="text-center text-gray-400 py-8"><i class="ri-loader-4-line animate-spin text-xl"></i><p class="mt-2">جاري البحث...</p></div>';
@@ -593,12 +691,13 @@
                 `${sib()},approvals!inner(id)` +
                 // v5: purchases are picked by the APPROVAL's dates, never by the dispensing date:
                 // every unclaimed purchase of an approval that is expired at the as-of date is taken, whenever it was dispensed
-                (V.includeActive ? `&approvals.issue_date=lte.${encodeURIComponent(dateTo)}` : `&approvals.expiry_date=lte.${encodeURIComponent(claimUpper())}`) +
-                (dateFrom ? `&approvals.expiry_date=gte.${encodeURIComponent(dateFrom)}` : '') +
+                // service-period mode reads ALL unclaimed lines: whole approvals must be checked, and the leftovers counted
+                (svc.on ? '' : (V.includeActive ? `&approvals.issue_date=lte.${encodeURIComponent(dateTo)}` : `&approvals.expiry_date=lte.${encodeURIComponent(claimUpper())}`) +
+                    (dateFrom ? `&approvals.expiry_date=gte.${encodeURIComponent(dateFrom)}` : '')) +
                 `&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`;
             const allPurchases = await fetchPurchasesRetry(buildPurchasesUrl, headers);
             if (allPurchases.length === 0) {
-                window.showToast(`لا توجد مشتريات غير مُطالَب بها لموافقات تنتهي ${dateFrom ? 'من ' + dateFrom + ' ' : ''}حتى ${claimUpper()}`, 'info');
+                window.showToast(svc.on ? 'لا توجد مشتريات غير مُطالَب بها' : `لا توجد مشتريات غير مُطالَب بها لموافقات تنتهي ${dateFrom ? 'من ' + dateFrom + ' ' : ''}حتى ${claimUpper()}`, 'info');
                 currentApprovals = []; selectedApprovalIds = new Set(); renderClaimsView();
                 return;
             }
@@ -643,15 +742,18 @@
                     purchases_count: purchases.length,
                     fee_plan: feePlan, kinds: feePlan ? feePlan.kinds : null,
                     purchase_ids: purchases.map(p => p.id),      // exactly what the user sees = exactly what gets stamped
+                    period: svc.on ? periodCheck(purchases.filter(p => !feePlan?.removeIds.includes(p.id)), svc.from, svc.to) : null,
                     isExpired: false, status: '', status_class: ''
                 });
             }
-            currentApprovals = results;
+            currentApprovals = svc.on ? results.filter(a => a.period.ok) : results;
+            V.svcOut = svc.on ? results.filter(a => !a.period.ok) : [];
             if (!BR_READY) window.showToast('⚠ عمود «الفرع» غير موجود — نفّذ sql/01_approvals_branch_schema.sql', 'error');
             selectedApprovalIds = new Set();
-            applyAsOf();
+            applyAsOf(); applyAsOf(V.svcOut);
             const hidden = results.filter(a => !a.isExpired).length;
             renderClaimsView();
+            if (svc.on) { window.showToast(`${currentApprovals.filter(eligible).length} موافقة كل صرفها داخل فترة الخدمة — ${leftovers().length} متبقية`, 'success'); return; }
             window.showToast(`تم العثور على ${results.length} موافقة (${results.length - hidden} منتهية${hidden ? ` · ${hidden} سارية${V.includeActive ? '' : ' مخفية'}` : ''}) — انتهاء الموافقة ${dateFrom ? 'من ' + dateFrom + ' ' : ''}حتى ${V.includeActive ? V.asOf : claimUpper()} شاملًا`, 'success');
         } catch (e) {
             console.error('Search error:', e);
@@ -680,6 +782,7 @@
         const actionsPanel = $('claimActionsPanel');
         if (!container) return;
         const toolbar = $('claimToolbar'), summary = $('claimSummary'), note = $('claimHiddenNote');
+        renderLeftovers();
 
         // sort / filter controls reflect state
         if ($('claimSort')) $('claimSort').value = V.sort;
@@ -1598,8 +1701,8 @@
     // ═══════════════════════════════════════════════════════════════════════════
     const wantCoversExcel = () => $('claimCoversExcel')?.checked === true;
     const XL_SHEET_PER_COVER = false;      // v23: the per-cover sheets are not exported any more (true brings them back)
-    const COVER_XL_HEAD = ['#', 'اسم المريض', 'الرقم القومي', 'رقم الموافقة', 'الرقم التأميني', 'قانون الانتفاع', 'تاريخ الإصدار', 'الحالة', 'رقم الفاتورة النهائية', 'القيمة بعد الخصم', 'اسم الفرع'];
-    const COVER_XL_W = [5, 28, 17, 15, 16, 22, 13, 11, 13, 14, 16];
+    const COVER_XL_HEAD = ['#', 'اسم المريض', 'الرقم القومي', 'رقم الموافقة', 'الرقم التأميني', 'قانون الانتفاع', 'رقم الفاتورة النهائية', 'القيمة بعد الخصم', 'اسم الفرع'];
+    const COVER_XL_W = [5, 32, 17, 18, 18, 24, 13, 14, 18];
     const SUM_XL_W = [30, 30, 22, 22];
     const BR_HEAD = ['الغطاء', 'وصف المحتوى', 'عدد المرضى', 'القيمة قبل الخصم', 'القيمة بعد الخصم'];
     const BR_W = [10, 72, 12, 18, 18];
@@ -1607,7 +1710,7 @@
     // description of what a cover contains: its law, branch, part and the alphabetical patient range
     function coverDesc(c) {
         const n = c.rows.length, first = String(c.rows[0]?.patient_name || ''), last = String(c.rows[n - 1]?.patient_name || '');
-        return `غطاء قانون الانتفاع «${c.law}» — فرع «${c.branch}»${c.parts > 1 ? ` — جزء ${c.part} من ${c.parts}` : ''} — المرضى من «${first}» إلى «${last}»`;
+        return `غطاء قانون الانتفاع «${c.law}» — فرع «${c.branch}» — المرضى من «${first}» إلى «${last}»`;
     }
     // one line per cover of the WHOLE claim — used by the printed 2nd page of the main cover and by the Excel breakdown sheet
     function coverBreakdown(covers) {
@@ -1616,7 +1719,7 @@
     }
     function coverApprovalRow(a, i) {
         return [i + 1, String(a.patient_name || ''), String(a.patient_national_id || ''), String(a.approval_number || ''), String(a.insurance_number || '-'), String(a.usufruct_law || '-'),
-            String(a.issue_date || ''), String(a.status || ''), a.final_serial == null ? '-' : xlNum(a.final_serial), U.round2(U.num(a.net_total)), branchOf(a.branch)];
+            a.final_serial == null ? '-' : xlNum(a.final_serial), U.round2(U.num(a.net_total)), branchOf(a.branch)];
     }
     function coversMeta(ctx) {
         const covers = makeCoverGroups(ctx.approvals), t = claimTotals(ctx.approvals);
@@ -1678,8 +1781,8 @@
         r = xlBanner(ws, X, COVER_XL_W, r, n);
         xlCell(ws, r, 1, n, 'غطاء مطالبة مالية - Claim Cover Letter', { color: XL.navy, size: 15, bold: true, bottom: XL.gold }); ws.getRow(r).height = 30; r++;
         const info = (parts) => { parts.forEach(([c1, c2, t]) => xlCell(ws, r, c1, c2, t, { fill: XL.info, bold: true, size: 10, box: true })); ws.getRow(r).height = 20; r++; };
-        info([[1, 4, `رقم المطالبة: ${M.nameCell}`], [5, 8, `تاريخ الاحتساب: ${M.asOfTxt}`], [9, 11, `الغطاء: ${c.part} / ${c.parts} (${c.idx} من ${c.total})`]]);
-        info([[1, 6, `قانون الانتفاع: ${c.law}`], [7, 11, `الفرع: ${c.branch}`]]);
+        info([[1, 5, `رقم المطالبة: ${M.nameCell}`], [6, 9, `الغطاء: ${c.idx}`]]);
+        info([[1, 5, `قانون الانتفاع: ${c.law}`], [6, 9, `الفرع: ${c.branch}`]]);
         COVER_XL_HEAD.forEach((h, i) => { const cell = ws.getCell(r, i + 1); cell.value = h; cell.font = { name: 'Arial', size: 10, bold: true }; cell.fill = xlFill(XL.head); cell.border = xlBox; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true, readingOrder: 'rtl' }; });
         ws.getRow(r).height = 28; r++;
         c.rows.forEach((a, i) => {
@@ -1687,13 +1790,13 @@
                 const cell = ws.getCell(r, k + 1); cell.value = v; cell.font = { name: 'Arial', size: 10 }; cell.border = xlBox;
                 if (i % 2) cell.fill = xlFill(XL.zebra);
                 cell.alignment = { horizontal: k === 1 ? 'right' : 'center', vertical: 'middle', wrapText: true, readingOrder: k === 1 ? 'rtl' : 'ltr' };
-                if (k === 9) cell.numFmt = '#,##0.00'; else if (k === 8 && typeof v === 'number') cell.numFmt = '0'; else if (typeof v === 'string' && k !== 1) cell.numFmt = '@';
+                if (k === 7) cell.numFmt = '#,##0.00'; else if (k === 6 && typeof v === 'number') cell.numFmt = '0'; else if (typeof v === 'string' && k !== 1) cell.numFmt = '@';
             });
             ws.getRow(r).height = 20; r++;
         });
         const net = U.round2(c.rows.reduce((s, a) => s + U.num(a.net_total), 0));
-        xlCell(ws, r, 1, 9, `إجمالي هذا الغطاء (${c.rows.length} فاتورة)`, { fill: XL.blue, bold: true, box: true, align: 'left' });
-        xlCell(ws, r, 10, 10, net, { fill: XL.blue, bold: true, box: true, numFmt: '#,##0.00' }); xlCell(ws, r, 11, 11, '', { fill: XL.blue, box: true });
+        xlCell(ws, r, 1, 7, `إجمالي هذا الغطاء (${c.rows.length} فاتورة)`, { fill: XL.blue, bold: true, box: true, align: 'left' });
+        xlCell(ws, r, 8, 8, net, { fill: XL.blue, bold: true, box: true, numFmt: '#,##0.00' }); xlCell(ws, r, 9, 9, '', { fill: XL.blue, box: true });
         ws.getRow(r).height = 22; r++;
         xlCell(ws, r, 1, n, `إجمالي عدد الموافقات في المطالبة: ${M.t.count}`, { size: 9, color: 'FF555555' }); r++;
         ws.getRow(r).addPageBreak();                          // the next cover starts on a new printed page
@@ -1707,7 +1810,7 @@
         xlCell(ws, r, 1, n, 'اسم المطالبة · Claim Name', { color: 'FF475569', size: 10, fill: 'FFEEF3F8', box: true }); r++;
         xlCell(ws, r, 1, n, M.nameCell, { color: 'FF1F2D3D', size: 26, bold: true, fill: 'FFEEF3F8', box: true }); ws.getRow(r).height = 48; r += 2;
         const row = (label, val, o) => { o = o || {}; xlCell(ws, r, 1, 2, label, { bold: true, align: 'right', box: true, size: o.size || 12, fill: o.fill }); xlCell(ws, r, 3, 4, val, { bold: !!o.bold, box: true, size: o.size || 12, numFmt: typeof val === 'number' && !o.int ? '#,##0.00 "ج.م"' : undefined, fill: o.fill }); ws.getRow(r).height = o.h || 26; r++; };
-        row('تاريخ الطباعة', M.pds); row('تاريخ الاحتساب', M.asOfTxt); row('فترة انتهاء الموافقات', M.period || '-');
+        row('تاريخ الطباعة', M.pds); row('الفترة', M.period || '-');
         row('عدد الموافقات', M.t.count, { int: true }); row('عدد الأغطية', M.t.covers, { int: true });
         row('إجمالي القيمة قبل الخصم', M.t.gross, { bold: true }); row(`قيمة الخصم (${_pct}% على الفئات الخاضعة للخصم)`, M.t.disc, { bold: true });
         row('إجمالي القيمة بعد الخصم', M.t.net, { bold: true, size: 16, fill: XL.green, h: 36 });
@@ -1720,7 +1823,7 @@
         BR_HEAD.forEach((h, i) => { const cell = ws.getCell(r, i + 1); cell.value = h; cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } }; cell.fill = xlFill(XL.navy); cell.border = xlBox; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true, readingOrder: 'rtl' }; });
         ws.getRow(r).height = 26; const headRow = r; r++;
         M.breakdown.forEach((b, i) => {
-            const vals = [`${b.idx}/${b.total}`, b.desc, b.count, b.gross, b.net];
+            const vals = [b.idx, b.desc, b.count, b.gross, b.net];
             vals.forEach((v, k) => {
                 const cell = ws.getCell(r, k + 1); cell.value = v; cell.font = { name: 'Arial', size: 10 }; cell.border = xlBox;
                 if (i % 2) cell.fill = xlFill(XL.zebra);
@@ -1739,16 +1842,16 @@
     // fallback when ExcelJS cannot be loaded: an Excel-readable HTML file with the same structure (logo + one heading per cover)
     async function coversXlsHtml(ctx, M) {
         const logo = await logoDataUrl(), e = esc, f = v => U.round2(U.num(v)).toLocaleString('en-US', { minimumFractionDigits: 2 });
-        const head = t => `<table border="0" width="100%"><tr><td colspan="11" style="background:#2c3e50;color:#fff;text-align:center;font-weight:bold">Goustave Roussy International Egypt</td></tr>`
-            + `<tr><td colspan="11" style="background:#f8f9fa;text-align:center;height:60px">${logo ? `<img src="${logo}" height="50">` : ''}</td></tr>`
-            + `<tr><td colspan="11" style="text-align:center;font-size:16pt;font-weight:bold;color:#2c3e50;border-bottom:3px solid #b8860b">${e(t)}</td></tr></table>`;
+        const head = t => `<table border="0" width="100%"><tr><td colspan="9" style="background:#2c3e50;color:#fff;text-align:center;font-weight:bold">Goustave Roussy International Egypt</td></tr>`
+            + `<tr><td colspan="9" style="background:#f8f9fa;text-align:center;height:60px">${logo ? `<img src="${logo}" height="50">` : ''}</td></tr>`
+            + `<tr><td colspan="9" style="text-align:center;font-size:16pt;font-weight:bold;color:#2c3e50;border-bottom:3px solid #b8860b">${e(t)}</td></tr></table>`;
         const txt = 'style="mso-number-format:\'\\@\';border:1px solid #bbb;text-align:center"';
-        let h = `<html dir="rtl"><head><meta charset="UTF-8"></head><body>${head('الغطاء الرئيسي للمطالبة المالية')}<table border="1"><tr><td>اسم المطالبة</td><td>${e(M.nameCell)}</td></tr><tr><td>تاريخ الطباعة</td><td>${M.pds}</td></tr><tr><td>تاريخ الاحتساب</td><td>${e(M.asOfTxt)}</td></tr><tr><td>عدد الموافقات</td><td>${M.t.count}</td></tr><tr><td>عدد الأغطية</td><td>${M.t.covers}</td></tr><tr><td>قبل الخصم</td><td>${f(M.t.gross)}</td></tr><tr><td>الخصم</td><td>${f(M.t.disc)}</td></tr><tr><td>بعد الخصم</td><td>${f(M.t.net)}</td></tr></table><br>`;
-        h += `${head('تفصيل أغطية المطالبة')}<table border="1"><tr>${BR_HEAD.map(x => `<th style="background:#2c3e50;color:#fff">${x}</th>`).join('')}</tr>${M.breakdown.map(b => `<tr><td ${txt}>${b.idx}/${b.total}</td><td>${e(b.desc)}</td><td>${b.count}</td><td>${f(b.gross)}</td><td>${f(b.net)}</td></tr>`).join('')}</table><br>`;
+        let h = `<html dir="rtl"><head><meta charset="UTF-8"></head><body>${head('الغطاء الرئيسي للمطالبة المالية')}<table border="1"><tr><td>اسم المطالبة</td><td>${e(M.nameCell)}</td></tr><tr><td>تاريخ الطباعة</td><td>${M.pds}</td></tr><tr><td>عدد الموافقات</td><td>${M.t.count}</td></tr><tr><td>عدد الأغطية</td><td>${M.t.covers}</td></tr><tr><td>قبل الخصم</td><td>${f(M.t.gross)}</td></tr><tr><td>الخصم</td><td>${f(M.t.disc)}</td></tr><tr><td>بعد الخصم</td><td>${f(M.t.net)}</td></tr></table><br>`;
+        h += `${head('تفصيل أغطية المطالبة')}<table border="1"><tr>${BR_HEAD.map(x => `<th style="background:#2c3e50;color:#fff">${x}</th>`).join('')}</tr>${M.breakdown.map(b => `<tr><td ${txt}>${b.idx}</td><td>${e(b.desc)}</td><td>${b.count}</td><td>${f(b.gross)}</td><td>${f(b.net)}</td></tr>`).join('')}</table><br>`;
         M.covers.forEach(c => {
-            h += `${head('غطاء مطالبة مالية - Claim Cover Letter')}<table border="1"><tr><td colspan="4">رقم المطالبة: ${e(M.nameCell)}</td><td colspan="4">تاريخ الاحتساب: ${e(M.asOfTxt)}</td><td colspan="3">الغطاء: ${c.part} / ${c.parts} (${c.idx} من ${c.total})</td></tr><tr><td colspan="6">قانون الانتفاع: ${e(c.law)}</td><td colspan="5">الفرع: ${e(c.branch)}</td></tr><tr>${COVER_XL_HEAD.map(x => `<th style="background:#f2f2f2">${x}</th>`).join('')}</tr>`
-                + c.rows.map((a, i) => `<tr>${coverApprovalRow(a, i).map((v, k) => `<td ${txt}>${e(k === 9 ? f(v) : v)}</td>`).join('')}</tr>`).join('')
-                + `<tr style="background:#e8f4f8;font-weight:bold"><td colspan="9">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${f(c.rows.reduce((s, a) => s + U.num(a.net_total), 0))}</td><td></td></tr></table><br style="page-break-before:always">`;
+            h += `${head('غطاء مطالبة مالية - Claim Cover Letter')}<table border="1"><tr><td colspan="5">رقم المطالبة: ${e(M.nameCell)}</td><td colspan="4">الغطاء: ${c.idx}</td></tr><tr><td colspan="5">قانون الانتفاع: ${e(c.law)}</td><td colspan="4">الفرع: ${e(c.branch)}</td></tr><tr>${COVER_XL_HEAD.map(x => `<th style="background:#f2f2f2">${x}</th>`).join('')}</tr>`
+                + c.rows.map((a, i) => `<tr>${coverApprovalRow(a, i).map((v, k) => `<td ${txt}>${e(k === 7 ? f(v) : v)}</td>`).join('')}</tr>`).join('')
+                + `<tr style="background:#e8f4f8;font-weight:bold"><td colspan="7">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${f(c.rows.reduce((s, a) => s + U.num(a.net_total), 0))}</td><td></td></tr></table><br style="page-break-before:always">`;
         });
         return h + '</body></html>';
     }
@@ -1922,7 +2025,7 @@
         const cur = pctSrc() === 'cur';
         $('pctPrevBox')?.classList.toggle('hidden', cur);
         $('pctRunPrev')?.classList.toggle('hidden', cur);
-        $('pctFixSerials')?.classList.toggle('hidden', cur);
+        $('pctFixSerials')?.classList.toggle('hidden', cur); $('pctFixBranches')?.classList.toggle('hidden', cur);
         $('pctRunPreview')?.classList.toggle('hidden', !cur);
         $('pctRunCur')?.classList.toggle('hidden', !cur);
         const n = selectedApprovalIds.size;
@@ -2023,6 +2126,27 @@
         await fixClaimSerials(c.id, c.claim_number);
     }
 
+    // a saved claim prints from its frozen copy: copy the CURRENT approvals.branch into a new revision (dates, serials, order and values stay as they are)
+    async function pctFixBranches() {
+        const c = PCT.sel && PCT.claims.find(x => String(x.id) === String(PCT.sel));
+        if (!c) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
+        const saved = await loadClaimSnapshot(c.id);
+        if (!saved) { window.showToast('هذه المطالبة ليس لها نسخة محفوظة — إعادة طباعتها تقرأ الفروع الحالية مباشرة', 'info'); return; }
+        const ctx = { ...saved.snap, claimIndex: saved.snap.claimIndex != null ? saved.snap.claimIndex : c.id }; delete ctx.v;
+        const now = {}; (await fetchApprovalRows(ctx.approvals.map(a => a.id))).forEach(r => { now[r.id] = r; });
+        if (!BR_READY) throw new Error('تعذر قراءة عمود الفرع');
+        let changed = 0;
+        ctx.approvals.forEach(a => {
+            const r = now[a.id]; if (!r || !r.branch) return;
+            const br = branchOf(r.branch);
+            if (br !== branchOf(a.branch)) { a.branch = br; changed++; }
+        });
+        if (!changed) { window.showToast('فروع النسخة المحفوظة مطابقة لقاعدة البيانات — لا يلزم تحديث', 'success'); return; }
+        if (!confirm(`المطالبة ${c.claim_number || ''}: سيتغير فرع ${changed} موافقة من ${ctx.approvals.length}. ستُحفظ نسخة مصححة جديدة ولا تُمس الأصلية. متابعة؟`)) return;
+        const res = await saveClaimRevision(ctx, `تحديث الفروع: ${changed} موافقة`);
+        if (!res.ok) { window.showToast(res.message || 'تعذر حفظ النسخة المصححة', 'error'); return; }
+        window.showToast(`تم حفظ النسخة المصححة رقم ${res.rev} — أعد طباعة الأغطية الآن`, 'success'); PCT.loaded = false; pctLoadClaims();
+    }
     async function pctRunPrevious() {
         const o = pctOptions();
         if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
@@ -2049,6 +2173,7 @@
             if (id === 'pctReload') pctLoadClaims();
             else if (id === 'pctRunPrev') pctRunPrevious().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
             else if (id === 'pctFixSerials') pctFixSerials().catch(e => window.showToast('تعذر التصحيح: ' + U.errMsg(e), 'error'));
+            else if (id === 'pctFixBranches') pctFixBranches().catch(e => window.showToast('تعذر تحديث الفروع: ' + U.errMsg(e), 'error'));
             else if (id === 'pctRunPreview') pctRunCurrent(true);
             else if (id === 'pctRunCur') pctRunCurrent(false);
             else if (id === 'pctRunCoversPdf') pctRunCoversPdf().catch(e => window.showToast('تعذر التجهيز: ' + U.errMsg(e), 'error'));
@@ -2289,8 +2414,9 @@
         }
         const activeCount = selectedApprovals.filter(a => !a.isExpired).length;
         if (!preview && activeCount && !confirm(`المطالبة تتضمن ${activeCount} موافقة سارية (لم تنتهِ في تاريخ الاحتساب ${V.asOf}). هل تريد المتابعة؟`)) return;
-        const dateFrom = document.getElementById('claimDateFrom').value;
-        const dateTo = document.getElementById('claimDateTo').value;
+        // in service-period mode the printed period is the service period
+        const dateFrom = V.svc.on ? V.svc.from : document.getElementById('claimDateFrom').value;
+        const dateTo = V.svc.on ? V.svc.to : document.getElementById('claimDateTo').value;
         const claimType = document.getElementById('claimType').value;
         const coversOnly = wantCoversOnly(), mainCover = wantMainCover();       // v19 print options
         const visitInv = !!(_pcOpt && _pcOpt.visitInv), visitOther = !!(_pcOpt && _pcOpt.visitOther), stayBills = !!(_pcOpt && _pcOpt.stayBills);
@@ -2358,6 +2484,20 @@
                 return;
             }
             await loadDiscountRules();
+            // the server claims EVERY unclaimed line of an approval, so re-check: a line may have been dispensed since the search
+            if (V.svc.on) {
+                const ids = selectedApprovals.map(a => a.id), late = new Set();
+                for (let i = 0; i < ids.length; i += 100) {
+                    const lines = await window.fetchAllPages(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,stay_from,stay_to,approval_id&approval_id=in.(${ids.slice(i, i + 100).join(',')})&claim_id=is.null&is_refunded=not.is.true&order=id.asc`, headers);
+                    const removed = new Set(selectedApprovals.flatMap(a => a.fee_plan?.removeIds || []));
+                    lines.filter(p => !removed.has(p.id) && !periodCheck([p], V.svc.from, V.svc.to).ok).forEach(p => late.add(p.approval_id));
+                }
+                if (late.size) {
+                    if (printWindow && !printWindow.closed) printWindow.close();
+                    window.showToast(`لم تُنشأ المطالبة: ${late.size} موافقة أصبح لها صرف خارج فترة الخدمة. أعد البحث.`, 'error');
+                    return;
+                }
+            }
             // v14: the visit fees shown in the trial become real purchase lines BEFORE the server freezes the claim (so its gross/net include them);
             // wrong legacy fee lines (a fee on a residence day) are removed. Idempotent: a second run finds nothing left to do.
             const feeRes = await materializeVisitFees(selectedApprovals, headers);
@@ -2372,10 +2512,11 @@
                 p_discount_percent: DISCOUNT_PERCENT, p_include_active: V.includeActive
             }, { headers: { ...headers, 'Content-Type': 'application/json' } });
             let res;
-            try { res = await createClaim(dateFrom || null); }
+            const pFrom = V.svc.on ? null : (dateFrom || null);   // the service period is not an approval-expiry filter
+            try { res = await createClaim(pFrom); }
             catch (e1) {
                 const body = e1?.response?.data || {};
-                if (!dateFrom && (body.code === '23502' || /date_from/i.test(String(body.message || ''))) && /date_from/i.test(String(body.message || ''))) res = await createClaim(OPEN_FROM_DATE);
+                if (!pFrom && (body.code === '23502' || /date_from/i.test(String(body.message || ''))) && /date_from/i.test(String(body.message || ''))) res = await createClaim(OPEN_FROM_DATE);
                 else throw e1;
             }
             const r = res.data || {};
@@ -3679,11 +3820,10 @@
             </table>
             <div class="mc-meta">
                 <div><small>تاريخ الطباعة</small><b>${pd}</b></div>
-                <div><small>تاريخ الاحتساب</small><b>${esc(dmy(o.asOf) || o.asOf || '-')}</b></div>
                 <div><small>عدد الموافقات</small><b>${t.count}</b></div>
                 <div><small>عدد الأغطية</small><b>${t.covers}</b></div>
             </div>
-            ${period ? `<div style="text-align:center;font-size:11px;color:#475569;margin-top:4px">فترة انتهاء الموافقات: <span dir="ltr">${esc(period)}</span></div>` : ''}
+            ${period ? `<div style="text-align:center;font-size:11px;color:#475569;margin-top:4px">الفترة: <span dir="ltr">${esc(period)}</span></div>` : ''}
             <div class="mc-foot" style="padding-top:${R.above}px;padding-bottom:${Math.max(14, R.below)}px">${stamp}</div>
         </div></div>${buildCoverBreakdownPage(claimNumber, logoUrl, t)}`;
     }
@@ -3691,7 +3831,7 @@
     function buildCoverBreakdownPage(claimNumber, logoUrl, t) {
         const bd = coverBreakdown(t.coverList || []);
         if (!bd.length) return '';
-        const rows = bd.map(b => `<tr><td>${b.idx} / ${b.total}</td><td class="d">${esc(b.desc)}</td><td>${b.count}</td><td class="n">${fmt(b.gross)}</td><td class="n">${fmt(b.net)}</td></tr>`).join('');
+        const rows = bd.map(b => `<tr><td>${b.idx}</td><td class="d">${esc(b.desc)}</td><td>${b.count}</td><td class="n">${fmt(b.gross)}</td><td class="n">${fmt(b.net)}</td></tr>`).join('');
         return `<div class="main-cover2" data-dn="تفصيل الأغطية" data-code="MC">
             <div class="mc-band">Goustave Roussy International Egypt</div>
             <div class="mc-logo"><img src="${logoUrl}" alt="Logo"></div>
@@ -4017,15 +4157,14 @@ html[data-paged] body { margin: 0; padding: 0; }
                 <h3 style="font-size: 14px; margin: 6px 0;">غطاء مطالبة مالية - Claim Cover Letter</h3>
                 <div style="font-size: 10px; display: flex; justify-content: space-between; margin: 4px 0;">
                     <span><strong>رقم المطالبة:</strong> ${claimLabelHtml(claimNumber)}</span>
-                    <span><strong>تاريخ الاحتساب:</strong> ${esc(dmy(coverAsOf) || coverAsOf)} <small>(انتهاء الموافقات${dateFrom ? ' من ' + esc(dmy(dateFrom) || dateFrom) : ''} حتى هذا التاريخ شاملًا)</small></span>
                     <span><strong>قانون الانتفاع:</strong> ${esc(c.law)}</span>
                     <span><strong>الفرع:</strong> ${esc(c.branch)}</span>
-                    <span><strong>الغطاء:</strong> ${c.part} / ${c.parts} (${c.idx} من ${c.total})</span>
+                    <span><strong>الغطاء:</strong> ${c.idx}</span>
                 </div>
                 <table style="width: 100%; margin: 6px 0;">
-                    <thead><tr><th>#</th><th>اسم المريض</th><th>الرقم القومي</th><th>رقم الموافقة</th><th>الرقم التأميني</th><th>قانون الانتفاع</th><th>تاريخ الإصدار</th><th>الحالة</th><th>رقم الفاتورة النهائية</th><th>القيمة بعد الخصم</th><th>اسم الفرع</th></tr></thead>
-                    <tbody>${c.rows.map((a, i) => `<tr><td>${i + 1}</td><td>${esc(a.patient_name)}</td><td>${esc(a.patient_national_id)}</td><td>${esc(a.approval_number)}</td><td>${esc(a.insurance_number || '-')}</td><td>${esc(a.usufruct_law || '-')}</td><td>${esc(a.issue_date)}</td><td>${esc(a.status)}</td><td>${esc(a.final_serial ?? '-')}</td><td>${fmt(a.net_total)}</td><td>${esc(branchOf(a.branch))}</td></tr>`).join('')}</tbody>
-                    <tfoot><tr style="font-weight: bold; background: #e8f4f8;"><td colspan="9" style="text-align: left;">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${fmt(coverNet)}</td><td></td></tr></tfoot>
+                    <thead><tr><th>#</th><th>اسم المريض</th><th>الرقم القومي</th><th>رقم الموافقة</th><th>الرقم التأميني</th><th>قانون الانتفاع</th><th>رقم الفاتورة النهائية</th><th>القيمة بعد الخصم</th><th>اسم الفرع</th></tr></thead>
+                    <tbody>${c.rows.map((a, i) => `<tr><td>${i + 1}</td><td>${esc(a.patient_name)}</td><td>${esc(a.patient_national_id)}</td><td>${esc(a.approval_number)}</td><td>${esc(a.insurance_number || '-')}</td><td>${esc(a.usufruct_law || '-')}</td><td>${esc(a.final_serial ?? '-')}</td><td>${fmt(a.net_total)}</td><td>${esc(branchOf(a.branch))}</td></tr>`).join('')}</tbody>
+                    <tfoot><tr style="font-weight: bold; background: #e8f4f8;"><td colspan="7" style="text-align: left;">إجمالي هذا الغطاء (${c.rows.length} فاتورة)</td><td>${fmt(coverNet)}</td><td></td></tr></tfoot>
                 </table>
                 <div style="font-size: 9px; margin-top: 6px;">إجمالي عدد الموافقات في المطالبة: ${coverTotal}</div>
                 ${_signOn ? sigFooter('cover', c.idx) : `<div class="sigrow" style="display: flex; justify-content: space-between; margin-top: 18px;"><div class="signature-line">التوقيع: ${esc(supervisorName)}</div><div class="signature-line">ختم المؤسسة</div></div>`}
