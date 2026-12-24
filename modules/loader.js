@@ -1207,7 +1207,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
             ['pharmacyRawImport',      'modules/pharmacy-raw-import.js?v=20261220a'],   // the three raw pharmacy exports (log, sales bills, per-patient items)
             ['paTable',                'modules/pa-table.js?v=20261223a'],            // sortable / filterable table used by the Pharmacy Audit screens
-            ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261224a'],
+            ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261224b'],
             ['smcLive',                'modules/smc-live-dashboard.js?v=20261219'],
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],

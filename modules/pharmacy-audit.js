@@ -152,7 +152,7 @@
 
     /* ───── quantity-first outcomes (computed by ph_audit_core.py) ───── */
     const OUTCOME = { unclaimed: ['Unclaimed dispensing', 'bg-rose-100 text-rose-800'], wrong_item: ['Claimed under wrong item name', 'bg-purple-100 text-purple-800'],
-        wrong_qty: ['Wrong quantity, value matches', 'bg-amber-100 text-amber-800'], value_diff: ['Quantity matches, value differs', 'bg-sky-100 text-sky-800'], overclaimed: ['Claimed more than dispensed', 'bg-gray-200 text-gray-700'] };
+        wrong_qty: ['Wrong quantity, value matches', 'bg-amber-100 text-amber-800'], value_diff: ['Quantity matches, value differs', 'bg-sky-100 text-sky-800'], overclaimed: ['Claimed more than dispensed', 'bg-gray-200 text-gray-700'], date_split: ['Totals agree, quantities per date differ', 'bg-yellow-100 text-yellow-800'] };
     const outName = k => (OUTCOME[k] || [k || '—'])[0];
     const LIST_COLS = 'id,national_id,med_key,patient_name,patient_code,fin_category,pharmacies,first_date,last_date,dispensed_lines,max_single_value,dispensed_qty,billed_qty,qty_gap,dispensed_value,billed_value,value_gap,billed_lines,last_billed_date,outcome,confirmed_qty,unbilled_value,review_value,unbilled_events,status,note';
     const UNCLAIMED_HEAD = ['Patient', 'National ID', 'Pharmacy code', 'Financial category', 'Medication', 'Item as dispensed', 'Dispensing date', 'Pharmacy', 'Dispensed qty', 'Claimed qty', 'Unclaimed qty', 'Unclaimed value (EGP)'];
@@ -349,7 +349,7 @@
             : e.max_date_gap > 2 ? `Claimed ${e.max_date_gap} days apart` : '';
         const data = det.disp.map(e => ({ ...e, claim_dates: e.claim_dates.join(', '), receipts: e.receipts.join(', '), finding: flag(e) }));
         const why = { value_diff: 'Quantities agree but the total value differs by more than 100 EGP. The entries with a value difference are highlighted.', wrong_qty: 'The quantity claimed is wrong, but the total value agrees (within 100 EGP).',
-            unclaimed: 'Quantity claimed is less than dispensed. Highlighted rows are the dispensings that were not claimed.', wrong_item: 'The missing quantity was claimed under another item name with a matching value.', overclaimed: 'More was claimed than dispensed.' }[x.outcome] || '';
+            unclaimed: 'Quantity claimed is less than dispensed. Highlighted rows are the dispensings that were not claimed.', wrong_item: 'The missing quantity was claimed under another item name with a matching value.', overclaimed: 'More was claimed than dispensed.', date_split: 'The totals agree, but the pharmacy quantities on the dates differ from the equal parts claimed. See the entries claimed days apart.' }[x.outcome] || '';
         box.innerHTML = `<div class="bg-white rounded-xl shadow p-4 space-y-3 border-2 border-indigo-300"><div class="flex flex-wrap gap-4 items-baseline"><div class="font-bold">${esc(x.patient_name)} — <span dir="ltr">${esc(x.med_key)}</span></div>
             <div class="text-xs text-gray-600">Category: ${esc(catName(x.fin_category) || '—')} · National ID <span dir="ltr">${esc(x.national_id)}</span> · Pharmacy code <span dir="ltr">${esc(x.patient_code || '—')}</span></div></div>
           <div class="text-sm">${badge(OUTCOME, x.outcome)} ${esc(why)}</div>
