@@ -36,7 +36,7 @@
     const ageH = ts => ts ? (Date.now() - new Date(ts).getTime()) / 36e5 : null;
 
     const FLAGS = {
-        far_or_invalid_dropped: 'تاريخ بعيد/غير صالح (أُهمل)', other_month: 'تواريخ في شهر آخر', stay_dates_ignored: 'تواريخ دخول/خروج (تُجاهلت)', day_list: 'قائمة أيام',
+        far_date_review: 'تاريخ بعيد (احتُسب — راجعه)', far_or_invalid_dropped: 'تاريخ غير صالح (أُهمل)', other_month: 'تواريخ في شهر آخر', stay_dates_ignored: 'تواريخ دخول/خروج (تُجاهلت)', day_list: 'قائمة أيام',
         fraction_ignored: 'كسر جرعة (تُجاهل)', out_of_window_dropped: 'خارج النطاق (أُهمل)', token_skipped_as_dose: 'اعتُبر جرعة وليس تاريخاً — راجعه', manual_override: 'تصحيح يدوي', undated_fallback: 'تاريخ غير مقروء — استُخدم تاريخ التسجيل',
     };
     const KINDS = { none: 'بلا تواريخ', qty: 'كميات بتواريخ', dates: 'تواريخ', rejected: 'مرفوضة' };
