@@ -327,7 +327,7 @@
                 } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
             exportAll: ({ q }, onProgress) => pageById(query(q), onProgress),
             cols: [
-                { k: 'patient_name', label: 'Patient', render: x => `<b>${esc(x.patient_name)}</b><div class="text-gray-500" dir="ltr">${esc(x.national_id)}</div>` }, { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'med_key', label: 'Medication', ltr: true },
+                { k: 'patient_name', label: 'Patient', render: x => `<b>${esc(x.patient_name)}</b>` }, { k: 'national_id', label: 'National ID', ltr: true }, { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'med_key', label: 'Medication', ltr: true },
                 { k: 'outcome', label: 'Outcome', render: x => badge(OUTCOME, x.outcome), get: x => outName(x.outcome) },
                 { k: 'pharmacies', label: 'Pharmacy', hidden: true }, { k: 'first_date', label: 'First dispensed', ltr: true }, { k: 'last_date', label: 'Last dispensed', ltr: true },
                 { k: 'dispensed_lines', label: 'Dispensing lines', type: 'num', hidden: true }, { k: 'dispensed_qty', label: 'Dispensed qty', type: 'num' }, { k: 'billed_qty', label: 'Claimed qty', type: 'num' }, { k: 'qty_gap', label: 'Qty gap', type: 'num' }, { k: 'max_single_value', label: 'Largest dispensing', type: 'money', hidden: true },
