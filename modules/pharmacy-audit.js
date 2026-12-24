@@ -106,6 +106,18 @@
     async function pageAll(path) {
         const out = []; for (;;) { const r = (await get(`${path}&limit=1000&offset=${out.length}`)).data; out.push(...r); if (r.length < 1000) return out; }
     }
+    /** Reads a whole filtered set by walking the primary key: no OFFSET and no COUNT, so each request stays cheap however deep it goes.
+     *  path must select id and carry no order / limit. */
+    async function pageById(path, onProgress, size = 1000) {
+        const out = [];
+        for (let after = null; ;) {
+            const r = (await get(`${path}${after == null ? '' : '&id=gt.' + after}&order=id.asc&limit=${size}`)).data;
+            if (!r.length) return out;
+            for (const x of r) out.push(x);
+            after = r[r.length - 1].id;
+            if (onProgress) onProgress(out.length);
+        }
+    }
     async function catalog() {
         let rows; try { rows = await pageAll('pha_item_catalog?select=*&order=item.asc'); } catch (e) { rows = await pageAll('pha_item_catalog?select=*'); }
         return new Map(rows.filter(r => r.unique_name).map(r => [norm(r.item || r.item_name), r]));
@@ -154,12 +166,12 @@
         }
         return out.sort((a, b) => String(a[0]).localeCompare(String(b[0]), 'ar') || String(a[4]).localeCompare(String(b[4])) || String(a[6]).localeCompare(String(b[6])));
     }
-    async function downloadUnclaimed() {
-        const rows = unclaimedRows(await pageAll('pha_findings?select=id,national_id,med_key,patient_name,patient_code,fin_category,status,detail&active=eq.true&status=eq.open&confirmed_qty=gt.0&order=id.asc'));
+    async function downloadUnclaimed(onProgress) {
+        const rows = unclaimedRows(await pageById('pha_findings?select=id,national_id,med_key,patient_name,patient_code,fin_category,status,detail&active=eq.true&status=eq.open&confirmed_qty=gt.0', onProgress, 500));
         if (!rows.length) { global.alert && global.alert('No confirmed unclaimed items.'); return; }
         const X = global.XLSX, wb = X.utils.book_new(), ws = X.utils.aoa_to_sheet([UNCLAIMED_HEAD, ...rows]);
         ws['!cols'] = [30, 17, 13, 24, 28, 36, 14, 18, 12, 11, 13, 18].map(wch => ({ wch })); ws['!autofilter'] = { ref: ws['!ref'] };
-        X.utils.book_append_sheet(wb, ws, 'Unclaimed items'); X.writeFile(wb, 'unclaimed_items_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+        X.utils.book_append_sheet(wb, ws, 'Unclaimed items'); X.writeFile(wb, 'unclaimed_items_' + new Date().toISOString().slice(0, 10) + '.xlsx', { compression: true });
     }
 
     /* ───── screen ───── */
@@ -302,12 +314,18 @@
             if (Number(v('pfMD').value)) p += '&dispensed_value=gte.' + Number(v('pfMD').value); if (v('pfF').value) p += '&last_date=gte.' + v('pfF').value; if (v('pfT').value) p += '&first_date=lte.' + v('pfT').value;
             if (v('pfZ').checked) p += '&billed_lines=eq.0'; if (v('pfR').checked) p += '&review_value=gt.0'; return p;
         };
+        const query = q => { const t = clean(q); return filt() + (t ? `&or=(patient_name.ilike.*${enc(t)}*,national_id.ilike.*${enc(t)}*,patient_code.ilike.*${enc(t)}*,med_key.ilike.*${enc(t)}*)` : ''); };
+        let counted = { key: null, total: 0 };     // the exact count scans every matching row: ask once per filter, not on every page or sort
         const ctl = T().create(body().querySelector('#pfTbl'), { id: 'findings', size: 50, exportName: 'pharmacy_audit_findings', sort: [{ k: 'unbilled_value', dir: 'desc' }],
             onRow: x => drill(x), rowClass: x => x.status === 'open' ? '' : 'opacity-70',
             fetch: async ({ sort, q, page, size }) => {
-                let p = filt(); const t = clean(q); if (t) p += `&or=(patient_name.ilike.*${enc(t)}*,national_id.ilike.*${enc(t)}*,patient_code.ilike.*${enc(t)}*,med_key.ilike.*${enc(t)}*)`;
-                p += '&' + order(sort, [{ k: 'unbilled_value', dir: 'desc' }]) + ',id.asc';
-                try { const r = await get(p, range(page, size)); return { rows: r.data, total: totalOf(r) }; } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
+                const base = query(q), known = counted.key === base, headers = range(page, size); if (known) delete headers.Prefer;
+                try {
+                    const r = await get(base + '&' + order(sort, [{ k: 'unbilled_value', dir: 'desc' }]) + ',id.asc', headers);
+                    if (!known) counted = { key: base, total: totalOf(r) };
+                    return { rows: r.data, total: counted.total };
+                } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
+            exportAll: ({ q }, onProgress) => pageById(query(q), onProgress),
             cols: [
                 { k: 'patient_name', label: 'Patient', render: x => `<b>${esc(x.patient_name)}</b><div class="text-gray-500" dir="ltr">${esc(x.national_id)}</div>` }, { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'med_key', label: 'Medication', ltr: true },
                 { k: 'outcome', label: 'Outcome', render: x => badge(OUTCOME, x.outcome), get: x => outName(x.outcome) },
@@ -319,7 +337,8 @@
                 { k: 'unbilled_value', label: 'Confirmed unclaimed', type: 'money', sum: true, cls: 'font-bold text-rose-700' }, { k: 'review_value', label: 'Doubtful unclaimed', type: 'money', sum: true },
                 { k: 'unbilled_events', label: 'Unclaimed entries', type: 'num' }, { k: 'cover', label: 'Coverage %', sortable: false, get: x => +x.dispensed_value ? Math.round(100 * (+x.billed_value) / (+x.dispensed_value)) : null, type: 'num', hidden: true },
                 { k: 'status', label: 'Status', render: x => esc(STATUS[x.status] || x.status), get: x => STATUS[x.status] || x.status }, { k: 'note', label: 'Note', hidden: true, sortable: false }] });
-        v('pfGo').onclick = () => ctl.reload(); v('pfXl').onclick = guard(async () => { v('pfXl').disabled = true; try { await downloadUnclaimed(); } finally { v('pfXl').disabled = false; } }); body().querySelectorAll('#pfBar select,#pfBar input[type=checkbox]').forEach(e => e.onchange = () => ctl.reload());
+        const reload = () => { counted.key = null; ctl.reload(); };
+        v('pfGo').onclick = reload; v('pfXl').onclick = guard(async () => { v('pfXl').disabled = true; const b = v('pfXl'), label = b.textContent; try { await downloadUnclaimed(n => { b.textContent = `Preparing… ${n.toLocaleString('en-US')} findings`; }); } finally { b.disabled = false; b.textContent = label; } }); body().querySelectorAll('#pfBar select,#pfBar input[type=checkbox]').forEach(e => e.onchange = reload);
         if (pre.q) { const qi = body().querySelector('[data-q]'); if (qi) { qi.value = pre.q; qi.dispatchEvent(new global.Event('input')); } }
     }
     async function drill(x) {

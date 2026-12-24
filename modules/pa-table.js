@@ -114,11 +114,13 @@
         if (ex) ex.onclick = async () => {
             ex.disabled = true; const old = ex.textContent; ex.textContent = 'Preparing…';
             try {
-                let rows; if (!remote) rows = view().rows; else { rows = []; for (let p = 0; p < 40; p++) { const r = await opt.fetch({ sort: S.sort.slice(), q: S.q, cf: { ...S.cf }, page: p, size: 1000 }); rows = rows.concat(r.rows); if (rows.length >= r.total || !r.rows.length) break; } }
+                let rows; if (!remote) rows = view().rows;
+                else if (opt.exportAll) rows = sortRows(await opt.exportAll({ q: S.q, cf: { ...S.cf } }, n => { ex.textContent = `Preparing… ${n.toLocaleString('en-US')} rows`; }), cols, S.sort);
+                else { rows = []; for (let p = 0; ; p++) { const r = await opt.fetch({ sort: S.sort.slice(), q: S.q, cf: { ...S.cf }, page: p, size: 1000 }); rows = rows.concat(r.rows); if (rows.length >= r.total || !r.rows.length) break; } }
                 const vs = cols.filter(c => !c.noExport), out = rows.map(r => Object.fromEntries(vs.map(c => [c.label, c.exportValue ? c.exportValue(r) : (NUM[c.type] ? (raw(c, r) == null || raw(c, r) === '' ? null : Number(raw(c, r))) : (raw(c, r) == null ? '' : raw(c, r)))])));
                 const X = global.XLSX; if (!X) throw new Error('Excel library not loaded');
-                const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, X.utils.json_to_sheet(out), 'data'); X.writeFile(wb, (opt.exportName || 'pharmacy_audit') + '.xlsx');
-            } catch (e) { global.alert && global.alert('Export failed: ' + e.message); } finally { ex.disabled = false; ex.textContent = old; }
+                const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, X.utils.json_to_sheet(out), 'data'); X.writeFile(wb, (opt.exportName || 'pharmacy_audit') + '.xlsx', { compression: true });
+            } catch (e) { global.alert && global.alert('Export failed: ' + ((e.response && e.response.data && e.response.data.message) || e.message)); } finally { ex.disabled = false; ex.textContent = old; }
         };
         const ctl = { reload: () => refresh(), setData(rows) { S.rows = rows; S.page = 0; refresh(); }, state: () => ({ sort: S.sort.slice(), size: S.size, page: S.page, q: S.q, hidden: [...S.hidden] }), extra: () => $('[data-extra]'), rows: () => S.rows };
         if (opt.extra) opt.extra($('[data-extra]'), ctl);
