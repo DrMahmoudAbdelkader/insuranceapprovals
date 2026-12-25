@@ -319,10 +319,18 @@
         const ctl = T().create(body().querySelector('#pfTbl'), { id: 'findings', size: 50, exportName: 'pharmacy_audit_findings', sort: [{ k: 'unbilled_value', dir: 'desc' }],
             onRow: x => drill(x), rowClass: x => x.status === 'open' ? '' : 'opacity-70',
             fetch: async ({ sort, q, page, size }) => {
-                const base = query(q), known = counted.key === base, headers = range(page, size); if (known) delete headers.Prefer;
+                const base = query(q), known = counted.key === base, headers = range(page, size);
+                if (known) delete headers.Prefer; else headers.Prefer = 'count=estimated';      // an exact count reads every matching row and can exceed the statement timeout
                 try {
-                    const r = await get(base + '&' + order(sort, [{ k: 'unbilled_value', dir: 'desc' }]) + ',id.asc', headers);
-                    if (!known) counted = { key: base, total: totalOf(r) };
+                    const url = base + '&' + order(sort, [{ k: 'unbilled_value', dir: 'desc' }]) + ',id.asc';
+                    let r;
+                    try { r = await get(url, headers); }
+                    catch (e) {                                              // the count itself timed out: show the page without it
+                        if (known || !(e.response && e.response.data && e.response.data.code === '57014')) throw e;
+                        delete headers.Prefer; r = await get(url, headers);
+                    }
+                    if (!known) counted = { key: base, total: totalOf(r) || page * size + r.data.length + (r.data.length === size ? size : 0) };
+                    else if (r.data.length === size) counted.total = Math.max(counted.total, (page + 1) * size + 1);      // an estimate may be low: keep the next page reachable
                     return { rows: r.data, total: counted.total };
                 } catch (e) { if (e.response && e.response.status === 416) return { rows: [], total: 0 }; throw e; } },
             exportAll: ({ q }, onProgress) => pageById(query(q), onProgress),
