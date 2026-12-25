@@ -290,12 +290,80 @@
 
     /* ── findings (server-side filter / sort / page) ── */
     const FSTATUS = Object.entries(STATUS);
+    /* one tab per kind of mismatch; 'all' keeps the free Outcome filter */
+    const KINDS = [['all', 'All', ''], ['never', 'Never claimed', '&outcome=eq.unclaimed&billed_lines=eq.0'], ['cash', 'Possibly paid in cash', ''], ['short', 'Partly claimed', '&outcome=eq.unclaimed&billed_lines=gt.0'],
+        ['wrong_item', 'Wrong item name', '&outcome=eq.wrong_item'], ['wrong_qty', 'Wrong quantity', '&outcome=eq.wrong_qty'], ['value_diff', 'Value differs', '&outcome=eq.value_diff'],
+        ['overclaimed', 'Claimed more', '&outcome=eq.overclaimed'], ['date_split', 'Differs per date', '&outcome=eq.date_split']];
+    let findingKind = 'all';
+    const kindNav = () => `<nav class="pa-tabs" role="tablist">${KINDS.map(([k, l]) => `<button role="tab" data-kind="${k}" aria-selected="${findingKind === k}">${l}</button>`).join('')}</nav>`;
+    const bindKinds = () => body().querySelectorAll('[data-kind]').forEach(b => b.onclick = () => { findingKind = b.dataset.kind; viewFindings().catch(fail); });
+
+    /* ── never-claimed dispensings against the revenue module (pha_cash_check, SQL) ── */
+    let cash = { rows: null, days: 2, tol: 15, min: 200 };
+    const cashLabel = r => r.cash_dates ? (r.cash_dates === r.checked_dates ? 'Cash on every checked date' : 'Cash on some dates') : r.state_fund_dates ? 'State Fund revenue found' : r.other_cash_dates ? 'Cash receipt, different amount' : 'No revenue record';
+    const EVID = { cash: 'Cash receipt matches', state_fund: 'State Fund revenue matches', cash_other_amount: 'Cash that day, different amount', none: 'No revenue record', before_revenue_data: 'Before revenue data (2026)', too_small: 'Too small to match' };
+    async function cashCheck(onProgress) {
+        const out = []; let size = 100;
+        for (let after = '', seen = 0; ;) {
+            let r;
+            try { r = await rpc('pha_cash_check', { p_after: after, p_limit: size, p_days: cash.days, p_tol: cash.tol / 100, p_min: cash.min }); }
+            catch (e) {                                              // statement timeout: the same batch again, half as big
+                if (size <= 10 || !(e.response && e.response.data && e.response.data.code === '57014')) throw e;
+                size = Math.floor(size / 2); continue;
+            }
+            out.push(...r.rows); seen += r.patients;
+            if (onProgress) onProgress(seen);
+            if (r.patients < size) return out;
+            after = r.last;
+        }
+    }
+    async function viewCash() {
+        body().innerHTML = `${kindNav()}<div class="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs">Open, never-claimed findings checked against revenue entries and payslips of the same national ID. A match means a cash receipt of a similar amount near the dispensing date. It is a lead to investigate, not proof. Revenue data starts in 2026.</div>
+          <div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm">
+            <label>Days before/after <input id="pcD" type="number" min="0" max="14" value="${cash.days}" class="border rounded p-1 w-16"></label>
+            <label>Amount tolerance % <input id="pcT" type="number" min="0" max="100" value="${cash.tol}" class="border rounded p-1 w-16"></label>
+            <label>Smallest dispensing value <input id="pcM" type="number" min="0" value="${cash.min}" class="border rounded p-1 w-24"></label>
+            <label><input id="pcR" type="checkbox" checked> Received on 2+ dates only</label><label><input id="pcC" type="checkbox" checked> Cash matches only</label>
+            <button id="pcGo" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">Check revenue records</button></div>
+          <div id="pcTbl"></div><div id="pcEv"></div><div id="pfDrill"></div>`;
+        bindKinds();
+        const v = id => body().querySelector('#' + id);
+        const open1 = async r => {
+            v('pfDrill').innerHTML = '';
+            T().create(v('pcEv'), { id: 'cash_ev', size: 25, search: false, exportName: 'cash_evidence', data: r.evidence.map(e => ({ ...e, finding: EVID[e.verdict] || e.verdict })), sort: [{ k: 'date', dir: 'asc' }], cols: [
+                { k: 'date', label: 'Dispensing date', ltr: true }, { k: 'value', label: 'This medication', type: 'money' }, { k: 'day_value', label: 'All unclaimed that day', type: 'money' }, { k: 'finding', label: 'Result' },
+                { k: 'receipt_date', label: 'Receipt date', ltr: true }, { k: 'amount', label: 'Receipt amount', type: 'money' }, { k: 'source', label: 'Source' }, { k: 'service', label: 'Service' }, { k: 'other_cash', label: 'Other cash nearby', type: 'money' }] });
+            const x = (await get(`pha_findings?select=${LIST_COLS}&national_id=eq.${enc(r.national_id)}&med_key=eq.${enc(r.med_key)}&active=eq.true`)).data[0];
+            if (x) await drill(x);
+        };
+        const draw = () => {
+            if (!cash.rows) return;
+            const data = cash.rows.filter(r => (!v('pcR').checked || r.dates >= 2) && (!v('pcC').checked || r.cash_dates > 0)).map(r => ({ ...r, result: cashLabel(r) }));
+            v('pcEv').innerHTML = ''; v('pfDrill').innerHTML = '';
+            T().create(v('pcTbl'), { id: 'cash', size: 50, exportName: 'possibly_paid_in_cash', data, sort: [{ k: 'cash_value', dir: 'desc' }], onRow: guard(open1), cols: [
+                { k: 'patient_name', label: 'Patient' }, { k: 'national_id', label: 'National ID', ltr: true }, { k: 'fin_category', label: 'Financial category', get: x => catName(x.fin_category) }, { k: 'med_key', label: 'Medication', ltr: true }, { k: 'result', label: 'Result' },
+                { k: 'dates', label: 'Dispensing dates', type: 'num' }, { k: 'checked_dates', label: 'Checked', type: 'num' }, { k: 'cash_dates', label: 'Cash', type: 'num' }, { k: 'state_fund_dates', label: 'State Fund', type: 'num' }, { k: 'other_cash_dates', label: 'Other amount', type: 'num' },
+                { k: 'unclaimed_value', label: 'Unclaimed', type: 'money', sum: true }, { k: 'cash_value', label: 'Unclaimed on cash dates', type: 'money', sum: true, cls: 'font-bold text-emerald-700' }] });
+        };
+        v('pcR').onchange = draw; v('pcC').onchange = draw;
+        v('pcGo').onclick = guard(async () => {
+            const b = v('pcGo'), num = (id, d) => v(id).value === '' ? d : Math.max(0, Number(v(id).value) || 0);
+            cash = { rows: null, days: Math.round(num('pcD', 2)), tol: num('pcT', 15), min: num('pcM', 200) }; b.disabled = true;
+            try { cash.rows = await cashCheck(n => { b.textContent = `Checking… ${n.toLocaleString('en-US')} patients`; }); draw(); }
+            finally { b.disabled = false; b.textContent = 'Check revenue records'; }
+        });
+        draw();
+    }
+
     async function viewFindings() {
         const pre = viewFindings.preset || {}; viewFindings.preset = null;
+        if (pre.outcome != null || pre.med != null || pre.q != null) findingKind = KINDS.some(k => k[0] === pre.outcome) && pre.outcome !== 'all' ? pre.outcome : 'all';
+        if (findingKind === 'cash') return viewCash();
+        const fixed = KINDS.find(k => k[0] === findingKind)[2];
         const cats = await categories();
-        body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="pfBar">
+        body().innerHTML = `${kindNav()}<div class="bg-white rounded-xl shadow p-3 flex flex-wrap gap-3 items-end text-sm" id="pfBar">
             <label>Status ${sel('pfS', [['', 'All'], ...FSTATUS], pre.status != null ? pre.status : 'open')}</label>
-            <label>Outcome ${sel('pfO', [['', 'All'], ...Object.entries(OUTCOME).map(([k, m]) => [k, m[0]])], pre.outcome || '')}</label>
+            <label${fixed ? ' hidden' : ''}>Outcome ${sel('pfO', [['', 'All'], ...Object.entries(OUTCOME).map(([k, m]) => [k, m[0]])], pre.outcome || '')}</label>
             <label>Financial category ${sel('pfC', [['', 'All'], ...cats.map(c => [c, catName(c)])], pre.cat || '')}</label>
             <label>Pharmacy <input id="pfP" class="border rounded p-1 w-28" value="${esc(pre.pharmacy || '')}"></label>
             <label>Medication <input id="pfD" class="border rounded p-1 w-36" value="${esc(pre.med || '')}" dir="ltr"></label>
@@ -307,14 +375,15 @@
             <button id="pfXl" class="px-3 py-1.5 bg-emerald-600 text-white rounded-lg" title="Every open, confirmed unclaimed dispensing. The filters above do not apply.">Download unclaimed items (Excel)</button></div>
           <div id="pfTbl"></div><div id="pfDrill"></div>`;
         const v = id => body().querySelector('#' + id), filt = () => {
-            let p = `pha_findings?select=${LIST_COLS}&active=eq.true`;
-            if (Number(v('pfM').value)) p += '&unbilled_value=gte.' + Number(v('pfM').value); if (v('pfO').value) p += '&outcome=eq.' + v('pfO').value;
+            let p = `pha_findings?select=${LIST_COLS}&active=eq.true` + fixed;
+            if (Number(v('pfM').value)) p += '&unbilled_value=gte.' + Number(v('pfM').value); if (!fixed && v('pfO').value) p += '&outcome=eq.' + v('pfO').value;
             if (v('pfS').value) p += '&status=eq.' + v('pfS').value; if (v('pfC').value) p += '&fin_category=eq.' + enc(v('pfC').value);
             if (clean(v('pfP').value)) p += '&pharmacies=ilike.*' + enc(clean(v('pfP').value)) + '*'; if (clean(v('pfD').value)) p += '&med_key=ilike.*' + enc(clean(v('pfD').value)) + '*';
             if (Number(v('pfMD').value)) p += '&dispensed_value=gte.' + Number(v('pfMD').value); if (v('pfF').value) p += '&last_date=gte.' + v('pfF').value; if (v('pfT').value) p += '&first_date=lte.' + v('pfT').value;
             if (v('pfZ').checked) p += '&billed_lines=eq.0'; if (v('pfR').checked) p += '&review_value=gt.0'; return p;
         };
         const query = q => { const t = clean(q); return filt() + (t ? `&or=(patient_name.ilike.*${enc(t)}*,national_id.ilike.*${enc(t)}*,patient_code.ilike.*${enc(t)}*,med_key.ilike.*${enc(t)}*)` : ''); };
+        bindKinds();
         let counted = { key: null, total: 0 };     // the exact count scans every matching row: ask once per filter, not on every page or sort
         const ctl = T().create(body().querySelector('#pfTbl'), { id: 'findings', size: 50, exportName: 'pharmacy_audit_findings', sort: [{ k: 'unbilled_value', dir: 'desc' }],
             onRow: x => drill(x), rowClass: x => x.status === 'open' ? '' : 'opacity-70',
