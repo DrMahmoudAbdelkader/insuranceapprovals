@@ -432,8 +432,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // Revenue audit: grant-only (empty allowedRoles fails closed).
         { id: 'revenueauditentry', title: 'تدقيق الإيرادات — إدخال',          icon: 'ri-file-edit-line',           allowedRoles: [] },
         { id: 'revenuereconcile',  title: 'تدقيق الإيرادات — المطابقة',       icon: 'ri-scales-3-line',            allowedRoles: [] },
-        { id: 'icurevenuecycle',  title: 'ICU Audit — تدقيق فوترة العناية',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
-        { id: 'bmtrevenuecycle',  title: 'BMT Audit — تدقيق فوترة زرع النخاع', icon: 'ri-heart-pulse-line',         allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'icurevenuecycle',  title: 'ICU Audit',    icon: 'ri-exchange-funds-line',      allowedRoles: ['admin','manager','supervisor'] },
+        { id: 'bmtrevenuecycle',  title: 'BMT Audit', icon: 'ri-heart-pulse-line',         allowedRoles: ['admin','manager','supervisor'] },
         { id: 'revenuecycleledger', title: 'Monthly Revenue vs Billing',  icon: 'ri-file-chart-line',          allowedRoles: ['admin','manager'] },
         { id: 'claimsaudit',      title: 'Claims ⇄ Revenue Audit',      icon: 'ri-scales-3-line',            allowedRoles: ['admin','manager'] },
         { id: 'patientBalances',  title: 'Patient Balances Across Depts',           icon: 'ri-user-heart-line',          allowedRoles: ['admin','manager','supervisor'] },
@@ -482,10 +482,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
-        { id: 'sfintegrity', title: 'سلامة بيانات مشتريات SF', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
-        { id: 'pipelinehealth', title: 'مراقبة سلامة التشغيل', icon: 'ri-heart-pulse-line', allowedRoles: [] },
-        { id: 'pharmacyaudit', title: 'تدقيق الصيدلية', icon: 'ri-capsule-line', allowedRoles: [] },
-        { id: 'smclive', title: 'لوحة SMC المباشرة', icon: 'ri-pulse-line', allowedRoles: [] },   // owner-granted
+        { id: 'sfintegrity', title: 'SF DATA INTEGRITY CHECK', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
+        { id: 'pipelinehealth', title: 'SMC-RUNS MONITOR', icon: 'ri-heart-pulse-line', allowedRoles: [] },
+        { id: 'pharmacyaudit', title: 'PHARMACIES-DISPENSING AUDIT', icon: 'ri-capsule-line', allowedRoles: [] },
+        { id: 'smclive', title: 'Live SMC-DASHBOARDS', icon: 'ri-pulse-line', allowedRoles: [] },   // owner-granted
         // «ملف المريض»: scanned papers -> top of the patient's PDF in R2. The staff who register decree requests need it,
         // so it is open to those roles; the edge function `patient-file` is the real lock (PATIENT_FILE_ROLES).
         { id: 'patientfiles', title: 'ملف المريض (إضافة أوراق جديده لملف المريض)', icon: 'ri-folder-user-line', allowedRoles: ['admin','manager','supervisor','staff','rcm_authorizer'] },
@@ -1207,7 +1207,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
             ['pharmacyRawImport',      'modules/pharmacy-raw-import.js?v=20261220a'],   // the three raw pharmacy exports (log, sales bills, per-patient items)
             ['paTable',                'modules/pa-table.js?v=20261223a'],            // sortable / filterable table used by the Pharmacy Audit screens
-            ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261224b'],
+            ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261224a'],
             ['smcLive',                'modules/smc-live-dashboard.js?v=20261219'],
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
@@ -1299,10 +1299,10 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
-            if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'سلامة بيانات مشتريات SF');
-            if (window.pipelineHealthReady)         ensureSection('pipelineHealthSection',            'مراقبة سلامة التشغيل');
-            if (window.pharmacyAuditReady)          ensureSection('pharmacyAuditSection',             'تدقيق الصيدلية');
-            if (window.smcLiveReady)                ensureSection('smcLiveSection',                   'لوحة SMC المباشرة');
+            if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'SMC-RUNS MONITOR');
+            if (window.pipelineHealthReady)         ensureSection('pipelineHealthSection',           'SMC-RUNS-SUCCESSFUL MONITOR');
+            if (window.pharmacyAuditReady)          ensureSection('pharmacyAuditSection',             'PHARMACIES-DISPENSING AUDIT');
+            if (window.smcLiveReady)                ensureSection('smcLiveSection',                   'Live SMC-DASHBOARDS');
             if (window.patientFilesReady)           ensureSection('patientFilesSection',              'ملف المريض');
             if (window.revenueAuditEntryReady)      ensureSection('revenueauditentrySection',         'تدقيق الإيرادات — إدخال');
             if (window.revenueReconcileReady)       ensureSection('revenuereconcileSection',          'تدقيق الإيرادات — المطابقة');
