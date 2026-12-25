@@ -176,7 +176,7 @@
 
     /* ───── screen ───── */
     let sec, tab = 'status', openId = null;
-    const TABS = [['status', 'Status & import'], ['coverage', 'Coverage (SF patients)'], ['findings', 'Findings'], ['patients', 'Patients'], ['items', 'Medications'], ['months', 'Months & pharmacies'], ['map', 'Item mapping'], ['raw', 'Raw design import']];
+    const TABS = [['status', 'Status & import'], ['coverage', 'Coverage (SF patients)'], ['findings', 'Findings'], ['patients', 'Patients'], ['icu', 'ICU / BMT'], ['items', 'Medications'], ['months', 'Months & pharmacies'], ['map', 'Item mapping'], ['raw', 'Raw design import']];
     const shell = () => `<div dir="ltr" class="space-y-4"><h2 class="text-2xl font-bold">${TITLE}</h2>
       <nav class="pa-tabs" role="tablist">${TABS.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-selected="${tab === k}">${l}</button>`).join('')}</nav>
       <div id="paBody" class="space-y-4"></div></div>`;
@@ -184,7 +184,7 @@
     function show(t) {
         tab = t; sec.innerHTML = shell(); sec.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { openId = null; show(b.dataset.tab); });
         if (!global.PaTable) { body().innerHTML = '<div class="bg-amber-50 border border-amber-300 rounded-xl p-4 text-sm">Could not load the table component (pa-table.js). Refresh the page.</div>'; return; }
-        ({ status: viewStatus, coverage: viewCoverage, findings: viewFindings, patients: viewPatients, items: viewItems, months: viewMonths, map: viewMap, raw: viewRaw })[t]().catch(fail);
+        ({ status: viewStatus, coverage: viewCoverage, findings: viewFindings, patients: viewPatients, icu: viewIcu, items: viewItems, months: viewMonths, map: viewMap, raw: viewRaw })[t]().catch(fail);
     }
     const guard = fn => async e => { try { await fn(e); } catch (x) { fail(x); } };
 
@@ -569,6 +569,57 @@
             if (!rows.length) { m.textContent = 'No strong suggestions on this page'; return; } const n = await rpc('pha_map_bulk', { p_rows: rows }); m.innerHTML = `<span class="text-emerald-700">✔ Saved ${n} mappings saved; new match requested</span>`; ctl.reload(); });
     }
 
+    /* ───── ICU / BMT: admissions are held out of pharmacy findings; ICU under-billing older than 3 months is the outcome ───── */
+    const TOL = 100, ICU_FROM = '2026-07-01';
+    const ICU_STATE = { under: 'Under-billed ICU (outcome)', verify: 'Over 3 months: verify (no bill / not checked)', admitted: 'Still admitted', within: 'Within 3 months', ok: 'Billed', waived: 'Waived' };
+    function addMonths(iso, n) {
+        const [y, m, d] = iso.split('-').map(Number), last = new Date(Date.UTC(y, m + n, 0)).getUTCDate();
+        return new Date(Date.UTC(y, m - 1 + n, Math.min(d, last))).toISOString().slice(0, 10);
+    }
+    /* t = icu_stay_tracking row, rec = icu_recovery_cases_v row. Under-billed = bill - billed on ICU decrees - recovered on other decrees. */
+    function icuStay(s, t, rec, today) {
+        const out = { ...s, bill: null, billed: null, recovered: null, under: 0, note: '' };
+        if (t) { out.bill = t.bill_total == null ? null : Number(t.bill_total); out.billed = Number(t.billed_value) || 0; }
+        out.recovered = rec ? Number(rec.recovered) || 0 : 0;
+        if (!s.check_out) return { ...out, state: 'admitted' };
+        if (s.unit !== 'icu') return null;
+        if (t && t.manual_status === 'waived') return { ...out, state: 'waived' };
+        if (today <= addMonths(s.check_out, 3)) return { ...out, state: 'within' };
+        if (t && (t.manual_status === 'closed' || t.status === 'closed')) return { ...out, state: 'ok' };
+        if (!out.bill) return { ...out, state: 'verify', note: t ? 'no ICU bill' : 'not tracked by the ICU audit yet' };
+        const under = Math.round((out.bill - out.billed - out.recovered) * 100) / 100;
+        const note = t.last_check_ok === false || (rec && ['verification_error', 'incomplete_read'].includes(rec.recovery_status)) ? 'last SMC check incomplete' : '';
+        return under > TOL ? { ...out, state: 'under', under, note } : { ...out, state: 'ok' };
+    }
+    async function viewIcu() {
+        body().innerHTML = 'Loading…';
+        const deps = await pageAll('departments?select=id,name_ar&order=id');
+        const unit = new Map(deps.map(d => [d.id, { 'العناية المركزة': 'icu', 'زرع النخاع': 'bmt' }[String(d.name_ar || '').trim()]]).filter(x => x[1]));
+        const [adm, track, rec] = await Promise.all([
+            pageAll(`patient_admissions?select=id,department_id,check_in_date,check_out_date,financial_category_id,patients(name,national_id)&department_id=in.(${[...unit.keys()]})&or=(check_out_date.is.null,check_out_date.gte.${ICU_FROM})&order=id`),
+            pageAll('icu_stay_tracking?select=*&order=admission_id'), pageAll('icu_recovery_cases_v?select=*&order=admission_id')]);
+        const T = new Map(track.map(r => [r.admission_id, r])), C = new Map(rec.map(r => [Number(r.admission_id), r]));
+        const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+        const rows = adm.filter(a => a.financial_category_id == null || Number(a.financial_category_id) === 4).map(a => icuStay({
+            unit: unit.get(a.department_id), name: (a.patients || {}).name || '', nid: (a.patients || {}).national_id || '',
+            check_in: String(a.check_in_date || '').slice(0, 10), check_out: String(a.check_out_date || '').slice(0, 10) }, T.get(a.id), C.get(Number(a.id)), today)).filter(Boolean)
+            .sort((a, b) => b.under - a.under || a.check_in.localeCompare(b.check_in));
+        const total = rows.reduce((s, r) => s + r.under, 0);
+        body().innerHTML = `<div class="bg-white rounded-xl shadow p-3 text-sm space-y-3">
+          <p><b>Under-billed from ICU patients (over 3 months since discharge): ${money(total)} EGP</b>. This is the whole ICU bill shortfall, kept separate from the pharmacy unclaimed total.</p>
+          <label>Show <select id="piS" class="border rounded p-1"><option value="">All</option>${Object.entries(ICU_STATE).map(([k, l]) => `<option value="${k}"${k === 'under' ? ' selected' : ''}>${l} (${rows.filter(r => r.state === k).length})</option>`).join('')}</select></label>
+          <button id="piX" class="border rounded px-3 py-1">Download Excel</button><div id="piT" class="overflow-x-auto"></div></div>`;
+        const q = s => body().querySelector(s), shown = () => rows.filter(r => !q('#piS').value || r.state === q('#piS').value);
+        const cells = r => ({ Patient: r.name, 'National ID': r.nid, Unit: r.unit.toUpperCase(), Admitted: r.check_in, Discharged: r.check_out || '—', Status: ICU_STATE[r.state],
+            'ICU bill': r.bill, 'Billed on ICU decrees': r.billed, 'Recovered on other decrees': r.recovered, 'Under-billed': r.under, Note: r.note });
+        const draw = () => {
+            const list = shown().map(cells);
+            q('#piT').innerHTML = list.length ? `<table class="w-full text-xs"><thead><tr>${Object.keys(list[0]).map(k => `<th class="p-1 text-left">${k}</th>`).join('')}</tr></thead><tbody>${list.map(r =>
+                `<tr class="border-t">${Object.values(r).map(v => `<td class="p-1">${esc(typeof v === 'number' ? money(v) : v == null ? '—' : v)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : 'No stays.';
+        };
+        q('#piS').onchange = draw; q('#piX').onclick = () => downloadRows(shown().map(cells), 'icu_bmt_followup.xlsx'); draw();
+    }
+
     function open() {
         const d = global.document; sec = d.getElementById(SECTION_ID);
         if (!sec) { sec = d.createElement('div'); sec.id = SECTION_ID; sec.className = 'section hidden'; (d.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen') || d.querySelector('main') || d.body).appendChild(sec); }
@@ -578,6 +629,6 @@
             d.addEventListener('keydown', e => { if (e.key === 'Escape') sec.querySelectorAll('#pfDrill,#ppDrill').forEach(x => { x.innerHTML = ''; }); }); }
         sec.classList.remove('hidden'); show(tab);
     }
-    global.PharmacyAudit = { unclaimedRows, parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap, numberRows, checkRows };
+    global.PharmacyAudit = { icuStay, addMonths, unclaimedRows, parseRows, isoDate, suggestKey, medKey, readMapping, planSfMap, numberRows, checkRows };
     global.loadPharmacyAudit = open; global.pharmacyAuditReady = true;
 })(typeof window !== 'undefined' ? window : globalThis);
