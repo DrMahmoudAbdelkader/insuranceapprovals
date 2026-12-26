@@ -483,6 +483,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
+        { id: 'rbrm', title: 'إعادة تسعير المطالبات المرفوضة', icon: 'ri-price-tag-3-line', allowedRoles: [] },
         { id: 'sfintegrity', title: 'SF DATA INTEGRITY CHECK', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
         { id: 'pipelinehealth', title: 'SMC-RUNS MONITOR', icon: 'ri-heart-pulse-line', allowedRoles: [] },
         { id: 'pharmacyaudit', title: 'PHARMACIES-DISPENSING AUDIT', icon: 'ri-capsule-line', allowedRoles: [] },
@@ -538,7 +539,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -824,6 +825,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
+        if (id === 'rbrm' && window.loadRefusedRepricing) window.loadRefusedRepricing();
         if (id === 'sfintegrity' && window.loadSfIntegrity) window.loadSfIntegrity();
         if (id === 'pipelinehealth' && window.loadPipelineHealth) window.loadPipelineHealth();
         if (id === 'pharmacyaudit' && window.loadPharmacyAudit) window.loadPharmacyAudit();
