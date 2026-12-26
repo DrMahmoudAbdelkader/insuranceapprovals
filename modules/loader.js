@@ -1199,7 +1199,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeValueLeft',        'modules/decree-value-left.js'],
             ['decreeDailyScan',        'modules/decree-daily-scan.js'],
             ['decreeOpenTracker',      'modules/decree-open-tracker.js'],
-            ['decreeStatusTracking',   'modules/decree-status-tracking.js'],
+            ['decreeStatusTracking',   'modules/decree-status-tracking.js?v=20261226a'],
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],

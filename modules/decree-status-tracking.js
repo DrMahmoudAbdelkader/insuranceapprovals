@@ -229,6 +229,17 @@
         return typeof global.isAppOwner === 'function' && global.isAppOwner();
     }
 
+    // ─── treatment plan groups (keys written by smc_decree_tracker.py, see decree_plan_rules.py) ──
+    const PLAN_GROUPS = { icu: 'العناية المركزة', bmt: 'زرع النخاع', scan: 'الأشعة والمسح الذرى', pathology_lab: 'الباثولوجى والتحاليل',
+        targeted_oral: 'علاج موجه (أقراص)', targeted_iv: 'علاج موجه (حقن)', immunotherapy: 'علاج مناعى', hormonal: 'علاج هرمونى',
+        chemotherapy: 'علاج كيماوى', radiotherapy: 'علاج إشعاعى', surgery: 'جراحات', procedure: 'تدخلات وتركيبات وعينات',
+        supportive: 'علاج تدعيمى وتلطيفى', oncology_drug_other: 'علاج دوائى غير محدد', workup: 'أبحاث ومتابعة', unclassified: 'غير مصنف' };
+    const groupOf = r => (r.plan_group && PLAN_GROUPS[r.plan_group]) ? r.plan_group : 'unclassified';
+    let groupFilter = 'all';
+    let sortBy = 'newest';
+    let lastTrackerRun = null;
+    const canEditGroup = () => typeof global.isAppOwner === 'function' && global.isAppOwner();
+
     // ─── state ───────────────────────────────────────────────────────────
     let allRows = [];
     let dataLoaded = false;
@@ -336,9 +347,9 @@
     // THE single source of truth for "rows in the chosen period". Tabs,
     // cards, sub-status breakdown, list and export ALL start from this —
     // that is the fix for the stale tab counts.
-    function getPeriodRows() {
+    function getPeriodRows(ignoreGroup) {
         const range = getPeriodRange();
-        return allRows.filter(r => inRange(r, range));
+        return allRows.filter(r => inRange(r, range) && (ignoreGroup || groupFilter === 'all' || groupOf(r) === groupFilter));
     }
 
     function periodLabel() {
@@ -504,6 +515,8 @@
                 <div class="dst-stat-cards" id="dstStatCards"></div>
                 <div id="dstSubBreakdown"></div>
             </div>
+            <div id="dstGroupSummary" style="margin-bottom:16px; overflow-x:auto;"></div>
+            <div class="dst-muted" id="dstTrackerRun" style="font-size:12px; margin-bottom:8px;"></div>
             <div class="dst-tabs" id="dstTabs"></div>
             <div class="dst-toolbar">
                 <input type="text" id="dstSearch" placeholder="بحث بالاسم / الرقم القومي / رقم الطلب" style="min-width: 260px;" />
@@ -511,6 +524,8 @@
                     <option value="all">كل الحالات الفرعية</option>
                     ${PENDING_SUB_STATUSES.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
                 </select>
+                <select id="dstGroup"><option value="all">كل مجموعات خطط العلاج</option>${Object.entries(PLAN_GROUPS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+                <select id="dstSort"><option value="newest">الأحدث أولاً</option><option value="oldest">الأقدم أولاً</option><option value="value">الأعلى قيمة</option><option value="group">حسب المجموعة</option><option value="status">حسب الحالة</option></select>
                 <span id="dstResultCount" class="dst-muted"></span>
                 ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>` : ''}
             </div>
@@ -532,6 +547,10 @@
             renderDashboard();
             renderActiveTab();
         });
+        section.querySelector('#dstGroup').addEventListener('change', e => { groupFilter = e.target.value; renderAll(); });
+        section.querySelector('#dstSort').addEventListener('change', e => { sortBy = e.target.value; renderActiveTab(); });
+        section.querySelector('#dstGroup').value = groupFilter;
+        section.querySelector('#dstSort').value = sortBy;
         syncPeriodControls();
         return section;
     }
@@ -554,7 +573,35 @@
         syncPeriodControls();
         renderTabs();
         renderDashboard();
+        renderGroupSummary();
         renderActiveTab();
+    }
+
+    function renderGroupSummary() {
+        const el = document.getElementById('dstGroupSummary');
+        if (!el) return;
+        const sel = document.getElementById('dstGroup'); if (sel) sel.value = groupFilter;
+        const run = document.getElementById('dstTrackerRun');
+        if (run) run.textContent = lastTrackerRun ? `آخر تشغيل للمتتبع: ${formatDate(lastTrackerRun.started_at)} — ${({ done: 'مكتمل', partial: 'جزئى (يستكمل فى التشغيل التالى)', running: 'يعمل الآن', error: 'فشل' })[lastTrackerRun.status] || lastTrackerRun.status}` : 'المتتبع المستقل لم يعمل بعد';
+        const m = {};
+        getPeriodRows(true).forEach(r => {
+            const g = m[groupOf(r)] || (m[groupOf(r)] = { n: 0, approved: 0, admin_letter: 0, pending: 0, value: 0 });
+            g.n++; if (g[r.tracking_bucket] !== undefined) g[r.tracking_bucket]++;
+            if (r.tracking_bucket === 'approved') g.value += decreeValueOf(r) || 0;
+        });
+        const values = can('values');
+        el.innerHTML = `<table class="dst-table"><thead><tr><th>مجموعة خطة العلاج</th><th>الطلبات</th><th>معتمد</th><th>خطاب إدارى</th><th>قيد المراجعة</th>${values ? '<th>إجمالى القيمة المعتمدة</th>' : ''}</tr></thead><tbody>${Object.entries(m).sort((a, b) => b[1].n - a[1].n).map(([k, g]) =>
+            `<tr data-group="${k}" style="cursor:pointer;${k === groupFilter ? 'background:#eef2ff;' : ''}"><td>${PLAN_GROUPS[k]}</td><td>${fmtNum(g.n)}</td><td>${fmtNum(g.approved)}</td><td>${fmtNum(g.admin_letter)}</td><td>${fmtNum(g.pending)}</td>${values ? `<td>${formatMoney(g.value)}</td>` : ''}</tr>`).join('')}</tbody></table>`;
+        el.querySelectorAll('[data-group]').forEach(tr => tr.addEventListener('click', () => { groupFilter = groupFilter === tr.dataset.group ? 'all' : tr.dataset.group; renderAll(); }));
+    }
+
+    async function setPlanGroup(planKey, group) {
+        try {
+            await global.axios.post(`${SUPABASE_URL}/rest/v1/rpc/decree_set_plan_group`, { p_plan_key: planKey, p_group: group }, { headers: getHeaders() });
+            allRows.forEach(r => { if (r.plan_key === planKey) r.plan_group = group; });
+            renderAll();
+            toast('تم حفظ المجموعة لكل الطلبات بنفس خطة العلاج', 'success');
+        } catch (e) { toast('تعذر حفظ المجموعة: ' + (e.response?.data?.message || e.message), 'error'); }
     }
 
     function setActiveBucket(key) {
@@ -668,16 +715,30 @@
         }));
     }
 
+    function sortRows(rows) {
+        const t = r => new Date(r.submitted_at || 0).getTime();
+        const by = { newest: (a, b) => t(b) - t(a), oldest: (a, b) => t(a) - t(b), value: (a, b) => (decreeValueOf(b) || 0) - (decreeValueOf(a) || 0),
+            group: (a, b) => PLAN_GROUPS[groupOf(a)].localeCompare(PLAN_GROUPS[groupOf(b)], 'ar') || t(b) - t(a), status: (a, b) => String(a.live_status).localeCompare(String(b.live_status), 'ar') || t(b) - t(a) };
+        return rows.sort(by[sortBy] || by.newest);
+    }
+
     function getFilteredRows() {
         const query = (document.getElementById('dstSearch')?.value || '').trim().toLowerCase();
-        return getPeriodRows().filter(r => {
+        return sortRows(getPeriodRows().filter(r => {
             if (r.tracking_bucket !== activeBucket) return false;
             if (activeBucket === 'pending' && subStatusFilter !== 'all' && r.live_status !== subStatusFilter) return false;
             if (!query) return true;
-            const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.live_status, r.decree_number]
+            const haystack = [r.patient_name, r.national_id, r.patient_file_number, r.request_number, r.live_status, r.decree_number, r.treatment_plan_text, r.plan_code]
                 .filter(Boolean).join(' ').toLowerCase();
             return haystack.includes(query);
-        });
+        }));
+    }
+
+    function planCell(r) {
+        const group = canEditGroup() && r.plan_key
+            ? `<select data-plan="${escapeHtml(r.plan_key)}" style="font-size:11px;">${Object.entries(PLAN_GROUPS).map(([k, l]) => `<option value="${k}"${k === groupOf(r) ? ' selected' : ''}>${l}</option>`).join('')}</select>`
+            : `<span class="dst-seed-tag">${PLAN_GROUPS[groupOf(r)]}</span>`;
+        return `<td style="max-width:280px;">${escapeHtml(r.treatment_plan_text || '-')}<div>${group}</div></td>`;
     }
 
     function rowHtml(r) {
@@ -701,7 +762,7 @@
             decreeCols = `<td class="font-mono">${r.decree_number ? escapeHtml(r.decree_number) : '<span class="dst-muted">بانتظار الاستخراج</span>'}</td>`
                 + (can('values') ? `<td class="font-mono">${v !== null ? escapeHtml(formatMoney(v)) : '<span class="dst-muted">-</span>'}</td>` : '');
         }
-        const seedTag = r.source === 'pre_tracking_seed'
+        const seedTag = r.source === 'pre_tracking_seed' && !r.tracked
             ? ' <span class="dst-seed-tag" title="مستورد من قائمة SMC الكاملة للشهر — يُستبعد تلقائياً بمجرد ظهوره فى التتبع الحقيقى">قبل التتبع الآلي</span>' : '';
         return `<tr>
             <td><strong>${escapeHtml(r.patient_name || '-')}</strong>${seedTag}<div class="dst-muted">ملف ${escapeHtml(r.patient_file_number || '-')}</div></td>
@@ -709,6 +770,7 @@
             <td class="font-mono">${escapeHtml(r.request_number || '-')}</td>
             <td>${escapeHtml(formatDate(r.submitted_at))}</td>
             <td>${badge}</td>
+            ${planCell(r)}
             ${extraCol}
             ${decreeCols}
         </tr>`;
@@ -731,8 +793,9 @@
         const meta = bucketMeta(activeBucket);
         const extraHeader = activeBucket === 'admin_letter' ? 'تاريخ اللجنة / نص الخطاب' : (activeBucket === 'approved' ? 'تاريخ آخر تحديث من الموقع' : '-');
         root.innerHTML = `<table class="dst-table"><thead><tr>
-            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th>' + (can('values') ? '<th>قيمة القرار</th>' : '') : ''}
+            <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>خطة العلاج / المجموعة</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th>' + (can('values') ? '<th>قيمة القرار</th>' : '') : ''}
         </tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
+        root.querySelectorAll('select[data-plan]').forEach(el => el.addEventListener('change', () => setPlanGroup(el.dataset.plan, el.value)));
         root.querySelectorAll('[data-toggle]').forEach(el => {
             el.addEventListener('click', () => {
                 const target = document.getElementById(el.dataset.toggle);
@@ -756,6 +819,11 @@
             'نص الخطاب الإدارى': r.admin_letter_response_text || '',
             'تاريخ آخر تحديث من الموقع': r.smc_request_date || '',
             'خطة العلاج': r.treatment_plan_text || '',
+            'مجموعة خطة العلاج': PLAN_GROUPS[groupOf(r)],
+            'كود البروتوكول': r.plan_code || '',
+            'رقم الخطة فى قاعدة البيانات': r.catalog_plan_id ?? '',
+            'التشخيص': r.diagnosis || '',
+            'تاريخ القرار / الخطاب': r.decision_date || '',
             'رقم القرار': r.decree_number || '',
         };
         if (can('values')) o['قيمة القرار'] = decreeValueOf(r) ?? '';
@@ -1325,7 +1393,7 @@
         // length against an arbitrary requested limit, so it keeps paging
         // until it has actually reached that total. Switching the seed
         // table to the same helper.
-        const url = `${SUPABASE_URL}/rest/v1/${SEED_TABLE}?select=id,request_number,patient_name,national_id,request_date,last_known_status,decree_number,decree_value&order=request_date.desc`;
+        const url = `${SUPABASE_URL}/rest/v1/${SEED_TABLE}?select=*&order=request_date.desc,id.desc`;
         try {
             return await fetchAllRowsByRange(url);
         } catch (error) {
@@ -1383,7 +1451,20 @@
                 decree_number: s.decree_number || '',
                 decree_value: s.decree_value ?? null,
                 source: 'pre_tracking_seed',
+                ...trackedFields(s),
             }));
+    }
+
+    function trackedFields(s) {
+        if (!s.detail_fetched_at) return {};
+        const o = { tracked: true, live_status: s.last_known_status || '', tracking_bucket: s.status_bucket || bucketFromArabicStatus(s.last_known_status),
+            treatment_plan_text: s.treatment_plan_text || '', plan_group: s.plan_group, plan_key: s.plan_key, plan_code: s.plan_code, catalog_plan_id: s.catalog_plan_id,
+            diagnosis: s.diagnosis, decision_date: s.decision_date, smc_request_date: s.tracker_checked_at };
+        if (s.letter_text) { o.admin_letter_response_text = s.letter_text; o.admin_letter_committee_date = s.decision_date || ''; }
+        if (s.decree_number) o.decree_number = s.decree_number;
+        const value = s.decree_value ?? s.approved_value;        // official decree value first, else the value in SMC's approval text
+        if (value !== null && value !== undefined) o.decree_value = value;
+        return o;
     }
 
 
@@ -1426,6 +1507,10 @@
         }
         const rawSeedRows = await fetchSeedRows();
         const decreeMap = await fetchDecreeMap();
+        try {
+            const run = await global.axios.get(`${SUPABASE_URL}/rest/v1/decree_tracker_runs?select=started_at,status&order=id.desc&limit=1`, { headers: getHeaders() });
+            lastTrackerRun = run.data[0] || null;
+        } catch (e) { lastTrackerRun = null; }
         return { t: Date.now(), viewRows, fallbackRows, rawSeedRows, decreeMap };
     }
 
@@ -1446,7 +1531,10 @@
                 if (d) { r.decree_number = d.decree_number; r.decree_value = d.decree_value; }
                 return r;
             };
+            const registry = new Map(rawSeedRows.map(x => [String(x.request_number), x]));
+            const overlay = r => { const x = registry.get(String(r.request_number)); return x && !String(r.case_id).startsWith('seed-') ? Object.assign({}, r, trackedFields(x)) : r; };
             allRows = viewRows.concat(fallbackRows, seedRows)
+                .map(overlay)
                 .map(withDecree)
                 .sort((a, b) => new Date(b.submitted_at || 0) - new Date(a.submitted_at || 0));
             console.log(
@@ -1498,5 +1586,5 @@
         await loadData(false);
     };
 
-    console.log('✅ Decree status tracking module loaded (v3.1 — English digits + one-slide PPTX)');
+    console.log('✅ Decree status tracking module loaded (v4 — independent tracker + plan groups)');
 })(window);
