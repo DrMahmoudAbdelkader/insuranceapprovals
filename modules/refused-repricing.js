@@ -1,7 +1,7 @@
 /* Refused bills repricing dashboard. LOADER: window.loadRefusedRepricing(), window.refusedRepricingReady */
 (function (w) {
   'use strict';
-  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'إعادة تسعير المطالبات المرفوضة';
+  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'إعادة تسعير الفواتير المرفوضة';
   const ST = { NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
   const S = { tab: 'overview', page: 0, size: 50, account: '', category: '', state: '', q: '', min: '', sort: 'reduction', asc: false };
   const $ = id => document.getElementById(id);
@@ -39,7 +39,7 @@
   async function cards() {
     const rows = await rpc('rbrm_summary'), sum = k => rows.reduce((a, r) => a + Number(r[k] || 0), 0), total = sum('bills');
     const done = rows.filter(r => r.state === 'RESUBMITTED' || r.state === 'APPROVED').reduce((a, r) => a + Number(r.bills), 0);
-    $('rbHead').innerHTML = `<h2>${TITLE}</h2><div>${n(total)} مطالبة · قيمة البنود ${n(sum('value_2023'))} · بعد التسعير ${n(sum('value_2017'))} · الفرق ${n(sum('reduction'))}</div>${bar(done / total * 100, '#4ade80')}<small>أعيد إرسالها أو اعتمدت: ${n(done)} من ${n(total)}</small>`;
+    $('rbHead').innerHTML = `<h2>${TITLE}</h2><div>${n(total)} فاتورة · قيمة البنود ${n(sum('value_2023'))} · بعد التسعير ${n(sum('value_2017'))} · الفرق ${n(sum('reduction'))}</div>${bar(done / total * 100, '#4ade80')}<small>أعيد إرسالها أو اعتمدت: ${n(done)} من ${n(total)}</small>`;
     $('rbCards').innerHTML = Object.entries(ST).map(([k, [label, c]]) => { const r = rows.find(x => x.state === k) || {}; return `<div class="rb-card ${S.state === k ? 'on' : ''}" data-state="${k}" style="--c:${c}">${label}<b>${n(r.bills)}</b><small>الفرق ${n(r.reduction)}</small>${bar(r.bills / total * 100, c)}</div>`; }).join('');
   }
   const VIEWS = {
@@ -49,29 +49,29 @@
         const k = (b.account || 'new') + '|' + (b.category || ''), r = g[k] || (g[k] = { bills: 0, value: 0, cut: 0 });
         r.bills++; r.value += Number(b.invoice || 0); r.cut += Number(b.reduction || 0);
       }
-      return `<div class="rb-panel"><h3>أسباب الرفض حسب الحساب (آخر ملاحظة)</h3>${tbl(['الحساب', 'السبب', 'المطالبات', 'قيمة الفواتير', 'فرق التسعير'], Object.entries(g).sort((a, b) => b[1].bills - a[1].bills).map(([k, r]) => { const [a, c] = k.split('|'); return tr([a === 'old' ? 'القديم' : 'الجديد', esc(c || 'لم يصنف بعد'), n(r.bills), n(r.value), n(r.cut)], c ? `data-cat="${esc(c)}" data-acc="${a}"` : ''); }))}</div>`;
+      return `<div class="rb-panel"><h3>أسباب الرفض حسب الحساب (آخر ملاحظة)</h3>${tbl(['الحساب', 'السبب', 'الفواتير', 'قيمة الفواتير', 'فرق التسعير'], Object.entries(g).sort((a, b) => b[1].bills - a[1].bills).map(([k, r]) => { const [a, c] = k.split('|'); return tr([a === 'old' ? 'القديم' : 'الجديد', esc(c || 'لم يصنف بعد'), n(r.bills), n(r.value), n(r.cut)], c ? `data-cat="${esc(c)}" data-acc="${a}"` : ''); }))}</div>`;
     },
     async validate() {
       const rows = await get(`rbrm_export?select=*&state=eq.OUTSTANDING&order=${encodeURIComponent('"Bill_No (Receipt_ID)"')},line_no&limit=200&offset=${S.page * 200}`);
-      return `<div class="rb-panel"><h3>تحقق من الأسعار المستخدمة</h3>${tbl(['المطالبة', 'القرار', 'الخدمة', 'الكود', 'الكمية', 'سعر 2023 بالموقع', 'سعر 2017', 'الإجمالي الحالي', 'بعد التسعير', 'الفرق'], rows.map(r => { const q = r.Qty, o = r.Current_Value, p = r.New_Unit_Value; return tr([esc(r['Bill_No (Receipt_ID)']), esc(r.Decree_Number), esc(r.Item_Name_On_Bill), esc(r.Item_Code), n(q), n(o), n(p), n(q * o), n(q * Math.min(o, p)), n(q * Math.max(0, o - p))], `data-id="${esc(r['Bill_No (Receipt_ID)'])}"`); }))}
+      return `<div class="rb-panel"><h3>تحقق من الأسعار المستخدمة</h3>${tbl(['الفاتورة', 'القرار', 'الخدمة', 'الكود', 'الكمية', 'سعر 2023 بالموقع', 'سعر 2017', 'الإجمالي الحالي', 'بعد التسعير', 'الفرق'], rows.map(r => { const q = r.Qty, o = r.Current_Value, p = r.New_Unit_Value; return tr([esc(r['Bill_No (Receipt_ID)']), esc(r.Decree_Number), esc(r.Item_Name_On_Bill), esc(r.Item_Code), n(q), n(o), n(p), n(q * o), n(q * Math.min(o, p)), n(q * Math.max(0, o - p))], `data-id="${esc(r['Bill_No (Receipt_ID)'])}"`); }))}
       <div class="rb-tools"><button data-page="-1" ${S.page ? '' : 'disabled'}>السابق</button><button data-page="1" ${rows.length === 200 ? '' : 'disabled'}>التالي</button></div></div>`;
     },
     async overview() {
       const [sv, ev, top] = await Promise.all([rpc('rbrm_services'), get('rbrm_events?select=*&order=at.desc&limit=8'), get('rbrm_bills?select=*&order=reduction.desc&limit=8')]);
       const max = Number(sv[0]?.reduction || 1);
       return `<div class="rb-panel"><h3>أعلى الخدمات في فرق السعر</h3>${tbl(['الخدمة', 'الفرق', ''], sv.slice(0, 10).map(s => tr([esc(s.name), n(s.reduction), bar(s.reduction / max * 100, '#1e40af')])))}</div>
-      <div class="rb-panel"><h3>أعلى المطالبات</h3>${tbl(['المطالبة', 'القرار', 'الحالة', 'الفرق'], top.map(b => tr([esc(b.receipt_id), esc(b.decree_number), badge(b.state), n(b.reduction)], `data-id="${esc(b.receipt_id)}"`)))}</div>
+      <div class="rb-panel"><h3>أعلى الفواتير</h3>${tbl(['الفاتورة', 'القرار', 'الحالة', 'الفرق'], top.map(b => tr([esc(b.receipt_id), esc(b.decree_number), badge(b.state), n(b.reduction)], `data-id="${esc(b.receipt_id)}"`)))}</div>
       <div class="rb-panel"><h3>آخر التغييرات</h3>${events(ev)}</div>`;
     },
     async bills() {
       const r = await api(`rbrm_bills?select=*&order=${S.sort}.${S.asc ? 'asc' : 'desc'}.nullslast,receipt_id&limit=${S.size}&offset=${S.page * S.size}${filter()}`, { headers: { Prefer: 'count=exact' } });
       const total = Number((r.headers.get('content-range') || '/0').split('/')[1]), rows = await r.json();
-      const cols = [['receipt_id', 'المطالبة'], ['decree_number', 'القرار'], ['national_id', 'الرقم القومي'], ['state', 'الحالة'], ['lines_count', 'البنود'], ['value_2023', 'قبل'], ['value_2017', 'بعد'], ['reduction', 'الفرق'], ['checked_at', 'آخر فحص']];
+      const cols = [['receipt_id', 'الفاتورة'], ['decree_number', 'القرار'], ['national_id', 'الرقم القومي'], ['state', 'الحالة'], ['lines_count', 'البنود'], ['value_2023', 'قبل'], ['value_2017', 'بعد'], ['reduction', 'الفرق'], ['checked_at', 'آخر فحص']];
       return `<div class="rb-panel">${tbl(cols.map(([k, l]) => `<span data-sort="${k}">${l}${S.sort === k ? (S.asc ? ' ▲' : ' ▼') : ''}</span>`).concat('سبب الرفض'), rows.map(b => tr([esc(b.receipt_id), esc(b.decree_number), esc(b.national_id), badge(b.state), n(b.lines_count), n(b.value_2023), n(b.value_2017), n(b.reduction), day(b.checked_at), esc(b.latest_note && b.latest_note.slice(0, 60))], `data-id="${esc(b.receipt_id)}"`)))}
       <div class="rb-tools"><button data-page="-1" ${S.page ? '' : 'disabled'}>السابق</button><span>${n(total)} نتيجة · صفحة ${S.page + 1}</span><button data-page="1" ${(S.page + 1) * S.size < total ? '' : 'disabled'}>التالي</button></div></div>`;
     },
     async services() {
-      return `<div class="rb-panel">${tbl(['الكود', 'الخدمة', 'مطالبات', 'بنود', 'الكمية', 'قبل', 'بعد', 'الفرق'], (await rpc('rbrm_services')).map(s => tr([esc(s.service_code), esc(s.name), n(s.bills), n(s.lines), n(s.qty), n(s.value_2023), n(s.value_2017), n(s.reduction)])))}</div>`;
+      return `<div class="rb-panel">${tbl(['الكود', 'الخدمة', 'فواتير', 'بنود', 'الكمية', 'قبل', 'بعد', 'الفرق'], (await rpc('rbrm_services')).map(s => tr([esc(s.service_code), esc(s.name), n(s.bills), n(s.lines), n(s.qty), n(s.value_2023), n(s.value_2017), n(s.reduction)])))}</div>`;
     },
     async changes() { return `<div class="rb-panel">${events(await get('rbrm_events?select=*&order=at.desc&limit=500'))}</div>`; },
     async prices() {
@@ -79,7 +79,7 @@
       return `<div class="rb-panel">${tbl(['الكود', 'الاسم', 'سعر 2017'], rows.map(c => tr([esc(c.service_code), esc(c.name_ar), n(c.price_2017)])))}</div>`;
     }
   };
-  const events = list => tbl(['الوقت', 'المطالبة', 'من', 'إلى'], list.map(e => tr([new Date(e.at).toLocaleString('en-GB'), esc(e.receipt_id), badge(e.from_state), badge(e.to_state)], `data-id="${esc(e.receipt_id)}"`)));
+  const events = list => tbl(['الوقت', 'الفاتورة', 'من', 'إلى'], list.map(e => tr([new Date(e.at).toLocaleString('en-GB'), esc(e.receipt_id), badge(e.from_state), badge(e.to_state)], `data-id="${esc(e.receipt_id)}"`)));
   async function draw() {
     cards().catch(fail);
     document.querySelectorAll('#rbTabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
@@ -92,8 +92,8 @@
     const [[b], lines, ev] = await Promise.all([get(`rbrm_bills?receipt_id=eq.${key}`), get(`rbrm_lines?receipt_id=eq.${key}&order=line_no`), get(`rbrm_events?receipt_id=eq.${key}&order=at.desc`)]);
     const s = b.site || {}, h = s.header || {};
     const d = document.createElement('div'); d.className = 'rb-draw';
-    d.innerHTML = `<div><div><button data-close>إغلاق ✕</button> <button data-copy>نسخ رقم المطالبة</button></div><h2>مطالبة ${esc(b.receipt_id)} ${badge(b.state)}</h2>
-    <div class="rb-panel">${kv({ 'القرار': b.decree_number, 'تاريخ القرار': h.decree_date, 'قيمة القرار': h.decree_value, 'الرقم القومي': b.national_id, 'رقم المطالبة المالية': s.claim_no, 'حالة الموقع': s.status_text, 'كود الحالة': s.status, 'تاريخ التسجيل': day(s.registered_at), 'تاريخ الفاتورة': h.invoice_date, 'قيمة الفاتورة بالموقع': s.value, 'الخصم %': h.discount, 'قابلة للتعديل': s.editable == null ? null : (s.editable ? 'نعم' : 'لا'), 'آخر فحص': day(b.checked_at) })}</div>
+    d.innerHTML = `<div><div><button data-close>إغلاق ✕</button> <button data-copy>نسخ رقم الفاتورة</button></div><h2>فاتورة ${esc(b.receipt_id)} ${badge(b.state)}</h2>
+    <div class="rb-panel">${kv({ 'القرار': b.decree_number, 'تاريخ القرار': h.decree_date, 'قيمة القرار': h.decree_value, 'الرقم القومي': b.national_id, 'رقم الفاتورة المالية': s.claim_no, 'حالة الموقع': s.status_text, 'كود الحالة': s.status, 'تاريخ التسجيل': day(s.registered_at), 'تاريخ الفاتورة': h.invoice_date, 'قيمة الفاتورة بالموقع': s.value, 'الخصم %': h.discount, 'قابلة للتعديل': s.editable == null ? null : (s.editable ? 'نعم' : 'لا'), 'آخر فحص': day(b.checked_at) })}</div>
     <div class="rb-panel">${kv({ 'قيمة البنود قبل': n(b.value_2023), 'بعد': n(b.value_2017), 'الفرق': n(b.reduction) })}</div>
     <div class="rb-panel"><h3>ملاحظات المراجعين (الأحدث أولاً)</h3>${(s.notes || (b.latest_note ? [b.latest_note] : [])).slice().reverse().map(t => `<div class="rb-note">${esc(t)}</div>`).join('') || 'لم تقرأ بعد'}</div>
     <div class="rb-panel"><h3>بنود إعادة التسعير</h3>${tbl(['التاريخ', 'الخدمة', 'الكود', 'الكمية', 'سعر 2023', 'سعر 2017', 'الفرق'], lines.map(l => tr([day(l.dispensing_date), esc(l.item_name), esc(l.service_code), n(l.qty), n(l.unit_2023), n(l.price_2017), n(l.qty * Math.max(0, l.unit_2023 - l.price_2017))])))}</div>
@@ -116,11 +116,11 @@
     if (!$('rbStyle')) { const s = document.createElement('style'); s.id = 'rbStyle'; s.textContent = CSS; document.head.appendChild(s); }
     const out = w.AccessControl.canUse(ID, 'export');
     sec.innerHTML = `<div class="rb"><div class="rb-head" id="rbHead">${TITLE}</div><div class="rb-cards" id="rbCards"></div>
-    <div class="rb-tools"><input id="rbQ" placeholder="مطالبة / قرار / رقم قومي" value="${S.q}"><input id="rbMin" type="number" placeholder="أقل فرق" value="${S.min}">
+    <div class="rb-tools"><input id="rbQ" placeholder="فاتورة / قرار / رقم قومي" value="${S.q}"><input id="rbMin" type="number" placeholder="أقل فرق" value="${S.min}">
     <select id="rbAcc"><option value="">كل الحسابات</option><option value="new">الحساب الجديد</option><option value="old">الحساب القديم</option></select>
     <select id="rbSize">${[25, 50, 100, 500].map(x => `<option ${x === S.size ? 'selected' : ''}>${x}</option>`).join('')}</select>
-    <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير المطالبات</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'المطالبات', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     sec.firstChild.onclick = e => {
       const t = e.target.closest('[data-cat],[data-state],[data-tab],[data-sort],[data-page],[data-id]'); if (!t) return; const x = t.dataset;
