@@ -527,7 +527,7 @@
                 <select id="dstGroup"><option value="all">كل مجموعات خطط العلاج</option>${Object.entries(PLAN_GROUPS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
                 <select id="dstSort"><option value="newest">الأحدث أولاً</option><option value="oldest">الأقدم أولاً</option><option value="value">الأعلى قيمة</option><option value="group">حسب المجموعة</option><option value="status">حسب الحالة</option></select>
                 <span id="dstResultCount" class="dst-muted"></span>
-                ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button>` : ''}
+                ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button><button class="dst-export-btn" id="dstLetterBtn" type="button">تقرير الخطابات الإدارية</button>` : ''}
             </div>
             <div id="dstResults"></div>
         `;
@@ -541,6 +541,14 @@
         if (pptBtn) pptBtn.addEventListener('click', () => api.exportSummaryPptx());
         const expBtn = section.querySelector('#dstExportBtn');
         if (expBtn) expBtn.addEventListener('click', exportActiveTab);
+        const letterBtn = section.querySelector('#dstLetterBtn');
+        if (letterBtn) letterBtn.addEventListener('click', () => {
+            if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
+            if (!dataLoaded || !global.DecreeLetterReport) return toast('البيانات لم تحمل بعد', 'error');
+            const range = getPeriodRange();
+            global.DecreeLetterReport.download({ rows: allRows, inPeriod: d => inRange({ submitted_at: d }, range),
+                label: section.querySelector('#dstPeriodLabel').textContent, toast });
+        });
         section.querySelector('#dstSearch').addEventListener('input', renderActiveTab);
         section.querySelector('#dstSubStatus').addEventListener('change', (e) => {
             subStatusFilter = e.target.value;
