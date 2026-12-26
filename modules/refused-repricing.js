@@ -3,7 +3,7 @@
   'use strict';
   const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'إعادة تسعير المطالبات المرفوضة';
   const ST = { NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
-  const S = { tab: 'overview', page: 0, size: 50, state: '', q: '', min: '', sort: 'reduction', asc: false };
+  const S = { tab: 'overview', page: 0, size: 50, account: '', category: '', state: '', q: '', min: '', sort: 'reduction', asc: false };
   const $ = id => document.getElementById(id);
   const esc = v => String(v ?? '—').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
   const n = v => Number(v || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
@@ -31,7 +31,7 @@
   const rpc = async f => (await api('rpc/' + f, { method: 'POST', body: '{}' })).json();
   async function every(path) { const out = []; for (;;) { const p = await get(`${path}&limit=1000&offset=${out.length}`); out.push(...p); if (p.length < 1000) return out; } }
   const fail = e => { const b = $('rbBody'); if (b) b.innerHTML = `<div class="rb-panel" style="color:#b91c1c">${esc(e.message)}</div>`; };
-  const filter = () => (S.state ? `&state=eq.${S.state}` : '') + (S.min ? `&reduction=gte.${S.min}` : '') + (S.q ? `&or=(receipt_id.eq.${S.q},decree_number.eq.${S.q},national_id.eq.${S.q})` : '');
+  const filter = () => (S.account === 'old' ? '&site->>account=eq.old' : S.account === 'new' ? '&and=(or(site->>account.is.null,site->>account.eq.new))' : '') + (S.category ? `&site->>category=eq.${S.category}` : '') + (S.state ? `&state=eq.${S.state}` : '') + (S.min ? `&reduction=gte.${S.min}` : '') + (S.q ? `&or=(receipt_id.eq.${S.q},decree_number.eq.${S.q},national_id.eq.${S.q})` : '');
   function save(rows, name) {
     if (!w.XLSX) return alert('XLSX library not loaded');
     const wb = w.XLSX.utils.book_new(); w.XLSX.utils.book_append_sheet(wb, w.XLSX.utils.json_to_sheet(rows), 'Sheet1'); w.XLSX.writeFile(wb, name);
@@ -43,6 +43,19 @@
     $('rbCards').innerHTML = Object.entries(ST).map(([k, [label, c]]) => { const r = rows.find(x => x.state === k) || {}; return `<div class="rb-card ${S.state === k ? 'on' : ''}" data-state="${k}" style="--c:${c}">${label}<b>${n(r.bills)}</b><small>الفرق ${n(r.reduction)}</small>${bar(r.bills / total * 100, c)}</div>`; }).join('');
   }
   const VIEWS = {
+    async reasons() {
+      const g = {};
+      for (const b of await every('rbrm_bills?select=receipt_id,state,reduction,account:site->>account,category:site->>category,invoice:site->>value&order=receipt_id')) {
+        const k = (b.account || 'new') + '|' + (b.category || ''), r = g[k] || (g[k] = { bills: 0, value: 0, cut: 0 });
+        r.bills++; r.value += Number(b.invoice || 0); r.cut += Number(b.reduction || 0);
+      }
+      return `<div class="rb-panel"><h3>أسباب الرفض حسب الحساب (آخر ملاحظة)</h3>${tbl(['الحساب', 'السبب', 'المطالبات', 'قيمة الفواتير', 'فرق التسعير'], Object.entries(g).sort((a, b) => b[1].bills - a[1].bills).map(([k, r]) => { const [a, c] = k.split('|'); return tr([a === 'old' ? 'القديم' : 'الجديد', esc(c || 'لم يصنف بعد'), n(r.bills), n(r.value), n(r.cut)], c ? `data-cat="${esc(c)}" data-acc="${a}"` : ''); }))}</div>`;
+    },
+    async validate() {
+      const rows = await get(`rbrm_export?select=*&state=eq.OUTSTANDING&order=${encodeURIComponent('"Bill_No (Receipt_ID)"')},line_no&limit=200&offset=${S.page * 200}`);
+      return `<div class="rb-panel"><h3>تحقق من الأسعار المستخدمة</h3>${tbl(['المطالبة', 'القرار', 'الخدمة', 'الكود', 'الكمية', 'سعر 2023 بالموقع', 'سعر 2017', 'الإجمالي الحالي', 'بعد التسعير', 'الفرق'], rows.map(r => { const q = r.Qty, o = r.Current_Value, p = r.New_Unit_Value; return tr([esc(r['Bill_No (Receipt_ID)']), esc(r.Decree_Number), esc(r.Item_Name_On_Bill), esc(r.Item_Code), n(q), n(o), n(p), n(q * o), n(q * Math.min(o, p)), n(q * Math.max(0, o - p))], `data-id="${esc(r['Bill_No (Receipt_ID)'])}"`); }))}
+      <div class="rb-tools"><button data-page="-1" ${S.page ? '' : 'disabled'}>السابق</button><button data-page="1" ${rows.length === 200 ? '' : 'disabled'}>التالي</button></div></div>`;
+    },
     async overview() {
       const [sv, ev, top] = await Promise.all([rpc('rbrm_services'), get('rbrm_events?select=*&order=at.desc&limit=8'), get('rbrm_bills?select=*&order=reduction.desc&limit=8')]);
       const max = Number(sv[0]?.reduction || 1);
@@ -104,13 +117,15 @@
     const out = w.AccessControl.canUse(ID, 'export');
     sec.innerHTML = `<div class="rb"><div class="rb-head" id="rbHead">${TITLE}</div><div class="rb-cards" id="rbCards"></div>
     <div class="rb-tools"><input id="rbQ" placeholder="مطالبة / قرار / رقم قومي" value="${S.q}"><input id="rbMin" type="number" placeholder="أقل فرق" value="${S.min}">
+    <select id="rbAcc"><option value="">كل الحسابات</option><option value="new">الحساب الجديد</option><option value="old">الحساب القديم</option></select>
     <select id="rbSize">${[25, 50, 100, 500].map(x => `<option ${x === S.size ? 'selected' : ''}>${x}</option>`).join('')}</select>
     <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير المطالبات</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', bills: 'المطالبات', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'المطالبات', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     sec.firstChild.onclick = e => {
-      const t = e.target.closest('[data-state],[data-tab],[data-sort],[data-page],[data-id]'); if (!t) return; const x = t.dataset;
-      if (x.state) set({ state: S.state === x.state ? '' : x.state, tab: 'bills' });
+      const t = e.target.closest('[data-cat],[data-state],[data-tab],[data-sort],[data-page],[data-id]'); if (!t) return; const x = t.dataset;
+      if (x.cat) set({ category: x.cat, account: x.acc, state: '', tab: 'bills' });
+      else if (x.state) set({ state: S.state === x.state ? '' : x.state, tab: 'bills' });
       else if (x.tab) set({ tab: x.tab });
       else if (x.sort) set({ sort: x.sort, asc: S.sort === x.sort && !S.asc });
       else if (x.page) { S.page += Number(x.page); go(); }
@@ -119,7 +134,8 @@
     $('rbQ').onchange = e => set({ q: e.target.value.replace(/\D/g, ''), tab: 'bills' });
     $('rbMin').onchange = e => set({ min: e.target.value, tab: 'bills' });
     $('rbSize').onchange = e => set({ size: Number(e.target.value), tab: 'bills' });
-    $('rbClear').onclick = () => { $('rbQ').value = $('rbMin').value = ''; set({ q: '', min: '', state: '' }); };
+    $('rbClear').onclick = () => { $('rbQ').value = $('rbMin').value = ''; set({ q: '', min: '', state: '', category: '', account: '' }); };
+    $('rbAcc').value = S.account; $('rbAcc').onchange = e => set({ account: e.target.value, tab: 'bills' });
     $('rbRefresh').onclick = go;
     if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); }
     go();

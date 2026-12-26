@@ -580,6 +580,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
             ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','sfintegrity','pipelinehealth','pharmacyaudit','smclive','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
+            tabs: { 'دورة الإيرادات': ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger'], 'المطالبات والخزينة': ['claimsaudit','treasurymatching','patientBalances','leakagemonitor'],
+                    'الصيدلية و HIS': ['pharmacyaudit','hisaudit','histats'], 'النظام والبيانات': ['sfintegrity','pipelinehealth','smclive','dataingest'] },
         },
         {
             id: 'settings_group',
@@ -921,6 +923,14 @@ html, body { overflow: hidden !important; height: 100% !important; }
     let _sidebarRetries = 0;
     const SIDEBAR_MAX_RETRIES = 20;   // 20 x 500 ms = 10 s, then stop instead of looping forever
 
+    window._rcmSearch = q => {
+        q = q.trim().toLowerCase();
+        document.querySelectorAll('.rcm-item').forEach(a => a.classList.toggle('rcm-hide', !!q && !a.textContent.toLowerCase().includes(q)));
+        document.querySelectorAll('.rcm-group, .rcm-sub').forEach(g => {
+            const hit = !!g.querySelector('.rcm-item:not(.rcm-hide)'); g.classList.toggle('rcm-hide', !hit);
+            if (g.tagName === 'DETAILS') g.open = !!q && hit; else if (q && hit) g.classList.add('open');
+        });
+    };
     function renderSidebar() {
         if (_sidebarBusy) return _sidebarBusy;
         _sidebarBusy = _renderSidebar().finally(() => { _sidebarBusy = null; });
@@ -982,7 +992,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             const visible = group.ids.filter(id => visibleIds.has(id));
             if (!visible.length) return;
 
-            const items = visible.map(id => {
+            let items = visible.map(id => {
                 const b = btnMap[id]; if (!b) return '';
                 // A real <a href="#id"> (not a <button onclick>) is what gives
                 // the browser something to act on: right-click → "open in new
@@ -997,6 +1007,14 @@ html, body { overflow: hidden !important; height: 100% !important; }
                 </a>`;
             }).join('');
 
+            if (group.tabs) {
+                const link = id => `<a class="rcm-item sidebar-btn" data-id="${_esc(id)}" data-tip="${_esc(btnMap[id].title)}" href="#${_esc(id)}" onclick="return window._rcmHandleNavClick(event, '${_esc(id)}')"><i class="rcm-item-icon ${_esc(btnMap[id].icon)}"></i><span class="rcm-item-label">${_esc(btnMap[id].title)}</span></a>`;
+                const placed = Object.values(group.tabs).flat();
+                items = Object.entries({ ...group.tabs, 'أخرى': visible.filter(id => !placed.includes(id)) }).map(([name, ids]) => {
+                    const own = ids.filter(id => visible.includes(id) && btnMap[id]);
+                    return own.length ? `<details class="rcm-sub"><summary>${_esc(name)} <small>${own.length}</small></summary>${own.map(link).join('')}</details>` : '';
+                }).join('');
+            }
             const openClass = i === 0 ? ' open' : '';
             groupsHTML += `
             <div class="rcm-group${openClass}" data-g="${_esc(group.id)}">
@@ -1018,6 +1036,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
                 <div class="rcm-user-role">${_esc(roleLabel)}</div>
             </div>
         </div>
+        <input class="rcm-search" type="search" placeholder="ابحث عن صفحة…" oninput="window._rcmSearch(this.value)">
+        <style>.rcm-search{margin:8px 12px;padding:9px 12px;border:1px solid #cbd5e1;border-radius:12px;direction:rtl}.rcm-sub{margin:4px 8px;border-radius:10px;background:#64748b14}.rcm-sub>summary{cursor:pointer;padding:8px 12px;font-weight:600;font-size:13px}.rcm-item{border-radius:10px;transition:transform .15s}.rcm-item:hover{transform:translateX(-3px)}.rcm-hide{display:none!important}</style>
         <div class="rcm-scroll">${groupsHTML}</div>`;
 
         wrapper.className = 'rcm-sidebar';
