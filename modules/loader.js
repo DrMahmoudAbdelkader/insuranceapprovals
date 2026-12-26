@@ -68,6 +68,7 @@
         decreeOpenTracker: false,
         decreeStatusTracking: false,
         decreeTopup: false,
+        refusedRepricing: false,
         pendingBillingRecon: false,
         sfIntegrity: false,
         pipelineHealth: false,
@@ -659,6 +660,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
+            rbrm: 'refusedRepricingSection',
             pendingbillingrecon: 'pendingBillingReconSection',
             sfintegrity:      'sfIntegritySection',
             pipelinehealth:   'pipelineHealthSection',
@@ -1202,6 +1204,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeStatusTracking',   'modules/decree-status-tracking.js?v=20261226a'],
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
+            ['refusedRepricing',       'modules/refused-repricing.js'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
@@ -1298,6 +1301,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
+            if (window.refusedRepricingReady)       ensureSection('refusedRepricingSection',          'إعادة تسعير المطالبات المرفوضة');
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
             if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'SMC-RUNS MONITOR');
             if (window.pipelineHealthReady)         ensureSection('pipelineHealthSection',           'SMC-RUNS-SUCCESSFUL MONITOR');
