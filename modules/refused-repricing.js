@@ -46,15 +46,26 @@
   const OL = { DUP_LAB: 'تحليل مكرر', DUP_HIV: 'إيدز مكرر', DUP_OTHER: 'تكرار غير معملي', ALREADY_BILLED: 'سبق المحاسبة', LAB_RESULTS: 'نتائج التحاليل', MISSING_SUPPORTIVE: 'العلاج التدعيمي', MISSING_MAIN: 'العلاج الأساسي', MISSING_TREATMENT: 'علاج غير محدد', DECREE_SCOPE: 'منطوق القرار', REASON_REQUIRED: 'مطلوب سبب', PROTOCOL_CHANGE: 'تغيير البروتوكول', AFTER_DEATH: 'بعد الوفاة', DECREE_PERIOD: 'مدة القرار', SUPPLIES_STATEMENT: 'بيان المستلزمات', RADIOLOGY_REPORT: 'تقرير أشعة', PRINT_SIGNATURE: 'طباعة وتوقيع', OTHER: 'أخرى' };
   const DK = { MAJOR_TREATMENT: 'علاج رئيسي (كيماوي/موجه/هرموني)', SUPPORTIVE: 'تدعيمي', SUPPORTIVE_AND_BLOOD: 'تدعيمي + دم', BLOOD: 'دم', OTHER_PLAN: 'أخرى', NO_TEXT: 'نص القرار غير متوفر' };
   const FP = { DEDUPE_ONLY: 'تكرار فقط', DEDUPE_PLUS_OTHER: 'تكرار + أسباب أخرى', OTHER_WORK: 'بدون تكرار تحاليل' };
-  const OT = { NO_MED_SUPPORTIVE: 'لا يوجد علاج - قرار تدعيمي / دم', NO_MED_MAJOR: 'لا يوجد علاج - قرار علاج رئيسي', NO_MED_UNKNOWN: 'لا يوجد علاج - نوع القرار غير معروف', DUP_LAB: 'تحليل مكرر', DUP_HIV: 'إيدز مكرر', LAB_RESULTS: 'نتائج التحاليل', HIV_CAUSE: 'سبب طلب تحليل الإيدز', PROTOCOL_CHANGE: 'سبب تغيير العلاج / البروتوكول', REASON_REQUIRED: 'مطلوب سبب طبي', DECREE_SCOPE: 'منطوق القرار', DECREE_PERIOD: 'تاريخ خارج مدة القرار', AFTER_DEATH: 'بعد الوفاة', ALREADY_BILLED: 'سبق المحاسبة', SUPPLIES_STATEMENT: 'بيان المستلزمات', RADIOLOGY_REPORT: 'تقرير أشعة', PRINT_SIGNATURE: 'أصل / طباعة وتوقيع', DUP_OTHER: 'تكرار غير معملي', OTHER: 'أخرى' };
-  const NT = { List_Price_Compliance: 'الالتزام بلائحة الأسعار', Other__Medication_Price_Query: 'استفسار عن سعر دواء', Other__Medication_Choice_Or_Dosage_Clarification: 'توضيح اختيار / جرعة دواء', Other__Lab_Test_Query_Or_Duplicate: 'استفسار / تكرار تحاليل', Other__Dispensing_Dates_Or_Documentation: 'تواريخ الصرف / المستندات', Other__Invoice_Decree_Mismatch: 'عدم تطابق الفاتورة والقرار', Other__Invoice_Total_Reconciliation: 'مطابقة إجمالي الفاتورة', Other__Invoice_Incomplete_Or_Unapproved: 'فاتورة ناقصة / غير معتمدة', Other__Decree_Or_Invoice_Date_After_Death: 'تاريخ بعد الوفاة', Other__Decree_Text_Compliance: 'الالتزام بمنطوق القرار', Other__Awaiting_Reviewer_Recommendation: 'بانتظار توصية المراجع', Uncategorized: 'غير مصنف' };
+  const OT = { NO_MED_SUPPORTIVE: 'لا يوجد علاج - قرار تدعيمي / دم', NO_MED_MAJOR: 'لا يوجد علاج - قرار علاج رئيسي', NO_MED_UNKNOWN: 'لا يوجد علاج - نوع القرار غير معروف', DUP_LAB: 'تحليل مكرر', DUP_HIV: 'إيدز مكرر', LAB_RESULTS: 'نتائج التحاليل', PROTOCOL_CHANGE: 'سبب تغيير العلاج / البروتوكول', REASON_REQUIRED: 'مطلوب سبب طبي', DECREE_SCOPE: 'منطوق القرار', DECREE_PERIOD: 'تاريخ خارج مدة القرار', AFTER_DEATH: 'بعد الوفاة', ALREADY_BILLED: 'سبق المحاسبة', SUPPLIES_STATEMENT: 'بيان المستلزمات', RADIOLOGY_REPORT: 'تقرير أشعة', PRINT_SIGNATURE: 'أصل / طباعة وتوقيع', DUP_OTHER: 'تكرار غير معملي', OTHER: 'أخرى' };
+  const NT = { List_Price_Compliance: 'الالتزام بلائحة الأسعار', Other__Medication_Price_Query: 'استفسار عن سعر دواء', Other__Medication_Choice_Or_Dosage_Clarification: 'توضيح اختيار / جرعة دواء', Other__Lab_Test_Query_Or_Duplicate: 'استفسار / تكرار تحاليل', Other__Dispensing_Dates_Or_Documentation: 'تواريخ الصرف / المستندات', Other__Invoice_Decree_Mismatch: 'عدم تطابق الفاتورة والقرار', Other__Invoice_Total_Reconciliation: 'مطابقة إجمالي الفاتورة', Other__Invoice_Incomplete_Or_Unapproved: 'فاتورة ناقصة / غير معتمدة', Other__Decree_Or_Invoice_Date_After_Death: 'تاريخ بعد الوفاة', Other__Decree_Text_Compliance: 'الالتزام بمنطوق القرار', Other__Awaiting_Reviewer_Recommendation: 'بانتظار توصية المراجع', Uncategorized: 'غير مصنف', HIV_CAUSE: 'لماذا تحليل الإيدز؟ (سبب طبي)', HORMONE_SWITCH: 'العلاج الهرموني: أي دواء؟ (تغيير العلاج)' };
+  const DONE = ['APPROVED', 'RESUBMITTED'];
+  const HORMONE = '(ليتروزول|[اا]?ن[اا]?سترازول|تاموفين|تاموكس[^ ]*|اكس[يم]?مستين|[اا]رومازين)';
+  /* new account: the two medical-cause questions first, otherwise the monitor's category. Latest note only. */
+  function newType(category, note) {
+    const t = String(note || '').replace(/[\u064B-\u0652\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/\s+/g, ' ');
+    if (/الوفاه/.test(t)) return 'Other__Decree_Or_Invoice_Date_After_Death';
+    if (/ايدز|hiv/i.test(t) && /ل[ا ]{0,3}م[ا]{0,2}ذ|سبب/.test(t) && !/تكرار|مكرر|مرتين/.test(t)) return 'HIV_CAUSE';
+    if (new RegExp(HORMONE + '.* ام .*' + HORMONE).test(t)) return 'HORMONE_SWITCH';
+    return category || 'Uncategorized';
+  }
   const byText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), 'ar');
   const SORTS = { type: ['حسب نوع الرفض (الأكثر أولاً)', (a, b, c) => c[b.refusal_type] - c[a.refusal_type] || byText(a.refusal_type, b.refusal_type) || b.bill_value - a.bill_value],
     value: ['الأعلى قيمة', (a, b) => b.bill_value - a.bill_value], decree: ['رقم القرار', (a, b) => byText(a.decree_number, b.decree_number)], patient: ['اسم المريض', (a, b) => byText(a.patient_name, b.patient_name)] };
-  const O = { type: '', sort: 'type', label: '',  kind: '', path: '', queued: '', rows: [], picked: new Set() };
+  const O = { account: 'old', state: '', type: '', sort: 'type', label: '',  kind: '', path: '', queued: '', rows: [], picked: new Set() };
   const isDup = r => r.labels.includes('DUP_LAB') || r.labels.includes('DUP_HIV');
   const typeCounts = () => O.rows.reduce((c, r) => (c[r.refusal_type] = (c[r.refusal_type] || 0) + 1, c), {});
-  const filtered = () => O.rows.filter(r => (!O.type || r.refusal_type === O.type) && (!O.label || r.labels.includes(O.label)) && (!O.kind || r.decree_kind === O.kind) && (!O.path || r.fix_path === O.path)
+  const isNew = () => O.account === 'new', names = () => isNew() ? NT : OT;
+  const filtered = () => O.rows.filter(r => (!O.state || r.state === O.state) && (!O.type || r.refusal_type === O.type) && (!O.label || r.labels.includes(O.label)) && (!O.kind || r.decree_kind === O.kind) && (!O.path || r.fix_path === O.path)
     && (!O.queued || (O.queued === 'yes') === (r.last_action_status === 'QUEUED')) && (!S.q || [r.receipt_id, r.decree_number, r.national_id].includes(S.q)) && (!S.min || Number(r.bill_value) >= Number(S.min)));
   const shown = () => { const c = typeCounts(); return filtered().sort((a, b) => SORTS[O.sort][1](a, b, c)); };
   const pageRows = () => shown().slice(S.page * S.size, (S.page + 1) * S.size);
@@ -62,22 +73,26 @@
   function oldHtml() {
     const list = shown(), rows = pageRows(), count = {};
     O.rows.forEach(r => r.labels.forEach(l => count[l] = (count[l] || 0) + 1));
-    const names = Object.fromEntries(Object.entries(OL).filter(([k]) => count[k]).sort((a, b) => count[b[0]] - count[a[0]]).map(([k, v]) => [k, `${v} (${n(count[k])})`]));
+    const labelNames = Object.fromEntries(Object.entries(OL).filter(([k]) => count[k]).sort((a, b) => count[b[0]] - count[a[0]]).map(([k, v]) => [k, `${v} (${n(count[k])})`]));
     const tc = typeCounts(), types = Object.keys(tc).sort((a, b) => tc[b] - tc[a]);
-    const chips = `<div class="rb-panel"><b>نوع الرفض (حسب آخر ملاحظة فقط)</b><div class="rb-tools" style="margin-top:8px">${[['', 'الكل', O.rows.length], ...types.map(t => [t, OT[t] || t, tc[t]])].map(([k, v, c]) => `<button data-type="${k}" class="${O.type === k ? 'on' : ''}">${v} (${n(c)})</button>`).join('')}</div></div>`;
-    return chips + `<div class="rb-panel"><div class="rb-tools">${sel('sort', Object.fromEntries(Object.entries(SORTS).map(([k, v]) => [k, v[0]])), O.sort, 'ترتيب')}${sel('label', names, O.label, 'كل أسباب الرفض')}${sel('kind', DK, O.kind, 'كل أنواع القرارات')}${sel('path', FP, O.path, 'كل مسارات الإصلاح')}${sel('queued', { yes: 'في قائمة الإصلاح', no: 'ليست في القائمة' }, O.queued, 'الكل')}</div>
-      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(O.picked.size)}</b><button data-act="all">تحديد كل النتائج (${n(list.length)})</button><button data-act="none">إلغاء التحديد</button><button data-act="queue">إضافة لقائمة إصلاح التكرار</button><button data-act="cancel">إزالة من القائمة</button><button data-act="export">تصدير المحدد</button></div>
-      ${tbl([`<input type="checkbox" data-pageall ${rows.length && rows.every(r => O.picked.has(r.receipt_id)) ? 'checked' : ''}>`, 'الفاتورة', 'القرار', 'المريض', 'القيمة', 'نوع الرفض', 'كل الأسباب بالملاحظة', 'نوع القرار', 'الإجراء', 'آخر سبب رفض'], rows.map(r => tr([`<input type="checkbox" data-pick="${esc(r.receipt_id)}" ${O.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-open="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.patient_name), n(r.bill_value), `<b>${esc(OT[r.refusal_type] || r.refusal_type)}</b>`, r.labels.map(l => esc(OL[l] || l)).join('، '), `<span title="${esc(r.decree_text || '')}">${esc(DK[r.decree_kind])}</span>`, esc(r.last_action_status || '—'), esc(r.latest_note)])))}
+    const chips = `<div class="rb-panel"><b>${isNew() ? 'الحساب الجديد' : 'الحساب القديم'} - فواتير تحتاج إصلاح: نوع الرفض (آخر ملاحظة فقط)</b><div class="rb-tools" style="margin-top:8px">${[['', 'الكل', O.rows.length], ...types.map(t => [t, names()[t] || t, tc[t]])].map(([k, v, c]) => `<button data-type="${k}" class="${O.type === k ? 'on' : ''}">${v} (${n(c)})</button>`).join('')}</div></div>`;
+    return chips + `<div class="rb-panel"><div class="rb-tools">${sel('sort', Object.fromEntries(Object.entries(SORTS).map(([k, v]) => [k, v[0]])), O.sort, 'ترتيب')}${isNew() ? sel('state', Object.fromEntries(Object.entries(ST).filter(([k]) => !DONE.includes(k)).map(([k, v]) => [k, v[0]])), O.state, 'كل الحالات') : sel('label', labelNames, O.label, 'كل أسباب الرفض') + sel('kind', DK, O.kind, 'كل أنواع القرارات') + sel('path', FP, O.path, 'كل مسارات الإصلاح') + sel('queued', { yes: 'في قائمة الإصلاح', no: 'ليست في القائمة' }, O.queued, 'الكل')}</div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(O.picked.size)}</b><button data-act="all">تحديد كل النتائج (${n(list.length)})</button><button data-act="none">إلغاء التحديد</button>${isNew() ? '' : '<button data-act="queue">إضافة لقائمة إصلاح التكرار</button><button data-act="cancel">إزالة من القائمة</button>'}<button data-act="export">تصدير المحدد</button></div>
+      ${tbl([`<input type="checkbox" data-pageall ${rows.length && rows.every(r => O.picked.has(r.receipt_id)) ? 'checked' : ''}>`, 'الفاتورة', 'القرار', 'المريض', 'القيمة', 'نوع الرفض', ...(isNew() ? ['الحالة'] : ['كل الأسباب بالملاحظة', 'نوع القرار', 'الإجراء']), 'آخر سبب رفض'], rows.map(r => tr([`<input type="checkbox" data-pick="${esc(r.receipt_id)}" ${O.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-open="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.patient_name), n(r.bill_value), `<b>${esc(names()[r.refusal_type] || r.refusal_type)}</b>`, ...(isNew() ? [badge(r.state)] : [r.labels.map(l => esc(OL[l] || l)).join('، '), `<span title="${esc(r.decree_text || '')}">${esc(DK[r.decree_kind])}</span>`, esc(r.last_action_status || '—')]), esc(r.latest_note)])))}
       <div class="rb-tools"><button data-old="-1" ${S.page ? '' : 'disabled'}>السابق</button><span>${n(list.length)} نتيجة · صفحة ${S.page + 1}</span><button data-old="1" ${(S.page + 1) * S.size < list.length ? '' : 'disabled'}>التالي</button></div></div>`;
   }
   const redraw = () => { $('rbBody').innerHTML = oldHtml(); };
-  async function loadOld() { O.rows = await every('rbrm_old?select=*&order=receipt_id'); const ids = new Set(O.rows.map(r => r.receipt_id)); O.picked = new Set([...O.picked].filter(i => ids.has(i))); }
+  async function loadOld(account = O.account) {
+    if (account !== O.account) Object.assign(O, { account, state: '', type: '', label: '', kind: '', path: '', queued: '', picked: new Set() });
+    if (account === 'old') O.rows = await every('rbrm_old?select=*&order=receipt_id');
+    else O.rows = (await every(`rbrm_bills?select=receipt_id,decree_number,national_id,state,latest_note,category:site->>category,value:site->>value,patient_name:site->>patient_name&or=(site->>account.is.null,site->>account.eq.new)&state=not.in.(${DONE})&order=receipt_id`))
+      .map(r => ({ ...r, bill_value: Number(r.value || 0), labels: [], refusal_type: newType(r.category, r.latest_note) })); const ids = new Set(O.rows.map(r => r.receipt_id)); O.picked = new Set([...O.picked].filter(i => ids.has(i))); }
   async function oldAction(act) {
     const chosen = O.rows.filter(r => O.picked.has(r.receipt_id));
     if (act === 'all') { shown().forEach(r => O.picked.add(r.receipt_id)); return redraw(); }
     if (act === 'none') { O.picked.clear(); return redraw(); }
     if (!chosen.length) return alert('لم يتم تحديد أي فاتورة');
-    if (act === 'export') return save(chosen.map(r => ({ receipt_id: r.receipt_id, decree_number: r.decree_number, national_id: r.national_id, patient_name: r.patient_name, bill_value: r.bill_value, last_reason: r.latest_note, refusal_type: OT[r.refusal_type] || r.refusal_type, categories: r.labels.map(l => OL[l] || l).join(' | '), decree_kind: DK[r.decree_kind], decree_text: r.decree_text })), 'old_refusals_selected.xlsx');
+    if (act === 'export') return save(chosen.map(r => ({ receipt_id: r.receipt_id, decree_number: r.decree_number, national_id: r.national_id, patient_name: r.patient_name, bill_value: r.bill_value, last_reason: r.latest_note, refusal_type: names()[r.refusal_type] || r.refusal_type, categories: r.labels.map(l => OL[l] || l).join(' | '), decree_kind: DK[r.decree_kind], decree_text: r.decree_text })), `${O.account}_refusals_selected.xlsx`);
     if (act === 'queue') {
       const add = chosen.filter(r => isDup(r) && r.last_action_status !== 'QUEUED');
       if (!add.length) return alert('لا يوجد ضمن المحدد فواتير بتحليل مكرر غير مضافة');
@@ -94,7 +109,7 @@
   }
   function oldEvents(root) {
     root.addEventListener('change', e => {
-      if (S.tab !== 'old') return; const x = e.target.dataset;
+      if (!['old', 'new'].includes(S.tab)) return; const x = e.target.dataset;
       if (x.of) { O[x.of] = e.target.value || (x.of === 'sort' ? 'type' : ''); S.page = 0; }
       else if (x.pick) { e.target.checked ? O.picked.add(x.pick) : O.picked.delete(x.pick); }
       else if (x.pageall !== undefined) pageRows().forEach(r => e.target.checked ? O.picked.add(r.receipt_id) : O.picked.delete(r.receipt_id));
@@ -102,24 +117,39 @@
       redraw();
     });
     root.addEventListener('click', e => {
-      if (S.tab !== 'old') return; const x = e.target.dataset;
+      if (!['old', 'new'].includes(S.tab)) return; const x = e.target.dataset;
       if (x.type !== undefined) { O.type = x.type; S.page = 0; redraw(); }
       else if (x.act) oldAction(x.act).catch(err => alert(err.message));
       else if (x.old) { S.page += Number(x.old); redraw(); }
       else if (x.open) { e.preventDefault(); detail(x.open).catch(fail); }
     });
   }
+  /* ───── fix history: every queued / executed action with before and after ───── */
+  const FS = { QUEUED: 'في الانتظار', DONE: 'تم', FAILED: 'فشل', SKIPPED: 'لم يعدل', CANCELLED: 'ملغي' };
+  const H = { status: '', sort: 'new', rows: [] };
+  const diff = x => x.value_after == null || x.value_before == null ? 0 : Number(x.value_after) - Number(x.value_before);
+  const HS = { new: ['الأحدث', (a, b) => b.id - a.id], diff: ['أكبر فرق في القيمة', (a, b) => diff(a) - diff(b)], status: ['الحالة', (a, b) => a.status.localeCompare(b.status) || b.id - a.id] };
+  const historyRows = () => H.rows.filter(x => !H.status || x.status === H.status).sort(HS[H.sort][1]);
+  const linesHtml = (title, list) => !list?.length ? '' : `<b>${title}</b>${tbl(['الخدمة', 'الكمية', 'القيمة', 'التاريخ'], list.map(l => tr([esc(l.name), n(l.qty), n(l.cost), esc(l.date)])))}`;
+  function historyHtml() {
+    const list = historyRows(), count = s => H.rows.filter(x => x.status === s).length, done = H.rows.filter(x => x.status === 'DONE');
+    return `<div class="rb-panel">${kv({ ...Object.fromEntries(Object.entries(FS).map(([k, v]) => [v, n(count(k))])), 'فرق قيمة الفواتير المنفذة': n(done.reduce((s, x) => s + diff(x), 0)) })}
+      <div class="rb-tools" style="margin:8px 0">${sel('hstatus', FS, H.status, 'كل الحالات')}${sel('hsort', Object.fromEntries(Object.entries(HS).map(([k, v]) => [k, v[0]])), H.sort, 'ترتيب')}<button data-hexport>تصدير</button></div>
+      ${tbl(['الفاتورة', 'القرار', 'الحالة', 'قبل', 'بعد', 'الوقت', 'النتيجة', 'التفاصيل'], list.slice(0, 500).map(x => tr([esc(x.receipt_id), esc(x.decree_number), esc(FS[x.status] || x.status), x.value_before == null ? '—' : n(x.value_before), x.value_after == null ? '—' : n(x.value_after), esc(new Date(x.done_at || x.queued_at).toLocaleString('en-GB')), esc(x.message),
+        `<details><summary>عرض</summary>${(x.changes || []).map(c => `<div class="rb-note">${esc(c.Action)} · ${esc(c.Status)} · ${esc(c.Item)}<br>قبل: ${esc(c.Before)}<br>بعد: ${esc(c.After)}<br>${esc(c.Detail)}</div>`).join('')}${linesHtml('البنود قبل', x.lines_before)}${linesHtml('البنود بعد', x.lines_after)}</details>`])))}</div>`;
+  }
   const VIEWS = {
-    async old() { await loadOld(); return oldHtml(); },
+    async history() { H.rows = await every('rbrm_fix_log?select=*&order=id.desc'); return historyHtml(); },
+    async old() { await loadOld('old'); return oldHtml(); },
+    async new() { await loadOld('new'); return oldHtml(); },
+    done: () => VIEWS.bills(),
     async reasons() {
-      const g = {};
-      for (const b of await every('rbrm_bills?select=receipt_id,state,reduction,account:site->>account,category:site->>category,invoice:site->>value&order=receipt_id')) {
-        const k = (b.account || 'new') + '|' + (b.category || ''), r = g[k] || (g[k] = { bills: 0, value: 0, cut: 0 });
-        r.bills++; r.value += Number(b.invoice || 0); r.cut += Number(b.reduction || 0);
+      const out = [];
+      for (const [acc, title, map] of [['new', 'الحساب الجديد', NT], ['old', 'الحساب القديم', OT]]) {
+        await loadOld(acc); const c = typeCounts();
+        out.push(`<div class="rb-panel"><h3>${title}: فواتير تحتاج إصلاح حسب نوع الرفض (آخر ملاحظة)</h3>${tbl(['نوع الرفض', 'الفواتير', 'قيمة الفواتير'], Object.keys(c).sort((a, b) => c[b] - c[a]).map(t => tr([esc(map[t] || t), n(c[t]), n(O.rows.filter(r => r.refusal_type === t).reduce((s, r) => s + Number(r.bill_value || 0), 0))], `data-otype="${esc(t)}" data-acc="${acc}"`)))}</div>`);
       }
-      await loadOld();
-      const oc = typeCounts(), oldTable = `<div class="rb-panel"><h3>الحساب القديم: نوع الرفض (آخر ملاحظة)</h3>${tbl(['نوع الرفض', 'الفواتير', 'قيمة الفواتير'], Object.keys(oc).sort((a, b) => oc[b] - oc[a]).map(t => tr([esc(OT[t] || t), n(oc[t]), n(O.rows.filter(r => r.refusal_type === t).reduce((s, r) => s + Number(r.bill_value || 0), 0))], `data-otype="${esc(t)}"`)))}</div>`;
-      return oldTable + `<div class="rb-panel"><h3>الحساب الجديد: أسباب الرفض (آخر ملاحظة)</h3>${tbl(['الحساب', 'السبب', 'الفواتير', 'قيمة الفواتير', 'فرق التسعير'], Object.entries(g).filter(([k]) => !k.startsWith('old|')).sort((a, b) => b[1].bills - a[1].bills).map(([k, r]) => { const [a, c] = k.split('|'); return tr([a === 'old' ? 'القديم' : 'الجديد', esc(NT[c] || c || 'لم يصنف بعد'), n(r.bills), n(r.value), n(r.cut)], c ? `data-cat="${esc(c)}" data-acc="${a}"` : ''); }))}</div>`;
+      return out.join('');
     },
     async validate() {
       const rows = await get(`rbrm_export?select=*&state=eq.OUTSTANDING&order=${encodeURIComponent('"Bill_No (Receipt_ID)"')},line_no&limit=200&offset=${S.page * 200}`);
@@ -134,10 +164,10 @@
       <div class="rb-panel"><h3>آخر التغييرات</h3>${events(ev)}</div>`;
     },
     async bills() {
-      const r = await api(`rbrm_bills?select=*&order=${S.sort}.${S.asc ? 'asc' : 'desc'}.nullslast,receipt_id&limit=${S.size}&offset=${S.page * S.size}${filter()}`, { headers: { Prefer: 'count=exact' } });
+      const r = await api(`rbrm_bills?select=*&order=${S.sort}.${S.asc ? 'asc' : 'desc'}.nullslast,receipt_id&limit=${S.size}&offset=${S.page * S.size}${filter()}${S.tab === 'done' ? `&state=in.(${DONE})` : S.state ? '' : `&state=not.in.(${DONE})`}`, { headers: { Prefer: 'count=exact' } });
       const total = Number((r.headers.get('content-range') || '/0').split('/')[1]), rows = await r.json();
       const cols = [['receipt_id', 'الفاتورة'], ['decree_number', 'القرار'], ['national_id', 'الرقم القومي'], ['state', 'الحالة'], ['lines_count', 'البنود'], ['value_2023', 'قبل'], ['value_2017', 'بعد'], ['reduction', 'الفرق'], ['checked_at', 'آخر فحص']];
-      return `<div class="rb-panel">${tbl(cols.map(([k, l]) => `<span data-sort="${k}">${l}${S.sort === k ? (S.asc ? ' ▲' : ' ▼') : ''}</span>`).concat(`<span data-sort="site->>category">نوع الرفض (الحساب الجديد)${S.sort === 'site->>category' ? (S.asc ? ' ▲' : ' ▼') : ''}</span>`, 'آخر سبب رفض'), rows.map(b => tr([esc(b.receipt_id), esc(b.decree_number), esc(b.national_id), badge(b.state), n(b.lines_count), n(b.value_2023), n(b.value_2017), n(b.reduction), day(b.checked_at), esc(b.site?.account === 'old' ? '— (تبويب الحساب القديم)' : NT[b.site?.category] || b.site?.category), esc(b.latest_note && b.latest_note.slice(0, 60))], `data-id="${esc(b.receipt_id)}"`)))}
+      return `<div class="rb-panel">${tbl(cols.map(([k, l]) => `<span data-sort="${k}">${l}${S.sort === k ? (S.asc ? ' ▲' : ' ▼') : ''}</span>`).concat(`<span data-sort="site->>category">نوع الرفض (الحساب الجديد)${S.sort === 'site->>category' ? (S.asc ? ' ▲' : ' ▼') : ''}</span>`, 'آخر سبب رفض'), rows.map(b => tr([esc(b.receipt_id), esc(b.decree_number), esc(b.national_id), badge(b.state), n(b.lines_count), n(b.value_2023), n(b.value_2017), n(b.reduction), day(b.checked_at), esc(b.site?.account === 'old' ? '— (تبويب الحساب القديم)' : NT[newType(b.site?.category, b.latest_note)] || b.site?.category), esc(b.latest_note && b.latest_note.slice(0, 60))], `data-id="${esc(b.receipt_id)}"`)))}
       <div class="rb-tools"><button data-page="-1" ${S.page ? '' : 'disabled'}>السابق</button><span>${n(total)} نتيجة · صفحة ${S.page + 1}</span><button data-page="1" ${(S.page + 1) * S.size < total ? '' : 'disabled'}>التالي</button></div></div>`;
     },
     async services() {
@@ -191,14 +221,15 @@
     <select id="rbType"><option value="">نوع الرفض…</option><optgroup label="الحساب الجديد">${Object.entries(NT).map(([k, v]) => `<option value="new:${k}" ${S.category === k ? 'selected' : ''}>${v}</option>`).join('')}</optgroup><optgroup label="الحساب القديم">${Object.entries(OT).map(([k, v]) => `<option value="old:${k}">${v}</option>`).join('')}</optgroup></select>
     <select id="rbSize">${[25, 50, 100, 500].map(x => `<option ${x === S.size ? 'selected' : ''}>${x}</option>`).join('')}</select>
     <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', old: 'مرفوضات الحساب القديم', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
+    const openType = async (a, t) => { await loadOld(a); O.type = t; set({ tab: a, category: '' }); };
     sec.firstChild.onclick = e => {
       const t = e.target.closest('[data-otype],[data-cat],[data-state],[data-tab],[data-sort],[data-page],[data-id]'); if (!t) return; const x = t.dataset;
-      if (x.otype) { O.type = x.otype; set({ tab: 'old' }); }
+      if (x.otype) openType(x.acc, x.otype).catch(fail);
       else if (x.cat) set({ category: x.cat, account: x.acc, state: '', tab: 'bills' });
-      else if (x.state) set({ state: S.state === x.state ? '' : x.state, tab: 'bills' });
-      else if (x.tab) set({ tab: x.tab });
+      else if (x.state) set({ state: S.state === x.state ? '' : x.state, tab: DONE.includes(x.state) ? 'done' : 'bills' });
+      else if (x.tab) set({ tab: x.tab, state: '' });
       else if (x.sort) set({ sort: x.sort, asc: S.sort === x.sort && !S.asc });
       else if (x.page) { S.page += Number(x.page); go(); }
       else detail(x.id).catch(fail);
@@ -209,8 +240,10 @@
     $('rbClear').onclick = () => { $('rbQ').value = $('rbMin').value = $('rbType').value = ''; O.type = O.label = O.kind = O.path = O.queued = ''; set({ q: '', min: '', state: '', category: '', account: '' }); };
     $('rbAcc').value = S.account; $('rbAcc').onchange = e => set({ account: e.target.value, tab: 'bills' });
     $('rbRefresh').onclick = go;
-    $('rbType').onchange = e => { const [a, t] = e.target.value.split(':'); if (a === 'old') { O.type = t; set({ tab: 'old', category: '' }); } else set({ category: t || '', account: t ? 'new' : '', state: '', tab: 'bills' }); $('rbAcc').value = S.account; };
+    $('rbType').onchange = e => { const [a, t] = e.target.value.split(':'); if (!t) return; openType(a, t).catch(fail); };
     if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); }
+    sec.firstChild.addEventListener('change', e => { const k = e.target.dataset.of; if (S.tab !== 'history' || !k) return; H[k === 'hsort' ? 'sort' : 'status'] = e.target.value || (k === 'hsort' ? 'new' : ''); $('rbBody').innerHTML = historyHtml(); });
+    sec.firstChild.addEventListener('click', e => { if (e.target.dataset.hexport !== undefined) save(historyRows().map(x => ({ receipt_id: x.receipt_id, decree_number: x.decree_number, action: x.action, status: x.status, value_before: x.value_before, value_after: x.value_after, queued_at: x.queued_at, done_at: x.done_at, message: x.message, changes: (x.changes || []).map(c => `${c.Action} ${c.Item}: ${c.Before} => ${c.After}`).join(' | ') })), 'refused_bills_fix_history.xlsx'); });
     oldEvents(sec.firstChild);
     go();
   }
