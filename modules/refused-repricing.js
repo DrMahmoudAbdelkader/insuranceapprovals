@@ -76,36 +76,65 @@
     const labelNames = Object.fromEntries(Object.entries(OL).filter(([k]) => count[k]).sort((a, b) => count[b[0]] - count[a[0]]).map(([k, v]) => [k, `${v} (${n(count[k])})`]));
     const tc = typeCounts(), types = Object.keys(tc).sort((a, b) => tc[b] - tc[a]);
     const chips = `<div class="rb-panel"><b>${isNew() ? 'الحساب الجديد' : 'الحساب القديم'} - فواتير تحتاج إصلاح: نوع الرفض (آخر ملاحظة فقط)</b><div class="rb-tools" style="margin-top:8px">${[['', 'الكل', O.rows.length], ...types.map(t => [t, names()[t] || t, tc[t]])].map(([k, v, c]) => `<button data-type="${k}" class="${O.type === k ? 'on' : ''}">${v} (${n(c)})</button>`).join('')}</div></div>`;
-    return chips + `<div class="rb-panel"><div class="rb-tools">${sel('sort', Object.fromEntries(Object.entries(SORTS).map(([k, v]) => [k, v[0]])), O.sort, 'ترتيب')}${isNew() ? sel('state', Object.fromEntries(Object.entries(ST).filter(([k]) => !DONE.includes(k)).map(([k, v]) => [k, v[0]])), O.state, 'كل الحالات') : sel('label', labelNames, O.label, 'كل أسباب الرفض') + sel('kind', DK, O.kind, 'كل أنواع القرارات') + sel('path', FP, O.path, 'كل مسارات الإصلاح') + sel('queued', { yes: 'في قائمة الإصلاح', no: 'ليست في القائمة' }, O.queued, 'الكل')}</div>
-      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(O.picked.size)}</b><button data-act="all">تحديد كل النتائج (${n(list.length)})</button><button data-act="none">إلغاء التحديد</button>${isNew() ? '' : '<button data-act="queue">إضافة لقائمة إصلاح التكرار</button><button data-act="cancel">إزالة من القائمة</button>'}<button data-act="export">تصدير المحدد</button></div>
-      ${tbl([`<input type="checkbox" data-pageall ${rows.length && rows.every(r => O.picked.has(r.receipt_id)) ? 'checked' : ''}>`, 'الفاتورة', 'القرار', 'المريض', 'القيمة', 'نوع الرفض', ...(isNew() ? ['الحالة'] : ['كل الأسباب بالملاحظة', 'نوع القرار', 'الإجراء']), 'آخر سبب رفض'], rows.map(r => tr([`<input type="checkbox" data-pick="${esc(r.receipt_id)}" ${O.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-open="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.patient_name), n(r.bill_value), `<b>${esc(names()[r.refusal_type] || r.refusal_type)}</b>`, ...(isNew() ? [badge(r.state)] : [r.labels.map(l => esc(OL[l] || l)).join('، '), `<span title="${esc(r.decree_text || '')}">${esc(DK[r.decree_kind])}</span>`, esc(r.last_action_status || '—')]), esc(r.latest_note)])))}
+    return (isNew() ? '' : runHtml()) + chips + `<div class="rb-panel"><div class="rb-tools">${sel('sort', Object.fromEntries(Object.entries(SORTS).map(([k, v]) => [k, v[0]])), O.sort, 'ترتيب')}${isNew() ? sel('state', Object.fromEntries(Object.entries(ST).filter(([k]) => !DONE.includes(k)).map(([k, v]) => [k, v[0]])), O.state, 'كل الحالات') : sel('label', labelNames, O.label, 'كل أسباب الرفض') + sel('kind', DK, O.kind, 'كل أنواع القرارات') + sel('path', FP, O.path, 'كل مسارات الإصلاح') + sel('queued', { yes: 'في قائمة الإصلاح', no: 'ليست في القائمة' }, O.queued, 'الكل')}</div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(O.picked.size)}</b><button data-act="all">تحديد كل النتائج (${n(list.length)})</button><button data-act="none">إلغاء التحديد</button>${isNew() ? '' : '<button data-act="preview">معاينة إصلاح التكرار</button><button data-act="apply">تنفيذ الإصلاح</button><button data-act="cancel">إزالة من القائمة</button>'}<button data-act="export">تصدير المحدد</button></div>
+      ${tbl([`<input type="checkbox" data-pageall ${rows.length && rows.every(r => O.picked.has(r.receipt_id)) ? 'checked' : ''}>`, 'الفاتورة', 'القرار', 'المريض', 'القيمة', 'نوع الرفض', ...(isNew() ? ['الحالة'] : ['كل الأسباب بالملاحظة', 'نوع القرار', 'الإجراء']), 'آخر سبب رفض'], rows.map(r => tr([`<input type="checkbox" data-pick="${esc(r.receipt_id)}" ${O.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-open="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.patient_name), n(r.bill_value), `<b>${esc(names()[r.refusal_type] || r.refusal_type)}</b>`, ...(isNew() ? [badge(r.state)] : [r.labels.map(l => esc(OL[l] || l)).join('، '), `<span title="${esc(r.decree_text || '')}">${esc(DK[r.decree_kind])}</span>`, esc(queueText(r))]), esc(r.latest_note)])))}
       <div class="rb-tools"><button data-old="-1" ${S.page ? '' : 'disabled'}>السابق</button><span>${n(list.length)} نتيجة · صفحة ${S.page + 1}</span><button data-old="1" ${(S.page + 1) * S.size < list.length ? '' : 'disabled'}>التالي</button></div></div>`;
   }
   const redraw = () => { $('rbBody').innerHTML = oldHtml(); };
   async function loadOld(account = O.account) {
     if (account !== O.account) Object.assign(O, { account, state: '', type: '', label: '', kind: '', path: '', queued: '', picked: new Set() });
-    if (account === 'old') O.rows = await every('rbrm_old?select=*&order=receipt_id');
+    if (account === 'old') {
+      O.rows = await every('rbrm_old?select=*&order=receipt_id');
+      O.queue = Object.fromEntries((await every('rbrm_fix_log?select=receipt_id,message&status=eq.QUEUED&order=id')).map(x => [x.receipt_id, x]));
+      O.run = await lastRun();
+    }
     else O.rows = (await every(`rbrm_bills?select=receipt_id,decree_number,national_id,state,latest_note,category:site->>category,value:site->>value,patient_name:site->>patient_name&or=(site->>account.is.null,site->>account.eq.new)&state=not.in.(${DONE})&order=receipt_id`))
       .map(r => ({ ...r, bill_value: Number(r.value || 0), labels: [], refusal_type: newType(r.category, r.latest_note) })); const ids = new Set(O.rows.map(r => r.receipt_id)); O.picked = new Set([...O.picked].filter(i => ids.has(i))); }
+  const FN = API.replace('rest/v1/', 'functions/v1/trigger-rbrm-run');
+  const RS = { requested: 'في انتظار البدء', running: 'جار التنفيذ', done: 'اكتمل', error: 'توقف بخطأ' };
+  const active = x => x && (x.status === 'requested' || x.status === 'running');
+  const lastRun = async () => { try { return (await get('rbrm_runs?select=*&order=id.desc&limit=1'))[0]; } catch (e) { return null; } };
+  const queueText = r => { const q = O.queue?.[r.receipt_id]; if (!q) return r.last_action_status === 'QUEUED' ? '—' : FS[r.last_action_status] || '—';
+    const m = String(q.message || ''); return !m ? 'بانتظار المعاينة' : m.startsWith('DRY_RUN_WOULD_FIX') ? 'جاهز للتنفيذ' : m; };
+  function runHtml() {
+    const x = O.run; if (!x) return '';
+    return `<div class="rb-panel"><b>آخر تشغيل: ${x.mode === 'apply' ? 'تنفيذ' : 'معاينة'} · ${RS[x.status]}</b> ${n(x.processed)} من ${n(x.total)} ${bar(x.total ? x.processed / x.total * 100 : 0, x.status === 'error' ? '#dc2626' : '#16a34a')}<small>${Object.entries(x.stats || {}).map(([k, v]) => `${esc(k)}: ${n(v)}`).join(' · ')} ${x.error ? esc(x.error) : ''}</small></div>`;
+  }
+  /* live tracking while a run is active */
+  let timer = null;
+  function watchRun() {
+    clearTimeout(timer); if (!active(O.run)) return;
+    timer = setTimeout(async () => {
+      try {
+        if (!$(SEC) || S.tab !== 'old') return;
+        const x = await lastRun(); if (!x) return watchRun();
+        O.run = x; if (!active(x)) await loadOld('old');
+        redraw(); watchRun();
+      } catch (e) { watchRun(); }
+    }, 6000);
+  }
   async function oldAction(act) {
     const chosen = O.rows.filter(r => O.picked.has(r.receipt_id));
     if (act === 'all') { shown().forEach(r => O.picked.add(r.receipt_id)); return redraw(); }
     if (act === 'none') { O.picked.clear(); return redraw(); }
     if (!chosen.length) return alert('لم يتم تحديد أي فاتورة');
     if (act === 'export') return save(chosen.map(r => ({ receipt_id: r.receipt_id, decree_number: r.decree_number, national_id: r.national_id, patient_name: r.patient_name, bill_value: r.bill_value, last_reason: r.latest_note, refusal_type: names()[r.refusal_type] || r.refusal_type, categories: r.labels.map(l => OL[l] || l).join(' | '), decree_kind: DK[r.decree_kind], decree_text: r.decree_text })), `${O.account}_refusals_selected.xlsx`);
-    if (act === 'queue') {
-      const add = chosen.filter(r => isDup(r) && r.last_action_status !== 'QUEUED');
-      if (!add.length) return alert('لا يوجد ضمن المحدد فواتير بتحليل مكرر غير مضافة');
-      if (!confirm(`إضافة ${add.length} فاتورة لقائمة إصلاح التكرار؟ (${chosen.length - add.length} لا تنطبق). لا يتم تعديل الموقع الآن.`)) return;
-      const batch = crypto.randomUUID();
-      for (let i = 0; i < add.length; i += 500) await api('rbrm_fix_log', { method: 'POST', body: JSON.stringify(add.slice(i, i + 500).map(r => ({ batch_id: batch, receipt_id: r.receipt_id, decree_number: r.decree_number, action: 'DEDUPE_LABS', note_before: r.latest_note, value_before: r.bill_value }))) });
+    if (act === 'preview' || act === 'apply') {
+      const list = chosen.filter(r => act === 'preview' ? isDup(r) : String(O.queue[r.receipt_id]?.message || '').startsWith('DRY_RUN_WOULD_FIX'));
+      if (!list.length) return alert(act === 'preview' ? 'لا يوجد ضمن المحدد فواتير بتحليل مكرر' : 'لا توجد ضمن المحدد فواتير لها معاينة ناجحة');
+      if (list.length > 500) return alert('الحد الأقصى 500 فاتورة في المرة الواحدة');
+      if (act === 'apply' && !confirm(`سيتم تعديل ${list.length} فاتورة على موقع المجالس الطبية فعلياً. هل راجعت المعاينة؟`)) return;
+      const res = await fetch(FN, { method: 'POST', headers: { ...w.getHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: act, receipts: list.map(r => r.receipt_id) }) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) alert(out.error || `HTTP ${res.status}`);
     }
     if (act === 'cancel') {
       const ids = chosen.filter(r => r.last_action_status === 'QUEUED').map(r => r.receipt_id);
       if (!ids.length || !confirm(`إزالة ${ids.length} فاتورة من القائمة؟`)) return;
       for (let i = 0; i < ids.length; i += 200) await api(`rbrm_fix_log?status=eq.QUEUED&receipt_id=in.(${ids.slice(i, i + 200).join(',')})`, { method: 'PATCH', body: '{"status":"CANCELLED"}' });
     }
-    await loadOld(); redraw();
+    await loadOld(); redraw(); watchRun();
   }
   function oldEvents(root) {
     root.addEventListener('change', e => {
@@ -136,11 +165,11 @@
     return `<div class="rb-panel">${kv({ ...Object.fromEntries(Object.entries(FS).map(([k, v]) => [v, n(count(k))])), 'فرق قيمة الفواتير المنفذة': n(done.reduce((s, x) => s + diff(x), 0)) })}
       <div class="rb-tools" style="margin:8px 0">${sel('hstatus', FS, H.status, 'كل الحالات')}${sel('hsort', Object.fromEntries(Object.entries(HS).map(([k, v]) => [k, v[0]])), H.sort, 'ترتيب')}<button data-hexport>تصدير</button></div>
       ${tbl(['الفاتورة', 'القرار', 'الحالة', 'قبل', 'بعد', 'الوقت', 'النتيجة', 'التفاصيل'], list.slice(0, 500).map(x => tr([esc(x.receipt_id), esc(x.decree_number), esc(FS[x.status] || x.status), x.value_before == null ? '—' : n(x.value_before), x.value_after == null ? '—' : n(x.value_after), esc(new Date(x.done_at || x.queued_at).toLocaleString('en-GB')), esc(x.message),
-        `<details><summary>عرض</summary>${(x.changes || []).map(c => `<div class="rb-note">${esc(c.Action)} · ${esc(c.Status)} · ${esc(c.Item)}<br>قبل: ${esc(c.Before)}<br>بعد: ${esc(c.After)}<br>${esc(c.Detail)}</div>`).join('')}${linesHtml('البنود قبل', x.lines_before)}${linesHtml('البنود بعد', x.lines_after)}</details>`])))}</div>`;
+        `<details><summary>عرض</summary>${x.status === 'QUEUED' && x.preview ? '<b>معاينة (لم ينفذ بعد)</b>' : ''}${(x.changes || x.preview?.changes || []).map(c => `<div class="rb-note">${esc(c.Action)} · ${esc(c.Status)} · ${esc(c.Item)}<br>قبل: ${esc(c.Before)}<br>بعد: ${esc(c.After)}<br>${esc(c.Detail)}</div>`).join('')}${linesHtml('البنود قبل', x.lines_before || x.preview?.lines)}${linesHtml('البنود بعد', x.lines_after)}</details>`])))}</div>`;
   }
   const VIEWS = {
     async history() { H.rows = await every('rbrm_fix_log?select=*&order=id.desc'); return historyHtml(); },
-    async old() { await loadOld('old'); return oldHtml(); },
+    async old() { await loadOld('old'); watchRun(); return oldHtml(); },
     async new() { await loadOld('new'); return oldHtml(); },
     done: () => VIEWS.bills(),
     async reasons() {
