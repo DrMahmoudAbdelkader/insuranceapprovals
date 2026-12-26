@@ -42,7 +42,65 @@
     $('rbHead').innerHTML = `<h2>${TITLE}</h2><div>${n(total)} فاتورة · قيمة البنود ${n(sum('value_2023'))} · بعد التسعير ${n(sum('value_2017'))} · الفرق ${n(sum('reduction'))}</div>${bar(done / total * 100, '#4ade80')}<small>أعيد إرسالها أو اعتمدت: ${n(done)} من ${n(total)}</small>`;
     $('rbCards').innerHTML = Object.entries(ST).map(([k, [label, c]]) => { const r = rows.find(x => x.state === k) || {}; return `<div class="rb-card ${S.state === k ? 'on' : ''}" data-state="${k}" style="--c:${c}">${label}<b>${n(r.bills)}</b><small>الفرق ${n(r.reduction)}</small>${bar(r.bills / total * 100, c)}</div>`; }).join('');
   }
+  /* ───── old account: refusal categories, tick boxes, fix queue ───── */
+  const OL = { DUP_LAB: 'تحليل مكرر', DUP_HIV: 'إيدز مكرر', DUP_OTHER: 'تكرار غير معملي', ALREADY_BILLED: 'سبق المحاسبة', LAB_RESULTS: 'نتائج التحاليل', MISSING_SUPPORTIVE: 'العلاج التدعيمي', MISSING_MAIN: 'العلاج الأساسي', MISSING_TREATMENT: 'علاج غير محدد', DECREE_SCOPE: 'منطوق القرار', REASON_REQUIRED: 'مطلوب سبب', PROTOCOL_CHANGE: 'تغيير البروتوكول', AFTER_DEATH: 'بعد الوفاة', DECREE_PERIOD: 'مدة القرار', SUPPLIES_STATEMENT: 'بيان المستلزمات', RADIOLOGY_REPORT: 'تقرير أشعة', PRINT_SIGNATURE: 'طباعة وتوقيع', OTHER: 'أخرى' };
+  const DK = { MAJOR_TREATMENT: 'علاج رئيسي (كيماوي/موجه/هرموني)', SUPPORTIVE: 'تدعيمي', SUPPORTIVE_AND_BLOOD: 'تدعيمي + دم', BLOOD: 'دم', OTHER_PLAN: 'أخرى', NO_TEXT: 'نص القرار غير متوفر' };
+  const FP = { DEDUPE_ONLY: 'تكرار فقط', DEDUPE_PLUS_OTHER: 'تكرار + أسباب أخرى', OTHER_WORK: 'بدون تكرار تحاليل' };
+  const O = { label: '', kind: '', path: '', queued: '', rows: [], picked: new Set() };
+  const isDup = r => r.labels.includes('DUP_LAB') || r.labels.includes('DUP_HIV');
+  const shown = () => O.rows.filter(r => (!O.label || r.labels.includes(O.label)) && (!O.kind || r.decree_kind === O.kind) && (!O.path || r.fix_path === O.path)
+    && (!O.queued || (O.queued === 'yes') === (r.last_action_status === 'QUEUED')) && (!S.q || [r.receipt_id, r.decree_number, r.national_id].includes(S.q)) && (!S.min || Number(r.bill_value) >= Number(S.min)));
+  const pageRows = () => shown().slice(S.page * S.size, (S.page + 1) * S.size);
+  const sel = (id, map, cur, all) => `<select data-of="${id}"><option value="">${all}</option>${Object.entries(map).map(([k, v]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
+  function oldHtml() {
+    const list = shown(), rows = pageRows(), count = {};
+    O.rows.forEach(r => r.labels.forEach(l => count[l] = (count[l] || 0) + 1));
+    const names = Object.fromEntries(Object.entries(OL).filter(([k]) => count[k]).sort((a, b) => count[b[0]] - count[a[0]]).map(([k, v]) => [k, `${v} (${n(count[k])})`]));
+    return `<div class="rb-panel"><div class="rb-tools">${sel('label', names, O.label, 'كل أسباب الرفض')}${sel('kind', DK, O.kind, 'كل أنواع القرارات')}${sel('path', FP, O.path, 'كل مسارات الإصلاح')}${sel('queued', { yes: 'في قائمة الإصلاح', no: 'ليست في القائمة' }, O.queued, 'الكل')}</div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(O.picked.size)}</b><button data-act="all">تحديد كل النتائج (${n(list.length)})</button><button data-act="none">إلغاء التحديد</button><button data-act="queue">إضافة لقائمة إصلاح التكرار</button><button data-act="cancel">إزالة من القائمة</button><button data-act="export">تصدير المحدد</button></div>
+      ${tbl([`<input type="checkbox" data-pageall ${rows.length && rows.every(r => O.picked.has(r.receipt_id)) ? 'checked' : ''}>`, 'الفاتورة', 'القرار', 'المريض', 'القيمة', 'التصنيف', 'نوع القرار', 'الإجراء', 'سبب الرفض'], rows.map(r => tr([`<input type="checkbox" data-pick="${esc(r.receipt_id)}" ${O.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-open="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.patient_name), n(r.bill_value), r.labels.map(l => esc(OL[l] || l)).join('، '), `<span title="${esc(r.decree_text || '')}">${esc(DK[r.decree_kind])}</span>`, esc(r.last_action_status || '—'), esc(r.latest_note)])))}
+      <div class="rb-tools"><button data-old="-1" ${S.page ? '' : 'disabled'}>السابق</button><span>${n(list.length)} نتيجة · صفحة ${S.page + 1}</span><button data-old="1" ${(S.page + 1) * S.size < list.length ? '' : 'disabled'}>التالي</button></div></div>`;
+  }
+  const redraw = () => { $('rbBody').innerHTML = oldHtml(); };
+  async function loadOld() { O.rows = await every('rbrm_old?select=*&order=receipt_id'); const ids = new Set(O.rows.map(r => r.receipt_id)); O.picked = new Set([...O.picked].filter(i => ids.has(i))); }
+  async function oldAction(act) {
+    const chosen = O.rows.filter(r => O.picked.has(r.receipt_id));
+    if (act === 'all') { shown().forEach(r => O.picked.add(r.receipt_id)); return redraw(); }
+    if (act === 'none') { O.picked.clear(); return redraw(); }
+    if (!chosen.length) return alert('لم يتم تحديد أي فاتورة');
+    if (act === 'export') return save(chosen.map(r => ({ receipt_id: r.receipt_id, decree_number: r.decree_number, national_id: r.national_id, patient_name: r.patient_name, bill_value: r.bill_value, last_reason: r.latest_note, categories: r.labels.map(l => OL[l] || l).join(' | '), decree_kind: DK[r.decree_kind], decree_text: r.decree_text })), 'old_refusals_selected.xlsx');
+    if (act === 'queue') {
+      const add = chosen.filter(r => isDup(r) && r.last_action_status !== 'QUEUED');
+      if (!add.length) return alert('لا يوجد ضمن المحدد فواتير بتحليل مكرر غير مضافة');
+      if (!confirm(`إضافة ${add.length} فاتورة لقائمة إصلاح التكرار؟ (${chosen.length - add.length} لا تنطبق). لا يتم تعديل الموقع الآن.`)) return;
+      const batch = crypto.randomUUID();
+      for (let i = 0; i < add.length; i += 500) await api('rbrm_fix_log', { method: 'POST', body: JSON.stringify(add.slice(i, i + 500).map(r => ({ batch_id: batch, receipt_id: r.receipt_id, decree_number: r.decree_number, action: 'DEDUPE_LABS', note_before: r.latest_note, value_before: r.bill_value }))) });
+    }
+    if (act === 'cancel') {
+      const ids = chosen.filter(r => r.last_action_status === 'QUEUED').map(r => r.receipt_id);
+      if (!ids.length || !confirm(`إزالة ${ids.length} فاتورة من القائمة؟`)) return;
+      for (let i = 0; i < ids.length; i += 200) await api(`rbrm_fix_log?status=eq.QUEUED&receipt_id=in.(${ids.slice(i, i + 200).join(',')})`, { method: 'PATCH', body: '{"status":"CANCELLED"}' });
+    }
+    await loadOld(); redraw();
+  }
+  function oldEvents(root) {
+    root.addEventListener('change', e => {
+      if (S.tab !== 'old') return; const x = e.target.dataset;
+      if (x.of) { O[x.of] = e.target.value; S.page = 0; }
+      else if (x.pick) { e.target.checked ? O.picked.add(x.pick) : O.picked.delete(x.pick); }
+      else if (x.pageall !== undefined) pageRows().forEach(r => e.target.checked ? O.picked.add(r.receipt_id) : O.picked.delete(r.receipt_id));
+      else return;
+      redraw();
+    });
+    root.addEventListener('click', e => {
+      if (S.tab !== 'old') return; const x = e.target.dataset;
+      if (x.act) oldAction(x.act).catch(err => alert(err.message));
+      else if (x.old) { S.page += Number(x.old); redraw(); }
+      else if (x.open) { e.preventDefault(); detail(x.open).catch(fail); }
+    });
+  }
   const VIEWS = {
+    async old() { await loadOld(); return oldHtml(); },
     async reasons() {
       const g = {};
       for (const b of await every('rbrm_bills?select=receipt_id,state,reduction,account:site->>account,category:site->>category,invoice:site->>value&order=receipt_id')) {
@@ -120,7 +178,7 @@
     <select id="rbAcc"><option value="">كل الحسابات</option><option value="new">الحساب الجديد</option><option value="old">الحساب القديم</option></select>
     <select id="rbSize">${[25, 50, 100, 500].map(x => `<option ${x === S.size ? 'selected' : ''}>${x}</option>`).join('')}</select>
     <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', old: 'مرفوضات الحساب القديم', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     sec.firstChild.onclick = e => {
       const t = e.target.closest('[data-cat],[data-state],[data-tab],[data-sort],[data-page],[data-id]'); if (!t) return; const x = t.dataset;
@@ -138,6 +196,7 @@
     $('rbAcc').value = S.account; $('rbAcc').onchange = e => set({ account: e.target.value, tab: 'bills' });
     $('rbRefresh').onclick = go;
     if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); }
+    oldEvents(sec.firstChild);
     go();
   }
   w.loadRefusedRepricing = open; w.refusedRepricingReady = true;
