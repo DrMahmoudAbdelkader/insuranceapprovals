@@ -63,13 +63,18 @@
  *   Dry-run first (nothing written), then saved with emr_apply_patients_export(); scan rows saved earlier that had no national
  *   id get it and are re-linked. Needs 02_emr_scan_mapping.sql.
  *
- * (older) HIS SCAN FILE (radiology-portal-results-*.xlsx, "Patient results release → Radiology" export of the new HIS):
+ * SECOND SCAN FORMAT, accepted beside the worklist: PORTAL RESULTS (radiology-portal-results-*.xlsx, "Patient results release → Radiology" export of the new HIS):
  *   Ready (UTC) | Patient | File number (EMR code) | Visit | Test | Type | On portal | ...
  *   Read as RIS rows (source RIS, so the leakage engine needs no change): order_id = HIS|visit|ready, order date = Ready in
  *   Cairo time, modality derived from the test name. The national ID comes from the EMR code through the
  *   "H.I.S -APEXIS- System IDS" table (his_apexis_system_ids → patients.national_id), then the loaded patients file; rows are
  *   then linked to the patient by ext_autolink exactly like every other RIS row. Service names the catalog has never seen are
  *   counted and downloadable before saving; they are added to the catalog on save and priced in "Price lists".
+ *   A row with a Ready time has a result, so it is saved as COMPLETED (status_code 10) and the engine judges it like a
+ *   completed worklist scan. Rows saved earlier without a status are completed by uploading the file again.
+ *   The file has no order time, so its scan date is the Ready date.
+ *   SAME SCAN IN BOTH FORMATS is saved once: same EMR number + same service, ready 0..14 days after ordered, one to one.
+ *   The row saved first is kept; a saved worklist order that the portal file shows as ready is marked Completed.
  *
  * DUPLICATES ARE REJECTED, NOT UPDATED. For every source a row is a duplicate when it is
  * already in the file OR already in the database:
@@ -248,11 +253,11 @@
     //   modality   = derived from the service name (same keyword rules as Extract_HIS_Radiology_Scans.py)
     const HIS_MODALITY_RULES = [
         [/breast.*(ultra|sono)|(ultra|sono).*breast|سونار.*(ثدي|الثدي)|موجات.*ثدى/, 'US-Breast-GRI'],
-        [/mammo|ماموجراف/, 'Mammo-GRI'],
+        [/mamm?o|ماموجراف/, 'Mammo-GRI'],
         [/\bct\b|computed|مقطعي/, 'CT-GRI'],
         [/\bmri\b|\bmra\b|\bmr\b|رنين/, 'MRI-GRI'],
         [/echo|ايكو|إيكو/, 'Echo-GRI'],
-        [/ultra\s*sound|sonar|\busg?\b|doppler|دوبلر|سونار|موجات/, 'US-GRI'],
+        [/ultra\s*sound|sonar|\busg?\b|^usk|doppler|دوبلر|سونار|موجات/, 'US-GRI'],
         [/x-?ray|radiograph|chest pa|اشعه عاديه|أشعة عادية/, 'XRAY-GRI'],
     ];
     function deriveModality(service) { const s = String(service || '').toLowerCase(); const m = HIS_MODALITY_RULES.find(([re]) => re.test(s)); return m ? m[1] : null; }
@@ -341,9 +346,11 @@
     }
 
     function parseRis(rows, codeMap) {
-        const lines = [], seen = new Set(), dupRows = [], missing = new Map(); let skipped = 0, dupInFile = 0, viaMap = 0, portalRows = 0;
+        const lines = [], seen = new Set(), dupRows = [], missing = new Map(); let skipped = 0, dupInFile = 0, viaMap = 0, portalRows = 0, notImaging = 0;
         for (const r of rows) {
             const isPortal = pick(r, ['Ready']) !== undefined && pick(r, ['File number', 'FileNumber']) !== undefined;
+            const type = isPortal ? clean(pick(r, ['Type'])) : '';
+            if (type && !/^(imaging|radiology)$/i.test(type)) { skipped++; notImaging++; continue; }
             const visitNo = isPortal ? clean(pick(r, ['Visit'])) : '';
             const readyIso = isPortal ? readyUtcIso(pick(r, ['Ready'])) : null;
             let orderId = clean(pick(r, ['Order ID', 'OrderID']));
@@ -377,7 +384,8 @@
                 national_id_raw: nid,
                 identity_type: /باسبورد|passport/i.test(idType) ? 'PASSPORT' : 'NID',
                 patient_class: toNum(pick(r, ['Patient Class'])),
-                status_code: toNum(pick(r, ['Status'])),
+                status_code: isPortal ? WL_STATUS_CODE.completed : toNum(pick(r, ['Status'])),
+                ...(isPortal ? { wl_status: WL_STATUS_NAME.completed, report_ready: true } : {}),
                 modality: clean(pick(r, ['Modality'])) || (isPortal ? deriveModality(service) : null),
                 payer: clean(pick(r, ['Provider / Payer', 'Provider Payer'])) || null,
                 performing_physician: clean(pick(r, ['Performing Physician'])) || null,
@@ -388,7 +396,8 @@
                 cancellation_reason: clean(pick(r, ['Cancellation Reason'])) || null,
             });
         }
-        return { lines, skipped, dupInFile, dupRows, viaMap, portalRows, missing: [...missing.values()].sort((a, b) => b.bills - a.bills) };
+        const issues = notImaging ? [`${notImaging} rows whose Type is not Imaging were skipped`] : [];
+        return { kind: portalRows ? 'PORTAL' : 'RIS', lines, skipped, dupInFile, dupRows, viaMap, portalRows, issues, missing: [...missing.values()].sort((a, b) => b.bills - a.bills) };
     }
 
     /**
@@ -918,6 +927,34 @@
     }
     const pharmDbKey = (code, ts, value) => `${code}|${ts}|${(Math.round(Number(value) * 100) / 100).toFixed(2)}`;
 
+    // The same scan can arrive as a worklist row (dated when ordered) and as a portal row (dated when the result was
+    // ready). Their order ids differ, so without this it would be saved twice and expected to have two revenue entries.
+    const TWIN_MAX_DAYS = 14;
+    const svcKey = (v) => clean(v).toLowerCase().replace(/^\[[^\]]*\]\s*/, '');
+    const shiftDay = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+    /** lines = file rows not yet saved under their own id. Returns Map(line → saved row of the OTHER format), one to one. */
+    function findTwins(lines, saved, kind) {
+        const portalFile = kind === 'PORTAL', otherPrefix = portalFile ? 'WL|' : 'HIS|';
+        const pool = new Map(), out = new Map();
+        saved.forEach(x => {
+            if (!String(x.order_id).startsWith(otherPrefix) || x.status_code === 20) return;
+            const k = clean(x.ris_patient_code).toUpperCase() + '|' + svcKey(x.service);
+            (pool.get(k) || pool.set(k, []).get(k)).push(x);
+        });
+        const t = (v) => Date.parse(String(v).slice(0, 19) + 'Z');
+        [...lines].sort((a, b) => t(a.order_ts) - t(b.order_ts)).forEach(l => {
+            if (l.status_code === 20) return;
+            const list = pool.get(l.ris_patient_code.toUpperCase() + '|' + svcKey(l.service)) || [];
+            let best = -1, bestGap = Infinity;
+            list.forEach((x, i) => {
+                const gap = ((portalFile ? t(l.order_ts) - t(x.order_ts) : t(x.order_ts) - t(l.order_ts))) / 86400000;
+                if (gap >= 0 && gap <= TWIN_MAX_DAYS && gap < bestGap) { best = i; bestGap = gap; }
+            });
+            if (best >= 0) out.set(l, list.splice(best, 1)[0]);
+        });
+        return out;
+    }
+
     /**
      * Splits the parsed file into rows that are NEW and rows already in the database.
      * It reads what the database holds for the file's period and compares the business fields
@@ -941,12 +978,19 @@
                 const have = new Set((await fetchAll(`lab_visits?select=request_id&${rng('request_ts')}&order=request_id.asc`)).map(x => String(x.request_id)));
                 res = { fresh: parsed.visits.filter(v => !have.has(String(v.request_id))), dups: parsed.visits.filter(v => have.has(String(v.request_id))) };
             } else if (src === 'RIS') {
-                const saved = await fetchAll(`ris_order_lines?select=order_id,service,status_code,wl_status,wl_approval,report_ready&${rng('order_ts')}&order=order_id.asc,service.asc`);
-                const have = new Set(saved.map(x => x.order_id + '|' + x.service));
-                res = { fresh: parsed.lines.filter(l => !have.has(l.order_id + '|' + l.service)), dups: parsed.lines.filter(l => have.has(l.order_id + '|' + l.service)) };
+                const wide = `order_ts=gte.${shiftDay(from, -TWIN_MAX_DAYS)}T00:00:00&order_ts=lte.${shiftDay(to, TWIN_MAX_DAYS)}T23:59:59`;
+                const saved = await fetchAll(`ris_order_lines?select=order_id,service,ris_patient_code,order_ts,status_code,wl_status,wl_approval,report_ready&${wide}&order=order_id.asc,service.asc`);
+                const cur = new Map(saved.map(x => [x.order_id + '|' + x.service, x]));
+                const exact = (l) => cur.has(l.order_id + '|' + l.service);
+                const twins = parsed.kind === 'WL' || parsed.kind === 'PORTAL' ? findTwins(parsed.lines.filter(l => !exact(l)), saved, parsed.kind) : new Map();
+                res = { fresh: parsed.lines.filter(l => !exact(l) && !twins.has(l)), dups: parsed.lines.filter(l => exact(l) || twins.has(l)), crossDup: twins.size };
                 if (parsed.kind === 'WL') {   // saved orders whose status moved on since the last upload
-                    const cur = new Map(saved.map(x => [x.order_id + '|' + x.service, x]));
                     res.statusChanged = res.dups.filter(l => { const c = cur.get(l.order_id + '|' + l.service); return c && (c.status_code !== l.status_code || c.wl_status !== l.wl_status || c.wl_approval !== l.wl_approval || c.report_ready !== l.report_ready); }).length;
+                }
+                if (parsed.kind === 'PORTAL') {   // saved rows (either format) that now have a ready result but are not Completed
+                    res.toComplete = res.dups.map(l => cur.get(l.order_id + '|' + l.service) || twins.get(l))
+                        .filter(c => c && c.status_code !== 10 && c.status_code !== 15 && c.status_code !== 20)
+                        .map(c => ({ order_id: c.order_id, service: c.service, status_code: 10, wl_status: WL_STATUS_NAME.completed, wl_approval: c.wl_approval, report_ready: true }));
                 }
                 // Service names the catalog has never seen (the HIS names services differently from the old RIS): they get added
                 // to the catalog on save and then need a price per financial category (Price lists tab).
@@ -1057,6 +1101,10 @@
         if (_source === 'EMR') return commitEmr();
         if (_source === 'PHARM' && !_pharmacy) { _msg = { type: 'error', text: 'Choose which pharmacy this file belongs to.' }; return render(); }
         if (!_check) { _msg = { type: 'warn', text: 'Still checking the database for duplicates. Press Save again in a moment.' }; return render(); }
+        if (!_check.ok && _source === 'RIS') {
+            _msg = { type: 'error', text: 'Could not check which scans are already saved (' + _check.msg + '). Saving is blocked so the same scan is not saved twice. Reload the page and upload the file again.' };
+            return render();
+        }
         if (!_check.ok && _source === 'PHARM') {
             _msg = { type: 'error', text: 'Could not check which pharmacy bills are already saved (' + _check.msg + '). Saving is blocked so nothing is duplicated. Reload the page and upload the file again.' };
             return render();
@@ -1102,6 +1150,12 @@
                     refreshed += Number(rr.data) || 0;
                 }
             }
+            let completed = 0;
+            const toComplete = (_source === 'RIS' && _check.toComplete) || [];
+            for (let i = 0; i < toComplete.length; i += 1500) {
+                const rr = await axios.post(`${SUPABASE_URL}/rest/v1/rpc/ris_worklist_refresh`, { p_rows: toComplete.slice(i, i + 1500) }, { headers: headers({ 'Content-Type': 'application/json' }) });
+                completed += Number(rr.data) || 0;
+            }
             const savedValue = _source === 'PHARM' ? inserted.reduce((s, r) => s + (Number(r.total_value) || 0), 0) : null;
 
             let res = {};
@@ -1117,6 +1171,7 @@
             if (dbDup) parts.push(`${fmt(dbDup)} already in the database were rejected as duplicates.`);
             if (fileDup) parts.push(`${fmt(fileDup)} repeated inside the file were removed.`);
             if (_source === 'RIS' && _parsed && _parsed.kind === 'WL') parts.push(`${fmt(refreshed)} saved orders had their status refreshed.`);
+            if (toComplete.length) parts.push(`${fmt(completed)} of ${fmt(toComplete.length)} saved scans were marked Completed.${completed < toComplete.length ? ' Run complete_portal_scans.sql for the rest.' : ''}`);
             if (!inserted.length) parts.push('Nothing new to add.');
             else parts.push(`Still unlinked in this table: ${fmt(res.unlinked)}. Open "Review" to resolve them.`);
             if (!exact) parts.push('(Counts are from the file: this account cannot read the table back.)');
@@ -1801,7 +1856,7 @@
     window._ingDropped = (kind, f) => { if (!f) return; const fn = { map: window._ingMapFile, upload: window._ingFile, codemap: window._ingCodeMapFile, ref: window._ingRefFile, names: window._ingNamesFile, price: window._ingPriceFile, newpat: window._ingNewPatFile }[kind]; if (fn) fn(f); };
     const card = (label, value, sub, tone) => `<div class="ing-stat ${tone || ''}"><div class="ing-stat-l">${label}</div><div class="ing-stat-v">${value}</div>${sub ? `<div class="ing-stat-s">${sub}</div>` : ''}</div>`;
     const banner = (m) => !m ? '' : `<div class="ing-banner ${m.type === 'ok' ? 'ok' : m.type === 'warn' ? 'warn' : 'error'}">${ico(m.type === 'ok' ? 'check' : 'alert', 18)}<div>${esc(m.text)}</div></div>`;
-    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (HIS worklist)', PHARM: 'Pharmacy bills', EMR: 'Patients (EMR numbers)' };
+    const SRC_LABEL = { LAB: 'Lab + Pathology', RIS: 'Scan (HIS)', PHARM: 'Pharmacy bills', EMR: 'Patients (EMR numbers)' };
 
     function emrPreview(s, ck, warn) {
         const r = ck && ck.ok && ck.emr ? ck.emr : null;
@@ -1822,7 +1877,7 @@
     }
 
     function uploadView() {
-        const TILE = { LAB: ['flask', 'Lab + Pathology', 'G-Lab analysis export'], RIS: ['scan', 'Scan (HIS worklist)', 'radiology-worklist-*.xlsx'], PHARM: ['pill', 'Pharmacy bills', 'Store sales bills'], EMR: ['user', 'Patients · EMR numbers', 'patients-*.xlsx (MRN → national id)'] };
+        const TILE = { LAB: ['flask', 'Lab + Pathology', 'G-Lab analysis export'], RIS: ['scan', 'Scan (HIS)', 'radiology-worklist-*.xlsx or radiology-portal-results-*.xlsx'], PHARM: ['pill', 'Pharmacy bills', 'Store sales bills'], EMR: ['user', 'Patients · EMR numbers', 'patients-*.xlsx (MRN → national id)'] };
         const tabs = ['LAB', 'RIS', 'PHARM', 'EMR'].map(s => `<button class="ing-tile ${_source === s ? 'on' : ''}" onclick="_ingSource('${s}')"><span class="ing-tile-ico">${ico(TILE[s][0], 18)}</span><span><b>${TILE[s][1]}</b><span>${TILE[s][2]}</span></span></button>`).join('');
         const phSel = _source !== 'PHARM' ? '' : `
             <div class="ing-note" style="margin:0 0 14px"><div class="ing-row"><b>Which pharmacy is this file from?</b>
@@ -1830,14 +1885,14 @@
                 <option value="">Choose…</option>${PHARMACIES.map(p => `<option value="${p.key}" ${_pharmacy === p.key ? 'selected' : ''}>${p.label}</option>`).join('')}
             </select></div></div>`;
         const mapBox = (_source === 'LAB' || _source === 'EMR') ? '' : _source === 'RIS' ? `
-            <div class="ing-note" style="margin:0 0 14px"><b>Scan rows find their patient through the EMR number (MRN).</b> The mapping is the saved patients table of EMR numbers (${_hisMapInfo ? esc(_hisMapInfo) : 'loaded when you choose the file'}). New EMR numbers (new registrations) enter it when you upload the <b>Patients · EMR numbers</b> file: do that first, then the worklist.</div>` : `
+            <div class="ing-note" style="margin:0 0 14px"><b>Scan rows find their patient through the EMR number (MRN).</b> The mapping is the saved patients table of EMR numbers (${_hisMapInfo ? esc(_hisMapInfo) : 'loaded when you choose the file'}). New EMR numbers (new registrations) enter it when you upload the <b>Patients · EMR numbers</b> file: do that first, then the scan file.</div>` : `
             <div class="ing-note" style="margin:0 0 14px"><div class="ing-row" style="justify-content:space-between"><div style="max-width:640px"><b>${_source === 'RIS' ? 'Optional: HIS patients file (MRN + National ID)' : 'Optional: pharmacy code → national ID file'}</b><div>${_source === 'RIS' ? 'For EMR codes the H.I.S -APEXIS- System IDS table does not know yet.' : 'Not needed for codes already mapped in the Review tab: after saving, each bill is linked to its patient through those saved mappings. Use it only to add new codes. This box is not for the bills file.'} Kept in this browser.</div></div>
                 <div class="ing-row">${_codeMap.size ? `<span class="ing-badge ok">${fmt(_codeMap.size)} codes loaded</span><button class="ing-btn ing-btn-ghost ing-btn-sm" onclick="_ingCodeMapClear()">Clear</button>` : '<span class="ing-badge mute">none loaded</span>'}${fileBtn('codemap', _codeMap.size ? 'Replace file' : 'Choose file', '.xlsx,.xls', _busy)}</div></div>
                 ${_codeMapInfo ? `<div class="ing-dim" style="margin-top:8px">${esc(_codeMapInfo)}</div>` : ''}
                 ${_source === 'PHARM' ? `<div class="ing-row" style="justify-content:space-between;margin-top:10px;border-top:1px solid #e5e7eb;padding-top:10px"><div style="max-width:640px"><b>Pharmacy dispensing export (item-level) → code reference</b><div class="ing-dim">The file with Patient ID, National ID and Patient Name per dispensed item. Saves the pharmacy's own code → ID table so wrong saved links can be detected. Adds no bills.</div></div>${fileBtn('ref', 'Load reference file', '.xlsx,.xls', _busy || !canWrite())}</div>` : ''}
                 ${_source === 'PHARM' ? namesBox() : ''}
             </div>`;
-        const drop = dropzone('upload', _source === 'EMR' ? 'Drop the patients export here' : _source === 'RIS' ? 'Drop the radiology worklist here' : 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
+        const drop = dropzone('upload', _source === 'EMR' ? 'Drop the patients export here' : _source === 'RIS' ? 'Drop the radiology worklist or portal results here' : 'Drop the department file here', 'or click to browse · .xlsx or .xls', '.xlsx,.xls', _busy, 'upload');
         let preview = '';
         if (_summary) {
             const s = _summary, ck = _check;
@@ -1847,7 +1902,7 @@
                 const mismatch = labelKeys.some(l => { const p = PHARMACIES.find(p => p.hint.test(l)); return p && p.key !== _pharmacy; });
                 if (mismatch) warn = `<div class="rounded-lg px-4 py-3 text-sm mb-3 bg-amber-50 text-amber-800 border border-amber-200">The file's own store name says <b>${esc(labelKeys.join(', '))}</b>, but you chose <b>${esc(PHARMACIES.find(p => p.key === _pharmacy).label)}</b>. Your choice is what gets saved. Check it before saving.</div>`;
             }
-            if (ck && !ck.ok) warn += `<div class="rounded-lg px-4 py-3 text-sm mb-3 ${_source === 'PHARM' ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}">Could not check the database for duplicates (${esc(ck.msg)}). ${_source === 'PHARM' ? 'Saving is blocked: reload the page and upload the file again.' : 'The database will still reject rows it already has when you save.'}</div>`;
+            if (ck && !ck.ok) warn += `<div class="rounded-lg px-4 py-3 text-sm mb-3 ${_source === 'PHARM' ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}">Could not check the database for duplicates (${esc(ck.msg)}). ${_source === 'PHARM' || _source === 'RIS' ? 'Saving is blocked: reload the page and upload the file again.' : 'The database will still reject rows it already has when you save.'}</div>`;
             const money = (v) => s.total != null ? ` · EGP ${fmt2(v)}` : '';
             const newN = ck && ck.ok ? ck.fresh.length : null, dbN = ck && ck.ok ? ck.dups.length : null;
             const newVal = ck && ck.ok && s.total != null ? ck.fresh.reduce((t, b) => t + b.total_value, 0) : null;
@@ -1865,6 +1920,9 @@
             ${s.zeroRefunds ? `<div class="text-xs text-gray-600 mt-3">${fmt(s.zeroRefunds)} bills with value 0 are refunds and were ignored (listed in the download below).</div>` : ''}
             ${s.source === 'RIS' && s.wl ? `<div class="text-xs text-gray-600 mt-3">Worklist status · ${Object.entries(s.byStatus || {}).map(([k, v]) => `<b>${esc(k)}</b> ${fmt(v)}`).join(' · ')}. Visit type · ${Object.entries(s.byDept || {}).map(([k, v]) => `<b>${esc(k)}</b> ${fmt(v)}`).join(' · ')}.</div>
             ${ck && ck.ok && ck.statusChanged != null ? `<div class="text-xs mt-1 ${ck.statusChanged ? 'text-indigo-700' : 'text-gray-500'}"><b>${fmt(ck.statusChanged)}</b> orders already saved have a new status / approval / report-ready in this file; they are refreshed when you save (nothing is duplicated).</div>` : ''}` : ''}
+            ${s.source === 'RIS' && ck && ck.ok && ck.crossDup ? `<div class="text-xs text-indigo-700 mt-1"><b>${fmt(ck.crossDup)}</b> scans are already saved from the other HIS format (same EMR number and service, within ${TWIN_MAX_DAYS} days): they are not saved twice.</div>` : ''}
+            ${s.source === 'RIS' && ck && ck.ok && ck.toComplete && ck.toComplete.length ? `<div class="text-xs text-indigo-700 mt-1"><b>${fmt(ck.toComplete.length)}</b> saved scans have a ready result in this file and will be marked Completed.</div>` : ''}
+            ${s.source === 'RIS' && s.portalRows && !s.wl ? '<div class="text-xs text-gray-600 mt-3">Portal results: rows are saved as Completed. The file has no order time, so the scan date is the Ready date (Cairo).</div>' : ''}
             ${s.source === 'RIS' && s.portalRows ? `<div class="text-xs mt-3 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">${s.wl ? 'Worklist' : 'HIS scan file'}: ${fmt(s.portalRows)} rows. National ID found for <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} (EMR number → patient). ${_hisMapInfo ? esc(_hisMapInfo) : ''}${s.noId ? ` <b>${fmt(s.missingCodes)}</b> EMR numbers are not in the mapping yet (${fmt(s.noId)} rows): they are saved anyway and stay unlinked until the Patients · EMR numbers file containing them is uploaded (the page then fills their national id and links them). <button class="underline" onclick="_ingMissingCodesExport()">Download these EMR numbers</button>.` : ''}</div>` : ''}
             ${s.source === 'RIS' && ck && ck.ok && ck.newServices && ck.newServices.length ? `<div class="text-xs text-indigo-700 mt-2"><b>${fmt(ck.newServices.length)}</b> service names are new to the catalog (e.g. ${ck.newServices.slice(0, 3).map(x => esc(x.name)).join(' · ')}). They are added on save and need prices in <b>Price lists</b>. <button class="underline" onclick="_ingNewServicesExport()">Download the list</button></div>` : ''}
             ${s.source === 'PHARM' && Object.keys(s.stores || {}).length ? `<div class="text-xs mt-2 ${Object.keys(s.stores).length > 1 ? 'text-amber-700' : 'text-gray-600'}">Store column in the file: ${Object.entries(s.stores).map(([k, v]) => `<b>${esc(k)}</b> (${fmt(v.bills)} bills, EGP ${fmt(v.value)})`).join(' · ')}.${Object.keys(s.stores).length > 1 ? ' <b>More than one store is in this file but all of it will be saved as the pharmacy chosen above.</b> Split the file per store, or check that this is intended.' : ' Saved with each bill.'}</div>` : ''}
@@ -1877,7 +1935,7 @@
             ${s.skipped - (s.noCode || 0) > 0 ? `<div class="text-xs text-gray-500 mt-1">${fmt(s.skipped - (s.noCode || 0))} blank or unreadable rows skipped.</div>` : ''}
             ${s.issues.length ? `<div class="text-xs text-amber-700 mt-2">${s.issues.slice(0, 5).map(esc).join('<br>')}</div>` : ''}
             <div class="mt-4 flex gap-2 flex-wrap">
-                <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy || !ck ? 'disabled' : ''}>${_busy ? 'Saving…' : newN === 0 ? (s.wl && ck && ck.statusChanged ? 'Refresh statuses of saved orders' : 'Nothing new to save') : 'Save new rows to database'}</button>
+                <button class="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50" onclick="_ingCommit()" ${_busy || !ck ? 'disabled' : ''}>${_busy ? 'Saving…' : newN === 0 ? ((s.wl && ck && ck.statusChanged) || (ck && ck.toComplete && ck.toComplete.length) ? 'Refresh statuses of saved orders' : 'Nothing new to save') : 'Save new rows to database'}</button>
                 <button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingCancel()">Cancel</button>
                 ${rejN ? `<button class="px-4 py-2 rounded-lg bg-gray-100 text-sm" onclick="_ingRejectedExport()">Download rejected rows (${fmt(rejN)})</button>` : ''}
             </div>`;
