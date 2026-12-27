@@ -2904,6 +2904,10 @@
             const rows = [], stayLines = mine.filter(x => x.kind && x.i.stay_from);
             rows.push({ name: 'الإقامة — Stay', t: stayLines[0]?.t, sub: U.round2(stayLines.reduce((s, x) => s + U.num(x.i.total), 0)) });
             const rest = mine.filter(x => !(x.kind && x.i.stay_from));
+            const extra = {}; rest.filter(x => canonType(x.t.type_name) === 'رسوم اقامه' && !x.i.fee).forEach(x => { const n = String(x.i.item_name || '').replace(/\s*\(صنف آخر.*?\)/, '').trim(); (extra[n] = extra[n] || []).push(x); });
+            Object.keys(extra).forEach(n => rows.push({ name: n, t: extra[n][0].t, sub: U.round2(extra[n].reduce((s, x) => s + U.num(x.i.total), 0)) }));
+            let cum = 0;                              // the stay rows share ONE category discount: round on the running total so they add up to the final invoice
+            rows.forEach(r => { if (!(r.t && r.t.isDiscounted)) return; const prev = U.round2(cum * _pct / 100); cum = U.round2(cum + r.sub); r.disc = U.round2(U.round2(cum * _pct / 100) - prev); });
             const seen = new Set();
             CANON_ORDER.filter(c => c !== 'رسوم اقامه' && c !== 'O.R').forEach(c => { seen.add(c); const xs = rest.filter(x => canonType(x.t.type_name) === c && !x.i.fee); rows.push({ name: c, t: xs[0]?.t, sub: U.round2(xs.reduce((s, x) => s + U.num(x.i.total), 0)), tn: c }); });
             const other = {}; rest.forEach(x => { const c = canonType(x.t.type_name); if (!seen.has(c) && c !== 'رسوم اقامه' && !x.i.fee) (other[c] = other[c] || []).push(x); });
@@ -2921,7 +2925,7 @@
     function stayBillHtml(approval, logoUrl, claimNumber, now, b) {
         let before = 0, after = 0;
         const body = b.rows.map((r, n) => {
-            const disc = r.t && r.t.isDiscounted && r.sub ? U.round2(r.sub * _pct / 100) : 0, net = U.round2(r.sub - disc);
+            const disc = r.disc != null ? r.disc : (r.t && r.t.isDiscounted && r.sub ? U.round2(r.sub * _pct / 100) : 0), net = U.round2(r.sub - disc);
             before = U.round2(before + r.sub); after = U.round2(after + net);
             const td = (v, al) => `<td style="padding:5px 8px;text-align:${al || 'center'};border-bottom:1px solid #e2e8f0">${v}</td>`;
             return `<tr style="background:${n % 2 ? '#fff' : '#f8fafc'}">${td(esc(r.name), 'right')}${td(r.sub ? fmt(r.sub) : '')}${td(disc ? fmt(disc) : (r.sub ? '-' : ''))}${td(r.sub ? fmt(net) : '')}</tr>`;
@@ -3048,7 +3052,7 @@
         ['antiemetic', /ondametic|ondansetron|danset|danasetron|ondalenz|rotadansetron|granitryl|em ex|granisetron|palono|emegrand|palotech|emend|aprepitant|vomifraton|primperan|metoclop|motilium|domperidon/],   // 5-HT3 / NK1 antagonists, metoclopramide, domperidone
         ['analgesic', /adwiflam|anti-cox|celecoxib|diclac|dolphin|olfen|diclofenac|declophen|medexaflam|amadol|tramadol|fentanyl|fentadure|nalfin|nalufine|nalbuphin|sunny morph|morphin|paracetamol|cetal|pentamol|paracpimol|rotapyrtic|medalgesic|ibuprofen|adolor|ketorol|brufen|alphintern|xolamol|oplex|ibuprofin|sunnymorph/],   // analgesics, NSAIDs, opioids
         ['antifungal', /ambisome|conazoglob|fluconazol|unifungi|fungican|trefluc|ergoconazol|fungilimit|vfend|voricon|ecalta|candistan|micona|terbin|lamifen|nystatin|itracon|miconaz|naviluca/],   // antifungals
-        ['antiviral', /aciclovir|acyclovir|aciglotir|acivirax|zovirax|virustat|valcyte|valganciclovir|ganciclovir|gavir|exosirylic/],   // antivirals
+        ['antiviral', /aciclovir|acyclovir|aciglotir|acivirax|zovirax|virustat|valcyte|valganciclovir|ganciclovir|gavir/],   // antivirals
         ['antibiotic', /alfaclindamycin|clindam|amikacin|\be mox|\be-mox|\bemox|megamox|augmentin|ultracillin|sulbin|validoctam|cefaxone|epicphin|ceftriax|pimfast|kempopim|cefepim|cefotax|plucefox|zavicefta|fortum|velosef|duricef|ciprocin|\bcipro|quinospan|levofloxacin|lebactovo|tavanic|moxiflox|colomy|colixin|rotacolibiotic|colisti|vanco|vetopharm|tygacil|tigacyclex|tegasterk|linezol|averozolid|elixozolid|linezox|lizezomentin|oxazolid|ameropem|winpenem|sunnymerop|meropenem|tazocin|zithotrac|azyldrox|azithro|metrogypton|cidogyl|flazol|trichogyl|metronidazol|flagyl|septazole|sutrim|co-trimoxazol|epigent|gentamicin|macrofuran|vibramycin|mupirax|mupiro|fusidic|unistafusin|gramycin|gastrobiotic|rifaximin|xithrone|zactaject|aztreonam|trustnal|bivatracin|tobrin|amoxicillin|ampicillin|sulfamethoxazol|trimethoprim|averzolid/],   // antibacterials (incl. topical antibacterials)
         ['topical', /dexatrol|epidexone|tobradex|kenacomb|quadriderm|daktacort|texacort|babay|helarium|hepta panthenol|extrauma|algesal|ointment|cream|oral spray|orex|tears naturale|betadine|uccmadin|oxogen peroxide|lead sub acetate|calamine|hyfresh|tantum|polyfresh|sediproct|iruxol|faktu|rivivoderm|revivoderm|hyalo|frost topical|sulfax|thrombexx|gtn|ekmasonid|wouncure|topical powder/],   // non-anti-infective creams, ointments, eye/ear drops, antiseptics
         ['bone', /xgeva|prolia|denosumab|osteozomet|bonemic|calbitin|zoledron|solu-?cortef|سوليوكورتيف|zometa|bone care|alfacalcidol|cal preg|d\.dep|\bcalcium\b(?! gluconate)|sunnyshift|boneimc/],   // bone-modifying agents, calcium, vitamin D
@@ -3119,7 +3123,7 @@
     function reportClassify(typeName, itemName, medClass) {
         const c = canonType(typeName), n = String(itemName || ''), mc = String(medClass || '').trim().toLowerCase();
         switch (c) {
-            case 'Medication': return mc || classifyMedication(n).group;
+            case 'Medication': return /ursodeoxychol|ursodiol|exosirylic/i.test(n) ? 'gastro' : (mc || classifyMedication(n).group);
             case 'Consumables': return 'supplies';
             case 'Lab Investigation': return 'labs';
             case 'Blood Transfusion': return 'blood';
@@ -3492,7 +3496,7 @@
             if (g === 'labs') x.labs.push({ raw: l.rawName, name: tidy(l.rname) });
             else if (g === 'pathology') x.path.push(l.rname);
             else if (g === 'radiology') x.img.push(l.rname);
-            else if (g === 'blood') { if (!/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)) x.blood.push(l.rname); }
+            else if (g === 'blood') { if (!/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)) for (let k = 0; k < (l.qty || 1); k++) x.blood.push(l.rname); }
             else if (g === 'supplies') x.supplies = true;
             else if (g === 'consult' || g === 'specialty' || g === 'other') x.other.push(l.rname);
             else if (g === 'anesthesia' && byOr.size) return;                                           // shown under «Operation»
@@ -3504,7 +3508,7 @@
             if (x.path.length) p.push(ln(`<b>Pathology:</b> ${e(uniq(x.path).join(', '))}.`));
             if (x.img.length) p.push(ln(`<b>Imaging / diagnostics:</b> ${e(uniq(x.img).join(', '))}.`));
             const tt = treatText(x.drugs); if (tt) p.push(ln(`<b>Treatment:</b> ${e(tt)}.`));
-            if (x.blood.length) p.push(ln(`<b>Blood products:</b> ${e(uniq(x.blood).join(', '))}.`));
+            if (x.blood.length) p.push(ln(`<b>Blood products:</b> ${e(uniq(x.blood).map(n => { const q = x.blood.filter(v => v === n).length; return q > 1 ? `${n} × ${q}` : n; }).join(', '))}.`));
             if (x.other.length) p.push(ln(`<b>Consultations / therapies:</b> ${e(uniq(x.other).join(', '))}.`));
             if (x.supplies) p.push(ln('<b>Medical supplies:</b> consumed.'));
             return p.join('');
@@ -3532,7 +3536,7 @@
         // 8) summary
         const nLab = lines.filter(l => l.group === 'labs').length, nImg = lines.filter(l => l.group === 'radiology').length;
         const nDrug = uniq(lines.filter(l => !['labs', 'radiology', 'pathology', 'blood', 'procedures', 'consult', 'specialty', 'accommodation', 'supplies', 'other', 'contrast'].includes(l.group)).map(l => l.rname)).length;
-        const nBlood = lines.filter(l => l.group === 'blood' && !/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)).length;
+        const nBlood = lines.filter(l => l.group === 'blood' && !/container|sealer|irradiation|قربه|لحام/i.test(l.rawName)).reduce((s, l) => s + (l.qty || 1), 0);
         const bits = [];
         if (dayOf('icu')) bits.push(`${plural(dayOf('icu'), 'day')} of intensive care`);
         if (dayOf('imc')) bits.push(`${plural(dayOf('imc'), 'day')} of intermediate care`);
@@ -4162,6 +4166,7 @@ html[data-paged] body { margin: 0; padding: 0; }
         <style>
             @media print {
                 body { margin: 0; padding: 5px; }
+                * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }   /* coloured headers must survive browser printing */
                 .page-break { page-break-before: always; }
                 table { page-break-inside: avoid; }
             }
