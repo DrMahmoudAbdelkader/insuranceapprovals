@@ -523,6 +523,8 @@
                 <div id="claimActionsPanel" class="hidden mb-4 flex flex-wrap items-center gap-3">
                     <button onclick="selectAllApprovals()" class="bg-gray-600 text-white px-4 py-2 rounded-lg hover:bg-gray-700"><i class="ri-checkbox-line"></i> تحديد المعروض</button>
                     <button onclick="deselectAllApprovals()" class="bg-gray-500 text-white px-4 py-2 rounded-lg hover:bg-gray-600"><i class="ri-checkbox-blank-line"></i> إلغاء التحديد</button>
+                    <label class="flex items-center gap-1 text-sm"><input type="checkbox" id="claimPvVisit" checked> فواتير الأقسام (للمعاينة)</label>
+                    <label class="flex items-center gap-1 text-sm"><input type="checkbox" id="claimPvStay" checked> فواتير الإقامة (للمعاينة)</label>
                     <button onclick="previewClaim()" class="bg-amber-500 text-white px-5 py-2 rounded-lg hover:bg-amber-600 font-bold" title="طباعة تجريبية — لا تُسجَّل مطالبة ولا تتغير حالة أي صرف"><i class="ri-eye-line"></i> معاينة (بدون تسجيل)</button>
                     <button onclick="generateClaim()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg hover:bg-emerald-700 font-bold"><i class="ri-printer-line"></i> إنشاء المطالبة وطباعتها</button>
                     <span id="claimSelInfo" class="text-sm text-gray-600"></span>
@@ -2440,7 +2442,7 @@
                 _rpt.map((a, i) => `<div class="rpt-row border rounded-xl p-3 mb-2 ${ids.length > 1 ? 'hidden' : ''}" data-pid="${esc(a.patient_id)}">
                     <label class="flex gap-2 text-sm"><input type="checkbox" value="${i}" ${ids.length > 1 ? '' : 'checked'}><span><b>${esc(a.patient_name)}</b> · موافقة <b dir="ltr">${esc(a.approval_number)}</b> · ${a.count} بند · صرف من ${esc(a.first)} إلى ${esc(a.last)}</span></label>
                     <input type="text" data-dx="${i}" value="${esc(a.diagnosis)}" placeholder="التشخيص (للطباعة فقط، لا يُحفظ)" class="w-full p-2 border rounded-lg mt-2 text-sm"></div>`).join('') +
-                '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1"><input type="checkbox" id="rptDocDet" checked> الفاتورة التفصيلية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocFin" checked> الفاتورة النهائية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocRep" checked> التقرير الطبي</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocVis"> فواتير الخدمات (فاتورة لكل فئة ولكل تاريخ صرف)</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocStay"> الفواتير النهائية للإقامة / العناية المركزة / العمليات</label></div>' +
+                '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1"><input type="checkbox" id="rptDocDet" checked> الفاتورة التفصيلية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocFin" checked> الفاتورة النهائية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocRep" checked> التقرير الطبي</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocVis" checked> فواتير الخدمات (فاتورة لكل فئة ولكل تاريخ صرف)</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocStay" checked> الفواتير النهائية للإقامة / العناية المركزة / العمليات</label></div>' +
                 '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة بدون مطالبة</button>';
         } catch (e) {
             if (seq !== _rptSeq) return;
@@ -2501,7 +2503,10 @@
         const dateTo = V.svc.on ? V.svc.to : document.getElementById('claimDateTo').value;
         const claimType = document.getElementById('claimType').value;
         const coversOnly = wantCoversOnly(), mainCover = wantMainCover();       // v19 print options
-        const visitInv = !!(_pcOpt && _pcOpt.visitInv), visitOther = !!(_pcOpt && _pcOpt.visitOther), stayBills = !!(_pcOpt && _pcOpt.stayBills);
+        const coversOnlyNow = wantCoversOnly();
+        // the two «preview» checkboxes apply to «معاينة» only; the printing center keeps its own options
+        const pvVisit = preview && !_pcOpt && !coversOnlyNow && $('claimPvVisit')?.checked === true, pvStay = preview && !_pcOpt && !coversOnlyNow && $('claimPvStay')?.checked === true;
+        const visitInv = pvVisit || !!(_pcOpt && _pcOpt.visitInv), visitOther = pvVisit || !!(_pcOpt && _pcOpt.visitOther), stayBills = pvStay || !!(_pcOpt && _pcOpt.stayBills);
         const noCovers = !!(_pcOpt && _pcOpt.noCovers);                        // v23: set by the printing center (no cover letters)
         const withReport = !coversOnly && (claimType === 'report' || $('claimAttachReport')?.checked !== false);
         const customName = String($('claimName')?.value || '').replace(/\s+/g, ' ').trim();
