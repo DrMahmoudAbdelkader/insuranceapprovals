@@ -783,6 +783,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ensureSection('economyAdmissionsSection', 'القسم الاقتصادي - تسجيل اليوم');
         }
         // UHIA screens build their own markup on first open: make sure their section exists before it is un-hidden below
+        if (id === 'hiosubmit') ensureSection('hioSubmitSection', 'رفع المطالبات');
         if (id === 'approvalsimport') ensureSection('approvalsImportSection', 'استيراد الموافقات');
         if (id === 'treasurymatching') ensureSection('treasurymatchingSection', 'مطابقة الخزينة بالإيرادات');
         if (id === 'uhiaapprovals')  ensureSection('uhiaApprovalsSection',  'موافقات التأمين الشامل');
@@ -1231,7 +1232,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
-            ['hioSubmit',              'modules/hio_submit.js'],
+            ['hioSubmit',              'modules/hio_submit.js?v=20261227d'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
