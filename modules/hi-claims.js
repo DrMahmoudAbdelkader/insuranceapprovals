@@ -611,12 +611,38 @@
             if (th) { const k = th.dataset.sort; if (V.sort === k) V.dir = V.dir === 'asc' ? 'desc' : 'asc'; else { V.sort = k; V.dir = SORTS[k]?.dir || 'asc'; } renderClaimsView(); return; }
             const fx = ev.target.closest && ev.target.closest('[data-hi-fix-dates]');
             if (fx) { openDateFix(fx.dataset.hiFixDates); return; }
+            const lw = ev.target.closest && ev.target.closest('[data-hi-edit-law]');
+            if (lw) { editApprovalLaw(lw.dataset.hiEditLaw); return; }
             const dxb = ev.target.closest && ev.target.closest('[data-hi-edit-dx]');
             if (dxb) { editDiagnosis(dxb.dataset.hiEditDx); return; }
             const ed = ev.target.closest && ev.target.closest('[data-hi-edit-patient]');
-            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { await fillLawFromPatient(ed.dataset.hiEditPatient); searchApprovalsForClaim(); } });
+            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { searchApprovalsForClaim(); } });
         });
         $('claimHiddenNote')?.addEventListener('click', ev => { if (ev.target.closest('[data-show-active]')) { V.includeActive = true; $('claimIncludeActive').checked = true; renderClaimsView(); } });
+    }
+
+    const LAWS = ['معاشات', 'موظفين', 'طلبة', 'ارامل', 'مواليد 123', 'المراه المعيله', 'عمال المقاولات'];
+    // the law of ONE approval (never the patient's, never the other approvals)
+    function editApprovalLaw(approvalId) {
+        const a = currentApprovals.find(x => x.id === Number(approvalId)); if (!a) return;
+        const box = document.createElement('div');
+        box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center';
+        box.innerHTML = `<div dir="rtl" style="background:#fff;color:#111827;border-radius:12px;padding:18px;width:min(360px,92vw)">
+            <div style="font-weight:800;margin-bottom:8px">قانون الانتفاع — موافقة <span dir="ltr">${esc(a.approval_number)}</span></div>
+            <select style="width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:8px"><option value="">— اختر من خطاب الموافقة —</option>${LAWS.map(l => `<option${l === a.usufruct_law ? ' selected' : ''}>${l}</option>`).join('')}</select>
+            <div style="display:flex;gap:8px;margin-top:12px"><button type="button" data-ok class="px-4 py-2 rounded bg-indigo-600 text-white">حفظ</button><button type="button" data-no class="px-4 py-2 rounded border">إلغاء</button></div></div>`;
+        document.body.appendChild(box);
+        box.querySelector('[data-no]').onclick = () => box.remove();
+        box.querySelector('[data-ok]').onclick = async () => {
+            const law = box.querySelector('select').value;
+            if (!law) { window.showToast('اختر قانون الانتفاع', 'error'); return; }
+            try {
+                const h = { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'return=representation' };
+                const r = await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?id=eq.${encodeURIComponent(a.id)}`, { usufruct_law: law }, { headers: h });
+                if (!r.data?.length) throw new Error('لم يُحدَّث أي صف (صلاحيات؟)');
+                a.usufruct_law = law; box.remove(); renderClaimsView();
+            } catch (e) { window.showToast('تعذر حفظ القانون: ' + U.errMsg(e), 'error'); }
+        };
     }
 
     // v7 — the medical report prints a REAL diagnosis (approvals.diagnosis), never the approval's treatment text.
@@ -733,7 +759,7 @@
                     description: approval?.description || '',
                     diagnosis: dxOf(approval?.diagnosis),
                     insurance_number: insOf(patient),
-                    usufruct_law: approval?.usufruct_law || patient?.usufruct_law || '',      // v29: the approval's own law first
+                    usufruct_law: approval?.usufruct_law || '',      // the approval's own law only
                     branch: branchOf(approval?.branch),
                     total_value: totalValue,
                     net_total: totals.net,
@@ -840,7 +866,7 @@
                         <td class="p-3 border"><span class="${a.status_class} font-semibold">${esc(a.status)}</span></td>
                         <td class="p-3 border" style="min-width:120px">${kindBadges(a.kinds)}</td>
                         <td class="p-3 border ${a.insurance_number ? '' : 'text-red-600'}">${esc(a.insurance_number || 'ناقص')}</td>
-                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}${(!a.insurance_number || !a.usufruct_law) && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ إدخال</button>` : ''}</td>
+                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}<button type="button" data-hi-edit-law="${esc(a.id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ القانون</button>${!a.insurance_number && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ الرقم التأميني</button>` : ''}</td>
                         <td class="p-3 border" style="min-width:170px">${a.diagnosis ? `<span class="text-xs" dir="auto">${esc(a.diagnosis)}</span>` : '<span class="text-amber-700 text-xs font-semibold">⚠ غير مُسجَّل</span>'}${DX_READY ? ` <button type="button" data-hi-edit-dx="${a.id}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️</button>` : ''}</td>
                         <td class="p-3 border text-center">${a.purchases_count}</td>
                         <td class="p-3 border text-xs" style="min-width:150px">${problemBadges(a)}</td>
@@ -1678,7 +1704,7 @@
             const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
             return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
                 patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
-                insurance_number: insOf(pt), usufruct_law: ap.usufruct_law || pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
+                insurance_number: insOf(pt), usufruct_law: ap.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
                 purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, isExpired: false, status: '', status_class: '' };
         });
         applyAsOf(list, asOf);
@@ -3596,15 +3622,6 @@
     let BR_READY = true;                        // approvals.branch exists (sql/hi_approval_branch.sql)
     let LAW_READY = true;                       // approvals.usufruct_law exists (sql/09_approval_level_law.sql) — the law is read from the APPROVAL, the patient's law is only the fallback
     // v29 — the usufruct law belongs to the approval. The patient dialog still edits the PATIENT's law; this copies it only onto that patient's approvals that have NO law yet
-    // (an approval that already carries a law — e.g. one already in a sent claim — is never touched).
-    async function fillLawFromPatient(patientId) {
-        try {
-            const h = window.getHeaders ? window.getHeaders() : {};
-            const pr = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=usufruct_law&id=eq.${encodeURIComponent(patientId)}&limit=1`, { headers: h });
-            const law = String(pr.data?.[0]?.usufruct_law || '').trim(); if (!law) return;
-            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(patientId)}&or=(usufruct_law.is.null,usufruct_law.eq.)`, { usufruct_law: law }, { headers: { ...h, 'Content-Type': 'application/json', Prefer: 'return=minimal' } });
-        } catch (e) { console.warn('law fill skipped', e?.message); }
-    }
     async function fetchApprovalRows(ids) {
         for (;;) {
             const cols = 'id,approval_number,issue_date,expiry_date,patient_id,status,description' + (DX_READY ? ',diagnosis' : '') + (BR_READY ? ',branch' : '') + (LAW_READY ? ',usufruct_law' : '');

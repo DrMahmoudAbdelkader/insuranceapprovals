@@ -164,6 +164,7 @@
             seen.add(r.number);
             if (existing.has(r.number)) { r.status = 'duplicate'; return; }
             if (active.length > 1) { r.status = 'ambiguous'; return; }
+            if (!r.law) { r.status = 'invalid'; r.problems.push('قانون الانتفاع فارغ — حقل إلزامي للموافقة'); return; }
             if (!cand.length) {                                    // not in patients → will be created (needs a name)
                 if (!r.excelName) { r.status = 'nopatient'; r.problems.push('اسم المريض فارغ — لا يمكن إنشاء المريض'); return; }
                 if (!stubs.has(r.nid)) stubs.set(r.nid, { id: null, name: r.excelName, national_id: r.nid, usufruct_law: '', is_active: true, _new: true });
@@ -257,15 +258,11 @@
             const nowExisting = new Set((await fetchIn('approvals', 'approval_number', okRows.map(r => r.number), 'approval_number')).map(a => String(a.approval_number).trim().toUpperCase()));
             const todo = okRows.filter(r => { if (nowExisting.has(r.number)) { result.skippedDup++; r.status = 'duplicate'; return false; } return true; });
             const today = localISO(), uid = userId();
-            const body = r => { const expiry = expiryFor(r.issue, S.dur); return { patient_id: r.patient.id, approval_number: r.number, issue_date: r.issue, expiry_date: expiry, description: r.desc || null, branch: r.branch || null, ...(S.lawCol !== false && r.law ? { usufruct_law: r.law } : {}), status: expiry < today ? 'expired' : 'active', created_by: uid }; };   // v29: the law of the file row goes on the approval (the DB trigger fills the patient's law when the file has none)
+            const body = r => { const expiry = expiryFor(r.issue, S.dur); return { patient_id: r.patient.id, approval_number: r.number, issue_date: r.issue, expiry_date: expiry, description: r.desc || null, branch: r.branch || null, usufruct_law: r.law, status: expiry < today ? 'expired' : 'active', created_by: uid }; };   // the law of the file row goes on the approval
             const post = async (rows) => {
                 const send = async () => (await axios.post(`${REST}/approvals?select=id,approval_number`, rows.map(body), { headers: { ...hdrs(), Prefer: 'return=representation' } })).data;
                 let d;
-                try { d = await send(); }
-                catch (e) {                                           // approvals.usufruct_law not created yet (sql/09_approval_level_law.sql) → save without it, once
-                    if (S.lawCol !== false && /usufruct_law/i.test(String(errMsg(e)) + JSON.stringify(e?.response?.data || ''))) { S.lawCol = false; toast('⚠ عمود قانون الانتفاع غير موجود في approvals — حُفظت الموافقات بدونه. نفّذ sql/09_approval_level_law.sql', 'error'); d = await send(); }
-                    else throw e;
-                }
+                d = await send();
                 return Array.isArray(d) ? d.length : 0;
             };
             for (const part of chunk(todo, 50)) {

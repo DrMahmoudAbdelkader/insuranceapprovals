@@ -107,7 +107,7 @@
         const netByApproval = new Map(); groups.forEach(g => netByApproval.set(g.approval_id, r2((netByApproval.get(g.approval_id) || 0) + g.net)));
         live.forEach(p => {
             const ap = apById.get(p.approval_id), pt = ap ? ptById.get(ap.patient_id) : null, g = gross(p);
-            const law = pt?.usufruct_law || 'غير محدد';
+            const law = ap?.usufruct_law || 'غير محدد';
             let L = laws.get(law); if (!L) { L = { law, patients: new Set(), approvals: new Set(), gross: 0 }; laws.set(law, L); }
             if (ap) { L.patients.add(ap.patient_id); L.approvals.add(ap.id); } L.gross = r2(L.gross + g);
             const pk = ap ? ap.patient_id : 'x';
@@ -178,7 +178,7 @@
         const today = localISO(), enc = encodeURIComponent;
         const [purchases, apOverlap, claims, backlogPurchases, active, expiring30, expired] = await Promise.all([
             getAll(`${SUPABASE_URL}/rest/v1/purchases?select=${PSEL}&service_date=gte.${enc(from)}&service_date=lte.${enc(to)}&order=id.asc`),
-            getAll(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,patient_id&issue_date=lte.${enc(to)}&expiry_date=gte.${enc(from)}&order=id.asc`),
+            getAll(`${SUPABASE_URL}/rest/v1/approvals?select=id,approval_number,issue_date,expiry_date,status,patient_id,usufruct_law&issue_date=lte.${enc(to)}&expiry_date=gte.${enc(from)}&order=id.asc`),
             getAll(`${SUPABASE_URL}/rest/v1/financial_claims?select=*&generated_at=gte.${enc(from)}&generated_at=lt.${enc(addDays(to, 1))}&order=generated_at.desc,id.desc`),
             getAll(`${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,approval_id,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),service_items_backup(item_name,type_id,service_types(type_name))&claim_id=is.null&is_refunded=not.is.true&order=id.asc`),
             countOf(`status=eq.active&expiry_date=gte.${today}`).catch(() => null),
@@ -189,7 +189,7 @@
         // approvals referenced by purchases / backlog but outside the overlap query
         const have = new Set(apOverlap.map(a => a.id));
         const need = [...new Set([...purchases, ...backlogPurchases].map(p => p.approval_id).filter(id => id != null && !have.has(id)))];
-        const extra = await fetchIn('approvals', 'id', need, 'id,approval_number,issue_date,expiry_date,status,patient_id');
+        const extra = await fetchIn('approvals', 'id', need, 'id,approval_number,issue_date,expiry_date,status,patient_id,usufruct_law');
         const approvals = [...apOverlap, ...extra];
         const apIdx = new Map(approvals.map(a => [a.id, a]));
         const pIds = [...new Set(purchases.map(p => apIdx.get(p.approval_id)?.patient_id).filter(Boolean))];

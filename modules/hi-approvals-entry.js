@@ -406,6 +406,7 @@
                 </div>
                 <div><label class="hia-lbl" for="hiaIssue">تاريخ الإصدار</label><input id="hiaIssue" type="date" class="hia-in" value="${today}"></div>
                 ${branchField('hiaBranch', lastBranch())}
+                <div><label class="hia-lbl" for="hiaNewLaw">قانون الانتفاع (لهذه الموافقة) *</label><select id="hiaNewLaw" class="hia-in"><option value="">— اختر من خطاب الموافقة —</option>${['معاشات', 'موظفين', 'طلبة', 'ارامل', 'مواليد 123', 'المراه المعيله', 'عمال المقاولات'].map(l => `<option value="${l}">${l}</option>`).join('')}</select></div>
                 <div><label class="hia-lbl">مدة الصلاحية</label>
                   <div style="display:flex;gap:6px;flex-wrap:wrap" id="hiaDurChips">${[['month', 'شهر'], ['60', '60 يوم'], ['90', '90 يوم'], ['custom', 'مدة محددة']].map(([k, t]) => `<button type="button" class="hia-chip" data-dur="${k}">${t}</button>`).join('')}</div>
                   <div id="hiaCustomWrap" style="display:none;margin-top:6px;align-items:center;gap:6px"><input id="hiaCustomDays" type="number" min="1" max="365" inputmode="numeric" class="hia-in" style="max-width:110px" placeholder="7"><span style="font-size:12px;color:#475569">يوم من تاريخ الإصدار</span></div></div>
@@ -731,6 +732,8 @@
         if (!BR.on) return err('عمود «الفرع» غير موجود في جدول approvals — نفّذ sql/01_approvals_branch_schema.sql ثم أعد تحميل الصفحة');
         if (!brVal) { $('hiaBranch')?.focus(); return err('اختر فرع الموافقة — حقل إلزامي'); }
         if (!E && v.year !== new Date().getFullYear() && !confirm(`سنة رقم الموافقة (${v.year}) تختلف عن السنة الحالية. متابعة؟`)) return;
+        const lawVal = String($('hiaNewLaw')?.value || '').trim();     // always chosen from the letter: never copied from the patient
+        if (!lawVal) { $('hiaNewLaw')?.focus(); return err('اختر قانون الانتفاع لهذه الموافقة — حقل إلزامي'); }
         // text typed in the "new description" box but never added: do not lose it silently
         if (!descPrecheck(err)) return;                                         // description is mandatory (picked or typed)
 
@@ -757,7 +760,7 @@
             const status = expiry < localISO() ? 'expired' : 'active';
             const newBody = {
                 patient_id: parseInt(pid, 10), approval_number: v.value, issue_date: issue, expiry_date: expiry,
-                description: desc, status, created_by: userId()
+                description: desc, status, usufruct_law: lawVal, created_by: userId()
             };
             let created;
             try { created = await axios.post(`${SUPABASE_URL}/rest/v1/approvals`, { ...newBody, branch: brVal }, { headers: { ...hdrs(), Prefer: 'return=representation' } }); }
@@ -796,15 +799,6 @@
             || (M.desc || '') !== o.desc || !!($('hiaNewDesc')?.value || '').trim();
     }
 
-    // the patient dialog edits the PATIENT's law; copy it only onto that patient's approvals that have no law yet (an approval already carrying a law is never touched)
-    async function fillLawFromPatient(patientId) {
-        if (!LAW.on) return;
-        try {
-            const pr = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=usufruct_law&id=eq.${encodeURIComponent(patientId)}&limit=1`, { headers: hdrs() });
-            const law = String(pr.data?.[0]?.usufruct_law || '').trim(); if (!law) return;
-            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(patientId)}&or=(usufruct_law.is.null,usufruct_law.eq.)`, { usufruct_law: law }, { headers: { ...hdrs(), Prefer: 'return=minimal' } });
-        } catch (e) { console.warn('law fill skipped', e?.message); }
-    }
     async function openEditModal(id) {
         injectStyles(); closeModal(true);
         Object.assign(M, { patient: null, desc: '', pick: null, saving: false, numSeq: 0, dur: 'month', editId: null, orig: null, ext: null });
@@ -939,6 +933,7 @@
         if (BR.on && $('hiaEdBranch') && !brNew) { $('hiaEdBranch').focus(); return err('اختر فرع الموافقة — حقل إلزامي'); }
         const lawNew = LAW.on && $('hiaEdLaw') ? String($('hiaEdLaw').value || '').replace(/\s+/g, ' ').trim() : o.lawNow;
         const lawChanged = LAW.on && lawNew !== o.lawNow;
+        if (LAW.on && !lawNew) { $('hiaEdLaw')?.focus(); return err('قانون الانتفاع إلزامي لهذه الموافقة'); }
         const branchChanged = brNew !== o.branch;                                   // v5: a legacy approval without a branch must get one before anything else is saved
         if (!numChanged && !issueChanged && !expiryChanged && !descChanged && !branchChanged && !lawChanged) return err('لا توجد تعديلات للحفظ');
 
@@ -1002,8 +997,8 @@
     // v5 — the approval's own branch (approvals.branch, sql/01_approvals_branch_schema.sql). REQUIRED for every new approval: there is no silent default any more.
     // Chosen from the insurer's official list (below) — «＋ فرع آخر…» adds a new name. An approval with no branch shows a red «بدون فرع» badge and can be filtered.
     const KNOWN_BRANCHES = ['فرع القاهرة', 'فرع الجيزة', 'فرع القليوبية', 'رئاسة الهيئة', 'فرع الشرقية', 'فرع الفيوم', 'فرع بنى سويف', 'فرع المنيا', 'فرع المنوفية', 'فرع كفر الشيخ', 'فرع سوهاج', 'فرع البحيرة', 'فرع دمياط', 'فرع قنا', 'فرع الغربية'];
-    const LAW = { on: true };                     // approvals.usufruct_law exists (sql/09_approval_level_law.sql): the law is the APPROVAL's own; falls back to the patient's law when the column is missing or empty
-    const lawOf = a => String(a?.usufruct_law || a?.patients?.usufruct_law || '').trim();
+    const LAW = { on: true };                     // approvals.usufruct_law exists (sql/09_approval_level_law.sql): the law is the APPROVAL's own; never read from the patient
+    const lawOf = a => String(a?.usufruct_law || '').trim();
     const BR = { on: true };                      // flips to false when the column does not exist yet → saving is refused with a clear message (never saved without a branch)
     function setSel() { SEL = SEL_BASE + (BR.on ? ',branch' : '') + (LAW.on ? ',usufruct_law' : '') + AUDIT_LEVELS[auditLevel]; SEL_INNER = SEL.replace('patients(', 'patients!inner('); }
     const brKey = s => String(s || '').replace(/\s+/g, ' ').trim().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
@@ -1078,7 +1073,6 @@
         if ((m === 'all' || m === 'national_id') && likeParams('patients.national_id', q)) add(true, likeParams('patients.national_id', q));
         if ((m === 'all' || m === 'insurance_number') && likeParams('patients.insurance_number', q)) add(true, likeParams('patients.insurance_number', q));
         if ((m === 'all' || m === 'law') && LAW.on && likeParams('usufruct_law', q)) add(false, likeParams('usufruct_law', q));
-        else if ((m === 'all' || m === 'law') && likeParams('patients.usufruct_law', q)) add(true, likeParams('patients.usufruct_law', q));
         if ((m === 'all' || m === 'description') && likeParams('description', q)) add(false, likeParams('description', q));
         if ((m === 'all' || m === 'patient_id') && /^\d+$/.test(q)) add(false, `&patient_id=eq.${q}`);
         if (BR.on && (m === 'all' || m === 'branch') && likeParams('branch', q)) add(false, likeParams('branch', q));
@@ -1215,7 +1209,7 @@
             const ea = e.target.closest('[data-hi-edit-approval]'); if (ea) { openEditModal(ea.dataset.hiEditApproval); return; }
             const ex = e.target.closest('[data-hi-extend]'); if (ex) { const row = (L.rows || []).find(r => String(r.id) === ex.dataset.hiExtend); if (row) openAddModal({ extendFrom: row }); else toast('تعذر العثور على الموافقة في القائمة', 'error'); return; }
             const ed = e.target.closest('[data-hi-edit-patient]');
-            if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { await fillLawFromPatient(ed.dataset.hiEditPatient); loadApprovals(); } }); return; }
+            if (ed && window.HIPatientInsurance) { window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { loadApprovals(); } }); return; }
             const pg = e.target.closest('[data-page]'); if (pg) { L.page = Number(pg.dataset.page); render(); box.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
             const cp = e.target.closest('[data-copy]'); if (cp) {
                 const val = cp.dataset.copy;

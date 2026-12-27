@@ -107,7 +107,7 @@
                     'تاريخ الإصدار':     a.issue_date,
                     'تاريخ الانتهاء':    a.expiry_date,
                     'الرقم التأميني':    a.patients?.insurance_number || '',
-                    'قانون الانتفاع':    a.usufruct_law || a.patients?.usufruct_law || '',
+                    'قانون الانتفاع':    a.usufruct_law || '',
                     'الحالة':            a.status === 'sent_to_insurance' ? 'أُرسلت للتأمين' : ((a.status === 'expired' || (a.expiry_date && a.expiry_date < today())) ? 'منتهية' : 'سارية'),
                     'التشخيص':           a.diagnosis || '',
                     'الوصف':             a.description || '',

@@ -239,7 +239,7 @@
     }
 
     async function fetchApprovals(ids) {
-        const mk = dx => `id,approval_number,patient_id,issue_date,expiry_date,description${dx && S.dxApprovals ? ',' + S.dxApprovals : ''},patients(id,name,national_id,insurance_number,usufruct_law${dx && S.dxPatients ? ',' + S.dxPatients : ''})`;
+        const mk = dx => `id,approval_number,patient_id,issue_date,expiry_date,description,usufruct_law${dx && S.dxApprovals ? ',' + S.dxApprovals : ''},patients(id,name,national_id,insurance_number,usufruct_law${dx && S.dxPatients ? ',' + S.dxPatients : ''})`;
         try { return await lookup('approvals', mk(true), ids); }
         catch (e) { if (e?.response?.status !== 400) throw e; S.dxApprovals = S.dxPatients = null; return lookup('approvals', mk(false), ids); }
     }
@@ -291,7 +291,7 @@
                 serviceDate: first.service_date || '', lines: ls, cats, catLabel: cats.join('، '), total, refundedValue,
                 by: first.created_by || null, byName: first.created_by ? users[String(first.created_by)] : '—',
                 edit: ed ? { by: ed.last_edited_by ? users[String(ed.last_edited_by)] : '—', at: ed.last_edited_at } : null,
-                patientName: pt.name || '', nid: pt.national_id || '', insNo: pt.insurance_number || '', law: pt.usufruct_law || '',
+                patientName: pt.name || '', nid: pt.national_id || '', insNo: pt.insurance_number || '', law: ap.usufruct_law || '',
                 dx: String((S.dxApprovals && ap[S.dxApprovals]) || (S.dxPatients && pt[S.dxPatients]) || '').trim(),
                 approvalNo: ap.approval_number || '', approvalIssue: ap.issue_date || '', approvalExpiry: ap.expiry_date || '', approvalDesc: ap.description || '',
                 status, statusLabel: STATUS_LABEL[status], claimNos
