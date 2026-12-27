@@ -75,14 +75,25 @@
         }
         return wb;
     }
-    async function download({ rows, inPeriod, label, toast }) {
+    // Mail report: needs-action cases whose letter is one of the two recurring responses; one sheet, fewer columns.
+    const forMail = c => { const t = norm(c.letter.admin_letter_response_text);
+        return c.outcome === 'UNRESOLVED' && /التجديد في نهاي|القرار السابق شامل/.test(t) && !/متوف|وفاه|الجرعات/.test(t); };
+    function mailWorkbook(ExcelJS, cases, label) {
+        const wb = new ExcelJS.Workbook(), data = cases.filter(forMail).map((c, i) => [i + 1, c.letter.patient_name, c.letter.national_id, c.group,
+            c.letter.treatment_plan_text, c.letter.request_number, letterDay(c.letter), c.letter.admin_letter_response_text]);
+        sheet(wb, 'تحتاج إجراء', 'FFB91C1C', `حالات تحتاج إجراء — ${data.length} حالة — ${label}`,
+            ['م', 'اسم المريض', 'الرقم القومي', 'المجموعة', 'خطة العلاج', 'رقم الطلب', 'تاريخ الخطاب', 'نص الخطاب'], data, [5, 30, 18, 18, 42, 13, 14, 48]);
+        wb.worksheets[0].pageSetup.printTitlesRow = '3:3';
+        return wb;
+    }
+    async function download({ rows, inPeriod, label, toast, mail }) {
         if (!root.ExcelJS) return toast('مكتبة Excel غير متاحة', 'error');
         const cases = build(rows, inPeriod);
-        if (!cases.length) return toast('لا توجد خطابات مطابقة في هذه الفترة', 'error');
+        if (!cases.length || (mail && !cases.some(forMail))) return toast('لا توجد خطابات مطابقة في هذه الفترة', 'error');
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([await workbook(root.ExcelJS, cases, label).xlsx.writeBuffer()]));
-        a.download = `admin_letters_report_${new Date().toISOString().slice(0, 10)}.xlsx`; a.click(); URL.revokeObjectURL(a.href);
+        a.href = URL.createObjectURL(new Blob([await (mail ? mailWorkbook : workbook)(root.ExcelJS, cases, label).xlsx.writeBuffer()]));
+        a.download = `${mail ? 'admin_letters_for_mail' : 'admin_letters_report'}_${new Date().toISOString().slice(0, 10)}.xlsx`; a.click(); URL.revokeObjectURL(a.href);
     }
-    root.DecreeLetterReport = { build, workbook, download, groupOfPlan };
+    root.DecreeLetterReport = { build, workbook, mailWorkbook, download, groupOfPlan };
     if (typeof module !== 'undefined') module.exports = root.DecreeLetterReport;
 })(typeof window !== 'undefined' ? window : globalThis);

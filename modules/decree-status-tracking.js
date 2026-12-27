@@ -527,7 +527,7 @@
                 <select id="dstGroup"><option value="all">كل مجموعات خطط العلاج</option>${Object.entries(PLAN_GROUPS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
                 <select id="dstSort"><option value="newest">الأحدث أولاً</option><option value="oldest">الأقدم أولاً</option><option value="value">الأعلى قيمة</option><option value="group">حسب المجموعة</option><option value="status">حسب الحالة</option></select>
                 <span id="dstResultCount" class="dst-muted"></span>
-                ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button><button class="dst-export-btn" id="dstLetterBtn" type="button">تقرير الخطابات الإدارية</button>` : ''}
+                ${showExport ? `<button class="dst-export-btn" id="dstExportBtn" type="button"><i class="ri-file-excel-2-line"></i> تصدير Excel</button><button class="dst-export-btn" id="dstLetterBtn" type="button">تقرير الخطابات الإدارية</button><button class="dst-export-btn" id="dstMailBtn" type="button">تقرير المراسلة (ورقة واحدة)</button>` : ''}
             </div>
             <div id="dstResults"></div>
         `;
@@ -542,13 +542,16 @@
         const expBtn = section.querySelector('#dstExportBtn');
         if (expBtn) expBtn.addEventListener('click', exportActiveTab);
         const letterBtn = section.querySelector('#dstLetterBtn');
-        if (letterBtn) letterBtn.addEventListener('click', () => {
+        const letterReport = mail => {
             if (!can('export')) return toast('غير مصرح لك بتصدير البيانات', 'error');
             if (!dataLoaded || !global.DecreeLetterReport) return toast('البيانات لم تحمل بعد', 'error');
             const range = getPeriodRange();
             global.DecreeLetterReport.download({ rows: allRows, inPeriod: d => inRange({ submitted_at: d }, range),
-                label: section.querySelector('#dstPeriodLabel').textContent, toast });
-        });
+                label: section.querySelector('#dstPeriodLabel').textContent, toast, mail });
+        };
+        const mailBtn = section.querySelector('#dstMailBtn');
+        if (letterBtn) letterBtn.addEventListener('click', () => letterReport(false));
+        if (mailBtn) mailBtn.addEventListener('click', () => letterReport(true));
         section.querySelector('#dstSearch').addEventListener('input', renderActiveTab);
         section.querySelector('#dstSubStatus').addEventListener('change', (e) => {
             subStatusFilter = e.target.value;
@@ -784,6 +787,13 @@
         </tr>`;
     }
 
+    const PAGE_SIZE = 50;
+    let listPage = 0, listKey = '';
+    function pageOf(rows) {          // back to page 1 whenever the tab, filters or sort change
+        const key = [activeBucket, subStatusFilter, groupFilter, sortBy, period, rows.length, document.getElementById('dstSearch')?.value].join('|');
+        if (key !== listKey) { listKey = key; listPage = 0; }
+        return rows.slice(listPage * PAGE_SIZE, (listPage + 1) * PAGE_SIZE);
+    }
     function renderActiveTab() {
         const root = document.getElementById('dstResults');
         const countEl = document.getElementById('dstResultCount');
@@ -802,7 +812,11 @@
         const extraHeader = activeBucket === 'admin_letter' ? 'تاريخ اللجنة / نص الخطاب' : (activeBucket === 'approved' ? 'تاريخ آخر تحديث من الموقع' : '-');
         root.innerHTML = `<table class="dst-table"><thead><tr>
             <th>المريض</th><th>الرقم القومي</th><th>رقم الطلب</th><th>تاريخ الإرسال</th><th>الحالة (${escapeHtml(meta.label)})</th><th>خطة العلاج / المجموعة</th><th>${escapeHtml(extraHeader)}</th>${activeBucket === 'approved' ? '<th>رقم القرار</th>' + (can('values') ? '<th>قيمة القرار</th>' : '') : ''}
-        </tr></thead><tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
+        </tr></thead><tbody>${pageOf(rows).map(rowHtml).join('')}</tbody></table>
+            <div style="display:flex;gap:10px;justify-content:center;align-items:center;margin:10px 0;">
+                <button type="button" data-page="-1" ${listPage ? '' : 'disabled'}>السابق</button><span>صفحة ${listPage + 1} من ${Math.ceil(rows.length / PAGE_SIZE)}</span>
+                <button type="button" data-page="1" ${(listPage + 1) * PAGE_SIZE < rows.length ? '' : 'disabled'}>التالي</button></div>`;
+        root.querySelectorAll('[data-page]').forEach(el => el.addEventListener('click', () => { listPage += Number(el.dataset.page); renderActiveTab(); }));
         root.querySelectorAll('select[data-plan]').forEach(el => el.addEventListener('change', () => setPlanGroup(el.dataset.plan, el.value)));
         root.querySelectorAll('[data-toggle]').forEach(el => {
             el.addEventListener('click', () => {
