@@ -1,3 +1,4 @@
+/* v30 (Dec 2026) — PRINTED PAGES CENTRED: equal left and right margins on portrait pages and landscape covers. */
 /* v29 (Dec 2026) — DEPARTMENT BILLS PRINT IN COLOUR (header bars + column headings), with or without the browser's «Background graphics» option. */
 /* v26 (Dec 2026) — PAGE LAYOUT, SIGNATURE KEPT WITH ITS CONTENT, PAGE LOCATOR + PAGE NUMBERS
  *  • Signature + stamp row no longer lands alone on an extra page. Every document (invoice, bill, medical report, cover) is measured after it is built (claimPager, runs inside the printed HTML itself,
@@ -70,7 +71,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
-    window.HIClaimsVersion = 'v29';
+    window.HIClaimsVersion = 'v30';
     
     window.financialClaimsReady = false;
     
@@ -3946,7 +3947,7 @@
         var D = document, root = D.documentElement;
         if (root.getAttribute('data-paged')) return;
         var MM = 96 / 25.4, FOOT = 15, SMALL = 150, TAILF = 0.30, GLUE_MIN = 110, LEVELS = ['sq1', 'sq2', 'sq3'];
-        var GEO = { p: { w: 194, h: 278, cls: '' }, l: { w: 281, h: 191, cls: ' land cover-page' } };      // printable box (A4 minus 8mm margins) and the page frame height (3 mm spare)
+        var GEO = { p: { w: 194, h: 273, cls: '' }, l: { w: 281, h: 186, cls: ' land cover-page' } };      // printable box (A4 minus 8mm margins) and the page frame height (3 mm spare)
         var body = D.body, host = D.createElement('div');
         host.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;pointer-events:none';
         body.appendChild(host);
@@ -4109,8 +4110,8 @@
     }
         const PAGER_CSS = `
 @page { size: A4 portrait; margin: 8mm; }
-.pgf { position: relative; box-sizing: border-box; width: 194mm; height: 278mm; overflow: hidden; break-after: page; page-break-after: always; break-inside: avoid; }
-.pgf.land { width: 281mm; height: 191mm; page: cover; }
+.pgf { position: relative; box-sizing: border-box; width: 194mm; height: 273mm; overflow: hidden; break-after: page; page-break-after: always; break-inside: avoid; }
+.pgf.land { width: 281mm; height: 186mm; page: cover; }
 .pgf:last-child { break-after: auto; page-break-after: auto; }
 .pgc { overflow: hidden; }
 .pgf .page-break { page-break-before: auto !important; break-before: auto !important; margin-bottom: 0 !important; }
@@ -4124,6 +4125,10 @@ html[data-paged] body { margin: 0; padding: 0; }
 .sq2 { zoom: .96; } .sq2 td, .sq2 th { padding-top: 1px !important; padding-bottom: 1px !important; } .sq2 img { height: 32px !important; }
 .sq2 .mr .enc { margin-top: 3px !important; margin-bottom: 3px !important; } .sq2 .mr .ln { margin-top: 1px !important; margin-bottom: 1px !important; line-height: 1.35 !important; } .sq2 .sigrow, .sq2 .mrsign { zoom: .8; }
 .sq3 { zoom: .92; } .sq3 td, .sq3 th { padding-top: 1px !important; padding-bottom: 1px !important; } .sq3 img { height: 28px !important; }
+/* v30: every sheet is centred (left = right) whatever the print dialog's margin setting; frames are 5mm shorter so the 8mm top offset always fits */
+@page { size: A4 portrait; margin: 0; }
+@page cover { size: A4 landscape; margin: 0; }
+@media print { html[data-paged] body .pgf { margin-left: auto !important; margin-right: auto !important; position: relative; top: 8mm; } }
 .sq3 .mr .enc { margin-top: 2px !important; margin-bottom: 2px !important; } .sq3 .mr .ln { margin-top: 1px !important; margin-bottom: 1px !important; line-height: 1.3 !important; } .sq3 .sigrow, .sq3 .mrsign { zoom: .7; }`;
     // v27 — FONT SIZE OF THE WHOLE PRINTOUT. Small text grows the most (≈ ×1.28 at 8px, ×1.22 at 10px), large text less (≈ ×1.17 at 12px, ×1.06 from 16px up):
     // like Word 10 → 13 and 12 → 14. Switched by the «تكبير الخطوط» box of the printing center (default on); BOOST_MAX caps the growth.
