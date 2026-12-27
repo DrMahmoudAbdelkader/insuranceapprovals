@@ -418,6 +418,13 @@
                 <button type="button" data-claims-tab="print" class="px-5 py-2.5 rounded-xl font-bold bg-white border text-gray-700">🖨 مركز الطباعة</button>
             </div>
             <div id="claimsTabCreate">
+            <details class="bg-white rounded-2xl shadow p-6 mb-6" dir="rtl">
+                <summary class="cursor-pointer font-bold">تقرير طبي لمريض بدون مطالبة</summary>
+                <p class="text-xs text-gray-600 my-2">للصرف غير المُطالَب به فقط. لا تُنشأ مطالبة ولا يتغير أي شيء في قاعدة البيانات.</p>
+                <div class="flex gap-2"><input id="rptOnlyQ" type="text" class="flex-1 p-2.5 border rounded-xl" placeholder="اسم المريض أو الرقم القومي" autocomplete="off" onkeydown="if(event.key==='Enter')reportOnlySearch()">
+                    <button type="button" onclick="reportOnlySearch()" class="bg-indigo-600 text-white px-6 rounded-xl font-bold">بحث</button></div>
+                <div id="rptOnlyResults" class="mt-3"></div>
+            </details>
             <div class="bg-white rounded-2xl shadow p-6 mb-6" dir="rtl">
                 <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
                     <div>
@@ -611,38 +618,12 @@
             if (th) { const k = th.dataset.sort; if (V.sort === k) V.dir = V.dir === 'asc' ? 'desc' : 'asc'; else { V.sort = k; V.dir = SORTS[k]?.dir || 'asc'; } renderClaimsView(); return; }
             const fx = ev.target.closest && ev.target.closest('[data-hi-fix-dates]');
             if (fx) { openDateFix(fx.dataset.hiFixDates); return; }
-            const lw = ev.target.closest && ev.target.closest('[data-hi-edit-law]');
-            if (lw) { editApprovalLaw(lw.dataset.hiEditLaw); return; }
             const dxb = ev.target.closest && ev.target.closest('[data-hi-edit-dx]');
             if (dxb) { editDiagnosis(dxb.dataset.hiEditDx); return; }
             const ed = ev.target.closest && ev.target.closest('[data-hi-edit-patient]');
-            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { searchApprovalsForClaim(); } });
+            if (ed && window.HIPatientInsurance) window.HIPatientInsurance.editForPatient(ed.dataset.hiEditPatient, { onSaved: async () => { await fillLawFromPatient(ed.dataset.hiEditPatient); searchApprovalsForClaim(); } });
         });
         $('claimHiddenNote')?.addEventListener('click', ev => { if (ev.target.closest('[data-show-active]')) { V.includeActive = true; $('claimIncludeActive').checked = true; renderClaimsView(); } });
-    }
-
-    const LAWS = ['معاشات', 'موظفين', 'طلبة', 'ارامل', 'مواليد 123', 'المراه المعيله', 'عمال المقاولات'];
-    // the law of ONE approval (never the patient's, never the other approvals)
-    function editApprovalLaw(approvalId) {
-        const a = currentApprovals.find(x => x.id === Number(approvalId)); if (!a) return;
-        const box = document.createElement('div');
-        box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center';
-        box.innerHTML = `<div dir="rtl" style="background:#fff;color:#111827;border-radius:12px;padding:18px;width:min(360px,92vw)">
-            <div style="font-weight:800;margin-bottom:8px">قانون الانتفاع — موافقة <span dir="ltr">${esc(a.approval_number)}</span></div>
-            <select style="width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:8px"><option value="">— اختر من خطاب الموافقة —</option>${LAWS.map(l => `<option${l === a.usufruct_law ? ' selected' : ''}>${l}</option>`).join('')}</select>
-            <div style="display:flex;gap:8px;margin-top:12px"><button type="button" data-ok class="px-4 py-2 rounded bg-indigo-600 text-white">حفظ</button><button type="button" data-no class="px-4 py-2 rounded border">إلغاء</button></div></div>`;
-        document.body.appendChild(box);
-        box.querySelector('[data-no]').onclick = () => box.remove();
-        box.querySelector('[data-ok]').onclick = async () => {
-            const law = box.querySelector('select').value;
-            if (!law) { window.showToast('اختر قانون الانتفاع', 'error'); return; }
-            try {
-                const h = { ...(window.getHeaders ? window.getHeaders() : {}), Prefer: 'return=representation' };
-                const r = await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?id=eq.${encodeURIComponent(a.id)}`, { usufruct_law: law }, { headers: h });
-                if (!r.data?.length) throw new Error('لم يُحدَّث أي صف (صلاحيات؟)');
-                a.usufruct_law = law; box.remove(); renderClaimsView();
-            } catch (e) { window.showToast('تعذر حفظ القانون: ' + U.errMsg(e), 'error'); }
-        };
     }
 
     // v7 — the medical report prints a REAL diagnosis (approvals.diagnosis), never the approval's treatment text.
@@ -759,7 +740,7 @@
                     description: approval?.description || '',
                     diagnosis: dxOf(approval?.diagnosis),
                     insurance_number: insOf(patient),
-                    usufruct_law: approval?.usufruct_law || '',      // the approval's own law only
+                    usufruct_law: approval?.usufruct_law || patient?.usufruct_law || '',      // v29: the approval's own law first
                     branch: branchOf(approval?.branch),
                     total_value: totalValue,
                     net_total: totals.net,
@@ -866,7 +847,7 @@
                         <td class="p-3 border"><span class="${a.status_class} font-semibold">${esc(a.status)}</span></td>
                         <td class="p-3 border" style="min-width:120px">${kindBadges(a.kinds)}</td>
                         <td class="p-3 border ${a.insurance_number ? '' : 'text-red-600'}">${esc(a.insurance_number || 'ناقص')}</td>
-                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}<button type="button" data-hi-edit-law="${esc(a.id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ القانون</button>${!a.insurance_number && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ الرقم التأميني</button>` : ''}</td>
+                        <td class="p-3 border ${a.usufruct_law ? '' : 'text-red-600'}">${esc(a.usufruct_law || 'ناقص')}${(!a.insurance_number || !a.usufruct_law) && a.patient_id != null ? ` <button type="button" data-hi-edit-patient="${esc(a.patient_id)}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️ إدخال</button>` : ''}</td>
                         <td class="p-3 border" style="min-width:170px">${a.diagnosis ? `<span class="text-xs" dir="auto">${esc(a.diagnosis)}</span>` : '<span class="text-amber-700 text-xs font-semibold">⚠ غير مُسجَّل</span>'}${DX_READY ? ` <button type="button" data-hi-edit-dx="${a.id}" class="mr-1 px-2 py-0.5 text-xs border rounded bg-white hover:bg-gray-100">✏️</button>` : ''}</td>
                         <td class="p-3 border text-center">${a.purchases_count}</td>
                         <td class="p-3 border text-xs" style="min-width:150px">${problemBadges(a)}</td>
@@ -1704,7 +1685,7 @@
             const g = groupPurchases(byAp[id]); const tot = applyDiscounts(g.purchasesByType);
             return { id: parseInt(id, 10), approval_number: ap.approval_number || `#${id}`, issue_date: ap.issue_date || '-', issue_raw: ap.issue_date || '', expiry_date: ap.expiry_date || '-', expiry_raw: ap.expiry_date || '',
                 patient_id: ap.patient_id ?? null, patient_name: pt.name || 'غير معروف', patient_national_id: pt.national_id || '-', description: ap.description || '', diagnosis: dxOf(ap.diagnosis),
-                insurance_number: insOf(pt), usufruct_law: ap.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
+                insurance_number: insOf(pt), usufruct_law: ap.usufruct_law || pt.usufruct_law || '', branch: branchOf(ap.branch), total_value: g.totalValue, net_total: tot.net, final_serial: serialByAp[id] ?? null,
                 purchases_by_type: g.purchasesByType, purchases_count: byAp[id].length, isExpired: false, status: '', status_class: '' };
         });
         applyAsOf(list, asOf);
@@ -2417,6 +2398,76 @@
         catch (e) { console.error(e); body().innerHTML = '<b style="color:#b91c1c">تعذر القراءة: ' + esc(U.errMsg(e)) + '</b> <button id="cbClose">إغلاق</button>'; $('cbClose').onclick = () => ov.remove(); }
     }
     window.backfillConsumables = backfillConsumables;
+
+    // ═══ medical report only: one patient's UNCLAIMED dispensings, printed with NO claim and NO database write ═══
+    let _rpt = [], _rptSeq = 0;
+    async function reportOnlySearch() {
+        const box = $('rptOnlyResults');
+        const q = String($('rptOnlyQ').value || '').replace(/[*(),"\\%]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (q.length < 3) { window.showToast('اكتب 3 أحرف أو أرقام على الأقل', 'error'); return; }
+        const seq = ++_rptSeq, headers = window.getHeaders ? window.getHeaders() : {};
+        _rpt = []; box.innerHTML = 'جاري البحث...';
+        try {
+            const like = encodeURIComponent('*' + q.replace(/ /g, '*') + '*');
+            const found = (await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=id,name,national_id,insurance_number,usufruct_law&or=(name.ilike.${like},national_id.ilike.${like})&order=name.asc&limit=30`, { headers })).data || [];
+            if (seq !== _rptSeq) return;
+            if (!found.length) { box.innerHTML = 'لا يوجد مريض بهذا الاسم أو الرقم'; return; }
+            await loadDiscountRules(); await loadRouteMap();
+            const lines = await fetchPurchasesRetry(() => `${SUPABASE_URL}/rest/v1/purchases?select=id,quantity,unit_price,service_date,approval_id,is_refunded,custom_item_name,custom_type_id,custom_type:service_types!custom_type_id(type_name),stay_from,stay_to,notes,${sib()},approvals!inner(id,patient_id)&approvals.patient_id=in.(${found.map(p => p.id).join(',')})&is_refunded=not.is.true&claim_id=is.null&order=approval_id.asc,id.asc`, headers);
+            const by = {};
+            lines.forEach(p => (by[p.approval_id] = by[p.approval_id] || []).push(p));
+            const rows = Object.keys(by).length ? await fetchApprovalRows(Object.keys(by)) : [];
+            const stays = await loadPatientStays(rows);
+            if (seq !== _rptSeq) return;
+            const keep = _patientStays;                 // the claim search owns this cache: borrow it, then give it back
+            _patientStays = stays;
+            try {
+                _rpt = rows.map(a => {
+                    const p = found.find(x => String(x.id) === String(a.patient_id)) || {};
+                    const g = groupPurchases(by[a.id], true, { extraStays: staysOfApproval(a), includeNonMed: feeNonMed() });
+                    const dates = by[a.id].map(x => String(x.service_date || '').slice(0, 10)).filter(Boolean).sort();
+                    return { id: a.id, approval_number: a.approval_number || `#${a.id}`, issue_date: a.issue_date || '-', issue_raw: a.issue_date || '',
+                        expiry_date: a.expiry_date || '-', expiry_raw: a.expiry_date || '', patient_id: a.patient_id, patient_name: p.name || 'غير معروف',
+                        patient_national_id: p.national_id || '-', insurance_number: insOf(p), usufruct_law: a.usufruct_law || p.usufruct_law || '',
+                        description: a.description || '', diagnosis: dxOf(a.diagnosis), branch: branchOf(a.branch), purchases_by_type: g.purchasesByType,
+                        total_value: g.totalValue, net_total: applyDiscounts(g.purchasesByType).net, final_serial: null, fee_plan: g.feePlan, kinds: g.feePlan?.kinds || null,
+                        count: by[a.id].length, first: dates[0] || '-', last: dates[dates.length - 1] || '-' };
+                }).sort((a, b) => a.patient_name.localeCompare(b.patient_name, 'ar') || String(b.expiry_raw).localeCompare(a.expiry_raw));
+            } finally { _patientStays = keep; }
+            if (!_rpt.length) { box.innerHTML = 'لا يوجد صرف غير مُطالَب به لهذا البحث'; return; }
+            const ids = [...new Set(_rpt.map(a => a.patient_id))];
+            box.innerHTML = (ids.length > 1 ? `<select class="p-2 border rounded-lg w-full mb-2" onchange="reportOnlyPatient(this.value)"><option value="">اختر المريض (${ids.length})</option>${ids.map(id => { const a = _rpt.find(x => x.patient_id === id); return `<option value="${esc(id)}">${esc(a.patient_name)} — ${esc(a.patient_national_id)}</option>`; }).join('')}</select>` : '') +
+                _rpt.map((a, i) => `<div class="rpt-row border rounded-xl p-3 mb-2 ${ids.length > 1 ? 'hidden' : ''}" data-pid="${esc(a.patient_id)}">
+                    <label class="flex gap-2 text-sm"><input type="checkbox" value="${i}" ${ids.length > 1 ? '' : 'checked'}><span><b>${esc(a.patient_name)}</b> · موافقة <b dir="ltr">${esc(a.approval_number)}</b> · ${a.count} بند · صرف من ${esc(a.first)} إلى ${esc(a.last)}</span></label>
+                    <input type="text" data-dx="${i}" value="${esc(a.diagnosis)}" placeholder="التشخيص (للطباعة فقط، لا يُحفظ)" class="w-full p-2 border rounded-lg mt-2 text-sm"></div>`).join('') +
+                '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة التقرير الطبي فقط</button>';
+        } catch (e) {
+            if (seq !== _rptSeq) return;
+            console.error('report-only search', e); box.innerHTML = 'تعذر البحث: ' + esc(U.errMsg(e));
+        }
+    }
+    function reportOnlyPatient(pid) {            // one patient at a time: switching clears the previous ticks
+        document.querySelectorAll('#rptOnlyResults .rpt-row').forEach(r => {
+            const on = r.dataset.pid === pid;
+            r.classList.toggle('hidden', !on); r.querySelector('input[type=checkbox]').checked = on;
+        });
+    }
+    async function reportOnlyPrint() {
+        const list = [...document.querySelectorAll('#rptOnlyResults input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
+        if (!list.length) { window.showToast('اختر موافقة واحدة على الأقل', 'error'); return; }
+        const bad = list.map(a => ({ a, issues: reportIssues(a) })).filter(x => x.issues.length);
+        if (bad.length && !confirm(bad.map(x => `${x.a.approval_number}: ${x.issues.join(' · ')}`).join('\n') + '\n\nطباعة رغم ذلك؟')) return;
+        const w = U.openPrintWindow('التقرير الطبي');      // inside the click, before any await
+        if (!w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
+        try {
+            const title = `التقرير الطبي - ${list[0].patient_name}`;
+            const html = buildClaimHtml(list, 'تقرير طبي', '', '', 0, 'report', { withReport: true, skipCovers: true, coverGroups: [], locGroups: [], sign: await signFlag() });
+            U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`));
+        } catch (e) { w.close(); console.error('report-only print', e); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
+    }
+    window.reportOnlySearch = reportOnlySearch;
+    window.reportOnlyPatient = reportOnlyPatient;
+    window.reportOnlyPrint = reportOnlyPrint;
 
     window.previewClaim = () => generateClaim(true);
 
@@ -3622,6 +3673,15 @@
     let BR_READY = true;                        // approvals.branch exists (sql/hi_approval_branch.sql)
     let LAW_READY = true;                       // approvals.usufruct_law exists (sql/09_approval_level_law.sql) — the law is read from the APPROVAL, the patient's law is only the fallback
     // v29 — the usufruct law belongs to the approval. The patient dialog still edits the PATIENT's law; this copies it only onto that patient's approvals that have NO law yet
+    // (an approval that already carries a law — e.g. one already in a sent claim — is never touched).
+    async function fillLawFromPatient(patientId) {
+        try {
+            const h = window.getHeaders ? window.getHeaders() : {};
+            const pr = await axios.get(`${SUPABASE_URL}/rest/v1/patients?select=usufruct_law&id=eq.${encodeURIComponent(patientId)}&limit=1`, { headers: h });
+            const law = String(pr.data?.[0]?.usufruct_law || '').trim(); if (!law) return;
+            await axios.patch(`${SUPABASE_URL}/rest/v1/approvals?patient_id=eq.${encodeURIComponent(patientId)}&or=(usufruct_law.is.null,usufruct_law.eq.)`, { usufruct_law: law }, { headers: { ...h, 'Content-Type': 'application/json', Prefer: 'return=minimal' } });
+        } catch (e) { console.warn('law fill skipped', e?.message); }
+    }
     async function fetchApprovalRows(ids) {
         for (;;) {
             const cols = 'id,approval_number,issue_date,expiry_date,patient_id,status,description' + (DX_READY ? ',diagnosis' : '') + (BR_READY ? ',branch' : '') + (LAW_READY ? ',usufruct_law' : '');
