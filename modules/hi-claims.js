@@ -1,3 +1,4 @@
+/* v29 (Dec 2026) — DEPARTMENT BILLS PRINT IN COLOUR (header bars + column headings), with or without the browser's «Background graphics» option. */
 /* v26 (Dec 2026) — PAGE LAYOUT, SIGNATURE KEPT WITH ITS CONTENT, PAGE LOCATOR + PAGE NUMBERS
  *  • Signature + stamp row no longer lands alone on an extra page. Every document (invoice, bill, medical report, cover) is measured after it is built (claimPager, runs inside the printed HTML itself,
  *    so it works for «طباعة», «⬇ HTML», the PDF server and the in-browser PDF alike):
@@ -69,6 +70,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
+    window.HIClaimsVersion = 'v29';
     
     window.financialClaimsReady = false;
     
@@ -4164,6 +4166,7 @@ html[data-paged] body { margin: 0; padding: 0; }
         
         let printContent = `<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><title>المطالبة المالية - ${esc(claimNumber)}</title>
         <style>
+            * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }   /* v29: coloured department-bill design */
             @media print {
                 body { margin: 0; padding: 5px; }
                 * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }   /* coloured headers must survive browser printing */
