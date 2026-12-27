@@ -1,72 +1,156 @@
-/* HIO portal control page. window.loadHioSubmit() */
+/* Claims Submission: HIO portal. window.loadHioSubmit() */
 (function (w) {
   'use strict';
-  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'hioSubmitSection';
+  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'hioSubmitSection', SIZE = 25;
+  const $ = id => document.getElementById(id), qa = s => document.querySelectorAll(`#${SEC} ${s}`);
   const esc = v => String(v ?? '—').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-  const get = async path => { const r = await fetch(API + path, { headers: w.getHeaders() }); if (!r.ok) throw new Error(await r.text()); return r.json(); };
-  const every = async p => { const out = []; for (;;) { const x = await get(`${p}&limit=1000&offset=${out.length}`); out.push(...x); if (x.length < 1000) return out; } };
+  const money = v => Number(v || 0).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const req = async (path, o = {}) => { const r = await fetch(API + path, { ...o, headers: { ...w.getHeaders(), ...o.headers } }); if (!r.ok) throw new Error(await r.text()); return r; };
+  const get = async p => (await req(p)).json();
+  const page = async (p, n) => { const r = await req(`${p}&limit=${SIZE}&offset=${n * SIZE}`, { headers: { Prefer: 'count=exact' } }); return { rows: await r.json(), total: +(r.headers.get('content-range') || '/0').split('/')[1] || 0 }; };
+  const all = async p => { const out = []; for (;;) { const x = await get(`${p}&limit=1000&offset=${out.length}`); out.push(...x); if (x.length < 1000) return out; } };
   const fn = async body => {
-    const r = await fetch(API.replace('rest/v1/', 'functions/v1/hio'), { method: 'POST', headers: { ...w.getHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    const r = await fetch(API.replace('rest/v1/', 'functions/v1/hio'), { method: 'POST', headers: w.getHeaders(), body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 403) { let mail = ''; try { mail = JSON.parse(atob(w.getHeaders().Authorization.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).email; } catch (_) {} throw new Error(`غير مصرح: أضف ${mail} إلى السر HIO_ALLOWED_EMAILS في Supabase`); }
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   };
-  const SITE = { PENDING: 'فاتورة معلقة', NEW: 'قرار جديد (يحتاج قبول على الموقع)', NOT_FOUND: 'غير موجود' };
-  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'تمت الإضافة', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالفواتير المعلقة', FAILED: 'فشل' };
-  const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف الكمية', extra: 'زيادة بالموقع' };
-  const RUN = { QUEUED: 'في انتظار بدء التشغيل', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'تم الإلغاء', DONE: 'انتهى', FAILED: 'فشل' };
-  const ACTIVE = ['QUEUED', 'RUNNING', 'WAITING_CAPTCHA', 'CANCEL'];
-  let rows = [], jobs = {}, from = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10), only = '', picked = new Set(), timer = null, seen = '';
-  const $ = id => document.getElementById(id);
+  const SITE = { PENDING: 'فاتورة معلقة', NEW: 'قرار جديد (يحتاج قبول)', NOT_FOUND: 'غير موجود' };
+  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'تمت الإضافة', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
+  const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف كمية', extra: 'زيادة بالموقع' };
+  const RUN = { QUEUED: 'في انتظار البدء', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'أُلغي', DONE: 'انتهى', FAILED: 'فشل' };
+  const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
+  const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', help: 'دليل الاستخدام' };
+  const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', sort: 'issue_date', asc: false, n: 0 });
+  let tab = 'stats', f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
-  async function load() {
-    const [a, j] = await Promise.all([every(`v_hio_approvals?select=*&issue_date=gte.${from}&order=issue_date.desc,approval_id`),
-      every('hio_jobs?select=approval_id,status,site_state,invoice_no,log,diff,updated_at&order=approval_id')]);
-    rows = a; jobs = Object.fromEntries(j.map(x => [x.approval_id, x])); draw();
-  }
-  const shown = () => rows.filter(a => !only || jobs[a.approval_id]?.site_state === only);
+  const CSS = `#${SEC}{direction:rtl}#${SEC} .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin-bottom:12px;overflow-x:auto}
+  #${SEC} .tabs button{padding:9px 18px;border-bottom:3px solid transparent;font-weight:600;color:#64748b}#${SEC} .tabs button.on{color:#4f46e5;border-color:#4f46e5}
+  #${SEC} table{width:100%;border-collapse:collapse;font-size:13px}#${SEC} th{background:#f8fafc;text-align:right;padding:8px;cursor:pointer;white-space:nowrap}#${SEC} td{padding:8px;border-top:1px solid #f1f5f9}
+  #${SEC} tr.row{cursor:pointer}#${SEC} tr.row:hover{background:#eef2ff}#${SEC} input,#${SEC} select{border:1px solid #cbd5e1;border-radius:8px;padding:6px 10px;margin:3px}
+  #${SEC} .btn{background:#4f46e5;color:#fff;border-radius:8px;padding:7px 14px;margin:3px}#${SEC} .btn.alt{background:#eef2ff;color:#3730a3}#${SEC} .btn:disabled{opacity:.4}
+  #${SEC} .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:12px}#${SEC} .kpis b{display:block;font-size:22px}#${SEC} .bad{color:#b91c1c;font-weight:700}#${SEC} .good{color:#047857}`;
 
-  function detail(j) {
-    if (!j || !(j.diff || j.log?.length)) return '';
-    return `<details><summary>تفاصيل</summary>${(j.log || []).map(x => `<div dir="ltr">${esc(x)}</div>`).join('')}
-      ${j.diff ? `<table style="width:100%"><tr><th>الكود</th><th>البند</th><th>كمية/سعر البرنامج</th><th>كمية/سعر الموقع</th><th>النتيجة</th></tr>
-      ${j.diff.map(d => `<tr style="color:${d.state !== 'ok' ? '#b91c1c' : d.app_price != null && d.site_price != null && Math.abs(d.app_price - d.site_price) > 0.01 ? '#b45309' : 'inherit'}"><td>${esc(d.code)}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</details>`;
+  const pager = (total, n) => `<div style="margin-top:8px">${total} نتيجة · صفحة ${n + 1} من ${Math.max(1, Math.ceil(total / SIZE))}
+    <button class="btn alt" data-page="-1" ${n ? '' : 'disabled'}>السابق</button><button class="btn alt" data-page="1" ${(n + 1) * SIZE < total ? '' : 'disabled'}>التالي</button></div>`;
+  const options = (map, sel, first) => `<option value="">${first}</option>` + Object.entries(map).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v}</option>`).join('');
+  const filters = () => {
+    const p = [], q = f.q.replace(/[(),*"\\]/g, ' ').trim();
+    if (q) p.push('or=' + encodeURIComponent(`(patient_name.ilike.*${q}*,approval_number.ilike.*${q}*,national_id.ilike.*${q}*)`));
+    if (f.from) p.push('issue_date=gte.' + f.from);
+    if (f.to) p.push('issue_date=lte.' + f.to);
+    if (f.ready) p.push(f.ready === 'yes' ? 'missing=eq.0' : 'missing=gt.0');
+    if (f.site) p.push('site_state=eq.' + f.site);
+    return `v_hio_approvals?select=*&${p.join('&')}&order=${f.sort}.${f.asc ? 'asc' : 'desc'}.nullslast,approval_id`;
+  };
+
+  async function render() {
+    const me = ++ticket, body = $('hioBody');
+    qa('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    body.innerHTML = '<div class="card">جاري التحميل…</div>';
+    try { const html = await view[tab](); if (me !== ticket) return; body.innerHTML = html; wire[tab]?.(); }
+    catch (e) { if (me === ticket) body.innerHTML = `<div class="card bad" dir="ltr">${esc(e.message)}</div>`; }
   }
-  function draw() {
-    const list = shown();
-    $('hioBody').innerHTML = `<p>من تاريخ <input type="date" id="hioFrom" value="${from}">
-      حالة الموقع <select id="hioOnly"><option value="">الكل</option>${Object.entries(SITE).map(([k, v]) => `<option value="${k}" ${k === only ? 'selected' : ''}>${v}</option>`).join('')}</select></p>
-      <p><button data-act="sync">١ تحديث حالة الموقع (المعروض)</button> | <button data-act="check">٢ مقارنة المحدد (بدون تغيير)</button> | <button data-act="apply">٣ إضافة الناقص للمحدد</button>
-      <label><input type="checkbox" id="hioExtra"> أضف حتى لو بالفاتورة بنود زيادة</label></p>
-      <table style="width:100%;text-align:right"><thead><tr><th><input type="checkbox" id="hioAll"></th><th>الموافقة</th><th>التاريخ</th><th>المريض</th><th>البنود</th><th>غير مربوط</th><th>القيمة</th><th>الموقع</th><th>النتيجة</th></tr></thead><tbody>
-      ${list.map(a => { const j = jobs[a.approval_id]; return `<tr><td><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td>${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td style="color:#b91c1c">${a.missing || ''}</td><td>${Number(a.value || 0).toFixed(2)}</td><td>${esc(SITE[j?.site_state])} ${j?.invoice_no ? esc(j.invoice_no) : ''}</td><td>${esc(JOB[j?.status])} ${detail(j)}</td></tr>`; }).join('')}</tbody></table>`;
-    $('hioFrom').onchange = e => { from = e.target.value; picked.clear(); load().catch(x => alert(x.message)); };
-    $('hioOnly').onchange = e => { only = e.target.value; picked.clear(); draw(); };
-    $('hioAll').onchange = e => document.querySelectorAll(`#${SEC} [data-id]:not(:disabled)`).forEach(c => { c.checked = e.target.checked; c.onchange(); });
-    document.querySelectorAll(`#${SEC} [data-id]`).forEach(c => { c.onchange = () => c.checked ? picked.add(c.dataset.id) : picked.delete(c.dataset.id); });
-    document.querySelectorAll(`#${SEC} [data-act]`).forEach(b => { b.onclick = () => start(b.dataset.act); });
+  const view = {
+    async stats() {
+      const s = await get('rpc/hio_stats'), t = s.total;
+      const kpi = (label, big, small, go) => `<div class="card" ${go ? `data-go="${go}" style="cursor:pointer"` : ''}>${label}<b>${big}</b><small>${small}</small></div>`;
+      return `<div class="kpis">${kpi('موافقات لم يُطالب بها', t.approvals, money(t.value) + ' ج.م', 'all')}${kpi('جاهزة للإضافة', `<span class="good">${t.ready}</span>`, money(t.ready_value) + ' ج.م', 'yes')}
+        ${kpi('متوقفة على ربط الأصناف', `<span class="bad">${t.blocked}</span>`, money(t.blocked_value) + ' ج.م', 'no')}${kpi('أصناف تحتاج ربط', s.unmapped_items, `+ ${s.custom_lines} سطر «صنف آخر» بلا كود`, 'map')}</div>
+        <div class="card"><h3>حسب شهر الموافقة (اضغط لعرض الشهر)</h3><table><tr><th>الشهر</th><th>الموافقات</th><th>الجاهزة</th><th>القيمة</th></tr>${(s.months || []).map(m => `<tr class="row" data-month="${m.month}"><td>${m.month}</td><td>${m.approvals}</td><td>${m.ready}</td><td>${money(m.value)}</td></tr>`).join('')}</table></div>`;
+    },
+    async list() {
+      const d = await page(filters(), f.n); rows = d.rows;
+      const jobs = rows.length ? await get(`hio_jobs?select=approval_id,log,diff&approval_id=in.(${rows.map(r => r.approval_id).join(',')})`) : [];
+      const job = Object.fromEntries(jobs.map(j => [j.approval_id, j])); rows.forEach(r => Object.assign(r, job[r.approval_id]));
+      return `<div class="card"><input id="hioQ" placeholder="اسم المريض / رقم الموافقة / الرقم القومي" size="34" value="${esc(f.q)}">
+        من <input type="date" data-f="from" value="${f.from}"> إلى <input type="date" data-f="to" value="${f.to}">
+        <select data-f="ready">${options({ yes: 'جاهزة', no: 'بها أصناف غير مربوطة' }, f.ready, 'كل الموافقات')}</select><select data-f="site">${options(SITE, f.site, 'كل حالات الموقع')}</select>
+        <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
+        <div class="card"><button class="btn alt" data-act="sync">١ تحديث حالة الموقع</button><button class="btn alt" data-act="check">٢ مقارنة المحدد</button><button class="btn" data-act="apply">٣ إضافة الناقص</button>
+        <label><input type="checkbox" id="hioExtra">اسمح ببنود زيادة</label> <b id="hioCount">${picked.size} محدد</b></div>
+        <div class="card"><table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
+        ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}"><td><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
+    },
+    async map() {
+      if (!items) items = await all('hio_items?select=hio_key,item_name,contract_price&order=hio_key');
+      const name = Object.fromEntries(items.map(i => [i.hio_key, i.item_name])), q = mf.q.replace(/[*&]/g, ' ').trim();
+      const d = await page(`v_hio_unmapped?select=*${q ? '&item_name=ilike.' + encodeURIComponent(`*${q}*`) : ''}&order=${mf.sort}.desc,service_item_id`, mf.n);
+      return `<datalist id="hioItems">${items.map(i => `<option value="${esc(i.hio_key)} | ${esc(i.item_name)} | ${money(i.contract_price)}">`).join('')}</datalist>
+        <div class="card"><input id="hioMq" placeholder="ابحث في أصناف البرنامج" value="${esc(mf.q)}"><select id="hioMs">${[['value', 'الأعلى قيمة'], ['approvals', 'الأكثر موافقات'], ['lines', 'الأكثر تكراراً']].map(([k, l]) => `<option value="${k}" ${mf.sort === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <p>اكتب اسم أو كود صنف الموقع ثم اختره من القائمة. يُحفظ الربط ويُطبَّق على كل صرف لاحق. راجع التركيز وحجم العبوة.</p></div>
+        <div class="card"><table><tr><th>صنف البرنامج</th><th>السطور</th><th>الموافقات</th><th>القيمة</th><th>صنف الموقع</th><th></th></tr>${d.rows.map(r => `<tr><td>${esc(r.item_name)}</td><td>${r.lines}</td><td>${r.approvals}</td><td>${money(r.value)}</td>
+        <td><input list="hioItems" size="55" data-item="${r.service_item_id}" value="${r.suggestion ? esc(`${r.suggestion} | ${name[r.suggestion]}`) : ''}">${r.suggestion ? '<small>اقتراح غير معتمد</small>' : ''}</td><td><button class="btn" data-save="${r.service_item_id}">ربط</button></td></tr>`).join('') || '<tr><td colspan="6">كل الأصناف مربوطة</td></tr>'}</table>${pager(d.total, mf.n)}</div>`;
+    },
+    async help() {
+      return `<div class="card"><h3>خطوات العمل</h3><ol style="list-style:decimal;padding-inline-start:20px"><li>من «ربط الأصناف» اربط الأصناف الأعلى قيمة أولاً.</li><li>من القائمة حدّد الموافقات ثم «تحديث حالة الموقع» (لا يغيّر شيئاً).</li><li>«مقارنة المحدد» تعرض الفرق مع الفاتورة المعلقة (حتى ٢٠ موافقة، بدون تغيير).</li><li>«إضافة الناقص» تضيف البنود الناقصة فقط ثم تعيد المقارنة.</li></ol>
+        <p>القرار الجديد يُقبل يدوياً على الموقع أولاً. لا يوجد رفع مرفقات ولا إرسال. «يحتاج مراجعة» = اختلاف كمية أو بنود زيادة. سطر «صنف آخر» لا يمكن ربطه من هنا: عدّله في الصرف.</p></div>`;
+    },
+  };
+  const paging = o => qa('[data-page]').forEach(b => { b.onclick = () => { o.n += +b.dataset.page; render(); }; });
+  const wire = {
+    stats() {
+      qa('[data-go]').forEach(c => { c.onclick = () => { const g = c.dataset.go; f = fresh(); f.ready = g === 'all' ? '' : g; tab = g === 'map' ? 'map' : 'list'; render(); }; });
+      qa('[data-month]').forEach(r => { r.onclick = () => { const [y, m] = r.dataset.month.split('-'); f = fresh(); f.from = `${y}-${m}-01`; f.to = `${y}-${m}-${new Date(y, m, 0).getDate()}`; tab = 'list'; render(); }; });
+    },
+    list() {
+      paging(f);
+      const set = () => { picked.clear(); f.n = 0; render(); };
+      $('hioQ').onchange = e => { f.q = e.target.value; set(); };
+      qa('[data-f]').forEach(e => { e.onchange = () => { f[e.dataset.f] = e.value; set(); }; });
+      $('hioReset').onclick = () => { f = fresh(); set(); };
+      qa('[data-sort]').forEach(h => { h.onclick = () => { f.asc = f.sort === h.dataset.sort && !f.asc; f.sort = h.dataset.sort; f.n = 0; render(); }; });
+      qa('[data-id]').forEach(c => { c.onclick = e => e.stopPropagation(); c.onchange = () => { c.checked ? picked.add(c.dataset.id) : picked.delete(c.dataset.id); $('hioCount').textContent = picked.size + ' محدد'; }; });
+      $('hioAll').onchange = e => qa('[data-id]:not(:disabled)').forEach(c => { c.checked = e.target.checked; c.onchange(); });
+      qa('[data-open]').forEach(tr => { tr.onclick = e => { if (!e.target.closest('input')) open(tr).catch(x => alert(x.message)); }; });
+      qa('[data-act]').forEach(b => { b.onclick = () => start(b.dataset.act); });
+      $('hioCsv').onclick = async () => {
+        const data = await all(filters()), cell = v => `"${String(v ?? '').replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + [COLS.map(c => c[1]), ...data.map(r => COLS.map(c => r[c[0]]))].map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' })); a.download = 'hio-unclaimed.csv'; a.click();
+      };
+    },
+    map() {
+      paging(mf);
+      $('hioMq').onchange = e => { mf.q = e.target.value; mf.n = 0; render(); };
+      $('hioMs').onchange = e => { mf.sort = e.target.value; mf.n = 0; render(); };
+      qa('[data-save]').forEach(b => { b.onclick = async () => {
+        const key = document.querySelector(`#${SEC} [data-item="${b.dataset.save}"]`).value.split('|')[0].trim(), hit = items.find(i => i.hio_key === key);
+        if (!hit) return alert('اختر صنفاً من القائمة');
+        if (!confirm(`ربط بالصنف: ${hit.item_name}؟`)) return;
+        try { await req('rpc/hio_map', { method: 'POST', body: JSON.stringify({ p_item: +b.dataset.save, p_key: key }) }); render(); } catch (x) { alert(x.message); }
+      }; });
+    },
+  };
+  async function open(tr) {
+    if (tr.nextElementSibling?.dataset.detail) return tr.nextElementSibling.remove();
+    const a = rows.find(r => r.approval_id === tr.dataset.open);
+    const lines = await all(`v_hio_details?select=*&approval_id=eq.${a.approval_id}&order=service_date,purchase_id`);
+    tr.insertAdjacentHTML('afterend', `<tr data-detail="1"><td colspan="9" style="background:#f8fafc"><b>${esc(a.patient_name)}</b> · ${esc(a.national_id)}
+      <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? esc(l.hio) : l.service_item_id ? 'غير مربوط' : 'صنف آخر'}</td></tr>`).join('')}</table>
+      ${(a.log || []).map(x => `<div dir="ltr" class="bad">${esc(x)}</div>`).join('')}
+      ${a.diff ? `<h4>آخر مقارنة مع الموقع</h4><table><tr><th>الكود</th><th>البند</th><th>البرنامج (كمية/سعر)</th><th>الموقع (كمية/سعر)</th><th>النتيجة</th></tr>${a.diff.map(d => `<tr class="${d.state === 'ok' ? '' : 'bad'}"><td>${d.code}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</td></tr>`);
   }
   async function start(mode) {
-    const ids = mode === 'sync' ? shown().slice(0, 500).map(a => a.approval_id) : [...picked];
-    if (!ids.length) return alert('اختر موافقة واحدة على الأقل');
-    const extra = $('hioExtra').checked;
-    if (mode === 'apply' && !confirm(`ستضاف البنود الناقصة إلى ${ids.length} فاتورة معلقة على موقع الهيئة (بدون رفع مرفقات أو إرسال). متابعة؟`)) return;
-    try { await fn({ action: 'start', mode, ids, allow_extra: extra }); seen = ''; watch(); } catch (x) { alert(x.message); }
+    const ids = mode === 'sync' && !picked.size ? rows.map(a => a.approval_id) : [...picked];
+    if (!ids.length) return alert('حدّد موافقة واحدة على الأقل');
+    if (mode !== 'sync' && ids.length > 20) return alert('الحد ٢٠ موافقة في التشغيلة');
+    if (mode === 'apply' && !confirm(`إضافة البنود الناقصة إلى ${ids.length} فاتورة على موقع الهيئة (بدون رفع أو إرسال)؟`)) return;
+    try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked }); seen = ''; watch(); } catch (x) { alert(x.message); }
   }
   async function watch() {
     clearTimeout(timer);
     let active = true;
     try {
       const [run] = await get('hio_run?id=eq.1&select=status,mode,message,done,ids,captcha_image');
-      active = ACTIVE.includes(run.status);
+      active = ['QUEUED', 'RUNNING', 'WAITING_CAPTCHA', 'CANCEL'].includes(run.status);
       const key = `${run.status}|${run.done}|${(run.captcha_image || '').slice(-30)}`;
-      if (key !== seen && $('hioRun')) {                 // redraw only on change, so typing is not lost
+      if (key !== seen && $('hioRun')) {
         const first = !seen; seen = key;
-        $('hioRun').innerHTML = run.status === 'IDLE' ? '' : `<div style="border:1px solid #ccc;padding:10px;margin:8px 0"><b>${esc(RUN[run.status])}</b>
-          ${run.mode !== 'sync' ? `${run.done} / ${run.ids.length}` : ''} ${run.message ? `<span dir="ltr">${esc(run.message)}</span>` : ''}
-          ${active ? '<button id="hioCancel">إلغاء</button>' : ''}
-          ${run.captcha_image ? `<p><img src="${esc(run.captcha_image)}" alt="captcha"> <input id="hioCode" autocomplete="off"> <button id="hioSend">إرسال الكود</button></p>` : ''}</div>`;
+        $('hioRun').innerHTML = run.status === 'IDLE' ? '' : `<div class="card"><b>آخر تشغيلة: ${esc(RUN[run.status])}</b> ${run.mode !== 'sync' ? `${run.done} / ${run.ids.length}` : ''} <span dir="ltr">${run.message ? esc(run.message) : ''}</span>
+          ${active ? '<button class="btn alt" id="hioCancel">إلغاء</button>' : ''}${run.captcha_image ? `<p><img src="${esc(run.captcha_image)}" alt="captcha"><input id="hioCode" autocomplete="off"><button class="btn" id="hioSend">إرسال الكود</button></p>` : ''}</div>`;
         if ($('hioCancel')) $('hioCancel').onclick = () => fn({ action: 'cancel' }).catch(x => alert(x.message));
         if ($('hioSend')) $('hioSend').onclick = () => fn({ action: 'captcha', code: $('hioCode').value }).catch(x => alert(x.message));
-        if (!first) await load();
+        if (!first && tab === 'list') render();
       }
     } catch (_) { /* try again */ }
     if (active && $('hioRun')) timer = setTimeout(watch, 3000);
@@ -74,8 +158,8 @@
   w.loadHioSubmit = () => {
     let s = $(SEC);
     if (!s) { s = document.createElement('div'); s.id = SEC; s.className = 'section'; (document.querySelector('.flex-1.p-6.bg-gray-50.min-h-screen') || document.body).appendChild(s); }
-    s.innerHTML = '<div dir="rtl" style="padding:16px"><h2>مطالبات موقع التأمين الصحي (صرف غير مطالب به)</h2><div id="hioRun"></div><div id="hioBody">جاري التحميل…</div></div>';
-    seen = '';
-    load().then(watch).catch(e => { $('hioBody').textContent = e.message; });
+    s.innerHTML = `<style>${CSS}</style><div class="card"><h2 style="font-size:20px;font-weight:700">مطالبات التأمين الصحي — الرفع لموقع الهيئة</h2><div class="tabs">${Object.entries(TABS).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div></div><div id="hioRun"></div><div id="hioBody"></div>`;
+    qa('[data-tab]').forEach(b => { b.onclick = () => { tab = b.dataset.tab; render(); }; });
+    seen = ''; render(); watch();
   };
 })(window);

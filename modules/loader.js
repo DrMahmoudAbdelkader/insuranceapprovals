@@ -537,10 +537,16 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ids: ['patients','admissions','economyadmissions','prescription','rcmauthorization','icubill','orbill','patientbilling','prescribingdashboard'],
         },
         {
+            id: 'submission_group',
+            label: 'Claims Submission',
+            icon: 'ri-upload-cloud-line',
+            ids: ['hiosubmit'],
+        },
+        {
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','hiosubmit','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -1232,7 +1238,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
-            ['hioSubmit',              'modules/hio_submit.js?v=20261227d'],
+            ['hioSubmit',              'modules/hio_submit.js?v=20261227e'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
