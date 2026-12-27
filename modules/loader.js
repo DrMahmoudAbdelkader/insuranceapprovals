@@ -484,6 +484,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
         { id: 'rbrm', title: 'إعادة تسعير المطالبات المرفوضة', icon: 'ri-price-tag-3-line', allowedRoles: [] },
+        { id: 'hiosubmit', title: 'رفع المطالبات لموقع التأمين الصحي', icon: 'ri-upload-cloud-line', allowedRoles: [] },
         { id: 'sfintegrity', title: 'SF DATA INTEGRITY CHECK', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
         { id: 'pipelinehealth', title: 'SMC-RUNS MONITOR', icon: 'ri-heart-pulse-line', allowedRoles: [] },
         { id: 'pharmacyaudit', title: 'PHARMACIES-DISPENSING AUDIT', icon: 'ri-capsule-line', allowedRoles: [] },
@@ -539,7 +540,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','hiosubmit','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -664,6 +665,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
             rbrm: 'refusedRepricingSection',
+            hiosubmit: 'hioSubmitSection',
             pendingbillingrecon: 'pendingBillingReconSection',
             sfintegrity:      'sfIntegritySection',
             pipelinehealth:   'pipelineHealthSection',
@@ -828,6 +830,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
         if (id === 'rbrm' && window.loadRefusedRepricing) window.loadRefusedRepricing();
+        if (id === 'hiosubmit' && window.loadHioSubmit) window.loadHioSubmit();
         if (id === 'sfintegrity' && window.loadSfIntegrity) window.loadSfIntegrity();
         if (id === 'pipelinehealth' && window.loadPipelineHealth) window.loadPipelineHealth();
         if (id === 'pharmacyaudit' && window.loadPharmacyAudit) window.loadPharmacyAudit();
@@ -1228,6 +1231,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
+            ['hioSubmit',              'modules/hio_submit.js'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],
