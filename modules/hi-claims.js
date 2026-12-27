@@ -419,7 +419,7 @@
             </div>
             <div id="claimsTabCreate">
             <details class="bg-white rounded-2xl shadow p-6 mb-6" dir="rtl">
-                <summary class="cursor-pointer font-bold">تقرير طبي لمريض بدون مطالبة</summary>
+                <summary class="cursor-pointer font-bold">طباعة مستندات مريض بدون مطالبة</summary>
                 <p class="text-xs text-gray-600 my-2">للصرف غير المُطالَب به فقط. لا تُنشأ مطالبة ولا يتغير أي شيء في قاعدة البيانات.</p>
                 <div class="flex gap-2"><input id="rptOnlyQ" type="text" class="flex-1 p-2.5 border rounded-xl" placeholder="اسم المريض أو الرقم القومي" autocomplete="off" onkeydown="if(event.key==='Enter')reportOnlySearch()">
                     <button type="button" onclick="reportOnlySearch()" class="bg-indigo-600 text-white px-6 rounded-xl font-bold">بحث</button></div>
@@ -2399,7 +2399,7 @@
     }
     window.backfillConsumables = backfillConsumables;
 
-    // ═══ medical report only: one patient's UNCLAIMED dispensings, printed with NO claim and NO database write ═══
+    // ═══ one patient's documents (invoices, report, service / stay bills) for UNCLAIMED dispensings, printed with NO claim and NO database write ═══
     let _rpt = [], _rptSeq = 0;
     async function reportOnlySearch() {
         const box = $('rptOnlyResults');
@@ -2440,7 +2440,8 @@
                 _rpt.map((a, i) => `<div class="rpt-row border rounded-xl p-3 mb-2 ${ids.length > 1 ? 'hidden' : ''}" data-pid="${esc(a.patient_id)}">
                     <label class="flex gap-2 text-sm"><input type="checkbox" value="${i}" ${ids.length > 1 ? '' : 'checked'}><span><b>${esc(a.patient_name)}</b> · موافقة <b dir="ltr">${esc(a.approval_number)}</b> · ${a.count} بند · صرف من ${esc(a.first)} إلى ${esc(a.last)}</span></label>
                     <input type="text" data-dx="${i}" value="${esc(a.diagnosis)}" placeholder="التشخيص (للطباعة فقط، لا يُحفظ)" class="w-full p-2 border rounded-lg mt-2 text-sm"></div>`).join('') +
-                '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة التقرير الطبي فقط</button>';
+                '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1"><input type="checkbox" id="rptDocDet" checked> الفاتورة التفصيلية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocFin" checked> الفاتورة النهائية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocRep" checked> التقرير الطبي</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocVis"> فواتير الخدمات (فاتورة لكل فئة ولكل تاريخ صرف)</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocStay"> الفواتير النهائية للإقامة / العناية المركزة / العمليات</label></div>' +
+                '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة بدون مطالبة</button>';
         } catch (e) {
             if (seq !== _rptSeq) return;
             console.error('report-only search', e); box.innerHTML = 'تعذر البحث: ' + esc(U.errMsg(e));
@@ -2455,13 +2456,17 @@
     async function reportOnlyPrint() {
         const list = [...document.querySelectorAll('#rptOnlyResults input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
         if (!list.length) { window.showToast('اختر موافقة واحدة على الأقل', 'error'); return; }
-        const bad = list.map(a => ({ a, issues: reportIssues(a) })).filter(x => x.issues.length);
+        const on = k => $('rptDoc' + k).checked;
+        const det = on('Det'), fin = on('Fin'), withReport = on('Rep'), visitInv = on('Vis'), stayBills = on('Stay');
+        if (!(det || fin || withReport || visitInv || stayBills)) { window.showToast('اختر مستندًا واحدًا على الأقل', 'error'); return; }
+        const docType = det && fin ? 'both' : det ? 'detailed' : fin ? 'final' : withReport ? 'report' : 'none';
+        const bad = list.map(a => ({ a, issues: [...new Set([...missingFields(a).map(f => 'ناقص: ' + f), ...(withReport ? reportIssues(a) : [])])] })).filter(x => x.issues.length);
         if (bad.length && !confirm(bad.map(x => `${x.a.approval_number}: ${x.issues.join(' · ')}`).join('\n') + '\n\nطباعة رغم ذلك؟')) return;
-        const w = U.openPrintWindow('التقرير الطبي');      // inside the click, before any await
+        const w = U.openPrintWindow('مستندات المريض');      // inside the click, before any await
         if (!w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
         try {
-            const title = `التقرير الطبي - ${list[0].patient_name}`;
-            const html = buildClaimHtml(list, 'تقرير طبي', '', '', 0, 'report', { withReport: true, skipCovers: true, coverGroups: [], locGroups: [], sign: await signFlag() });
+            const title = `مستندات - ${list[0].patient_name}`;
+            const html = buildClaimHtml(list, '-', '', '', U.round2(list.reduce((t, a) => t + a.total_value, 0)), docType, { withReport, visitInv, visitOther: visitInv, stayBills, skipCovers: true, coverGroups: [], locGroups: [], sign: await signFlag() });
             U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`));
         } catch (e) { w.close(); console.error('report-only print', e); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
     }
