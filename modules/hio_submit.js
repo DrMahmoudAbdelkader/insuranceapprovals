@@ -125,6 +125,7 @@
     if (tr.nextElementSibling?.dataset.detail) return tr.nextElementSibling.remove();
     const a = rows.find(r => r.approval_id === tr.dataset.open);
     const lines = await all(`v_hio_details?select=*&approval_id=eq.${a.approval_id}&order=service_date,purchase_id`);
+    if (tr.nextElementSibling?.dataset.detail) return;   // a second click while loading
     tr.insertAdjacentHTML('afterend', `<tr data-detail="1"><td colspan="9" style="background:#f8fafc"><b>${esc(a.patient_name)}</b> · ${esc(a.national_id)}
       <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? esc(l.hio) : l.service_item_id ? 'غير مربوط' : 'صنف آخر'}</td></tr>`).join('')}</table>
       ${(a.log || []).map(x => `<div dir="ltr" class="bad">${esc(x)}</div>`).join('')}
