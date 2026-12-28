@@ -16,7 +16,7 @@
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   };
   const SITE = { PENDING: 'فاتورة معلقة', NEW: 'قرار جديد (يحتاج قبول)', NOT_FOUND: 'غير موجود' };
-  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'تمت الإضافة', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
+  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'أضيفت البنود (بلا مرفق)', ATTACHED: 'البنود والمرفق جاهزان', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
   const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف كمية', extra: 'زيادة بالموقع' };
   const RUN = { QUEUED: 'في انتظار البدء', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'أُلغي', DONE: 'انتهى', FAILED: 'فشل' };
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
@@ -68,7 +68,7 @@
         <select data-f="ready">${options({ yes: 'جاهزة', no: 'بها أصناف غير مربوطة' }, f.ready, 'كل الموافقات')}</select><select data-f="site">${options(SITE, f.site, 'كل حالات الموقع')}</select>
         <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
         <div class="card"><button class="btn alt" data-act="sync">١ تحديث حالة الموقع</button><button class="btn alt" data-act="check">٢ مقارنة المحدد</button><button class="btn" data-act="apply">٣ إضافة الناقص</button>
-        <label><input type="checkbox" id="hioExtra">اسمح ببنود زيادة</label> <b id="hioCount">${picked.size} محدد</b></div>
+        <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label> <b id="hioCount">${picked.size} محدد</b></div>
         <div class="card"><table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
         ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}"><td><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
     },
@@ -130,6 +130,35 @@
       <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? esc(l.hio) : l.service_item_id ? 'غير مربوط' : 'صنف آخر'}</td></tr>`).join('')}</table>
       ${(a.log || []).map(x => `<div dir="ltr" class="bad">${esc(x)}</div>`).join('')}
       ${a.diff ? `<h4>آخر مقارنة مع الموقع</h4><table><tr><th>الكود</th><th>البند</th><th>البرنامج (كمية/سعر)</th><th>الموقع (كمية/سعر)</th><th>النتيجة</th></tr>${a.diff.map(d => `<tr class="${d.state === 'ok' ? '' : 'bad'}"><td>${d.code}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</td></tr>`);
+    await planPanel(tr, a, lines);
+  }
+  async function planPanel(tr, a, lines) {
+    const id = a.approval_id, days = [...new Set(lines.map(l => String(l.service_date || '').slice(0, 10)).filter(Boolean))].sort();
+    const [[ap], [saved], stays] = await Promise.all([get(`approvals?select=description,issue_date&id=eq.${id}`), get(`hio_plan?approval_id=eq.${id}`), get(`purchases?select=stay_to&approval_id=eq.${id}&stay_to=not.is.null&claim_id=is.null&order=stay_to.desc&limit=1`)]);
+    const p = saved || (stays.length ? { kind: 'in', bill_from: ap.issue_date, bill_to: stays[0].stay_to } : { kind: 'out', bill_from: days[0], bill_to: days[0] });
+    const box = document.createElement('div'); box.className = 'card';
+    box.innerHTML = `<b>فاتورة الموقع</b><p>${esc(ap.description)}</p><p>أيام الصرف: ${days.join(' ، ')}</p>
+      <select class="k"><option value="out">خارجي (يوم الصرف)</option><option value="in" ${p.kind === 'in' ? 'selected' : ''}>داخلي (من تاريخ الموافقة لنهاية الإقامة)</option></select>
+      من <input type="date" class="s" value="${String(p.bill_from || '').slice(0, 10)}"> إلى <input type="date" class="e" value="${String(p.bill_to || '').slice(0, 10)}"><button class="btn save">حفظ الفترة</button>
+      <p>ملفات المطالبة PDF لهذه الفاتورة: <input type="file" accept="application/pdf" multiple class="f"><button class="btn up">رفع</button> <span class="n"></span></p>`;
+    tr.nextElementSibling.firstElementChild.prepend(box);
+    const q = c => box.querySelector('.' + c), store = API.replace('rest/v1/', 'storage/v1/object/');
+    const auth = () => { const h = { ...w.getHeaders() }; delete h['Content-Type']; return h; };
+    const count = async () => { const r = await fetch(store + 'list/hio-docs', { method: 'POST', headers: { ...auth(), 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix: `${id}/${q('s').value}` }) }); q('n').textContent = r.ok ? `${(await r.json()).length} ملف محفوظ` : 'تعذر قراءة الملفات'; };
+    q('k').onchange = () => { if (q('k').value === 'in') { q('s').value = ap.issue_date; q('e').value = stays[0]?.stay_to?.slice(0, 10) || ''; } else q('s').value = q('e').value = days[0]; count(); };
+    q('s').onchange = () => { if (q('k').value === 'out') q('e').value = q('s').value; count(); };
+    q('save').onclick = async () => {
+      try { await req('hio_plan?on_conflict=approval_id', { method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates' }, body: JSON.stringify({ approval_id: id, kind: q('k').value, bill_from: q('s').value, bill_to: q('e').value, updated_at: new Date().toISOString() }) }); alert('حُفظت الفترة'); } catch (x) { alert(x.message); }
+    };
+    q('up').onclick = async () => {
+      let i = 0;
+      for (const file of [...q('f').files].sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }))) {
+        const r = await fetch(`${store}hio-docs/${id}/${q('s').value}/${Date.now()}_${String(i++).padStart(3, '0')}.pdf`, { method: 'POST', headers: { ...auth(), 'Content-Type': 'application/pdf' }, body: file });
+        if (!r.ok) return alert(await r.text());
+      }
+      count();
+    };
+    count();
   }
   async function start(mode) {
     const ids = mode === 'sync' && !picked.size ? rows.map(a => a.approval_id) : [...picked];
