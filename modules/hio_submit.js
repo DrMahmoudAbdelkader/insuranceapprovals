@@ -16,12 +16,17 @@
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   };
   const SITE = { PENDING: 'فاتورة معلقة', NEW: 'قرار جديد (يحتاج قبول)', NOT_FOUND: 'غير موجود' };
-  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'أضيفت البنود (بلا مرفق)', ATTACHED: 'البنود والمرفق جاهزان', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
+  const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'أضيفت البنود (بلا مرفق)', ATTACHED: 'البنود والمرفق جاهزان', PARTIAL: 'أضيف جزء من البنود', ATTACH_FAILED: 'البنود أضيفت وفشل المرفق', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
+  // [background, side bar] per result
+  const TONE = { NONE: ['#ffffff', '#cbd5e1'], CHECKED: ['#eff6ff', '#3b82f6'], MATCHED: ['#ecfeff', '#0891b2'], ATTACHED: ['#dcfce7', '#16a34a'], ITEMS_ADDED: ['#fef9c3', '#ca8a04'],
+    PARTIAL: ['#ffedd5', '#ea580c'], ATTACH_FAILED: ['#f3e8ff', '#9333ea'], REVIEW: ['#fce7f3', '#db2777'], FAILED: ['#fee2e2', '#dc2626'], NOT_PENDING: ['#f1f5f9', '#64748b'] };
+  const tone = s => TONE[s] || TONE.NONE;
+  const legend = () => Object.entries({ NONE: 'لم تُعالج بعد', ...JOB }).map(([k, v]) => `<button data-status="${k}" style="background:${tone(k)[0]};border:2px solid ${f.status === k ? tone(k)[1] : 'transparent'};border-right:6px solid ${tone(k)[1]};border-radius:8px;padding:4px 10px;margin:3px">${v}</button>`).join('');
   const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف كمية', extra: 'زيادة بالموقع' };
   const RUN = { QUEUED: 'في انتظار البدء', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'أُلغي', DONE: 'انتهى', FAILED: 'فشل' };
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
   const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', help: 'دليل الاستخدام' };
-  const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', sort: 'issue_date', asc: false, n: 0 });
+  const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sort: 'issue_date', asc: false, n: 0 });
   let tab = 'stats', f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
   const CSS = `#${SEC}{direction:rtl}#${SEC} .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin-bottom:12px;overflow-x:auto}
@@ -41,6 +46,7 @@
     if (f.to) p.push('issue_date=lte.' + f.to);
     if (f.ready) p.push(f.ready === 'yes' ? 'missing=eq.0' : 'missing=gt.0');
     if (f.site) p.push('site_state=eq.' + f.site);
+    if (f.status) p.push(f.status === 'NONE' ? 'and=(or(status.is.null,status.eq.QUEUED))' : 'status=eq.' + f.status);
     return `v_hio_approvals?select=*&${p.join('&')}&order=${f.sort}.${f.asc ? 'asc' : 'desc'}.nullslast,approval_id`;
   };
 
@@ -69,8 +75,8 @@
         <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
         <div class="card"><button class="btn alt" data-act="sync">١ تحديث حالة الموقع</button><button class="btn alt" data-act="check">٢ مقارنة المحدد</button><button class="btn" data-act="apply">٣ إضافة الناقص</button>
         <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label> <b id="hioCount">${picked.size} محدد</b></div>
-        <div class="card"><table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
-        ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}"><td><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
+        <div class="card">${legend()}<table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
+        ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}" style="background:${tone(a.status)[0]}"><td style="border-right:6px solid ${tone(a.status)[1]}"><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
     },
     async map() {
       if (!items) items = await all('hio_items?select=hio_key,item_name,contract_price&order=hio_key');
@@ -99,6 +105,7 @@
       $('hioQ').onchange = e => { f.q = e.target.value; set(); };
       qa('[data-f]').forEach(e => { e.onchange = () => { f[e.dataset.f] = e.value; set(); }; });
       $('hioReset').onclick = () => { f = fresh(); set(); };
+      qa('[data-status]').forEach(b => { b.onclick = () => { f.status = f.status === b.dataset.status ? '' : b.dataset.status; set(); }; });
       qa('[data-sort]').forEach(h => { h.onclick = () => { f.asc = f.sort === h.dataset.sort && !f.asc; f.sort = h.dataset.sort; f.n = 0; render(); }; });
       qa('[data-id]').forEach(c => { c.onclick = e => e.stopPropagation(); c.onchange = () => { c.checked ? picked.add(c.dataset.id) : picked.delete(c.dataset.id); $('hioCount').textContent = picked.size + ' محدد'; }; });
       $('hioAll').onchange = e => qa('[data-id]:not(:disabled)').forEach(c => { c.checked = e.target.checked; c.onchange(); });
