@@ -75,7 +75,7 @@
         <select data-f="ready">${options({ yes: 'جاهزة', no: 'بها أصناف غير مربوطة' }, f.ready, 'كل الموافقات')}</select><select data-f="site">${options(SITE, f.site, 'كل حالات الموقع')}</select>
         <select data-f="sent">${options({ yes: 'المرسلة فقط', all: 'الكل' }, f.sent, 'إخفاء المرسلة')}</select>
         <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
-        <div class="card"><button class="btn alt" data-act="sync">١ تحديث حالة الموقع</button><button class="btn alt" data-act="check">٢ مقارنة المحدد</button><button class="btn" data-act="apply">٣ إضافة الناقص</button>
+        <div class="card"><button class="btn alt" data-act="sync"> تحديث حالة الموقع</button><button class="btn alt" data-act="check"> مقارنة المحدد</button><button class="btn" data-act="apply"> إضافة الناقص</button>
         <button class="btn alt" id="hioMark">تسجيل المحدد كمُرسل</button>
         <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label> <b id="hioCount">${picked.size} محدد</b></div>
         <div class="card">${legend()}<table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
