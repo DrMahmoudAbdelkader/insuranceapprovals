@@ -28,7 +28,7 @@
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
   const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', sent: 'المرسلة', prices: 'تعارض الأسعار', help: 'دليل الاستخدام' };
   const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sent: '', sort: 'issue_date', asc: false, n: 0 });
-  let tab = 'stats', other = false, f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
+  let tab = 'stats', other = false, anyPrice = false, f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
   const CSS = `#${SEC}{direction:rtl}#${SEC} .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin-bottom:12px;overflow-x:auto}
   #${SEC} .tabs button{padding:9px 18px;border-bottom:3px solid transparent;font-weight:600;color:#64748b}#${SEC} .tabs button.on{color:#4f46e5;border-color:#4f46e5}
@@ -79,7 +79,8 @@
         <div class="card"><button class="btn alt" data-act="sync"> تحديث حالة الموقع</button><button class="btn alt" data-act="check"> مقارنة المحدد</button><button class="btn" data-act="apply"> إضافة الناقص</button>
         <button class="btn alt" id="hioMark">تسجيل المحدد كمُرسل</button>
         <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label>
-        <label title="الأصناف غير المربوطة وأصناف «صنف آخر» تُضاف في خانة «خدمة أخرى» بالموقع بالاسم والكمية والسعر كما في البرنامج"><input type="checkbox" id="hioOther" ${other ? 'checked' : ''}>أضف الأصناف غير المربوطة كـ «خدمة أخرى»</label> <b id="hioCount">${picked.size} محدد</b></div>
+        <label title="إذا فرض الموقع سعراً مختلفاً يُضاف البند بسعر الموقع ويُسجَّل في «تعارض الأسعار» كإرسال إجباري"><input type="checkbox" id="hioPrice" ${anyPrice ? 'checked' : ''}>أضف البنود المختلفة السعر (بسعر الموقع)</label>
+        <label title="كود لا يعرضه الموقع يُضاف أيضاً كخدمة أخرى. الأصناف غير المربوطة وأصناف «صنف آخر» تُضاف في خانة «خدمة أخرى» بالموقع بالاسم والكمية والسعر كما في البرنامج"><input type="checkbox" id="hioOther" ${other ? 'checked' : ''}>أضف الأصناف غير المربوطة كـ «خدمة أخرى»</label> <b id="hioCount">${picked.size} محدد</b></div>
         <div class="card">${legend()}<table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
         ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}" style="background:${tone(a.status)[0]}"><td style="border-right:6px solid ${tone(a.status)[1]}"><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing && !other ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing ? a.missing + (other ? ' ← خدمة أخرى' : '') : ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
     },
@@ -101,7 +102,7 @@
       const d = await page('hio_price_conflicts?select=*&order=status.desc,detected_at.desc', f.n), ids = d.rows.map(r => r.approval_id);
       const ap = ids.length ? Object.fromEntries((await get(`v_hio_approvals2?select=approval_id,approval_number,patient_name&approval_id=in.(${ids})`)).map(a => [a.approval_id, a])) : {};
       const S = { OPEN: 'بانتظار المراجعة', FORCED: 'إرسال إجباري معتمد', PRICE_FIXED: 'تم تصحيح سعر البرنامج' };
-      return `<div class="card"><p>الموقع يفرض سعراً مختلفاً. البند المفتوح لا يُضاف حتى تقرر. بعد الاعتماد أعد «إضافة الناقص» (يُضاف بسعر الموقع).</p><table><tr><th>الموافقة</th><th>المريض</th><th>الصنف</th><th>سعر البرنامج</th><th>سعر الموقع</th><th>الحالة</th><th>القرار</th></tr>${d.rows.map(r => `<tr><td dir="ltr">${esc(ap[r.approval_id]?.approval_number)}</td><td>${esc(ap[r.approval_id]?.patient_name)}</td><td>${esc(r.item_name)}</td><td>${money(r.app_price)}</td><td class="bad">${money(r.site_price)}</td><td>${S[r.status]}<br><small>${r.decided_by ? esc(`${r.decided_by}: ${r.note}`) : ''}</small></td><td><button class="btn" data-dec="${r.id}" data-s="FORCED">إرسال إجباري</button><button class="btn alt" data-dec="${r.id}" data-s="PRICE_FIXED">صححت السعر</button></td></tr>`).join('')}</table></div>${pager(d.total, f.n)}`;
+      return `<div class="card"><p>الموقع يفرض سعراً مختلفاً. البند المفتوح لا يُضاف حتى تقرر (أو حتى توافق على فرق السعر عند «إضافة الناقص»). بعد الاعتماد أعد «إضافة الناقص» (يُضاف بسعر الموقع).</p><table><tr><th>الموافقة</th><th>المريض</th><th>الصنف</th><th>سعر البرنامج</th><th>سعر الموقع</th><th>الحالة</th><th>القرار</th></tr>${d.rows.map(r => `<tr><td dir="ltr">${esc(ap[r.approval_id]?.approval_number)}</td><td>${esc(ap[r.approval_id]?.patient_name)}</td><td>${esc(r.item_name)}</td><td>${money(r.app_price)}</td><td class="bad">${money(r.site_price)}</td><td>${S[r.status]}<br><small>${r.decided_by ? esc(`${r.decided_by}: ${r.note}`) : ''}</small></td><td><button class="btn" data-dec="${r.id}" data-s="FORCED">إرسال إجباري</button><button class="btn alt" data-dec="${r.id}" data-s="PRICE_FIXED">صححت السعر</button></td></tr>`).join('')}</table></div>${pager(d.total, f.n)}`;
     },
     async help() {
       return `<div class="card"><h3>خطوات العمل</h3><ol style="list-style:decimal;padding-inline-start:20px"><li>من «ربط الأصناف» اربط الأصناف الأعلى قيمة أولاً.</li><li>من القائمة حدّد الموافقات ثم «تحديث حالة الموقع» (لا يغيّر شيئاً).</li><li>«مقارنة المحدد» تعرض الفرق مع الفاتورة المعلقة (حتى ٢٠ موافقة، بدون تغيير).</li><li>«إضافة الناقص» تضيف البنود الناقصة فقط ثم تعيد المقارنة.</li><li>إن كانت الموافقة بها أصناف غير موجودة بالموقع: فعّل «أضف الأصناف غير المربوطة كخدمة أخرى» فتصبح الموافقة قابلة للتحديد، ويُضاف كل صنف في خانة «خدمة أخرى» بالموقع باسمه وكميته وسعره كما في البرنامج.</li></ol>
@@ -128,6 +129,7 @@
       $('hioQ').onchange = e => { f.q = e.target.value; set(); };
       qa('[data-f]').forEach(e => { e.onchange = () => { f[e.dataset.f] = e.value; set(); }; });
       $('hioOther').onchange = e => { other = e.target.checked; picked.clear(); render(); };
+      $('hioPrice').onchange = e => { anyPrice = e.target.checked; };
       $('hioReset').onclick = () => { f = fresh(); set(); };
       qa('[data-status]').forEach(b => { b.onclick = () => { f.status = f.status === b.dataset.status ? '' : b.dataset.status; set(); }; });
       qa('[data-sort]').forEach(h => { h.onclick = () => { f.asc = f.sort === h.dataset.sort && !f.asc; f.sort = h.dataset.sort; f.n = 0; render(); }; });
@@ -250,6 +252,7 @@
       if (bad.length) return alert(`لن تبدأ التشغيلة: ${bad.length} موافقة بها مشكلة ستوقفها (الكود بين الأقواس):\n${bad.slice(0, 8).join('\n')}${bad.length > 8 ? '\n…' : ''}`);
     } catch (x) { return alert(x.message); }
     if (mode === 'apply' && !confirm(`إضافة البنود الناقصة إلى ${ids.length} فاتورة على موقع الهيئة (بدون رفع أو إرسال)؟`)) return;
+    let allowPrice = mode === 'apply' && anyPrice;
     if (mode === 'apply') try {
       const lines = await all(`v_hio_details?select=approval_id,purchase_id,service_item_id,item_name,quantity,unit_price,mapped&approval_id=in.(${ids})&order=purchase_id`), p = await prices(lines);
       const bad = lines.filter(l => l.mapped && clash(l, p)), free = other ? lines.filter(l => !l.mapped) : [];
@@ -258,10 +261,17 @@
         if (noPrice.length) return alert(`${noPrice.length} صنف بلا سعر أو كمية، مثل: ${noPrice.slice(0, 3).map(l => l.item_name).join('، ')}\nالموقع يطلب الاسم والكمية والسعر. عدّلها في الصرف أولاً.`);
         if (!confirm(`${free.length} سطر بلا كود هيئة سيُضاف كـ «خدمة أخرى» بقيمة ${money(free.reduce((t, l) => t + l.quantity * l.unit_price, 0))} ج.م، مثل:\n${free.slice(0, 5).map(l => `${l.item_name}: ${l.quantity} × ${l.unit_price}`).join('\n')}\nقد ترفضها الهيئة عند المراجعة. متابعة؟`)) return;
       }
-      if (bad.length && !confirm(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nاضغط موافق (OK) للمتابعة والإرسال`)) return;
+      if (bad.length) {
+        if (!confirm(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nاضغط موافق (OK) لإضافتها. أي بند يفرض الموقع له سعراً مختلفاً في هذه التشغيلة (حتى غير المذكور هنا) يُضاف بسعر الموقع.`)) return;
+        allowPrice = true;
+      }
     } catch (x) { return alert(x.message); }
     try {
-      const r = await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other });
+      const r = await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other, allow_price: allowPrice });
+      if (allowPrice && r.stored_allow_price !== true) {   // an old function would silently block the items again
+        await fn({ action: 'cancel' }).catch(() => {});
+        return alert('لم تُسجَّل الموافقة على فرق السعر، فأُلغيت التشغيلة.\nالسبب: دالة hio في Supabase قديمة (انشر index.ts الجديد) أو عمود allow_price غير موجود (شغّل hio_accept_price.sql).');
+      }
       if (other && r.stored_allow_other !== true) {   // the run would refuse every unmapped item: stop it now and say why
         await fn({ action: 'cancel' }).catch(() => {});
         return alert('لم يُسجَّل خيار «خدمة أخرى» في التشغيلة، فأُلغيت.\nالسبب: دالة hio في Supabase قديمة (انشرها من index.ts الجديد) أو عمود allow_other غير موجود (شغّل hio_other_service.sql).');
