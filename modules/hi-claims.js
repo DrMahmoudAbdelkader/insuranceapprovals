@@ -1,3 +1,4 @@
+/* v31 (Dec 2026) — PRINT WITHOUT CLAIM: fixed the button (it read the document-type boxes as approvals) · optional signatures + stamp · print, one PDF, or one PDF per approval. */
 /* v30 (Dec 2026) — PRINTED PAGES CENTRED: equal left and right margins on portrait pages and landscape covers. */
 /* v29 (Dec 2026) — DEPARTMENT BILLS PRINT IN COLOUR (header bars + column headings), with or without the browser's «Background graphics» option. */
 /* v26 (Dec 2026) — PAGE LAYOUT, SIGNATURE KEPT WITH ITS CONTENT, PAGE LOCATOR + PAGE NUMBERS
@@ -71,7 +72,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
-    window.HIClaimsVersion = 'v30';
+    window.HIClaimsVersion = 'v31';
     
     window.financialClaimsReady = false;
     
@@ -2446,7 +2447,9 @@
                     <label class="flex gap-2 text-sm"><input type="checkbox" value="${i}" ${ids.length > 1 ? '' : 'checked'}><span><b>${esc(a.patient_name)}</b> · موافقة <b dir="ltr">${esc(a.approval_number)}</b> · ${a.count} بند · صرف من ${esc(a.first)} إلى ${esc(a.last)}</span></label>
                     <input type="text" data-dx="${i}" value="${esc(a.diagnosis)}" placeholder="التشخيص (للطباعة فقط، لا يُحفظ)" class="w-full p-2 border rounded-lg mt-2 text-sm"></div>`).join('') +
                 '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1"><input type="checkbox" id="rptDocDet" checked> الفاتورة التفصيلية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocFin" checked> الفاتورة النهائية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocRep" checked> التقرير الطبي</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocVis" checked> فواتير الخدمات (فاتورة لكل فئة ولكل تاريخ صرف)</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocStay" checked> الفواتير النهائية للإقامة / العناية المركزة / العمليات</label></div>' +
-                '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة بدون مطالبة</button>';
+                '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1 font-bold"><input type="checkbox" id="rptSign"> طباعة بالتوقيع والختم</label></div>' +
+                '<fieldset class="flex flex-wrap gap-4 text-sm my-3"><legend class="font-bold mb-1">طريقة الإخراج</legend><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="print" checked> طباعة</label><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="one"> ملف PDF واحد لكل الموافقات المختارة</label><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="each"> ملف PDF منفصل لكل موافقة</label></fieldset>' +
+                '<button type="button" id="rptGo" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">تنفيذ (بدون مطالبة)</button><div id="rptMsg" class="text-xs text-gray-700 mt-2" role="status"></div>';
         } catch (e) {
             if (seq !== _rptSeq) return;
             console.error('report-only search', e); box.innerHTML = 'تعذر البحث: ' + esc(U.errMsg(e));
@@ -2458,22 +2461,63 @@
             r.classList.toggle('hidden', !on); r.querySelector('input[type=checkbox]').checked = on;
         });
     }
+    let _rptBusy = false;
+    async function reportOnlyPdfBytes(html, progress) {          // PDF server when it runs, else rendered in the browser
+        if (await pdfServerUp()) {
+            try { return new Uint8Array(await (await srvPostHtml('/pdf', html)).arrayBuffer()); }
+            catch (e) { console.warn('pdf server failed → in-browser fallback', e); _srvOk = null; }
+        }
+        return htmlToPdfBytes(html, progress);
+    }
     async function reportOnlyPrint() {
-        const list = [...document.querySelectorAll('#rptOnlyResults input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
+        if (_rptBusy) return;
+        // only the APPROVAL rows: the document-type boxes below them are checkboxes too
+        const list = [...document.querySelectorAll('#rptOnlyResults .rpt-row input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
         if (!list.length) { window.showToast('اختر موافقة واحدة على الأقل', 'error'); return; }
         const on = k => $('rptDoc' + k).checked;
         const det = on('Det'), fin = on('Fin'), withReport = on('Rep'), visitInv = on('Vis'), stayBills = on('Stay');
         if (!(det || fin || withReport || visitInv || stayBills)) { window.showToast('اختر مستندًا واحدًا على الأقل', 'error'); return; }
         const docType = det && fin ? 'both' : det ? 'detailed' : fin ? 'final' : withReport ? 'report' : 'none';
+        const wantSign = $('rptSign').checked, out = document.querySelector('#rptOnlyResults input[name=rptOut]:checked').value;
         const bad = list.map(a => ({ a, issues: [...new Set([...missingFields(a).map(f => 'ناقص: ' + f), ...(withReport ? reportIssues(a) : [])])] })).filter(x => x.issues.length);
         if (bad.length && !confirm(bad.map(x => `${x.a.approval_number}: ${x.issues.join(' · ')}`).join('\n') + '\n\nطباعة رغم ذلك؟')) return;
-        const w = U.openPrintWindow('مستندات المريض');      // inside the click, before any await
-        if (!w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
+        const w = out === 'print' ? U.openPrintWindow('مستندات المريض') : null;      // inside the click, before any await
+        if (out === 'print' && !w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
+        const msg = t => { const m = $('rptMsg'); if (m) m.textContent = t; };
+        const btn = $('rptGo'); _rptBusy = true; if (btn) btn.disabled = true;
         try {
+            msg('جاري التجهيز...');
+            const sign = wantSign ? await ensureSigAssets() : false;
+            // a signed printout was asked for: never hand out an unsigned one instead
+            if (wantSign && !sign) { if (w) w.close(); msg('تعذر تحميل ملفات التوقيع والختم — لم يتم إنشاء أي مستند'); return; }
+            const build = rows => buildClaimHtml(rows, '-', '', '', U.round2(rows.reduce((t, a) => t + a.total_value, 0)), docType, { withReport, visitInv, visitOther: visitInv, stayBills, skipCovers: true, coverGroups: [], locGroups: [], sign, stampVisits: sign });
+            const hasPages = html => html.includes('<div class="page-break');
             const title = `مستندات - ${list[0].patient_name}`;
-            const html = buildClaimHtml(list, '-', '', '', U.round2(list.reduce((t, a) => t + a.total_value, 0)), docType, { withReport, visitInv, visitOther: visitInv, stayBills, skipCovers: true, coverGroups: [], locGroups: [], sign: await signFlag() });
-            U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`));
-        } catch (e) { w.close(); console.error('report-only print', e); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
+            const fileName = t => `${t.replace(/[\\/:*?"<>|]+/g, '-')}.pdf`;
+            if (out !== 'each') {
+                const html = build(list);
+                if (!hasPages(html)) { if (w) w.close(); msg('لا توجد مستندات من الأنواع المختارة لهذه الموافقات'); return; }
+                if (w) { U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`)); msg(''); return; }
+                const bytes = await reportOnlyPdfBytes(html, (d, n) => msg(`تحويل ${d} / ${n} مستند إلى PDF...`));
+                downloadBytes(bytes, fileName(title), 'application/pdf');
+                msg('✔ تم حفظ ملف PDF واحد');
+                return;
+            }
+            const empty = [], used = new Set(); let saved = 0;
+            for (let i = 0; i < list.length; i++) {
+                const a = list[i], html = build([a]);
+                if (!hasPages(html)) { empty.push(a.approval_number); continue; }
+                let name = `${title} - ${a.approval_number}`;
+                if (used.has(name)) name += ` (${a.id})`;
+                used.add(name);
+                const bytes = await reportOnlyPdfBytes(html, (d, n) => msg(`الملف ${i + 1} من ${list.length}: ${d} / ${n}`));
+                downloadBytes(bytes, fileName(name), 'application/pdf');
+                saved++;
+                await _sleep(600);                                       // browsers drop downloads fired back to back
+            }
+            msg(`✔ تم حفظ ${saved} ملف PDF` + (empty.length ? ` · بدون مستندات من الأنواع المختارة: ${empty.join('، ')}` : ''));
+        } catch (e) { if (w) w.close(); console.error('report-only print', e); msg(''); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
+        finally { _rptBusy = false; if (btn) btn.disabled = false; }
     }
     window.reportOnlySearch = reportOnlySearch;
     window.reportOnlyPatient = reportOnlyPatient;
@@ -2799,7 +2843,12 @@
                 <div style="display:flex;justify-content:space-between;margin-top:4px"><span><strong>${esc(K.dateLabel)}:</strong> <span style="font-size:12px;font-weight:bold">${esc(dmy(date) || date)}</span></span><span><strong>تاريخ إصدار الموافقة:</strong> ${esc(approval.issue_date)}</span><span><strong>رقم المطالبة:</strong> ${claimLabelHtml(claimNumber)}</span>${setLabel ? `<span><strong>الحالة:</strong> ${esc(setLabel)}</span>` : ''}</div></div>
             <table style="width:100%;border-collapse:collapse;font-size:10px"><thead><tr>${head}</tr></thead><tbody>${rows}
                 <tr style="background:#eef2f7;font-weight:bold"><td colspan="${span}" style="border:1px solid #cbd5e1;padding:5px;text-align:left">إجمالي الفاتورة</td><td style="border:1px solid #cbd5e1;padding:5px;text-align:center">${fmt(total)} ج.م</td></tr></tbody></table>
-            <div class="sigrow" style="display:flex;gap:16px;margin-top:24px;direction:rtl;break-inside:avoid;page-break-inside:avoid">${K.sigs.map(sigBox).join('')}</div></div>`;
+            <div class="sigrow" style="display:flex;gap:16px;margin-top:24px;direction:rtl;break-inside:avoid;page-break-inside:avoid">${K.sigs.map(sigBox).join('')}</div>${_stampVisits ? visitStampHtml(approval.id) : ''}</div>`;
+    }
+    // organisation stamp only: the names on these invoices (pharmacist, physician, nurse…) sign by hand
+    function visitStampHtml(seed) {
+        const TS = 147, H = 150, R = stampReach(TS, H, -12);
+        return `<div class="sigrow" style="display:flex;justify-content:flex-end;padding:${R.above}px 40px ${Math.max(14, R.below)}px;break-inside:avoid;page-break-inside:avoid"><div style="position:relative;width:220px;height:${H}px">${inkEl('st', TS, TS, seed, 13, { bottom: -12 })}<div style="position:absolute;left:8%;right:8%;bottom:0;border-top:1px solid #000;padding-top:3px;font-size:9px;text-align:center">ختم المؤسسة</div></div></div>`;
     }
     function generateVisitInvoices(approval, logoUrl, claimNumber, withOther) {
         // every service category gets its own invoice per visit (approval + category + dispensing date + setting), EXCEPT consultation fees (كشف / إشراف طبي):
@@ -3739,7 +3788,7 @@
     // Every image is re-inked once (blue ballpoint / blue stamp pad) on a canvas and embedded ONCE per printed document as a CSS background.
     const SIG_BASE = `${SUPABASE_URL}/storage/v1/object/public/logos/signatures`;
     const SIG_FILES = { s1: '1.png', s2: '3.png', s3: '2.png', s4: '6.png', st: 'stamp.png' };
-    let _SIGS = null, _signOn = false;
+    let _SIGS = null, _signOn = false, _stampVisits = false;
     // the images live under fixed names (1.png … 6.png, stamp.png): when a file is REPLACED in storage the browser / CDN keep serving the old copy
     // for up to an hour. A fresh query string per page load + cache:'reload' makes every page load read the current files from storage.
     const _SIG_VER = Date.now();
@@ -4165,6 +4214,7 @@ html[data-paged] body { margin: 0; padding: 0; }
         opts = opts || {};
         _claimIndex = opts.claimIndex != null ? opts.claimIndex : null;      // v16: the real claim's own id (financial_claims.id) is printed beside its name; a trial print has none
         _signOn = !!opts.sign && !!_SIGS;
+        _stampVisits = _signOn && !!opts.stampVisits;
         const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const supervisorName = opts.supervisor || U.userDisplayName();
         const now = (_printAt || new Date()).toLocaleDateString('ar-EG');
