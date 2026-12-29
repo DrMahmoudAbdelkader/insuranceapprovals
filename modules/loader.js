@@ -485,6 +485,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
         { id: 'rbrm', title: 'إعادة تسعير المطالبات المرفوضة', icon: 'ri-price-tag-3-line', allowedRoles: [] },
         { id: 'hiosubmit', title: 'رفع المطالبات لموقع التأمين الصحي', icon: 'ri-upload-cloud-line', allowedRoles: [] },
+        { id: 'hiosubmitted', title: 'المطالبات المرسلة (توثيق وإحصاءات)', icon: 'ri-bar-chart-box-line', allowedRoles: [] },
         { id: 'sfintegrity', title: 'SF DATA INTEGRITY CHECK', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
         { id: 'pipelinehealth', title: 'SMC-RUNS MONITOR', icon: 'ri-heart-pulse-line', allowedRoles: [] },
         { id: 'pharmacyaudit', title: 'PHARMACIES-DISPENSING AUDIT', icon: 'ri-capsule-line', allowedRoles: [] },
@@ -540,7 +541,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'submission_group',
             label: 'Claims Submission',
             icon: 'ri-upload-cloud-line',
-            ids: ['hiosubmit'],
+            ids: ['hiosubmit', 'hiosubmitted'],
         },
         {
             id: 'decrees_group',
@@ -672,6 +673,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreetopup: 'decreeTopupSection',
             rbrm: 'refusedRepricingSection',
             hiosubmit: 'hioSubmitSection',
+            hiosubmitted: 'hioSubmittedSection',
             pendingbillingrecon: 'pendingBillingReconSection',
             sfintegrity:      'sfIntegritySection',
             pipelinehealth:   'pipelineHealthSection',
@@ -790,6 +792,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         }
         // UHIA screens build their own markup on first open: make sure their section exists before it is un-hidden below
         if (id === 'hiosubmit') ensureSection('hioSubmitSection', 'رفع المطالبات');
+        if (id === 'hiosubmitted') ensureSection('hioSubmittedSection', 'المطالبات المرسلة');
         if (id === 'approvalsimport') ensureSection('approvalsImportSection', 'استيراد الموافقات');
         if (id === 'treasurymatching') ensureSection('treasurymatchingSection', 'مطابقة الخزينة بالإيرادات');
         if (id === 'uhiaapprovals')  ensureSection('uhiaApprovalsSection',  'موافقات التأمين الشامل');
@@ -838,6 +841,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
         if (id === 'rbrm' && window.loadRefusedRepricing) window.loadRefusedRepricing();
         if (id === 'hiosubmit' && window.loadHioSubmit) window.loadHioSubmit();
+        if (id === 'hiosubmitted' && window.loadHioSubmitted) window.loadHioSubmitted();
         if (id === 'sfintegrity' && window.loadSfIntegrity) window.loadSfIntegrity();
         if (id === 'pipelinehealth' && window.loadPipelineHealth) window.loadPipelineHealth();
         if (id === 'pharmacyaudit' && window.loadPharmacyAudit) window.loadPharmacyAudit();
@@ -1238,7 +1242,8 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
-            ['hioSubmit',              'modules/hio_submit.js?v=20261229a'],
+            ['hioSubmit',              'modules/hio_submit.js?v=20261229b'],
+        ['hioSubmitted',           'modules/hio_submitted.js?v=20261229a'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],

@@ -25,7 +25,7 @@
   const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف كمية', extra: 'زيادة بالموقع' };
   const RUN = { QUEUED: 'في انتظار البدء', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'أُلغي', DONE: 'انتهى', FAILED: 'فشل' };
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
-  const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', sent: 'المرسلة', help: 'دليل الاستخدام' };
+  const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', sent: 'المرسلة', prices: 'تعارض الأسعار', help: 'دليل الاستخدام' };
   const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sent: '', sort: 'issue_date', asc: false, n: 0 });
   let tab = 'stats', other = false, f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
@@ -96,6 +96,12 @@
         <div class="card"><table><tr><th>صنف البرنامج</th><th>السطور</th><th>الموافقات</th><th>القيمة</th><th>صنف الموقع</th><th></th></tr>${d.rows.map(r => `<tr><td>${esc(r.item_name)}</td><td>${r.lines}</td><td>${r.approvals}</td><td>${money(r.value)}</td>
         <td><input list="hioItems" size="55" data-item="${r.service_item_id}" value="${r.suggestion ? esc(`${r.suggestion} | ${name[r.suggestion]}`) : ''}">${r.suggestion ? '<small>اقتراح غير معتمد</small>' : ''}</td><td><button class="btn" data-save="${r.service_item_id}">ربط</button></td></tr>`).join('') || '<tr><td colspan="6">كل الأصناف مربوطة</td></tr>'}</table>${pager(d.total, mf.n)}</div>`;
     },
+    async prices() {
+      const d = await page('hio_price_conflicts?select=*&order=status.desc,detected_at.desc', f.n), ids = d.rows.map(r => r.approval_id);
+      const ap = ids.length ? Object.fromEntries((await get(`v_hio_approvals2?select=approval_id,approval_number,patient_name&approval_id=in.(${ids})`)).map(a => [a.approval_id, a])) : {};
+      const S = { OPEN: 'بانتظار المراجعة', FORCED: 'إرسال إجباري معتمد', PRICE_FIXED: 'تم تصحيح سعر البرنامج' };
+      return `<div class="card"><p>الموقع يفرض سعراً مختلفاً. البند المفتوح لا يُضاف حتى تقرر. بعد الاعتماد أعد «إضافة الناقص» (يُضاف بسعر الموقع).</p><table><tr><th>الموافقة</th><th>المريض</th><th>الصنف</th><th>سعر البرنامج</th><th>سعر الموقع</th><th>الحالة</th><th>القرار</th></tr>${d.rows.map(r => `<tr><td dir="ltr">${esc(ap[r.approval_id]?.approval_number)}</td><td>${esc(ap[r.approval_id]?.patient_name)}</td><td>${esc(r.item_name)}</td><td>${money(r.app_price)}</td><td class="bad">${money(r.site_price)}</td><td>${S[r.status]}<br><small>${r.decided_by ? esc(`${r.decided_by}: ${r.note}`) : ''}</small></td><td><button class="btn" data-dec="${r.id}" data-s="FORCED">إرسال إجباري</button><button class="btn alt" data-dec="${r.id}" data-s="PRICE_FIXED">صححت السعر</button></td></tr>`).join('')}</table></div>${pager(d.total, f.n)}`;
+    },
     async help() {
       return `<div class="card"><h3>خطوات العمل</h3><ol style="list-style:decimal;padding-inline-start:20px"><li>من «ربط الأصناف» اربط الأصناف الأعلى قيمة أولاً.</li><li>من القائمة حدّد الموافقات ثم «تحديث حالة الموقع» (لا يغيّر شيئاً).</li><li>«مقارنة المحدد» تعرض الفرق مع الفاتورة المعلقة (حتى ٢٠ موافقة، بدون تغيير).</li><li>«إضافة الناقص» تضيف البنود الناقصة فقط ثم تعيد المقارنة.</li><li>إن كانت الموافقة بها أصناف غير موجودة بالموقع: فعّل «أضف الأصناف غير المربوطة كخدمة أخرى» فتصبح الموافقة قابلة للتحديد، ويُضاف كل صنف في خانة «خدمة أخرى» بالموقع باسمه وكميته وسعره كما في البرنامج.</li></ol>
         <p>القرار الجديد يُقبل يدوياً على الموقع أولاً. لا يوجد رفع مرفقات ولا إرسال. «يحتاج مراجعة» = اختلاف كمية أو بنود زيادة. سطر «صنف آخر» لا يمكن ربطه من هنا، ويُضاف كخدمة أخرى عند تفعيل الخيار. الصنف المربوط يُضاف دائماً بكوده.</p></div>`;
@@ -103,6 +109,10 @@
   };
   const paging = o => qa('[data-page]').forEach(b => { b.onclick = () => { o.n += +b.dataset.page; render(); }; });
   const wire = {
+    prices() {
+      paging(f);
+      qa('[data-dec]').forEach(b => { b.onclick = async () => { const note = prompt('سبب القرار (يُحفظ مع اسمك):'); if (!note) return; try { await rpc('hio_price_decide', { p_id: +b.dataset.dec, p_status: b.dataset.s, p_note: note }); render(); } catch (x) { alert(x.message); } }; });
+    },
     sent() {
       paging(f);
       qa('[data-undo]').forEach(b => { b.onclick = async () => { if (confirm('إرجاعها إلى قائمة غير المرسلة؟')) { await rpc('hio_unmark_submitted', { p_id: b.dataset.undo }).catch(x => alert(x.message)); render(); } }; });
