@@ -24,6 +24,10 @@
  *                                        → revenue saved under the LAB department
  *                          ANY_DEPT_LAB  lab + any other visit dept (inpatient) → revenue in
  *                                        ANY department whose service type is LAB
+ *                        EMERGENCY (Dec 2026): lab rows whose Department(VisitDoctor) is "Emergency" are saved like every other
+ *                        lab row (visit_dept = 'Emergency'). They are judged by their OWN check, ELAB "معمل الطوارئ", against revenue
+ *                        saved under the Emergency department (id 7) with service type "lab investigation" (service_types id 2).
+ *                        Their stored match_route is unchanged (ANY_DEPT_LAB); the engine reads visit_dept, not the route.
  *                        The older Lab_Visits layout (no visit dept) is still read; its
  *                        match_route stays empty so the engine keeps its old behaviour.
  *   RIS_Orders_*.xlsx  → ris_order_lines (one row per ordered service). Scan revenue is
@@ -110,6 +114,10 @@
     // Every other visit department is inpatient: its lab revenue can sit under any
     // department with service type LAB. Compared case-insensitively, spaces collapsed.
     const LAB_DIRECT_VISIT_DEPTS = new Set(['out patient', 'outpatient', 'oncology', 'day care', 'daycare']);
+    // Visit departments judged by the separate Emergency lab check (ELAB). Keep in step with the database setting
+    // leakage_settings.emerg_visit_dept_names (default ["emergency"]).
+    const EMERGENCY_VISIT_DEPTS = new Set(['emergency']);
+    const isEmergencyVisit = (v) => v.service_dept === 'LAB' && EMERGENCY_VISIT_DEPTS.has(normDept(v.visit_dept));
     const normDept = (v) => clean(v).toLowerCase();
     function labRoute(section, visitDept) {
         if (section === 'PA') return 'PA_DEPT';
@@ -497,6 +505,10 @@
             out.byRoute = { LAB_DEPT: 0, ANY_DEPT_LAB: 0, PA_DEPT: 0, NONE: 0 };
             parsed.visits.forEach(v => { out.byRoute[v.match_route || 'NONE']++; });
             out.noVisitDept = parsed.noVisitDept || 0;
+            // Emergency lab visits: judged by the ELAB check, so they are taken out of the "inpatient / any department" count
+            const em = parsed.visits.filter(isEmergencyVisit), emIds = new Set(em.map(v => v.request_id));
+            out.emergency = { visits: em.length, tests: parsed.tests.filter(t => emIds.has(t.request_id)).length, noId: em.filter(v => !v.national_id_raw).length };
+            out.byRoute.ANY_DEPT_LAB = Math.max(0, out.byRoute.ANY_DEPT_LAB - em.length);
         } else if (source === 'EMR') {
             out.rows = parsed.emrRows.length; out.detail = `${fmt(parsed.noId)} without national id / passport · ${fmt(parsed.tests)} test records`;
             out.noId = parsed.noId; out.emr = true;
@@ -1931,6 +1943,7 @@
             ${s.noCode ? `<div class="text-xs text-amber-700 mt-3">${fmt(s.noCode)} bills have no patient code (cash walk-ins) and cannot be linked to a patient, so they are not saved: EGP ${fmt2(s.noCodeValue)} in total. They are listed in the download below.</div>` : ''}
             ${s.source === 'PHARM' && s.rows ? `<div class="text-xs mt-2 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">National ID: <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} bills got one (${fmt(s.viaMap)} from the code→ID file, ${fmt(s.viaCode)} because the code is itself a national ID).${s.noId ? ` <b>${fmt(s.missingCodes)}</b> patient codes (${fmt(s.noId)} bills, EGP ${fmt2(s.missingValue)}) have no national ID: codes already linked by earlier uploads still link, the rest wait in <b>Review</b>. <button class="underline" onclick="_ingMissingCodesExport()">Download these codes</button>, fill the National ID column and load the sheet back above.` : ''}</div>` : ''}
             ${s.byDept && s.source === 'LAB' ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
+            ${s.emergency && s.emergency.visits ? `<div class="text-xs mt-1 text-red-700"><b>Emergency lab</b> · ${fmt(s.emergency.visits)} visits (${fmt(s.emergency.tests)} test lines) are saved and judged by their own check <b>ELAB · معمل الطوارئ</b>: matched against revenue saved under the Emergency department (id 7) with service type Lab investigation (id 2).${s.emergency.noId ? ` ${fmt(s.emergency.noId)} of them have no national ID in the file: they link through the G-Lab patient code if it is already registered, otherwise they wait in <b>Review</b>.` : ''}</div>` : ''}
             ${s.noVisitDept ? `<div class="text-xs text-amber-700 mt-1">${fmt(s.noVisitDept)} lab visits have a blank Department(VisitDoctor); they are treated as inpatient (matched against any department with service type Lab).</div>` : ''}
             ${s.skipped - (s.noCode || 0) > 0 ? `<div class="text-xs text-gray-500 mt-1">${fmt(s.skipped - (s.noCode || 0))} blank or unreadable rows skipped.</div>` : ''}
             ${s.issues.length ? `<div class="text-xs text-amber-700 mt-2">${s.issues.slice(0, 5).map(esc).join('<br>')}</div>` : ''}
@@ -2229,6 +2242,6 @@
 
     window.loadDataIngest = async function () { render(); try { await loadUnlinked(); render(); } catch (e) { /* the Review tab retries and shows the error */ } };
     window.dataIngestReady = true;
-    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey, parseMapWorkbook, planMap, parsePriceWorkbook, importPrices } };
+    window.DataIngest = { _t: { deriveModality, cairoTs, readyUtcIso, parseCodeMap, cleanName, toTs, cleanNid, splitTests, parseLab, parseRis, parsePharmacy, summarize, labRoute, isEmergencyVisit, sniffSource, sheetRows, normHeader, guessPharmacy, guessSource, pharmDbKey, parseMapWorkbook, planMap, parsePriceWorkbook, importPrices } };
     console.log('✅ data-ingest.js loaded');
 })();

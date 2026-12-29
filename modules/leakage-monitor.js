@@ -19,6 +19,11 @@
  *   02_emr_scan_mapping.sql (Dec 2026, scan data = HIS worklist matched by EMR number, no RIS): v_emr_map_health, v_emr_scan_status,
  *     v_emr_scan_unmapped  → the "EMR / الأشعة" panel at the bottom of the نقاط التحقق tab. Read-only; panel hides itself if the views are missing.
  *
+ * EMERGENCY LAB (Dec 2026): check ELAB "معمل الطوارئ", produced by leakage_run_emergency_lab (emergency_lab/sql/01..02). Lab visits whose
+ *   Department(VisitDoctor) = Emergency are judged against revenue saved under the Emergency department (leakage_settings.emerg_dept_id = 7)
+ *   with service type "lab investigation" (emerg_lab_service_type_id = 2), direct entries only. It is a department of its own here:
+ *   pick it in the department cards, then use the same الفروقات / المطابَق / غير مطابَق tabs as every other check. No logic lives in this file.
+ *
  * MONEY RULES (so the headline number is never inflated)
  *   - The EGP headline counts only HARD findings that are OPEN.
  *   - "Soft" findings (orders never performed) are counted, never summed.
@@ -44,6 +49,7 @@
     const CHECKS = {
         LAB:   { ar: 'معمل',            icon: 'ri-test-tube-line',      chip: 'bg-sky-50 text-sky-700 border-sky-200' },
         PA:    { ar: 'باثولوجي',        icon: 'ri-microscope-line',     chip: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200' },
+        ELAB:  { ar: 'معمل الطوارئ',    icon: 'ri-first-aid-kit-line',  chip: 'bg-red-50 text-red-700 border-red-200' },
         SCAN:  { ar: 'أشعة',            icon: 'ri-scan-2-line',         chip: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
         PHARM: { ar: 'صيدلية',          icon: 'ri-capsule-line',        chip: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
         BMT:   { ar: 'زراعة نخاع',      icon: 'ri-heart-pulse-line',    chip: 'bg-rose-50 text-rose-700 border-rose-200' },
@@ -53,8 +59,8 @@
         ECON:  { ar: 'اقتصادي',         icon: 'ri-bank-card-line',      chip: 'bg-amber-50 text-amber-700 border-amber-200' },
         ORD:   { ar: 'طلبات لم تُنفَّذ', icon: 'ri-file-list-3-line',    chip: 'bg-gray-100 text-gray-600 border-gray-200' },
     };
-    const CHECK_ORDER = ['LAB', 'PA', 'SCAN', 'PHARM', 'BMT', 'ICU', 'SURG', 'IR', 'ECON', 'ORD'];
-    const CHART_COLORS = { LAB: '#0ea5e9', PA: '#d946ef', SCAN: '#6366f1', PHARM: '#10b981', BMT: '#f43f5e', ICU: '#f97316', SURG: '#14b8a6', IR: '#06b6d4', ECON: '#f59e0b', ORD: '#9ca3af' };
+    const CHECK_ORDER = ['LAB', 'PA', 'ELAB', 'SCAN', 'PHARM', 'BMT', 'ICU', 'SURG', 'IR', 'ECON', 'ORD'];
+    const CHART_COLORS = { LAB: '#0ea5e9', PA: '#d946ef', ELAB: '#ef4444', SCAN: '#6366f1', PHARM: '#10b981', BMT: '#f43f5e', ICU: '#f97316', SURG: '#14b8a6', IR: '#06b6d4', ECON: '#f59e0b', ORD: '#9ca3af' };
 
     const KINDS = {
         missing:             { ar: 'غير مسجَّل',              cls: 'bg-red-50 text-red-700 border-red-200' },
@@ -116,6 +122,11 @@
         lab_strict_direct: 'المعمل: true = زيارات الأقسام المحددة في lab_direct_visit_depts تُطابَق فقط مع إيراد أدخله المعمل/الباثولوجي مباشرة',
         lab_direct_visit_depts: 'المعمل: أسماء أقسام الزيارة التي تُعتبر تحصيلًا مباشرًا من المعمل (قائمة JSON)',
         pharm_exclude_dept_ids: 'الصيدلية: أرقام أقسام تُستبعد من إيراد الدواء (مفصولة بفاصلة)',
+        emerg_lab_enabled: 'معمل الطوارئ: true = تشغيل فحص معمل الطوارئ مع كل فحص',
+        emerg_dept_id: 'معمل الطوارئ: رقم قسم الطوارئ الذي يُسجَّل تحته الإيراد (7)',
+        emerg_lab_service_type_id: 'معمل الطوارئ: رقم نوع الخدمة «تحاليل» في جدول أنواع الخدمات (2)',
+        emerg_visit_dept_names: 'معمل الطوارئ: أسماء قسم الزيارة (Department VisitDoctor) التي تُعتبر طوارئ — قائمة JSON بحروف صغيرة',
+        emerg_lab_service_types: 'معمل الطوارئ (اختياري): نصوص إضافية لنوع الخدمة كما تُحفظ في الإيراد — قائمة JSON',
     };
 
     const SOURCE_LABELS = { LAB: 'المعمل والباثولوجي', RIS: 'الأشعة (RIS)', PHARM: 'الصيدلية' };
@@ -1106,6 +1117,7 @@
         if (Array.isArray(ev.bill_list) && ev.bill_list.length) part.push(kv('فواتير الصرف', ev.bill_list.map(b => `${esc(String(b.bill || '').replace('PH:', ''))} (${esc(PHARMACY_LABELS[b.pharmacy] || b.pharmacy || '')} · ${egp(b.value)})`).join('، ')));
         if (ev.visit_depts) part.push(kv('قسم الزيارة (Department VisitDoctor)', list(ev.visit_depts) + (ev.direct_visit ? ' — من الأقسام التي يُطابَق إيرادها مع المعمل' : '')));
         if (ev.strict_direct) part.push(kv('وضع المطابقة', 'صارم: يُقبل فقط إيراد أدخله المعمل مباشرة'));
+        if (ev.rule && ev.rule.revenue_dept_id != null) part.push(kv('قاعدة معمل الطوارئ', `إيراد مسجَّل تحت قسم الطوارئ (رقم ${esc(ev.rule.revenue_dept_id)}) بنوع الخدمة رقم ${esc(ev.rule.service_type_id)}${Array.isArray(ev.rule.service_type_strings) && ev.rule.service_type_strings.length ? ' (' + list(ev.rule.service_type_strings) + ')' : ''} — الإدخالات المباشرة فقط`));
         part.push(kv('الشهر', ev.month ? esc(String(ev.month).slice(0, 7)) : ''));
         part.push(kv('عدد الفواتير', Array.isArray(ev.bills) ? '' : ev.bills));
         part.push(kv('إجمالي المنصرف', ev.dispensed != null ? egp(ev.dispensed) + ' ج.م' : ''));
@@ -1127,7 +1139,7 @@
             : (f.severity === 'soft' ? '' : '<div class="mt-2 text-red-600">لا يوجد أي إيراد مطابق داخل النافذة.</div>');
         const who = (c) => `${esc(c.patient || '—')} <span class="font-mono text-gray-500">${esc(c.national_id || '')}</span> · ${esc(String(c.date || '').slice(0, 10))} · ${egp(c.expected ?? c.value)} ج.م`;
         const nb = Array.isArray(ev.nearby_services) ? ev.nearby_services : [];
-        const REASON_AR = { visit_dept_not_direct: 'الزيارة تتبع قسمًا آخر غير الأقسام المباشرة للمعمل', status_not_done: 'الخدمة لم تُنفَّذ بعد (حالتها غير منتهية)', cancelled: 'الفحص ملغي', no_test_lines: 'بلا بنود', judged_and_already_covered: 'لها إيراد آخر مطابق', too_recent: 'حديثة', no_patient_link: 'بلا ملف مريض', zero_value: 'قيمة صفر', before_go_live: 'قبل تاريخ التشغيل' };
+        const REASON_AR = { visit_dept_not_direct: 'الزيارة تتبع قسمًا آخر غير الأقسام المباشرة للمعمل', status_not_done: 'الخدمة لم تُنفَّذ بعد (حالتها غير منتهية)', cancelled: 'الفحص ملغي', no_test_lines: 'بلا بنود', no_revenue_in_window: 'لا يوجد إيراد طوارئ مطابق', judged_and_already_covered: 'لها إيراد آخر مطابق', too_recent: 'حديثة', no_patient_link: 'بلا ملف مريض', zero_value: 'قيمة صفر', before_go_live: 'قبل تاريخ التشغيل' };
         const nearby = isRevOnly ? (nb.length ? `<div class="mt-2 p-2 rounded-lg bg-gray-50 border border-gray-200"><div class="text-gray-600 font-semibold mb-1">خدمات لنفس المريض قرب هذا التاريخ ولم تُطابَق مع هذا الإيراد:</div>${nb.map(x => `<div>${esc(String(x.date).slice(0, 10))} — ${esc(String(x.key).replace(/^(LAB|PH):/, ''))} — ${esc(REASON_AR[x.reason] || x.reason)}</div>`).join('')}</div>`
             : '<div class="mt-2 text-gray-500">لا توجد أي خدمة مرفوعة لهذا المريض قرب هذا التاريخ.</div>') : '';
         const cs = Array.isArray(ev.candidate_services) ? ev.candidate_services : [];
@@ -1320,7 +1332,7 @@
 
 
     // ── Audit / proof: every uploaded row and every revenue row has exactly one verdict ───────────────────
-    const AUDIT_SRC = { LAB: 'المعمل', PA: 'الباثولوجي', SCAN: 'الأشعة', PHARM: 'الصيدلية (كل الصيدليات)' };
+    const AUDIT_SRC = { LAB: 'المعمل', PA: 'الباثولوجي', ELAB: 'معمل الطوارئ', SCAN: 'الأشعة', PHARM: 'الصيدلية (كل الصيدليات)' };
     const VERDICT_AR = { matched: 'مطابق', short: 'قيمة ناقصة', unsubmitted: 'لم يُسجَّل إيراد', excluded: 'مستبعد', allocated: 'له خدمة', unmatched: 'بلا خدمة', not_judged: 'لم يُحكم عليه' };
     const REASON_AUDIT_AR = {
         before_go_live: 'قبل تاريخ التشغيل', status_not_done: 'الحالة غير منتهية', cancelled: 'ملغي', no_patient_link: 'بلا ملف مريض',
