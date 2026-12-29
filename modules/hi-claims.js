@@ -1,4 +1,3 @@
-/* v31 (Dec 2026) — PRINT WITHOUT CLAIM: fixed the button (it read the document-type boxes as approvals) · optional signatures + stamp · print, one PDF, or one PDF per approval. */
 /* v30 (Dec 2026) — PRINTED PAGES CENTRED: equal left and right margins on portrait pages and landscape covers. */
 /* v29 (Dec 2026) — DEPARTMENT BILLS PRINT IN COLOUR (header bars + column headings), with or without the browser's «Background graphics» option. */
 /* v26 (Dec 2026) — PAGE LAYOUT, SIGNATURE KEPT WITH ITS CONTENT, PAGE LOCATOR + PAGE NUMBERS
@@ -72,7 +71,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
-    window.HIClaimsVersion = 'v31';
+    window.HIClaimsVersion = 'v30';
     
     window.financialClaimsReady = false;
     
@@ -559,6 +558,7 @@
                             <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctCovers" checked> خطابات الأغطية (قانون الانتفاع + الفرع)</label>
                             <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctMain"> الغطاء الرئيسي للمطالبة (صفحة الإجماليات + تفصيل الأغطية)</label>
                             <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctSign" checked> توقيع وختم المطالبة</label>
+                            <label class="flex items-center gap-2 text-sm p-2 rounded-lg bg-sky-50 border border-sky-300"><input type="checkbox" id="pctHio"> <b>إرفاق تلقائي لموقع الهيئة</b> — ملف PDF ملوّن لكل موافقة بما تم اختياره هنا (بدون الأغطية)</label>
                             <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctExcel"> ملف Excel للأغطية (الملخص + تفصيل الأغطية + كل الأغطية)</label>
                             <label class="flex items-center gap-2 text-sm p-2 rounded-lg bg-fuchsia-50 border border-fuchsia-300"><input type="checkbox" id="pctCoversOnly"> <b>الأغطية فقط</b> — بدون فواتير ولا تقارير (يتجاهل بقية الاختيارات أعلاه ما عدا الغطاء الرئيسي والتوقيع)</label>
                             <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="pctBig" checked> تكبير الخطوط في كل المحتوى (نحو +3 نقاط: 10 → 13 · 12 → 14)</label>
@@ -1462,6 +1462,54 @@
             return true;
         } catch (e) { console.error('covers pdf', e); window.showToast('تعذر إنشاء PDF الأغطية: ' + U.errMsg(e), 'error'); return false; }
     }
+    // ═══ HIO ATTACHMENT: each approval's papers, built by the same code as the print center, are handed to the HIO worker,
+    //   which prints them to a colour PDF with Chrome and attaches it to the pending invoice. Covers are claim-level and left out.
+    let _hioWanted = false;                                    // set only by the printing center's checkbox
+    const HIO_FILES = SUPABASE_URL + '/storage/v1/object/';
+    const hioHeaders = type => { const h = { ...(window.getHeaders ? window.getHeaders() : {}) }; delete h['Content-Type']; if (type) h['Content-Type'] = type; return h; };
+    async function hioSentBefore(id) {
+        const r = await fetch(HIO_FILES + 'list/hio-docs', { method: 'POST', headers: hioHeaders('application/json'), body: JSON.stringify({ prefix: `${id}/claim`, limit: 100 }) });
+        if (!r.ok) throw new Error('تعذر قراءة الملفات المحفوظة: ' + await r.text());
+        return (await r.json()).some(f => String(f.name).startsWith('sent_'));
+    }
+    async function sendHioPack(ctx) {
+        const say = t => { const m = $('printCenterMsg'); if (m) m.textContent = t; };
+        if (!ctx || ctx.coversOnly || !(ctx.approvals || []).length) { window.showToast('الإرفاق يحتاج فواتير أو تقارير، وليس «الأغطية فقط»', 'error'); return; }
+        const missing = [];
+        if (!ctx.sign) missing.push('التوقيع والختم');
+        if (ctx.claimType === 'none' || ctx.claimType === 'report') missing.push('فاتورة المطالبة');
+        if (!ctx.withReport) missing.push('التقرير الطبي');
+        if (!ctx.visitInv) missing.push('فواتير الأقسام');
+        if (missing.length && !confirm(`المرفق لن يحتوي على: ${missing.join('، ')}.\nمتابعة؟`)) return;
+        if (ctx.claimIndex == null && !confirm('هذه معاينة (مطالبة غير مسجلة). رفعها على موقع الهيئة؟')) return;
+        let list = ctx.approvals;
+        if (list.length > 500) { window.showToast('الحد ٥٠٠ موافقة في المرة الواحدة', 'error'); return; }
+        if (!confirm(`سيُرفع مرفق لكل موافقة (${list.length}) على فاتورتها المعلقة بموقع الهيئة. المرفق لا يمكن حذفه من البرنامج. متابعة؟`)) return;
+        try {
+            say('التحقق من المرفقات المرسلة سابقاً…');
+            const before = [];
+            for (const a of list) if (await hioSentBefore(a.id)) before.push(a);
+            if (before.length && !confirm(`${before.length} موافقة سبق رفع مرفق لها.\nOK = ارفع نسخة ثانية لها أيضاً\nCancel = تخطَّها`)) list = list.filter(a => !before.includes(a));
+            if (!list.length) { say('لا يوجد ما يُرفع'); return; }
+            const groups = makeCoverGroups(ctx.approvals), stamp = Date.now();
+            let n = 0;
+            for (const a of list) {
+                const html = buildClaimHtml([a], ctx.claimNumber, ctx.dateFrom, ctx.dateTo, a.total_value, ctx.claimType,
+                    { preview: false, claimIndex: ctx.claimIndex, withReport: ctx.withReport, asOf: ctx.asOf, coverGroups: [], locGroups: groups, coverTotal: ctx.approvals.length,
+                      visitInv: !!ctx.visitInv, visitOther: !!ctx.visitOther, stayBills: !!ctx.stayBills, sign: ctx.sign, onlyCovers: false, mainCover: false,
+                      printedAt: ctx.printedAt, supervisor: ctx.supervisor, discountPct: ctx.discountPct });
+                const r = await fetch(`${HIO_FILES}hio-docs/${a.id}/claim/pack_${stamp}.html`, { method: 'POST', headers: hioHeaders('text/html'), body: new Blob([html], { type: 'text/html' }) });
+                if (!r.ok) throw new Error(await r.text());
+                say(`تجهيز مرفقات الهيئة: ${++n} / ${list.length}`);
+                await _sleep(0);
+            }
+            const r = await fetch(SUPABASE_URL + '/functions/v1/hio', { method: 'POST', headers: hioHeaders('application/json'), body: JSON.stringify({ action: 'start', mode: 'attach', ids: list.map(a => String(a.id)) }) });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(r.status === 409 ? 'هناك تشغيلة أخرى جارية. انتظر انتهاءها ثم أعد المحاولة.' : (j.error || 'HTTP ' + r.status));
+            say(`✔ بدأ رفع ${list.length} مرفق. تابع النتيجة (وكود التحقق إن طُلب) في شاشة الرفع لموقع الهيئة.`);
+        } catch (e) { console.error('hio pack', e); say('تعذر الإرفاق: ' + U.errMsg(e)); window.showToast('تعذر الإرفاق: ' + U.errMsg(e), 'error'); }
+    }
+
     async function openPrintCenter(ctx) {
         const size = ctx.batchSize || getBatchSize();            // v20: a saved claim keeps the part size it was first printed with
         const sign = ctx.sign !== false ? await ensureSigAssets() : false;
@@ -1483,6 +1531,7 @@
                 <button type="button" data-pc="pdfall" class="px-3 py-1 rounded-lg bg-rose-700 text-white text-sm">⬇ PDF لكل الأجزاء (ملف لكل جزء)</button>
                 <button type="button" data-pc="xlsx" class="px-3 py-1 rounded-lg bg-green-700 text-white text-sm">📊 الأغطية Excel (المطالبة كلها)</button>
                 <button type="button" data-pc="coverspdf" class="px-3 py-1 rounded-lg bg-fuchsia-800 text-white text-sm">🗂 الأغطية فقط — PDF واحد</button>
+                <button type="button" data-pc="hio" class="px-3 py-1 rounded-lg bg-sky-700 text-white text-sm">📎 إرفاق لموقع الهيئة</button>
                 ${srvUp ? `<button type="button" data-pc="pdfone" class="px-3 py-1 rounded-lg bg-fuchsia-700 text-white text-sm">⚡ PDF واحد للمطالبة كلها (سريع — سيرفر PDF)</button>` : ''}
                 <button type="button" data-pc="stop" class="px-3 py-1 rounded-lg bg-white border border-rose-400 text-rose-700 text-sm">⏹ إيقاف</button></div>
                 <div id="printCenterMsg" class="text-xs text-gray-700 mt-2"></div></div>
@@ -1559,6 +1608,7 @@
                 if (act === 'xlsx') { await exportCoversExcel(_pc); return; }
                 if (act === 'coverspdf') { _pc.busy = -1; try { await coversOnlyPdf(_pc); } finally { _pc.busy = null; } return; }
                 if (act === 'pdfone') { await pdfOneFile(); return; }
+                if (act === 'hio') { _pc.busy = -1; try { await sendHioPack(_pc); } finally { _pc.busy = null; } return; }
                 if (act === 'print' || act === 'save' || act === 'pdf') await runPart(Number(b.dataset.i), act);
                 else if (act === 'printall' || act === 'saveall' || act === 'pdfall') {
                     if (act === 'printall' && !confirm(`ستظهر نافذة الطباعة ${_pc.parts.length} مرة، مرة لكل جزء (اختر «حفظ بصيغة PDF» أو الطابعة). متابعة؟`)) return;
@@ -1567,6 +1617,7 @@
             } catch (e) { console.error('print part', e); window.showToast('تعذر تجهيز هذا الجزء: ' + U.errMsg(e), 'error'); }
         });
         renderPrintCenter();
+        if (_hioWanted) { _hioWanted = false; const mine = _pc; mine.busy = -1; sendHioPack(mine).finally(() => { mine.busy = null; if (_pc === mine) renderPrintCenter(); }); }
     }
     window.openPrintCenter = openPrintCenter;
 
@@ -2165,7 +2216,9 @@
         if (!PCT.sel) { window.showToast('اختر مطالبة من القائمة', 'error'); return; }
         if (!o.printable && !o.excel) { window.showToast('حدّد ما تريد طباعته أو تصديره', 'error'); return; }
         const c = PCT.claims.find(x => String(x.id) === String(PCT.sel)); if (!c) return;
-        await reprintClaimById(c.id, c.claim_number, { options: o.ctxOpts, override: o.ctxOpts, canFreeze: true, output: o.printable ? (o.excel ? 'both' : 'print') : 'xlsx' });
+        _hioWanted = $('pctHio')?.checked === true && !o.only;
+        try { await reprintClaimById(c.id, c.claim_number, { options: o.ctxOpts, override: o.ctxOpts, canFreeze: true, output: o.printable ? (o.excel ? 'both' : 'print') : 'xlsx' }); }
+        finally { _hioWanted = false; }
     }
     // current claim: the options are copied into the first tab's own controls, then the normal preview / create flow runs (nothing else changes)
     function pctRunCurrent(preview) {
@@ -2175,8 +2228,10 @@
         $('claimAttachReport').checked = o.report; $('claimSign').checked = o.sign;
         $('claimCoversOnly').checked = o.ctxOpts.coversOnly; $('claimMainCover').checked = o.main; $('claimCoversExcel').checked = o.excel;
         _pcOpt = { noCovers: !o.covers, visitInv: o.ctxOpts.visitInv, visitOther: o.ctxOpts.visitOther, stayBills: o.ctxOpts.stayBills, forceCenter: o.ctxOpts.coversOnly };
+        _hioWanted = $('pctHio')?.checked === true && !o.only;
+        if (_hioWanted) _pcOpt.forceCenter = true;
         const p = generateClaim(preview === true);       // called synchronously inside the click (pop-up rules)
-        Promise.resolve(p).finally(() => { _pcOpt = null; });
+        Promise.resolve(p).finally(() => { _pcOpt = null; _hioWanted = false; });
     }
     function wirePrintTab() {
         const sec = $('claimsSection'); if (!sec) return;
@@ -2447,9 +2502,7 @@
                     <label class="flex gap-2 text-sm"><input type="checkbox" value="${i}" ${ids.length > 1 ? '' : 'checked'}><span><b>${esc(a.patient_name)}</b> · موافقة <b dir="ltr">${esc(a.approval_number)}</b> · ${a.count} بند · صرف من ${esc(a.first)} إلى ${esc(a.last)}</span></label>
                     <input type="text" data-dx="${i}" value="${esc(a.diagnosis)}" placeholder="التشخيص (للطباعة فقط، لا يُحفظ)" class="w-full p-2 border rounded-lg mt-2 text-sm"></div>`).join('') +
                 '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1"><input type="checkbox" id="rptDocDet" checked> الفاتورة التفصيلية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocFin" checked> الفاتورة النهائية</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocRep" checked> التقرير الطبي</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocVis" checked> فواتير الخدمات (فاتورة لكل فئة ولكل تاريخ صرف)</label><label class="flex items-center gap-1"><input type="checkbox" id="rptDocStay" checked> الفواتير النهائية للإقامة / العناية المركزة / العمليات</label></div>' +
-                '<div class="flex flex-wrap gap-4 text-sm my-3"><label class="flex items-center gap-1 font-bold"><input type="checkbox" id="rptSign"> طباعة بالتوقيع والختم</label></div>' +
-                '<fieldset class="flex flex-wrap gap-4 text-sm my-3"><legend class="font-bold mb-1">طريقة الإخراج</legend><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="print" checked> طباعة</label><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="one"> ملف PDF واحد لكل الموافقات المختارة</label><label class="flex items-center gap-1"><input type="radio" name="rptOut" value="each"> ملف PDF منفصل لكل موافقة</label></fieldset>' +
-                '<button type="button" id="rptGo" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">تنفيذ (بدون مطالبة)</button><div id="rptMsg" class="text-xs text-gray-700 mt-2" role="status"></div>';
+                '<button type="button" onclick="reportOnlyPrint()" class="bg-emerald-600 text-white px-6 py-2 rounded-lg font-bold">طباعة بدون مطالبة</button>';
         } catch (e) {
             if (seq !== _rptSeq) return;
             console.error('report-only search', e); box.innerHTML = 'تعذر البحث: ' + esc(U.errMsg(e));
@@ -2461,63 +2514,22 @@
             r.classList.toggle('hidden', !on); r.querySelector('input[type=checkbox]').checked = on;
         });
     }
-    let _rptBusy = false;
-    async function reportOnlyPdfBytes(html, progress) {          // PDF server when it runs, else rendered in the browser
-        if (await pdfServerUp()) {
-            try { return new Uint8Array(await (await srvPostHtml('/pdf', html)).arrayBuffer()); }
-            catch (e) { console.warn('pdf server failed → in-browser fallback', e); _srvOk = null; }
-        }
-        return htmlToPdfBytes(html, progress);
-    }
     async function reportOnlyPrint() {
-        if (_rptBusy) return;
-        // only the APPROVAL rows: the document-type boxes below them are checkboxes too
-        const list = [...document.querySelectorAll('#rptOnlyResults .rpt-row input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
+        const list = [...document.querySelectorAll('#rptOnlyResults input[type=checkbox]:checked')].map(c => ({ ..._rpt[c.value], diagnosis: document.querySelector(`#rptOnlyResults [data-dx="${c.value}"]`).value.trim() }));
         if (!list.length) { window.showToast('اختر موافقة واحدة على الأقل', 'error'); return; }
         const on = k => $('rptDoc' + k).checked;
         const det = on('Det'), fin = on('Fin'), withReport = on('Rep'), visitInv = on('Vis'), stayBills = on('Stay');
         if (!(det || fin || withReport || visitInv || stayBills)) { window.showToast('اختر مستندًا واحدًا على الأقل', 'error'); return; }
         const docType = det && fin ? 'both' : det ? 'detailed' : fin ? 'final' : withReport ? 'report' : 'none';
-        const wantSign = $('rptSign').checked, out = document.querySelector('#rptOnlyResults input[name=rptOut]:checked').value;
         const bad = list.map(a => ({ a, issues: [...new Set([...missingFields(a).map(f => 'ناقص: ' + f), ...(withReport ? reportIssues(a) : [])])] })).filter(x => x.issues.length);
         if (bad.length && !confirm(bad.map(x => `${x.a.approval_number}: ${x.issues.join(' · ')}`).join('\n') + '\n\nطباعة رغم ذلك؟')) return;
-        const w = out === 'print' ? U.openPrintWindow('مستندات المريض') : null;      // inside the click, before any await
-        if (out === 'print' && !w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
-        const msg = t => { const m = $('rptMsg'); if (m) m.textContent = t; };
-        const btn = $('rptGo'); _rptBusy = true; if (btn) btn.disabled = true;
+        const w = U.openPrintWindow('مستندات المريض');      // inside the click, before any await
+        if (!w) { window.showToast('الرجاء السماح بالنوافذ المنبثقة للطباعة', 'error'); return; }
         try {
-            msg('جاري التجهيز...');
-            const sign = wantSign ? await ensureSigAssets() : false;
-            // a signed printout was asked for: never hand out an unsigned one instead
-            if (wantSign && !sign) { if (w) w.close(); msg('تعذر تحميل ملفات التوقيع والختم — لم يتم إنشاء أي مستند'); return; }
-            const build = rows => buildClaimHtml(rows, '-', '', '', U.round2(rows.reduce((t, a) => t + a.total_value, 0)), docType, { withReport, visitInv, visitOther: visitInv, stayBills, skipCovers: true, coverGroups: [], locGroups: [], sign, stampVisits: sign });
-            const hasPages = html => html.includes('<div class="page-break');
             const title = `مستندات - ${list[0].patient_name}`;
-            const fileName = t => `${t.replace(/[\\/:*?"<>|]+/g, '-')}.pdf`;
-            if (out !== 'each') {
-                const html = build(list);
-                if (!hasPages(html)) { if (w) w.close(); msg('لا توجد مستندات من الأنواع المختارة لهذه الموافقات'); return; }
-                if (w) { U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`)); msg(''); return; }
-                const bytes = await reportOnlyPdfBytes(html, (d, n) => msg(`تحويل ${d} / ${n} مستند إلى PDF...`));
-                downloadBytes(bytes, fileName(title), 'application/pdf');
-                msg('✔ تم حفظ ملف PDF واحد');
-                return;
-            }
-            const empty = [], used = new Set(); let saved = 0;
-            for (let i = 0; i < list.length; i++) {
-                const a = list[i], html = build([a]);
-                if (!hasPages(html)) { empty.push(a.approval_number); continue; }
-                let name = `${title} - ${a.approval_number}`;
-                if (used.has(name)) name += ` (${a.id})`;
-                used.add(name);
-                const bytes = await reportOnlyPdfBytes(html, (d, n) => msg(`الملف ${i + 1} من ${list.length}: ${d} / ${n}`));
-                downloadBytes(bytes, fileName(name), 'application/pdf');
-                saved++;
-                await _sleep(600);                                       // browsers drop downloads fired back to back
-            }
-            msg(`✔ تم حفظ ${saved} ملف PDF` + (empty.length ? ` · بدون مستندات من الأنواع المختارة: ${empty.join('، ')}` : ''));
-        } catch (e) { if (w) w.close(); console.error('report-only print', e); msg(''); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
-        finally { _rptBusy = false; if (btn) btn.disabled = false; }
+            const html = buildClaimHtml(list, '-', '', '', U.round2(list.reduce((t, a) => t + a.total_value, 0)), docType, { withReport, visitInv, visitOther: visitInv, stayBills, skipCovers: true, coverGroups: [], locGroups: [], sign: await signFlag() });
+            U.writeAndPrint(w, html.replace(/<title>[^<]*<\/title>/, () => `<title>${esc(title)}</title>`));
+        } catch (e) { w.close(); console.error('report-only print', e); window.showToast('تعذر الطباعة: ' + U.errMsg(e), 'error'); }
     }
     window.reportOnlySearch = reportOnlySearch;
     window.reportOnlyPatient = reportOnlyPatient;
@@ -2843,12 +2855,7 @@
                 <div style="display:flex;justify-content:space-between;margin-top:4px"><span><strong>${esc(K.dateLabel)}:</strong> <span style="font-size:12px;font-weight:bold">${esc(dmy(date) || date)}</span></span><span><strong>تاريخ إصدار الموافقة:</strong> ${esc(approval.issue_date)}</span><span><strong>رقم المطالبة:</strong> ${claimLabelHtml(claimNumber)}</span>${setLabel ? `<span><strong>الحالة:</strong> ${esc(setLabel)}</span>` : ''}</div></div>
             <table style="width:100%;border-collapse:collapse;font-size:10px"><thead><tr>${head}</tr></thead><tbody>${rows}
                 <tr style="background:#eef2f7;font-weight:bold"><td colspan="${span}" style="border:1px solid #cbd5e1;padding:5px;text-align:left">إجمالي الفاتورة</td><td style="border:1px solid #cbd5e1;padding:5px;text-align:center">${fmt(total)} ج.م</td></tr></tbody></table>
-            <div class="sigrow" style="display:flex;gap:16px;margin-top:24px;direction:rtl;break-inside:avoid;page-break-inside:avoid">${K.sigs.map(sigBox).join('')}</div>${_stampVisits ? visitStampHtml(approval.id) : ''}</div>`;
-    }
-    // organisation stamp only: the names on these invoices (pharmacist, physician, nurse…) sign by hand
-    function visitStampHtml(seed) {
-        const TS = 147, H = 150, R = stampReach(TS, H, -12);
-        return `<div class="sigrow" style="display:flex;justify-content:flex-end;padding:${R.above}px 40px ${Math.max(14, R.below)}px;break-inside:avoid;page-break-inside:avoid"><div style="position:relative;width:220px;height:${H}px">${inkEl('st', TS, TS, seed, 13, { bottom: -12 })}<div style="position:absolute;left:8%;right:8%;bottom:0;border-top:1px solid #000;padding-top:3px;font-size:9px;text-align:center">ختم المؤسسة</div></div></div>`;
+            <div class="sigrow" style="display:flex;gap:16px;margin-top:24px;direction:rtl;break-inside:avoid;page-break-inside:avoid">${K.sigs.map(sigBox).join('')}</div></div>`;
     }
     function generateVisitInvoices(approval, logoUrl, claimNumber, withOther) {
         // every service category gets its own invoice per visit (approval + category + dispensing date + setting), EXCEPT consultation fees (كشف / إشراف طبي):
@@ -3788,7 +3795,7 @@
     // Every image is re-inked once (blue ballpoint / blue stamp pad) on a canvas and embedded ONCE per printed document as a CSS background.
     const SIG_BASE = `${SUPABASE_URL}/storage/v1/object/public/logos/signatures`;
     const SIG_FILES = { s1: '1.png', s2: '3.png', s3: '2.png', s4: '6.png', st: 'stamp.png' };
-    let _SIGS = null, _signOn = false, _stampVisits = false;
+    let _SIGS = null, _signOn = false;
     // the images live under fixed names (1.png … 6.png, stamp.png): when a file is REPLACED in storage the browser / CDN keep serving the old copy
     // for up to an hour. A fresh query string per page load + cache:'reload' makes every page load read the current files from storage.
     const _SIG_VER = Date.now();
@@ -4214,7 +4221,6 @@ html[data-paged] body { margin: 0; padding: 0; }
         opts = opts || {};
         _claimIndex = opts.claimIndex != null ? opts.claimIndex : null;      // v16: the real claim's own id (financial_claims.id) is printed beside its name; a trial print has none
         _signOn = !!opts.sign && !!_SIGS;
-        _stampVisits = _signOn && !!opts.stampVisits;
         const logoUrl = 'https://mafonoitqwwztotgigjg.supabase.co/storage/v1/object/public/logos/logo.png';
         const supervisorName = opts.supervisor || U.userDisplayName();
         const now = (_printAt || new Date()).toLocaleDateString('ar-EG');
