@@ -219,10 +219,35 @@
     };
     count();
   }
+  // the refusals the worker would raise, found before a run starts (same codes as in the job log and the Actions log)
+  async function preflight(ids) {
+    const sid = x => String(x), list = ids.join(',');
+    const lines = await all(`v_hio_details?select=approval_id,purchase_id,item_name,quantity,unit_price,mapped,service_date&approval_id=in.(${list})&order=purchase_id`);
+    const plans = new Set((await all(`hio_plan?select=approval_id&approval_id=in.(${list})`)).map(x => sid(x.approval_id)));
+    const stays = new Set((await all(`purchases?select=approval_id&approval_id=in.(${list})&stay_to=not.is.null&claim_id=is.null`)).map(x => sid(x.approval_id)));
+    const out = [];
+    for (const id of ids) {
+      const ls = lines.filter(l => sid(l.approval_id) === sid(id)), no = rows.find(r => sid(r.approval_id) === sid(id))?.approval_number || id;
+      if (!ls.length) { out.push(`${no}: [NO_UNCLAIMED_LINES] لا يوجد صرف غير مطالب به`); continue; }
+      const days = new Set(ls.map(l => String(l.service_date || '').slice(0, 10)).filter(Boolean));
+      if (!plans.has(sid(id)) && !stays.has(sid(id)) && days.size > 1) out.push(`${no}: [NO_BILL_PERIOD] عدة تواريخ صرف بلا فترة فاتورة: افتح الموافقة واحفظ «الفترة»`);
+      const un = ls.filter(l => !l.mapped);
+      if (un.length && !other) out.push(`${no}: [UNMAPPED_ITEM] ${un.length} صنف غير مربوط: اربطه أو فعّل «خدمة أخرى»`);
+      if (un.length && other) {
+        if (un.some(l => !String(l.item_name || '').trim())) out.push(`${no}: [UNMAPPED_NO_NAME] صنف غير مربوط بلا اسم`);
+        if (un.some(l => !(+l.unit_price > 0) || !(+l.quantity > 0))) out.push(`${no}: [UNMAPPED_NO_QTY_OR_PRICE] صنف غير مربوط بلا سعر أو كمية`);
+      }
+    }
+    return out;
+  }
   async function start(mode) {
     const ids = mode === 'sync' && !picked.size ? rows.map(a => a.approval_id) : [...picked];
     if (!ids.length) return alert('حدّد موافقة واحدة على الأقل');
     if (mode !== 'sync' && ids.length > 20) return alert('الحد ٢٠ موافقة في التشغيلة');
+    if (mode !== 'sync') try {
+      const bad = await preflight(ids);
+      if (bad.length) return alert(`لن تبدأ التشغيلة: ${bad.length} موافقة بها مشكلة ستوقفها (الكود بين الأقواس):\n${bad.slice(0, 8).join('\n')}${bad.length > 8 ? '\n…' : ''}`);
+    } catch (x) { return alert(x.message); }
     if (mode === 'apply' && !confirm(`إضافة البنود الناقصة إلى ${ids.length} فاتورة على موقع الهيئة (بدون رفع أو إرسال)؟`)) return;
     if (mode === 'apply') try {
       const lines = await all(`v_hio_details?select=approval_id,purchase_id,service_item_id,item_name,quantity,unit_price,mapped&approval_id=in.(${ids})&order=purchase_id`), p = await prices(lines);
