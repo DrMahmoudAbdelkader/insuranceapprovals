@@ -109,11 +109,11 @@
         { key: 'DAYCARE',    label: 'Daycare pharmacy · صيدلية الداي كير',  hint: /daycare|day-care|داي|chemo|كيمو/i },
         { key: 'INPATIENT',  label: 'Inpatient pharmacy · صيدلية الداخلي',  hint: /inpatient|داخلي/i },
     ];
-    const LAB_DEPT = { 'lab': 'LAB', 'pathology lab': 'PA', 'pathology': 'PA' };
+    const LAB_DEPT = { 'lab': 'LAB', 'laboratory': 'LAB', 'pathology lab': 'PA', 'pathology': 'PA' };   // the G-Lab analysis export writes "Laboratory"
     // Visit departments whose lab revenue is saved directly under the Lab department.
     // Every other visit department is inpatient: its lab revenue can sit under any
     // department with service type LAB. Compared case-insensitively, spaces collapsed.
-    const LAB_DIRECT_VISIT_DEPTS = new Set(['out patient', 'outpatient', 'oncology', 'day care', 'daycare']);
+    const LAB_DIRECT_VISIT_DEPTS = new Set(['out', 'out patient', 'outpatient', 'oncology', 'day care', 'daycare']);
     // Visit departments judged by the separate Emergency lab check (ELAB). Keep in step with the database setting
     // leakage_settings.emerg_visit_dept_names (default ["emergency"]).
     const EMERGENCY_VISIT_DEPTS = new Set(['emergency']);
@@ -203,7 +203,7 @@
 
     // ── Parsers (pure: rows in, rows + summary out) ─────────────────────────
     function parseLab(rows) {
-        const visits = [], tests = [], seen = new Map(), seenTest = new Set(), issues = [];
+        const visits = [], tests = [], seen = new Map(), seenTest = new Set(), issues = [], unknownDept = {};
         let skipped = 0, noVisitDept = 0, hasVisitDeptCol = false;
         for (const r of rows) {
             const id = toNum(pick(r, ['Request ID', 'RequestID']));
@@ -213,7 +213,7 @@
             const dept = LAB_DEPT[deptRaw.toLowerCase()];
             const code = clean(pick(r, ['Patient ID', 'PatientID']));
             if (id == null || !ts || !code) { skipped++; continue; }
-            if (!dept) { issues.push(`Request ${id}: unknown lab department "${deptRaw}"`); skipped++; continue; }
+            if (!dept) { const k = deptRaw || '(blank)'; unknownDept[k] = (unknownDept[k] || 0) + 1; continue; }
 
             if (!seen.has(id)) {
                 const vdRaw = pick(r, ['Department(VisitDoctor)', 'Visit Department']);
@@ -249,7 +249,7 @@
                 tests.push({ request_id: id, test_name: n, service_dept: seen.get(id).service_dept });
             }
         }
-        return { visits, tests, skipped, issues, noVisitDept, hasVisitDeptCol };
+        return { visits, tests, skipped, issues, noVisitDept, hasVisitDeptCol, unknownDept };
     }
 
     // ── HIS (ApexisEMR) scan results ─────────────────────────────────────────
@@ -505,6 +505,7 @@
             out.byRoute = { LAB_DEPT: 0, ANY_DEPT_LAB: 0, PA_DEPT: 0, NONE: 0 };
             parsed.visits.forEach(v => { out.byRoute[v.match_route || 'NONE']++; });
             out.noVisitDept = parsed.noVisitDept || 0;
+            out.unknownDept = parsed.unknownDept || {};
             // Emergency lab visits: judged by the ELAB check, so they are taken out of the "inpatient / any department" count
             const em = parsed.visits.filter(isEmergencyVisit), emIds = new Set(em.map(v => v.request_id));
             out.emergency = { visits: em.length, tests: parsed.tests.filter(t => emIds.has(t.request_id)).length, noId: em.filter(v => !v.national_id_raw).length };
@@ -987,8 +988,11 @@
             }
             if (!from || !to) throw new Error('the file has no dates');
             if (src === 'LAB') {
-                const have = new Set((await fetchAll(`lab_visits?select=request_id&${rng('request_ts')}&order=request_id.asc`)).map(x => String(x.request_id)));
+                const have = new Map((await fetchAll(`lab_visits?select=request_id,visit_dept&${rng('request_ts')}&order=request_id.asc`)).map(x => [String(x.request_id), x.visit_dept]));
                 res = { fresh: parsed.visits.filter(v => !have.has(String(v.request_id))), dups: parsed.visits.filter(v => have.has(String(v.request_id))) };
+                // ELAB reads the SAVED visit_dept, and saved rows are never updated by a re-upload: show what the database holds.
+                const em = res.dups.filter(isEmergencyVisit), ok = em.filter(v => EMERGENCY_VISIT_DEPTS.has(normDept(have.get(String(v.request_id))))).length;
+                res.emergSaved = { ok, wrong: em.length - ok };
             } else if (src === 'RIS') {
                 const wide = `order_ts=gte.${shiftDay(from, -TWIN_MAX_DAYS)}T00:00:00&order_ts=lte.${shiftDay(to, TWIN_MAX_DAYS)}T23:59:59`;
                 const saved = await fetchAll(`ris_order_lines?select=order_id,service,ris_patient_code,order_ts,status_code,wl_status,wl_approval,report_ready&${wide}&order=order_id.asc,service.asc`);
@@ -1124,6 +1128,9 @@
         const all = _source === 'LAB' ? _parsed.visits : _source === 'RIS' ? _parsed.lines : _parsed.bills;
         const fresh = _check.ok ? _check.fresh : all;
         const dbDup = _check.ok ? _check.dups.length : 0, fileDup = _summary.dupInFile || 0;
+        // A partly read lab file would still move the Leakage monitor's "lab data up to" date forward.
+        const leftOut = _source === 'LAB' ? Object.values(_summary.unknownDept || {}).reduce((t, n) => t + n, 0) : 0;
+        if (leftOut && !window.confirm(`${fmt(leftOut)} test lines have an unrecognised Lab Department and will NOT be saved. The Leakage monitor will still treat lab data as uploaded up to ${_summary.to}. Save anyway?`)) return;
         _busy = true; _msg = null; render();
         try {
             let batchId = null, inserted = [], exact = true;
@@ -1909,6 +1916,8 @@
         if (_summary) {
             const s = _summary, ck = _check;
             let warn = '';
+            const left = Object.entries(s.unknownDept || {});
+            if (left.length) warn = `<div class="rounded-lg px-4 py-3 text-sm mb-3 bg-red-50 text-red-700 border border-red-200"><b>${fmt(left.reduce((t, [, n]) => t + n, 0))} test lines are NOT being loaded</b> because their Lab Department value is not recognised: ${left.map(([k, n]) => `"${esc(k)}" (${fmt(n)})`).join(', ')}.</div>`;
             if (s.source === 'PHARM' && s.labels) {
                 const labelKeys = Object.keys(s.labels);
                 const mismatch = labelKeys.some(l => { const p = PHARMACIES.find(p => p.hint.test(l)); return p && p.key !== _pharmacy; });
@@ -1944,6 +1953,7 @@
             ${s.source === 'PHARM' && s.rows ? `<div class="text-xs mt-2 ${s.noId ? 'text-amber-700' : 'text-emerald-700'}">National ID: <b>${fmt(s.rows - s.noId)}</b> of ${fmt(s.rows)} bills got one (${fmt(s.viaMap)} from the code→ID file, ${fmt(s.viaCode)} because the code is itself a national ID).${s.noId ? ` <b>${fmt(s.missingCodes)}</b> patient codes (${fmt(s.noId)} bills, EGP ${fmt2(s.missingValue)}) have no national ID: codes already linked by earlier uploads still link, the rest wait in <b>Review</b>. <button class="underline" onclick="_ingMissingCodesExport()">Download these codes</button>, fill the National ID column and load the sheet back above.` : ''}</div>` : ''}
             ${s.byDept && s.source === 'LAB' ? `<div class="text-xs text-gray-600 mt-3">Lab · Pathology visits: <b>${fmt(s.byDept.LAB)}</b> · <b>${fmt(s.byDept.PA)}</b>. Matching route · Lab → Lab dept (Out Patient / Oncology / Day Care): <b>${fmt(s.byRoute.LAB_DEPT)}</b> · Lab → any dept with service type Lab (inpatient): <b>${fmt(s.byRoute.ANY_DEPT_LAB)}</b> · Pathology → Pathology dept: <b>${fmt(s.byRoute.PA_DEPT)}</b>${s.byRoute.NONE ? ` · no route (old file layout): <b>${fmt(s.byRoute.NONE)}</b>` : ''}</div>` : ''}
             ${s.emergency && s.emergency.visits ? `<div class="text-xs mt-1 text-red-700"><b>Emergency lab</b> · ${fmt(s.emergency.visits)} visits (${fmt(s.emergency.tests)} test lines) are saved and judged by their own check <b>ELAB · معمل الطوارئ</b>: matched against revenue saved under the Emergency department (id 7) with service type Lab investigation (id 2).${s.emergency.noId ? ` ${fmt(s.emergency.noId)} of them have no national ID in the file: they link through the G-Lab patient code if it is already registered, otherwise they wait in <b>Review</b>.` : ''}</div>` : ''}
+            ${s.source === 'LAB' && ck && ck.ok && ck.emergSaved && (ck.emergSaved.ok || ck.emergSaved.wrong) ? `<div class="text-xs mt-1 ${ck.emergSaved.wrong ? 'text-red-700' : 'text-emerald-700'}">Emergency visits of this file already in the database: <b>${fmt(ck.emergSaved.ok)}</b> saved as Emergency (no re-upload needed: run the leakage check)${ck.emergSaved.wrong ? `, <b>${fmt(ck.emergSaved.wrong)}</b> saved without the Emergency department (ELAB will not see them, and re-uploading does not change saved rows)` : ''}.</div>` : ''}
             ${s.noVisitDept ? `<div class="text-xs text-amber-700 mt-1">${fmt(s.noVisitDept)} lab visits have a blank Department(VisitDoctor); they are treated as inpatient (matched against any department with service type Lab).</div>` : ''}
             ${s.skipped - (s.noCode || 0) > 0 ? `<div class="text-xs text-gray-500 mt-1">${fmt(s.skipped - (s.noCode || 0))} blank or unreadable rows skipped.</div>` : ''}
             ${s.issues.length ? `<div class="text-xs text-amber-700 mt-2">${s.issues.slice(0, 5).map(esc).join('<br>')}</div>` : ''}
