@@ -14,6 +14,7 @@
     const j = await r.json().catch(() => ({}));
     if (r.status === 403) { let mail = ''; try { mail = JSON.parse(atob(w.getHeaders().Authorization.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).email; } catch (_) {} throw new Error(`غير مصرح: أضف ${mail} إلى السر HIO_ALLOWED_EMAILS في Supabase`); }
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return j;
   };
   const SITE = { PENDING: 'فاتورة معلقة', NEW: 'قرار جديد (يحتاج قبول)', NOT_FOUND: 'غير موجود' };
   const JOB = { CHECKED: 'يوجد اختلاف', MATCHED: 'مطابق', ITEMS_ADDED: 'أضيفت البنود (بلا مرفق)', ATTACHED: 'البنود والمرفق جاهزان', PARTIAL: 'أضيف جزء من البنود', ATTACH_FAILED: 'البنود أضيفت وفشل المرفق', REVIEW: 'يحتاج مراجعة', NOT_PENDING: 'ليس بالمعلقة', FAILED: 'فشل' };
@@ -259,7 +260,14 @@
       }
       if (bad.length && !confirm(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nاضغط موافق (OK) للمتابعة والإرسال`)) return;
     } catch (x) { return alert(x.message); }
-    try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other }); seen = ''; watch(); } catch (x) { alert(x.message); }
+    try {
+      const r = await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other });
+      if (other && r.stored_allow_other !== true) {   // the run would refuse every unmapped item: stop it now and say why
+        await fn({ action: 'cancel' }).catch(() => {});
+        return alert('لم يُسجَّل خيار «خدمة أخرى» في التشغيلة، فأُلغيت.\nالسبب: دالة hio في Supabase قديمة (انشرها من index.ts الجديد) أو عمود allow_other غير موجود (شغّل hio_other_service.sql).');
+      }
+      seen = ''; watch();
+    } catch (x) { alert(x.message); }
   }
   async function watch() {
     clearTimeout(timer);
