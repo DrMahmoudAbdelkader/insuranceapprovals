@@ -1,3 +1,4 @@
+/* v33 (Dec 2026) — a row is never cut between two pages (every page gets its own whole rows + the table header) · custom items print like any other item. */
 /* v32 (Dec 2026) — PDF text no longer drops below its cell (pages are drawn by the browser's own engine) · physician signatures 5b–10b on department bills. */
 /* v31 (Dec 2026) — PRINT WITHOUT CLAIM: fixed the button (it read the document-type boxes as approvals) · optional signatures + stamp · print, one PDF, or one PDF per approval. */
 /* v30 (Dec 2026) — PRINTED PAGES CENTRED: equal left and right margins on portrait pages and landscape covers. */
@@ -73,7 +74,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
-    window.HIClaimsVersion = 'v32';
+    window.HIClaimsVersion = 'v33';
     
     window.financialClaimsReady = false;
     
@@ -2865,7 +2866,7 @@
             
             for (const item of typeData.items) {
                 const stay = item.stay_from && item.stay_to;
-                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}${item.is_custom ? ' <span style="font-size:7px;color:#555;">(صنف آخر)</span>' : ''}${stay ? `<div style="font-size: 7px; color: #444;">فترة الإقامة: من ${esc(item.stay_from)} إلى ${esc(item.stay_to)}</div>` : ''}</td>
+                html += `<tr><td style="border: 1px solid #ddd; padding: 4px;">${esc(item.item_name)}${stay ? `<div style="font-size: 7px; color: #444;">فترة الإقامة: من ${esc(item.stay_from)} إلى ${esc(item.stay_to)}</div>` : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${item.quantity}${stay ? ' يوم' : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${fmt(item.unit_price)}${stay ? ' / يوم' : ''}</td>
                 <td style="border: 1px solid #ddd; padding: 4px;">${item.service_date || '-'}</td>
@@ -4089,7 +4090,7 @@
     function claimPager(cfg) {
         var D = document, root = D.documentElement;
         if (root.getAttribute('data-paged')) return;
-        var MM = 96 / 25.4, FOOT = 15, SMALL = 150, TAILF = 0.30, GLUE_MIN = 110, LEVELS = ['sq1', 'sq2', 'sq3'];
+        var MM = 96 / 25.4, FOOT = 15, SAFE = 28, SMALL = 150, TAILF = 0.30, GLUE_MIN = 110, LEVELS = ['sq1', 'sq2', 'sq3'];
         var GEO = { p: { w: 194, h: 273, cls: '' }, l: { w: 281, h: 186, cls: ' land cover-page' } };      // printable box (A4 minus 8mm margins) and the page frame height (3 mm spare)
         var body = D.body, host = D.createElement('div');
         host.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;pointer-events:none';
@@ -4141,88 +4142,76 @@
             }
             return out;
         }
-        // ── page plan: where every page starts. Pages after the first of a table repeat that table's header (thead) ──
-        function plan(A, H, cap, headFn, glue) {
-            var pages = [], i = 0, y0 = 0, N = A.length, guard = 0, Hc = Math.ceil(H);
-            while (guard++ < 80) {
-                var heads = pages.length ? headFn(A[i], y0) : [], hh = pages.length ? 4 : 0;       // 4px of air under a repeated header
-                heads.forEach(function (h) { hh += h.h; });
-                var room = cap - hh, j = i;
-                while (j < N && Math.ceil(A[j].bt) - y0 <= room) j++;
-                if (j >= N) { pages.push({ y0: y0, y1: Math.min(Hc, y0 + Math.floor(room)), heads: heads, hh: hh, sp: pages.length ? 4 : 0 }); break; }
-                while (j > i + 1 && (A[j - 1].k || (glue && A[j - 1].g))) j--;
-                if (j <= i) j = i + 1;
-                var y1 = Math.floor(A[j].t);                                                         // integer cuts: no 1px sliver of the next row on this page
-                pages.push({ y0: y0, y1: y1, heads: heads, hh: hh, sp: pages.length ? 4 : 0 });
-                y0 = y1; i = j;
+        // ── pages: each page is a COPY of the document holding only its own whole rows / blocks (+ the table header). Nothing is ever sliced at a pixel
+        //    offset: print and PDF lay text out slightly differently from the screen, and a slice then went through the middle of a row.
+        function height(el) { host.appendChild(el); var h = el.getBoundingClientRect().height; host.removeChild(el); return h; }
+        function slice(b, from, to) {
+            var c = b.cloneNode(true);
+            var wraps = [].filter.call(c.querySelectorAll('*'), function (e) { return !e.hasAttribute('data-pa') && e.querySelector('[data-pa]'); });
+            var atoms = [].slice.call(c.querySelectorAll('[data-pa]'));
+            function inRange(e) { var n = +e.getAttribute('data-pa'); return n >= from && n < to; }
+            atoms.forEach(function (e) { if (!e.closest('thead') && !inRange(e)) e.parentNode.removeChild(e); });
+            atoms.forEach(function (e) {                                           // a header stays with any page that has rows of its table
+                if (e.closest('thead') && !inRange(e) && !e.closest('table').querySelector('tbody [data-pa], tfoot [data-pa]')) e.parentNode.removeChild(e);
+            });
+            wraps.reverse().forEach(function (e) { if (!/^(TD|TH)$/.test(e.tagName) && !e.querySelector('[data-pa]')) e.parentNode.removeChild(e); });
+            return c;
+        }
+        function paginate(b, cap) {
+            [].forEach.call(b.querySelectorAll('[data-pa]'), function (e) { e.removeAttribute('data-pa'); });
+            var top0 = b.getBoundingClientRect().top, A = collect(b, top0, cap), N = A.length, pages = [], i = 0;
+            if (!N) return [b.cloneNode(true)];
+            A.forEach(function (a, n) { a.el.setAttribute('data-pa', n); });
+            function keep(a) { return a.k || a.g; }                                // must travel with what follows it
+            while (i < N) {
+                var j = i + 1;
+                while (j < N && A[j].bt - A[i].t <= cap) j++;                      // first guess, then checked against the real page
+                var c = slice(b, i, j), h = height(c);
+                while (h > cap && j > i + 1) { j--; c = slice(b, i, j); h = height(c); }
+                while (j < N) { var more = slice(b, i, j + 1), mh = height(more); if (mh > cap) break; j++; c = more; h = mh; }
+                if (j < N) {
+                    var m = j;
+                    while (m > i + 1 && keep(A[m - 1])) m--;
+                    if (m < j && (m > i + 1 || !keep(A[i]))) { j = m; c = slice(b, i, j); h = height(c); }
+                }
+                if (h > cap) c.style.zoom = Math.max(0.5, cap / h);                // one block taller than a page: shrink it, never cut it
+                pages.push(c); i = j;
             }
             return pages;
         }
-        function analyse(b, cap) {
-            var br = b.getBoundingClientRect(), H = br.height, top0 = br.top, z = parseFloat(getComputedStyle(b).zoom) || 1;
-            var A = collect(b, top0, cap);
-            if (!A.length) { var one = [{ y0: 0, y1: Math.min(Math.ceil(H), Math.floor(cap)), heads: [], hh: 0, sp: 0 }]; return { H: H, p0: one, p1: one, tail0: H, z: z }; }
-            function headFn(a, y0) {
-                var hs = [], e = a.el.parentNode;
-                while (e && e !== b) {
-                    if (e.tagName === 'TABLE' && e.tHead && !e.tHead.contains(a.el) && e.getBoundingClientRect().top - top0 < y0 - 1) {
-                        var tr = e.getBoundingClientRect(), th = e.tHead;
-                        hs.unshift({ tbl: e, h: th.getBoundingClientRect().height, left: (tr.left - br.left) / z, w: tr.width / z,
-                            cw: [].map.call(th.rows, function (row) { return [].map.call(row.cells, function (c) { return c.getBoundingClientRect().width / z; }); }) });
-                    }
-                    e = e.parentNode;
-                }
-                return hs;
-            }
-            var p0 = plan(A, H, cap, headFn, false), p1 = plan(A, H, cap, headFn, true);
-            return { H: H, p0: p0, p1: p1, tail0: H - p0[p0.length - 1].y0, z: z };
-        }
         // ── fit one document: if only a little spills to an extra page (typically just the signature row) squeeze the spacing until it fits the page(s) before it ──
         function fit(b, cap) {
-            var H = b.getBoundingClientRect().height;
-            if (H <= cap + 14) return { pages: [{ y0: 0, y1: Math.min(Math.ceil(H), Math.floor(cap)), heads: [], hh: 0, sp: 0 }], sq: '', glued: false, z: 1 };
-            var base = analyse(b, cap), best = base, lvl = '';
-            if (base.p0.length >= 2 && base.tail0 <= TAILF * cap) {
+            if (b.getBoundingClientRect().height <= cap + 14) return { pages: [b.cloneNode(true)], sq: '' };
+            [].forEach.call(b.querySelectorAll('table'), function (t) {            // the same column widths on every page
+                var row = t.rows[0], w = t.getBoundingClientRect().width;
+                if (row && w) [].map.call(row.cells, function (c) { return c.getBoundingClientRect().width / w * 100; }).forEach(function (p, n) { row.cells[n].style.width = p + '%'; });
+            });
+            var best = paginate(b, cap), lvl = '';
+            if (best.length >= 2 && height(best[best.length - 1].cloneNode(true)) <= TAILF * cap) {
                 for (var i = 0; i < LEVELS.length; i++) {
                     b.classList.add(LEVELS[i]);
-                    var t = analyse(b, cap);
-                    if (t.p1.length < base.p1.length) { best = t; lvl = LEVELS[i]; break; }
+                    var t = paginate(b, cap);
+                    if (t.length < best.length) { best = t; lvl = LEVELS[i]; break; }
                     b.classList.remove(LEVELS[i]);
                 }
             }
-            return { pages: best.p1, sq: lvl, glued: best.p1.length > best.p0.length || best.p1[best.p1.length - 1].y0 !== best.p0[best.p0.length - 1].y0, z: best.z };
-        }
-        function overlay(b, heads, z) {
-            var sh = b.cloneNode(false); sh.removeAttribute('class'); sh.className = b.className;
-            sh.style.cssText = 'margin:0;padding:0;border:0;background:none;box-shadow:none;height:auto';
-            heads.forEach(function (h) {
-                var box = D.createElement('div'); box.style.cssText = 'margin-left:' + h.left + 'px;width:' + h.w + 'px;overflow:hidden';
-                var tb = D.createElement('table'); tb.className = h.tbl.className; tb.setAttribute('style', h.tbl.getAttribute('style') || '');
-                tb.style.width = '100%'; tb.style.tableLayout = 'fixed'; tb.style.margin = '0';
-                var th = h.tbl.tHead.cloneNode(true);
-                [].forEach.call(th.rows, function (row, ri) { [].forEach.call(row.cells, function (c, ci) { if (h.cw[ri] && h.cw[ri][ci]) c.style.width = h.cw[ri][ci] + 'px'; }); });
-                tb.appendChild(th); box.appendChild(tb); sh.appendChild(box);
-            });
-            sh.className += ' pgh';
-            return sh;
+            return { pages: best, sq: lvl };
         }
         var recs = [], squeezed = 0, glued = 0;
         blocks.forEach(function (b) {
-            var land = b.classList.contains('cover-page'), g = land ? GEO.l : GEO.p, cap = g.h * MM - FOOT;
+            var land = b.classList.contains('cover-page'), g = land ? GEO.l : GEO.p, cap = g.h * MM - FOOT - SAFE;
             var ph = D.createComment('pg'); body.insertBefore(ph, b);
             host.style.width = (g.w * MM) + 'px'; host.appendChild(b);
-            var res = fit(b, cap), frames = [];
-            if (res.sq) { squeezed++; b.setAttribute('data-sq', res.sq); } if (res.glued) glued++;
-            res.pages.forEach(function (pg, k) {
+            var res = fit(b, cap);
+            if (res.sq) { squeezed++; res.pages.forEach(function (p) { p.setAttribute('data-sq', res.sq); }); }
+            var frames = res.pages.map(function (page) {
                 var f = D.createElement('section'); f.className = 'pgf' + g.cls;
-                if (pg.heads.length) f.appendChild(overlay(b, pg.heads, res.z));
-                var clip = D.createElement('div'); clip.className = 'pgc'; clip.style.height = Math.max(1, pg.y1 - pg.y0) + 'px'; if (pg.sp) clip.style.marginTop = pg.sp + 'px';
-                var inner = D.createElement('div'); if (pg.y0) inner.style.marginTop = (-pg.y0) + 'px';
-                inner.appendChild(k ? b.cloneNode(true) : b); clip.appendChild(inner); f.appendChild(clip);
+                var clip = D.createElement('div'); clip.className = 'pgc';
+                var inner = D.createElement('div'); inner.appendChild(page); clip.appendChild(inner); f.appendChild(clip);
                 var ft = D.createElement('div'); ft.className = 'pgfoot'; f.appendChild(ft);
-                frames.push(f);
+                return f;
             });
-            // the clones are taken from the final state of b, so the first frame (which holds b itself) is filled last
+            host.removeChild(b);
             frames.forEach(function (f) { body.insertBefore(f, ph); });
             body.removeChild(ph);
             recs.push({ b: b, frames: frames, n: frames.length });
@@ -4416,6 +4405,7 @@ html[data-paged] body { margin: 0; padding: 0; }
         });
         
         printContent += `</body></html>`;
+        printContent = printContent.replace(/\s*\(\s*صنف\s+[آا]خر[^)<]*\)/g, '');
         // v27: every font of the claim is enlarged BEFORE the page engine (and its small footer) is added, so the page count and the cuts are measured on the final sizes
         if (fontBoost()) printContent = bumpFonts(printContent);
         return printContent.replace('/*@@PAGER_CSS@@*/', () => PAGER_CSS).replace('<!--@@PAGER@@-->', () => pagerScript(claimNumber));

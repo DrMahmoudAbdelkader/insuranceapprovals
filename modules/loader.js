@@ -1179,7 +1179,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['purchasesEnhanced',     'modules/hi-dispensing.js'],
             ['insuranceApprovals',    'modules/hi-approvals-entry.js'],
             ['approvalsImport',       'modules/hi-approvals-import.js?v=20261114'],
-            ['financialClaims',       'modules/hi-claims.js?v=20261229i'],
+            ['financialClaims',       'modules/hi-claims.js?v=20261229j'],
             ['uhiaApprovals',         'modules/uhia-approvals-entry.js?v=20261108'],
             ['uhiaDispensing',        'modules/uhia-dispensing.js?v=20261108'],
             ['uhiaReports',           'modules/uhia-reports.js?v=20261108'],
