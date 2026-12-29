@@ -232,7 +232,7 @@
         if (noPrice.length) return alert(`${noPrice.length} صنف بلا سعر أو كمية، مثل: ${noPrice.slice(0, 3).map(l => l.item_name).join('، ')}\nالموقع يطلب الاسم والكمية والسعر. عدّلها في الصرف أولاً.`);
         if (!confirm(`${free.length} سطر بلا كود هيئة سيُضاف كـ «خدمة أخرى» بقيمة ${money(free.reduce((t, l) => t + l.quantity * l.unit_price, 0))} ج.م، مثل:\n${free.slice(0, 5).map(l => `${l.item_name}: ${l.quantity} × ${l.unit_price}`).join('\n')}\nقد ترفضها الهيئة عند المراجعة. متابعة؟`)) return;
       }
-      if (bad.length && prompt(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nللمتابعة رغم ذلك اكتب: نعم`) !== 'نعم') return;
+      if (bad.length && !confirm(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nاضغط موافق (OK) للمتابعة والإرسال`)) return;
     } catch (x) { return alert(x.message); }
     try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other }); seen = ''; watch(); } catch (x) { alert(x.message); }
   }
