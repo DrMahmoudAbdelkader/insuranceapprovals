@@ -27,7 +27,7 @@
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
   const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', sent: 'المرسلة', help: 'دليل الاستخدام' };
   const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sent: '', sort: 'issue_date', asc: false, n: 0 });
-  let tab = 'stats', f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
+  let tab = 'stats', other = false, f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
   const CSS = `#${SEC}{direction:rtl}#${SEC} .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin-bottom:12px;overflow-x:auto}
   #${SEC} .tabs button{padding:9px 18px;border-bottom:3px solid transparent;font-weight:600;color:#64748b}#${SEC} .tabs button.on{color:#4f46e5;border-color:#4f46e5}
@@ -77,9 +77,10 @@
         <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
         <div class="card"><button class="btn alt" data-act="sync"> تحديث حالة الموقع</button><button class="btn alt" data-act="check"> مقارنة المحدد</button><button class="btn" data-act="apply"> إضافة الناقص</button>
         <button class="btn alt" id="hioMark">تسجيل المحدد كمُرسل</button>
-        <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label> <b id="hioCount">${picked.size} محدد</b></div>
+        <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label>
+        <label title="الأصناف غير المربوطة وأصناف «صنف آخر» تُضاف في خانة «خدمة أخرى» بالموقع بالاسم والكمية والسعر كما في البرنامج"><input type="checkbox" id="hioOther" ${other ? 'checked' : ''}>أضف الأصناف غير المربوطة كـ «خدمة أخرى»</label> <b id="hioCount">${picked.size} محدد</b></div>
         <div class="card">${legend()}<table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
-        ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}" style="background:${tone(a.status)[0]}"><td style="border-right:6px solid ${tone(a.status)[1]}"><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
+        ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}" style="background:${tone(a.status)[0]}"><td style="border-right:6px solid ${tone(a.status)[1]}"><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing && !other ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing ? a.missing + (other ? ' ← خدمة أخرى' : '') : ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
     },
     async sent() {
       const d = await page('hio_submitted?select=approval_id,approval_number,patient_name,invoice_no,total,submitted_at&order=submitted_at.desc', f.n);
@@ -96,8 +97,8 @@
         <td><input list="hioItems" size="55" data-item="${r.service_item_id}" value="${r.suggestion ? esc(`${r.suggestion} | ${name[r.suggestion]}`) : ''}">${r.suggestion ? '<small>اقتراح غير معتمد</small>' : ''}</td><td><button class="btn" data-save="${r.service_item_id}">ربط</button></td></tr>`).join('') || '<tr><td colspan="6">كل الأصناف مربوطة</td></tr>'}</table>${pager(d.total, mf.n)}</div>`;
     },
     async help() {
-      return `<div class="card"><h3>خطوات العمل</h3><ol style="list-style:decimal;padding-inline-start:20px"><li>من «ربط الأصناف» اربط الأصناف الأعلى قيمة أولاً.</li><li>من القائمة حدّد الموافقات ثم «تحديث حالة الموقع» (لا يغيّر شيئاً).</li><li>«مقارنة المحدد» تعرض الفرق مع الفاتورة المعلقة (حتى ٢٠ موافقة، بدون تغيير).</li><li>«إضافة الناقص» تضيف البنود الناقصة فقط ثم تعيد المقارنة.</li></ol>
-        <p>القرار الجديد يُقبل يدوياً على الموقع أولاً. لا يوجد رفع مرفقات ولا إرسال. «يحتاج مراجعة» = اختلاف كمية أو بنود زيادة. سطر «صنف آخر» لا يمكن ربطه من هنا: عدّله في الصرف.</p></div>`;
+      return `<div class="card"><h3>خطوات العمل</h3><ol style="list-style:decimal;padding-inline-start:20px"><li>من «ربط الأصناف» اربط الأصناف الأعلى قيمة أولاً.</li><li>من القائمة حدّد الموافقات ثم «تحديث حالة الموقع» (لا يغيّر شيئاً).</li><li>«مقارنة المحدد» تعرض الفرق مع الفاتورة المعلقة (حتى ٢٠ موافقة، بدون تغيير).</li><li>«إضافة الناقص» تضيف البنود الناقصة فقط ثم تعيد المقارنة.</li><li>إن كانت الموافقة بها أصناف غير موجودة بالموقع: فعّل «أضف الأصناف غير المربوطة كخدمة أخرى» فتصبح الموافقة قابلة للتحديد، ويُضاف كل صنف في خانة «خدمة أخرى» بالموقع باسمه وكميته وسعره كما في البرنامج.</li></ol>
+        <p>القرار الجديد يُقبل يدوياً على الموقع أولاً. لا يوجد رفع مرفقات ولا إرسال. «يحتاج مراجعة» = اختلاف كمية أو بنود زيادة. سطر «صنف آخر» لا يمكن ربطه من هنا، ويُضاف كخدمة أخرى عند تفعيل الخيار. الصنف المربوط يُضاف دائماً بكوده.</p></div>`;
     },
   };
   const paging = o => qa('[data-page]').forEach(b => { b.onclick = () => { o.n += +b.dataset.page; render(); }; });
@@ -115,6 +116,7 @@
       const set = () => { picked.clear(); f.n = 0; render(); };
       $('hioQ').onchange = e => { f.q = e.target.value; set(); };
       qa('[data-f]').forEach(e => { e.onchange = () => { f[e.dataset.f] = e.value; set(); }; });
+      $('hioOther').onchange = e => { other = e.target.checked; picked.clear(); render(); };
       $('hioReset').onclick = () => { f = fresh(); set(); };
       qa('[data-status]').forEach(b => { b.onclick = () => { f.status = f.status === b.dataset.status ? '' : b.dataset.status; set(); }; });
       qa('[data-sort]').forEach(h => { h.onclick = () => { f.asc = f.sort === h.dataset.sort && !f.asc; f.sort = h.dataset.sort; f.n = 0; render(); }; });
@@ -161,9 +163,9 @@
     await loadItems(); const price = await prices(lines);
     if (tr.nextElementSibling?.dataset.detail) return;   // a second click while loading
     tr.insertAdjacentHTML('afterend', `<tr data-detail="1"><td colspan="9" style="background:#f8fafc"><b>${esc(a.patient_name)}</b> · ${esc(a.national_id)}
-      <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? `${esc(l.hio)} ${clash(l, price) ? `<span class="bad">· سعر العقد ${money(price[l.service_item_id])}</span>` : ''} <button class="btn alt" data-unmap="${l.service_item_id}">فك الربط</button>` : l.service_item_id ? `<input list="hioPick" size="40" placeholder="غير مربوط: اكتب اسم أو كود"><button class="btn" data-map="${l.service_item_id}">ربط</button>` : 'صنف آخر'}</td></tr>`).join('')}</table>
+      <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? `${esc(l.hio)} ${clash(l, price) ? `<span class="bad">· سعر العقد ${money(price[l.service_item_id])}</span>` : ''} <button class="btn alt" data-unmap="${l.service_item_id}">فك الربط</button>` : l.service_item_id ? `<input list="hioPick" size="40" placeholder="غير مربوط: اكتب اسم أو كود"><button class="btn" data-map="${l.service_item_id}">ربط</button><small> أو يُضاف كخدمة أخرى</small>` : 'صنف آخر (يُضاف كخدمة أخرى)'}</td></tr>`).join('')}</table>
       ${(a.log || []).map(x => `<div dir="ltr" class="bad">${esc(x)}</div>`).join('')}
-      ${a.diff ? `<h4>آخر مقارنة مع الموقع</h4><table><tr><th>الكود</th><th>البند</th><th>البرنامج (كمية/سعر)</th><th>الموقع (كمية/سعر)</th><th>النتيجة</th></tr>${a.diff.map(d => `<tr class="${d.state === 'ok' ? '' : 'bad'}"><td>${d.code}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</td></tr>`);
+      ${a.diff ? `<h4>آخر مقارنة مع الموقع</h4><table><tr><th>الكود</th><th>البند</th><th>البرنامج (كمية/سعر)</th><th>الموقع (كمية/سعر)</th><th>النتيجة</th></tr>${a.diff.map(d => `<tr class="${d.state === 'ok' ? '' : 'bad'}"><td>${d.list === 'O' ? 'خدمة أخرى' : esc(d.code)}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</td></tr>`);
     const box = tr.nextElementSibling;
     box.firstElementChild.insertAdjacentHTML('beforeend', `<datalist id="hioPick">${items.map(i => `<option value="${esc(i.hio_key)} | ${esc(i.item_name)} | ${money(i.contract_price)}">`).join('')}</datalist>`);
     const reload = async () => { box.remove(); await open(tr); };
@@ -213,11 +215,16 @@
     if (mode !== 'sync' && ids.length > 20) return alert('الحد ٢٠ موافقة في التشغيلة');
     if (mode === 'apply' && !confirm(`إضافة البنود الناقصة إلى ${ids.length} فاتورة على موقع الهيئة (بدون رفع أو إرسال)؟`)) return;
     if (mode === 'apply') try {
-      const lines = await all(`v_hio_details?select=approval_id,purchase_id,service_item_id,item_name,unit_price&approval_id=in.(${ids})&order=purchase_id`), p = await prices(lines);
-      const bad = lines.filter(l => clash(l, p));
+      const lines = await all(`v_hio_details?select=approval_id,purchase_id,service_item_id,item_name,quantity,unit_price,mapped&approval_id=in.(${ids})&order=purchase_id`), p = await prices(lines);
+      const bad = lines.filter(l => l.mapped && clash(l, p)), free = other ? lines.filter(l => !l.mapped) : [];
+      if (free.length) {
+        const noPrice = free.filter(l => !(+l.unit_price > 0) || !(+l.quantity > 0));
+        if (noPrice.length) return alert(`${noPrice.length} صنف بلا سعر أو كمية، مثل: ${noPrice.slice(0, 3).map(l => l.item_name).join('، ')}\nالموقع يطلب الاسم والكمية والسعر. عدّلها في الصرف أولاً.`);
+        if (!confirm(`${free.length} سطر بلا كود هيئة سيُضاف كـ «خدمة أخرى» بقيمة ${money(free.reduce((t, l) => t + l.quantity * l.unit_price, 0))} ج.م، مثل:\n${free.slice(0, 5).map(l => `${l.item_name}: ${l.quantity} × ${l.unit_price}`).join('\n')}\nقد ترفضها الهيئة عند المراجعة. متابعة؟`)) return;
+      }
       if (bad.length && prompt(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nللمتابعة رغم ذلك اكتب: نعم`) !== 'نعم') return;
     } catch (x) { return alert(x.message); }
-    try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked }); seen = ''; watch(); } catch (x) { alert(x.message); }
+    try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked, allow_other: other }); seen = ''; watch(); } catch (x) { alert(x.message); }
   }
   async function watch() {
     clearTimeout(timer);
