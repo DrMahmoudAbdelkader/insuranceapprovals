@@ -1238,7 +1238,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
-            ['hioSubmit',              'modules/hio_submit.js?v=20261227h'],
+            ['hioSubmit',              'modules/hio_submit.js?v=20261229a'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
             ['sfIntegrity',            'modules/sf-integrity.js?v=20261219c'],   // bump ?v= when you rebuild it
             ['pipelineHealth',         'modules/pipeline-health.js?v=20261216'],

@@ -25,8 +25,8 @@
   const DIFF = { ok: 'مطابق', missing: 'ناقص بالموقع', qty: 'اختلاف كمية', extra: 'زيادة بالموقع' };
   const RUN = { QUEUED: 'في انتظار البدء', RUNNING: 'جاري التنفيذ', WAITING_CAPTCHA: 'اكتب كود التحقق', CANCEL: 'جاري الإلغاء', CANCELLED: 'أُلغي', DONE: 'انتهى', FAILED: 'فشل' };
   const COLS = [['approval_number', 'الموافقة'], ['issue_date', 'التاريخ'], ['patient_name', 'المريض'], ['lines', 'البنود'], ['missing', 'غير مربوط'], ['value', 'القيمة'], ['site_state', 'الموقع'], ['status', 'النتيجة']];
-  const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', help: 'دليل الاستخدام' };
-  const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sort: 'issue_date', asc: false, n: 0 });
+  const TABS = { stats: 'نظرة عامة', list: 'الصرف غير المطالب به', map: 'ربط الأصناف', sent: 'المرسلة', help: 'دليل الاستخدام' };
+  const fresh = () => ({ q: '', from: '', to: '', ready: '', site: '', status: '', sent: '', sort: 'issue_date', asc: false, n: 0 });
   let tab = 'stats', f = fresh(), mf = { q: '', n: 0, sort: 'value' }, rows = [], picked = new Set(), items = null, timer, seen = '', ticket = 0;
 
   const CSS = `#${SEC}{direction:rtl}#${SEC} .card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin-bottom:12px;overflow-x:auto}
@@ -47,7 +47,8 @@
     if (f.ready) p.push(f.ready === 'yes' ? 'missing=eq.0' : 'missing=gt.0');
     if (f.site) p.push('site_state=eq.' + f.site);
     if (f.status) p.push(f.status === 'NONE' ? 'and=(or(status.is.null,status.eq.QUEUED))' : 'status=eq.' + f.status);
-    return `v_hio_approvals?select=*&${p.join('&')}&order=${f.sort}.${f.asc ? 'asc' : 'desc'}.nullslast,approval_id`;
+    if (f.sent !== 'all') p.push('submitted=is.' + (f.sent === 'yes'));
+    return `v_hio_approvals2?select=*&${p.join('&')}&order=${f.sort}.${f.asc ? 'asc' : 'desc'}.nullslast,approval_id`;
   };
 
   async function render() {
@@ -72,14 +73,20 @@
       return `<div class="card"><input id="hioQ" placeholder="اسم المريض / رقم الموافقة / الرقم القومي" size="34" value="${esc(f.q)}">
         من <input type="date" data-f="from" value="${f.from}"> إلى <input type="date" data-f="to" value="${f.to}">
         <select data-f="ready">${options({ yes: 'جاهزة', no: 'بها أصناف غير مربوطة' }, f.ready, 'كل الموافقات')}</select><select data-f="site">${options(SITE, f.site, 'كل حالات الموقع')}</select>
+        <select data-f="sent">${options({ yes: 'المرسلة فقط', all: 'الكل' }, f.sent, 'إخفاء المرسلة')}</select>
         <button class="btn alt" id="hioReset">مسح الفلاتر</button><button class="btn alt" id="hioCsv">تصدير CSV</button></div>
         <div class="card"><button class="btn alt" data-act="sync">١ تحديث حالة الموقع</button><button class="btn alt" data-act="check">٢ مقارنة المحدد</button><button class="btn" data-act="apply">٣ إضافة الناقص</button>
+        <button class="btn alt" id="hioMark">تسجيل المحدد كمُرسل</button>
         <label><input type="checkbox" id="hioExtra">احذف البنود الزائدة/المختلفة من الفاتورة</label> <b id="hioCount">${picked.size} محدد</b></div>
         <div class="card">${legend()}<table><tr><th><input type="checkbox" id="hioAll"></th>${COLS.map(([k, l]) => `<th data-sort="${k}">${l} ${f.sort === k ? (f.asc ? '▲' : '▼') : ''}</th>`).join('')}</tr>
         ${rows.map(a => `<tr class="row" data-open="${esc(a.approval_id)}" style="background:${tone(a.status)[0]}"><td style="border-right:6px solid ${tone(a.status)[1]}"><input type="checkbox" data-id="${esc(a.approval_id)}" ${a.missing ? 'disabled' : picked.has(a.approval_id) ? 'checked' : ''}></td><td dir="ltr">${esc(a.approval_number)}</td><td>${esc(a.issue_date)}</td><td>${esc(a.patient_name)}</td><td>${a.lines}</td><td class="bad">${a.missing || ''}</td><td>${money(a.value)}</td><td>${esc(SITE[a.site_state])} ${a.invoice_no ? esc(a.invoice_no) : ''}</td><td>${esc(JOB[a.status])}</td></tr>`).join('') || '<tr><td colspan="9">لا توجد نتائج</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
     },
+    async sent() {
+      const d = await page('hio_submitted?select=approval_id,approval_number,patient_name,invoice_no,total,submitted_at&order=submitted_at.desc', f.n);
+      return `<div class="card"><table><tr><th>الموافقة</th><th>المريض</th><th>رقم الفاتورة</th><th>القيمة</th><th>تاريخ التسجيل</th><th></th></tr>${d.rows.map(r => `<tr><td dir="ltr">${esc(r.approval_number)}</td><td>${esc(r.patient_name)}</td><td>${esc(r.invoice_no)}</td><td>${money(r.total)}</td><td>${esc(r.submitted_at.slice(0, 10))}</td><td><button class="btn alt" data-undo="${esc(r.approval_id)}">تراجع</button></td></tr>`).join('') || '<tr><td colspan="6">لا توجد</td></tr>'}</table>${pager(d.total, f.n)}</div>`;
+    },
     async map() {
-      if (!items) items = await all('hio_items?select=hio_key,item_name,contract_price&order=hio_key');
+      await loadItems();
       const name = Object.fromEntries(items.map(i => [i.hio_key, i.item_name])), q = mf.q.replace(/[*&]/g, ' ').trim();
       const d = await page(`v_hio_unmapped?select=*${q ? '&item_name=ilike.' + encodeURIComponent(`*${q}*`) : ''}&order=${mf.sort}.desc,service_item_id`, mf.n);
       return `<datalist id="hioItems">${items.map(i => `<option value="${esc(i.hio_key)} | ${esc(i.item_name)} | ${money(i.contract_price)}">`).join('')}</datalist>
@@ -95,6 +102,10 @@
   };
   const paging = o => qa('[data-page]').forEach(b => { b.onclick = () => { o.n += +b.dataset.page; render(); }; });
   const wire = {
+    sent() {
+      paging(f);
+      qa('[data-undo]').forEach(b => { b.onclick = async () => { if (confirm('إرجاعها إلى قائمة غير المرسلة؟')) { await rpc('hio_unmark_submitted', { p_id: b.dataset.undo }).catch(x => alert(x.message)); render(); } }; });
+    },
     stats() {
       qa('[data-go]').forEach(c => { c.onclick = () => { const g = c.dataset.go; f = fresh(); f.ready = g === 'all' ? '' : g; tab = g === 'map' ? 'map' : 'list'; render(); }; });
       qa('[data-month]').forEach(r => { r.onclick = () => { const [y, m] = r.dataset.month.split('-'); f = fresh(); f.from = `${y}-${m}-01`; f.to = `${y}-${m}-${new Date(y, m, 0).getDate()}`; tab = 'list'; render(); }; });
@@ -111,6 +122,11 @@
       $('hioAll').onchange = e => qa('[data-id]:not(:disabled)').forEach(c => { c.checked = e.target.checked; c.onchange(); });
       qa('[data-open]').forEach(tr => { tr.onclick = e => { if (!e.target.closest('input')) open(tr).catch(x => alert(x.message)); }; });
       qa('[data-act]').forEach(b => { b.onclick = () => start(b.dataset.act); });
+      $('hioMark').onclick = async () => {
+        if (!picked.size) return alert('حدّد موافقة واحدة على الأقل');
+        if (!confirm(`تأكيد: تم إرسال ${picked.size} فاتورة على موقع الهيئة؟ (تسجيل فقط، لا يرسل شيئاً)`)) return;
+        try { await rpc('hio_mark_submitted', { p_ids: [...picked] }); picked.clear(); render(); } catch (x) { alert(x.message); }
+      };
       $('hioCsv').onclick = async () => {
         const data = await all(filters()), cell = v => `"${String(v ?? '').replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
         const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + [COLS.map(c => c[1]), ...data.map(r => COLS.map(c => r[c[0]]))].map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' })); a.download = 'hio-unclaimed.csv'; a.click();
@@ -128,15 +144,39 @@
       }; });
     },
   };
+  const rpc = (name, body) => req('rpc/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const loadItems = async () => { if (!items) items = await all('hio_items?select=hio_key,item_name,contract_price&order=hio_key'); };
+  // contract price of the map the site will receive (split items and drugs without a price are not compared)
+  async function prices(lines) {
+    const ids = [...new Set(lines.map(l => l.service_item_id).filter(Boolean))], out = {};
+    for (let i = 0; i < ids.length; i += 200) (await all(`v_hio_item_map_ready?select=service_item_id,contract_price,parts&service_item_id=in.(${ids.slice(i, i + 200)})&order=service_item_id,is_preferred.desc,hio_key`))
+      .forEach(m => { if (!(m.service_item_id in out)) out[m.service_item_id] = m.parts > 1 ? null : m.contract_price; });
+    return out;
+  }
+  const clash = (l, p) => p[l.service_item_id] != null && Math.abs(p[l.service_item_id] - l.unit_price) > 0.01;
   async function open(tr) {
     if (tr.nextElementSibling?.dataset.detail) return tr.nextElementSibling.remove();
     const a = rows.find(r => r.approval_id === tr.dataset.open);
     const lines = await all(`v_hio_details?select=*&approval_id=eq.${a.approval_id}&order=service_date,purchase_id`);
+    await loadItems(); const price = await prices(lines);
     if (tr.nextElementSibling?.dataset.detail) return;   // a second click while loading
     tr.insertAdjacentHTML('afterend', `<tr data-detail="1"><td colspan="9" style="background:#f8fafc"><b>${esc(a.patient_name)}</b> · ${esc(a.national_id)}
-      <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? esc(l.hio) : l.service_item_id ? 'غير مربوط' : 'صنف آخر'}</td></tr>`).join('')}</table>
+      <table><tr><th>تاريخ الصرف</th><th>صنف البرنامج</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th>صنف الموقع</th></tr>${lines.map(l => `<tr><td>${esc(l.service_date)}</td><td>${esc(l.item_name)}</td><td>${esc(l.quantity)}</td><td>${money(l.unit_price)}</td><td>${money(l.quantity * l.unit_price)}</td><td class="${l.mapped ? '' : 'bad'}">${l.mapped ? `${esc(l.hio)} ${clash(l, price) ? `<span class="bad">· سعر العقد ${money(price[l.service_item_id])}</span>` : ''} <button class="btn alt" data-unmap="${l.service_item_id}">فك الربط</button>` : l.service_item_id ? `<input list="hioPick" size="40" placeholder="غير مربوط: اكتب اسم أو كود"><button class="btn" data-map="${l.service_item_id}">ربط</button>` : 'صنف آخر'}</td></tr>`).join('')}</table>
       ${(a.log || []).map(x => `<div dir="ltr" class="bad">${esc(x)}</div>`).join('')}
       ${a.diff ? `<h4>آخر مقارنة مع الموقع</h4><table><tr><th>الكود</th><th>البند</th><th>البرنامج (كمية/سعر)</th><th>الموقع (كمية/سعر)</th><th>النتيجة</th></tr>${a.diff.map(d => `<tr class="${d.state === 'ok' ? '' : 'bad'}"><td>${d.code}</td><td>${esc(d.name)}</td><td>${esc(d.app_qty)} / ${esc(d.app_price)}</td><td>${esc(d.site_qty)} / ${esc(d.site_price)}</td><td>${DIFF[d.state]}</td></tr>`).join('')}</table>` : ''}</td></tr>`);
+    const box = tr.nextElementSibling;
+    box.firstElementChild.insertAdjacentHTML('beforeend', `<datalist id="hioPick">${items.map(i => `<option value="${esc(i.hio_key)} | ${esc(i.item_name)} | ${money(i.contract_price)}">`).join('')}</datalist>`);
+    const reload = async () => { box.remove(); await open(tr); };
+    box.querySelectorAll('[data-map]').forEach(b => { b.onclick = async () => {
+      const hit = items.find(i => i.hio_key === b.previousElementSibling.value.split('|')[0].trim());
+      if (!hit) return alert('اختر صنفاً من القائمة');
+      if (!confirm(`ربط بالصنف: ${hit.item_name}؟ يُطبَّق على كل صرف لهذا الصنف.`)) return;
+      try { await rpc('hio_map', { p_item: +b.dataset.map, p_key: hit.hio_key }); await reload(); } catch (x) { alert(x.message); }
+    }; });
+    box.querySelectorAll('[data-unmap]').forEach(b => { b.onclick = async () => {
+      if (!confirm('فك ربط هذا الصنف في كل الموافقات؟')) return;
+      try { await rpc('hio_unmap', { p_item: +b.dataset.unmap }); await reload(); } catch (x) { alert(x.message); }
+    }; });
     await planPanel(tr, a, lines);
   }
   async function planPanel(tr, a, lines) {
@@ -172,6 +212,11 @@
     if (!ids.length) return alert('حدّد موافقة واحدة على الأقل');
     if (mode !== 'sync' && ids.length > 20) return alert('الحد ٢٠ موافقة في التشغيلة');
     if (mode === 'apply' && !confirm(`إضافة البنود الناقصة إلى ${ids.length} فاتورة على موقع الهيئة (بدون رفع أو إرسال)؟`)) return;
+    if (mode === 'apply') try {
+      const lines = await all(`v_hio_details?select=approval_id,purchase_id,service_item_id,item_name,unit_price&approval_id=in.(${ids})&order=purchase_id`), p = await prices(lines);
+      const bad = lines.filter(l => clash(l, p));
+      if (bad.length && prompt(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nللمتابعة رغم ذلك اكتب: نعم`) !== 'نعم') return;
+    } catch (x) { return alert(x.message); }
     try { await fn({ action: 'start', mode, ids, allow_extra: $('hioExtra').checked }); seen = ''; watch(); } catch (x) { alert(x.message); }
   }
   async function watch() {
