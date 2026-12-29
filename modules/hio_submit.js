@@ -261,7 +261,10 @@
         if (noPrice.length) return alert(`${noPrice.length} صنف بلا سعر أو كمية، مثل: ${noPrice.slice(0, 3).map(l => l.item_name).join('، ')}\nالموقع يطلب الاسم والكمية والسعر. عدّلها في الصرف أولاً.`);
         if (!confirm(`${free.length} سطر بلا كود هيئة سيُضاف كـ «خدمة أخرى» بقيمة ${money(free.reduce((t, l) => t + l.quantity * l.unit_price, 0))} ج.م، مثل:\n${free.slice(0, 5).map(l => `${l.item_name}: ${l.quantity} × ${l.unit_price}`).join('\n')}\nقد ترفضها الهيئة عند المراجعة. متابعة؟`)) return;
       }
-      if (bad.length) {
+      // differences the site itself reported on an earlier run: the contract price cannot show these
+      const open = allowPrice ? [] : await all(`hio_price_conflicts?select=item_name,app_price,site_price&status=eq.OPEN&approval_id=in.(${ids})&order=id`);
+      if (open.length) allowPrice = confirm(`${open.length} بند رفضه الموقع سابقاً لاختلاف السعر:\n${open.slice(0, 5).map(c => `${c.item_name}: البرنامج ${c.app_price} / الموقع ${c.site_price}`).join('\n')}\nOK = أضفه بسعر الموقع (وأي بند آخر يختلف سعره في هذه التشغيلة)\nCancel = شغّل بدونه`);
+      if (bad.length && !allowPrice) {
         if (!confirm(`${bad.length} بند بسعر مختلف عن العقد، مثل:\n${bad.slice(0, 5).map(l => `${l.item_name}: ${l.unit_price} / ${p[l.service_item_id]}`).join('\n')}\nاضغط موافق (OK) لإضافتها. أي بند يفرض الموقع له سعراً مختلفاً في هذه التشغيلة (حتى غير المذكور هنا) يُضاف بسعر الموقع.`)) return;
         allowPrice = true;
       }
