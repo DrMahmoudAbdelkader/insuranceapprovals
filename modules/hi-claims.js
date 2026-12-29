@@ -1,3 +1,4 @@
+/* v32 (Dec 2026) — PDF text no longer drops below its cell (pages are drawn by the browser's own engine) · physician signatures 5b–10b on department bills. */
 /* v31 (Dec 2026) — PRINT WITHOUT CLAIM: fixed the button (it read the document-type boxes as approvals) · optional signatures + stamp · print, one PDF, or one PDF per approval. */
 /* v30 (Dec 2026) — PRINTED PAGES CENTRED: equal left and right margins on portrait pages and landscape covers. */
 /* v29 (Dec 2026) — DEPARTMENT BILLS PRINT IN COLOUR (header bars + column headings), with or without the browser's «Background graphics» option. */
@@ -72,7 +73,7 @@
 
 (function() {
     console.log('💰 Financial Claims Module loading...');
-    window.HIClaimsVersion = 'v31';
+    window.HIClaimsVersion = 'v32';
     
     window.financialClaimsReady = false;
     
@@ -1361,6 +1362,28 @@
             tick();
         });
     }
+    // v32 — pages are photographed by the browser's OWN engine (SVG foreignObject): text sits where print puts it and Arabic keeps its spaces.
+    //   html2canvas re-draws text itself and the application's «img{display:block}» rule pushed every line down, out of its cell. It stays as the fallback.
+    async function nativeShot(stage, css, W, H, y, h) {
+        if ([...stage.querySelectorAll('img')].some(im => !String(im.getAttribute('src')).startsWith('data:'))) throw new Error('image not embedded');
+        const xml = new XMLSerializer().serializeToString(stage);
+        const style = `<style>${css.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</style>`;
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * PDF_SCALE}" height="${h * PDF_SCALE}" viewBox="0 0 ${W} ${h}">`
+            + `<foreignObject x="0" y="${-y}" width="${W}" height="${H + 16}"><div xmlns="http://www.w3.org/1999/xhtml" dir="rtl" style="width:${W}px">${style}${xml}</div></foreignObject></svg>`;
+        const img = new Image();
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+        await img.decode();
+        const c = document.createElement('canvas'); c.width = Math.round(W * PDF_SCALE); c.height = Math.round(h * PDF_SCALE);
+        const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+        g.getImageData(0, 0, 1, 1);                                   // throws here (not later) when this browser refuses to read the canvas back
+        return c;
+    }
+    async function libraryShot(stage, W, H, y, h) {
+        const fix = document.createElement('style'); fix.textContent = 'body > div > img{display:inline-block!important}';   // its font-measuring probe
+        document.head.appendChild(fix);
+        try { return await window.html2canvas(stage, { scale: PDF_SCALE, useCORS: true, backgroundColor: '#ffffff', logging: false, width: W, height: h, x: 0, y, windowWidth: W, windowHeight: H + 16, scrollX: 0, scrollY: 0 }); }
+        finally { fix.remove(); }
+    }
     async function htmlToPdfBytes(html, progress, shouldStop) {
         await ensurePdfLibs();
         // v26: the claim HTML carries its own page engine; run it in a hidden frame and rasterise the resulting A4 frames (one frame = one PDF page, footer + numbering included)
@@ -1378,6 +1401,7 @@
             const fd = fr.contentDocument; fd.open();
             fd.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"><style>html,body{margin:0;padding:0;background:#fff}${scopeCss(css, '#pdfStage')}${live ? PAGED_STAGE_CSS : ''}</style></head><body><div id="pdfStage" dir="rtl" style="background:#fff;font-size:9px;direction:rtl;padding:${live ? 0 : 8}px;box-sizing:border-box"></div></body></html>`);
             fd.close();
+            const pageCssText = fd.querySelector('style').textContent;
             const stage = fd.getElementById('pdfStage');
             const { PDFDocument } = window.PDFLib, pdf = await PDFDocument.create();
             const jpegOf = c => new Promise(r => c.toBlob(r, 'image/jpeg', 0.74));
@@ -1395,7 +1419,10 @@
                 for (let p0 = 0; p0 < pages; p0 += perRender) {
                     if (shouldStop && shouldStop()) throw new Error('أُوقف التحويل');
                     const n = Math.min(perRender, pages - p0), y = p0 * pageCss, h = Math.min(n * pageCss, H - y);
-                    const canvas = await window.html2canvas(stage, { scale: PDF_SCALE, useCORS: true, backgroundColor: '#ffffff', logging: false, width: W, height: Math.max(1, h), x: 0, y, windowWidth: W, windowHeight: H + 16, scrollX: 0, scrollY: 0 });
+                    const shotH = Math.max(1, Math.ceil(h));
+                    let canvas;
+                    try { canvas = await nativeShot(stage, pageCssText, W, H, y, shotH); }
+                    catch (e) { console.warn('native page rendering unavailable → html2canvas', e?.message); canvas = await libraryShot(stage, W, H, y, shotH); }
                     for (let k = 0; k < n; k++) {
                         const sh = Math.min(pageH, canvas.height - k * pageH); if (sh < 4) continue;
                         let blob;
@@ -2887,7 +2914,9 @@
             rows = items.map((i, n) => `<tr>${td(n + 1)}${td(esc(i.item_name), 'right')}${td(esc(i.quantity))}${td(fmt(i.unit_price))}${td(fmt(i.total))}</tr>`).join('');
         }
         const span = K.shape === 'scan' || K.shape === 'gen' ? 3 : 4;
-        const sigBox = t => `<div style="flex:1;text-align:center;font-size:9px"><div style="height:70px"></div><div style="border-top:1px solid #000;padding-top:3px;margin:0 12px">${t}</div></div>`;
+        const doctor = _signOn && PHYSICIAN_SIGS[typeName];
+        const doctorInk = t => (doctor && _SIGS[doctor[0]] && t.includes('الطبيب') ? inkEl(doctor[0], 160, 66, Number(approval.id) || 0, 17, { bottom: 4 }) : '');
+        const sigBox = t => `<div style="flex:1;text-align:center;font-size:9px"><div style="height:70px;position:relative">${doctorInk(t)}</div><div style="border-top:1px solid #000;padding-top:3px;margin:0 12px">${t}</div></div>`;
         return `<div class="page-break" data-dn="${esc(K.title)}" style="border:2px solid ${K.color};border-radius:6px;padding:10px;margin-bottom:12px;font-size:10px">
             <div style="background:${K.color};color:#fff;text-align:center;padding:6px;margin:-10px -10px 8px -10px;border-radius:4px 4px 0 0">
                 <div style="font-size:10px">Goustave Roussy International Egypt</div>
@@ -3844,6 +3873,9 @@
     // Every image is re-inked once (blue ballpoint / blue stamp pad) on a canvas and embedded ONCE per printed document as a CSS background.
     const SIG_BASE = `${SUPABASE_URL}/storage/v1/object/public/logos/signatures`;
     const SIG_FILES = { s1: '1.png', s2: '3.png', s3: '2.png', s4: '6.png', st: 'stamp.png' };
+    // v32 — the physician's signature on each department bill, same storage folder as the files above
+    const PHYSICIAN_SIGS = { 'Medication': ['p_med', '5b.png'], 'Lab Investigation': ['p_lab', '6b.png'], 'Scan/Radiology': ['p_scan', '7b.png'], 'Intervention_Radiology': ['p_scan', '7b.png'],
+        'Consumables': ['p_cons', '8b.png'], 'Blood Transfusion': ['p_blood', '9b.png'], 'Pathology': ['p_path', '10b.png'] };
     let _SIGS = null, _signOn = false, _stampVisits = false;
     // the images live under fixed names (1.png … 6.png, stamp.png): when a file is REPLACED in storage the browser / CDN keep serving the old copy
     // for up to an hour. A fresh query string per page load + cache:'reload' makes every page load read the current files from storage.
@@ -3891,6 +3923,12 @@
                 const r = await _inkify(f, k === 'st');
                 if (k === 'st') { r.urls.forEach((u, i) => { out['st' + i] = u; }); dim.st = { W: r.W, H: r.H, m: r.m }; } else out[k] = r.url;
             }));
+            // a physician file that is missing leaves only that place blank; the other signatures still print
+            const missing = [];
+            await Promise.all(Object.entries(Object.fromEntries(Object.values(PHYSICIAN_SIGS))).map(async ([k, f]) => {
+                try { out[k] = (await _inkify(f, false)).url; } catch (e) { console.warn('physician signature', f, e?.message); missing.push(f); }
+            }));
+            if (missing.length) window.showToast('ملفات توقيع الطبيب غير موجودة (سيبقى مكانها فارغًا): ' + missing.join('، '), 'error');
             out.dim = dim; _SIGS = out; return true;
         } catch (e) {
             console.error('signature assets', e);
@@ -3905,7 +3943,7 @@
     function signCss() {
         if (!_signOn || !_SIGS) return '';
         return `.ink{position:absolute;background-repeat:no-repeat;background-size:contain;background-position:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;pointer-events:none}`
-            + ['s1', 's2', 's3', 's4', 'st0', 'st1', 'st2', 'st3'].map(k => `.ink.${k}{background-image:url("${_SIGS[k]}")}`).join('')
+            + ['s1', 's2', 's3', 's4', 'st0', 'st1', 'st2', 'st3', 'p_med', 'p_lab', 'p_scan', 'p_cons', 'p_blood', 'p_path'].filter(k => _SIGS[k]).map(k => `.ink.${k}{background-image:url("${_SIGS[k]}")}`).join('')
             + `.cover-page .logo-container{padding:2px 0;margin-bottom:4px}.cover-page .logo-container img{height:34px}.cover-page h3{margin:3px 0!important}.cover-page th,.cover-page td{padding:1px 3px;line-height:1.15}`;
     }
     const _j = (seed, k) => { const n = Math.sin((Number(seed) + 1) * 12.9898 + k * 78.233) * 43758.5453; return (n - Math.floor(n)) * 2 - 1; };
