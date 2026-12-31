@@ -324,7 +324,7 @@ async function _revSelectRetry(query, run) {
         'تسوية الحساب', 'استرداد', 'غيار', 'نسبه تحمل', 'دفعة تحت الحساب',
         'الأدوية', 'المستلزمات', 'كشف', 'Daycare', 'الطوارئ', 'الباثولوجي',
         'كشف - الجمارك', 'حجز بالداخل', 'جراحه', 'كشف نسبه تحمل',
-        'طباعة افلام',
+        'طباعة افلام','زرع نخاع',
     ];
     // Procedure types that ARE an actual clinical department's service — the
     // main-department dropdown appears only for these. Doctor consultations
