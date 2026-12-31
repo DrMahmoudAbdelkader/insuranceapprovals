@@ -587,8 +587,13 @@
     if (f.stale) p.last_activity_at = `lt.${new Date(Date.now() - Number(f.stale) * 864e5).toISOString()}`;
     return p;
   }
+  // archive: false until cm_archive.sql has been run, so the module keeps working without it
+  let archiveReady = null, showArchived = false;
+  const hasArchive = async () => archiveReady ?? (archiveReady = await get("cm_cases", { select: "archived_at", limit: 1 }).then(() => true, () => false));
+
   async function fetchList(f, o, offset, limit) {
-    const params = listParams(f, o), tkey = JSON.stringify(params), cached = listTotals[tkey];
+    const arch = (await hasArchive()) && o.archived !== "all" ? { is_archived: o.archived ? "is.true" : "is.false" } : {};
+    const params = { ...listParams(f, o), ...arch }, tkey = JSON.stringify(params), cached = listTotals[tkey];
     // the exact count makes PostgREST run the view a second time: ask for it only the first time a filter set is shown
     const run = () => axios.get(url("cm_cases_list_v"), { headers: { ...headers(), ...(cached == null ? { Prefer: "count=exact" } : {}) }, params: { ...params, offset, limit } });
     let r;
@@ -600,6 +605,21 @@
     if (m) listTotals[tkey] = total;
     await loadPatientFin(rows); // row colours: no request needed, the view already carries the patient's category
     return { rows, total };
+  }
+
+  async function splitArchived(sum, mine) {
+    if (!(await hasArchive())) return sum;
+    const rows = [], by = {};
+    for (let offset = 0; ; offset += 1000) {
+      const d = (await get("cm_cases", { select: "id,case_manager_id,patient_id", archived_at: "not.is.null", order: "id.asc", limit: 1000, offset, ...(mine ? { or: `(case_manager_id.eq.${uid()},supervisor_id.eq.${uid()})` } : {}) })).data || [];
+      rows.push(...d);
+      if (d.length < 1000) break;
+    }
+    rows.forEach((x) => { const e = (by[x.case_manager_id || "none"] ||= { n: 0, p: new Set() }); e.n++; e.p.add(x.patient_id); });
+    return sum.map((r) => {
+      const a = by[r.case_manager_id || "none"] || { n: 0, p: new Set() };
+      return { ...r, cases: showArchived ? a.n : Math.max(0, r.cases - a.n), patients: showArchived ? a.p.size : Math.max(0, r.patients - a.p.size) };
+    }).filter((r) => r.cases > 0);
   }
 
   async function casesList(b) {
@@ -614,11 +634,12 @@
     const SORTS = [["reg_desc", "Registered: newest first"], ["reg_asc", "Registered: oldest first"], ["act_desc", "Last activity: most recent first"], ["act_asc", "Last activity: longest idle first"],
       ["name_asc", "Patient name: A → Z"], ["name_desc", "Patient name: Z → A"], ["no_asc", "Case No.: low → high"], ["no_desc", "Case No.: high → low"],
       ["issues_desc", "Open issues: most first"], ["stage_asc", "Journey stage: earliest first"], ["stage_desc", "Journey stage: latest first"]];
-    b.innerHTML = `<div class="flex justify-between items-center mb-3"><div class="flex gap-5"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmMine" ${showMine ? "checked" : ""}> Show only cases I manage or supervise</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmClosed" ${showClosed ? "checked" : ""}> Include closed cases</label></div><button id="cmGoNew" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Register New Case</button></div>
+    b.innerHTML = `<div class="flex justify-between items-center mb-3"><div class="flex gap-5"><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmMine" ${showMine ? "checked" : ""}> Show only cases I manage or supervise</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmClosed" ${showClosed ? "checked" : ""}> Include closed cases</label><label class="flex items-center gap-2 text-sm"><input type="checkbox" id="cmArch" ${showArchived ? "checked" : ""}> Show archived (never contacted) only</label></div><button id="cmGoNew" class="bg-indigo-600 text-white px-4 py-2 rounded">+ Register New Case</button></div>
     ${tbar("cs", SS.cases, "Search by patient name, national ID, DMS number, case number, phone or case manager", SORTS, F)}
     <div id="cmCasesView"><div class="bg-white rounded shadow p-8 text-center text-gray-400">Loading...</div></div>`;
     $("cmMine").onchange = (e) => { showMine = e.target.checked; cmPage = 1; cmCmFilter = ""; render(); };
     $("cmClosed").onchange = (e) => { showClosed = e.target.checked; cmPage = 1; cmCmFilter = ""; render(); };
+    $("cmArch").onchange = (e) => { showArchived = e.target.checked; cmPage = 1; cmCmFilter = ""; render(); };
     $("cmGoNew").onclick = () => { tab = "new"; render(); };
 
     let seq = 0, summary = null;
@@ -628,10 +649,10 @@
       const f = SS.cases, my = ++seq, view = $("cmCasesView");
       view.style.opacity = ".55"; // keep the old table on screen while the next page loads: no flashing
       try {
-        const o = { mine: mineOnly(), closed: showClosed, cm: cmCmFilter };
+        const o = { mine: mineOnly(), closed: showClosed, cm: cmCmFilter, archived: showArchived };
         const [res, sum] = await Promise.all([
           fetchList(f, o, (cmPage - 1) * cmPageSize, cmPageSize),
-          summary ? Promise.resolve(summary) : post("rpc/cm_cases_cm_summary", { p_include_closed: showClosed, p_user: mineOnly() ? uid() : null }).then((r) => r.data || []).catch(() => []),
+          summary ? Promise.resolve(summary) : post("rpc/cm_cases_cm_summary", { p_include_closed: showClosed, p_user: mineOnly() ? uid() : null }).then((r) => splitArchived(r.data || [], mineOnly())).catch(() => []),
         ]);
         if (my !== seq) return; // a newer search is already running
         summary = sum;
@@ -1452,7 +1473,7 @@
       box.style.opacity = ".55";
       try {
         const anyCase = isSuper() || (claim && isSupervisor()); // same rule as before: claims by any supervisor, everything by the super user
-        const res = await fetchList({ q, sort: "name_asc" }, { mine: !anyCase, closed: false, cm: "" }, 0, 30);
+        const res = await fetchList({ q, sort: "name_asc" }, { mine: !anyCase, closed: false, cm: "", archived: "all" }, 0, 30);
         if (my !== seq) return;
         const f = res.rows;
         box.innerHTML = f.length ? `<table class="w-full text-sm"><thead class="bg-gray-100"><tr>${["Case No.", "Patient", "National ID", "DMS No.", "Case Manager", ""].map((h) => `<th class="p-2 text-left">${h}</th>`).join("")}</tr></thead><tbody>${f.map((c) => `<tr class="border-b"${finRow(c.id)}><td class="p-2">${esc(c.case_number)}</td><td class="p-2">${esc(c.patient_name)}</td><td class="p-2">${esc(c.patient_national_id || "—")}</td><td class="p-2">${esc(c.patient_dms_number || "—")}</td><td class="p-2">${esc(pname(c.case_manager_id))}</td><td class="p-2"><button class="text-indigo-600" data-choose="${c.id}">Choose</button></td></tr>`).join("")}</tbody></table>${res.total > f.length ? '<div class="text-xs text-gray-500 mt-2">Showing the first 30 matches: type more of the name or the national ID to narrow it down</div>' : ""}` : '<div class="p-4 text-center text-gray-400">No active case matches</div>';
@@ -1528,7 +1549,7 @@
     const team = ctTeam && isSupervisor();
     const mgrKey = team ? "supervisor_id" : "case_manager_id";
     const scopeF = team && isSuper() ? {} : { [mgrKey]: `eq.${uid()}` }; // the super-supervisor's team view = every patient
-    const r = await get("cm_v4_outreach_v", { select: "*", ...scopeF, limit: 5000 });
+    const r = await get("cm_v4_outreach_v", { select: "*", ...scopeF, ...((await hasArchive()) ? { is_archived: "is.false" } : {}), limit: 5000 });
     const nid = {}, dms = {};
     await casesByIds((r.data || []).map((x) => x.case_id));
     (r.data || []).forEach((x) => { const c = idCache[x.case_id] || {}; nid[x.case_id] = c.patient_national_id; dms[x.case_id] = c.patient_dms_number; });

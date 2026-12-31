@@ -1161,43 +1161,41 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     s.addText("GUSTAVE ROUSSY", T({ x: L.MX + 0.1, y: L.FOOT, w: 4, h: 0.3, fontSize: 12, bold: true, color: "FFFFFF", valign: "middle" }));
 
     // 2 + 3 coverage
-    const S = d.summary || [];
+    const all = d.summary || [];
+    const left = all.reduce((a, r) => a + r.notYet, 0);
+    const S = all.map((r) => ({ ...r, total: r.contacted, notYet: 0 }));
+    const note = left > 0 ? ` ${n0(left)} registered patients not yet contacted are archived and not counted here.` : "";
     const tot = S.reduce((a, r) => ({ total: a.total + r.total, contacted: a.contacted + r.contacted, responded: a.responded + r.responded, awaiting: a.awaiting + r.awaiting, notYet: a.notYet + r.notYet, dueNow: a.dueNow + r.dueNow }), { total: 0, contacted: 0, responded: 0, awaiting: 0, notYet: 0, dueNow: 0 });
     const SA = S.filter((r) => !r.unassigned), orphanRow = S.find((r) => r.unassigned);
     const totA = SA.reduce((a, r) => ({ notYet: a.notYet + r.notYet }), { notYet: 0 });
     if (tot.total > 0) {
-      s = slide("Patients covered by the case management team", "All patients currently registered in the module, and how many have been reached");
-      card(s, L.MX, L.TOP, 3.8, 2.1, "PATIENTS IN THE MODULE", n0(tot.total), "Every patient the hospital currently follows here", C.teal);
-      card(s, L.MX + 4.0, L.TOP, 3.8, 2.1, "CONTACTED BY A CASE MANAGER", n0(tot.contacted), `${pc(tot.contacted, tot.total)}% of all patients`, C.green);
-      card(s, L.MX, L.TOP + 2.3, 3.8, 2.1, "PATIENT RESPONDED / ACTION LOGGED", n0(tot.responded), `${pc(tot.responded, tot.total)}% of all patients`, C.green);
-      card(s, L.MX + 4.0, L.TOP + 2.3, 3.8, 2.1, "MESSAGE SENT, NO REPLY LOGGED YET", n0(tot.awaiting), tot.awaiting ? `${pc(tot.awaiting, tot.total)}% of all patients` : "", C.amber);
-      const rest = [[tot.responded, "Responded", C.green], [tot.awaiting, "Awaiting reply", C.amber], [tot.notYet, "Not yet contacted", C.grayBar]].filter((x) => x[0] > 0);
-      s.addChart(pptx.charts.DOUGHNUT, [{ name: "Patients", labels: rest.map((x) => x[1]), values: rest.map((x) => x[0]) }], { x: 8.7, y: L.TOP - 0.1, w: 4.0, h: 3.6, holeSize: 58, chartColors: rest.map((x) => x[2]), showLegend: true, legendPos: "b", legendFontSize: 11, legendFontFace: "Arial", showPercent: true, dataLabelColor: "FFFFFF", dataLabelFontSize: 11 });
-      s.addShape(pptx.ShapeType.roundRect, { x: 8.7, y: 5.35, w: 3.95, h: 1.0, rectRadius: 0.08, fill: { color: "EDF1F2" }, line: { color: C.border, width: 0.75 } });
-      s.addText([{ text: n0(tot.notYet), options: { bold: true, fontSize: 22, color: C.gray } }, { text: "  not yet contacted — next phase", options: { fontSize: 12, color: C.gray } }], T({ x: 8.9, y: 5.35, w: 3.6, h: 1.0, valign: "middle" }));
-      s.addText("Responded = any action, contact, claim, issue or incident logged on the patient by a case manager or supervisor.", T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
+      s = slide("Patients contacted by the case management team", "Active caseload: patients a case manager has already reached out to");
+      card(s, L.MX, L.TOP, 7.8, 2.1, "PATIENTS CONTACTED", n0(tot.contacted), "The figures in this review are based on these patients", C.teal);
+      card(s, L.MX, L.TOP + 2.3, 3.8, 2.1, "PATIENT RESPONDED / ACTION LOGGED", n0(tot.responded), `${pc(tot.responded, tot.total)}% of contacted patients`, C.green);
+      card(s, L.MX + 4.0, L.TOP + 2.3, 3.8, 2.1, "MESSAGE SENT, NO REPLY LOGGED YET", n0(tot.awaiting), `${pc(tot.awaiting, tot.total)}% of contacted patients`, C.amber);
+      const rest = [[tot.responded, "Responded", C.green], [tot.awaiting, "Awaiting reply", C.amber]].filter((x) => x[0] > 0);
+      s.addChart(pptx.charts.DOUGHNUT, [{ name: "Patients", labels: rest.map((x) => x[1]), values: rest.map((x) => x[0]) }], { x: 8.7, y: L.TOP - 0.1, w: 4.0, h: 4.5, holeSize: 58, chartColors: rest.map((x) => x[2]), showLegend: true, legendPos: "b", legendFontSize: 11, legendFontFace: "Arial", showPercent: true, dataLabelColor: "FFFFFF", dataLabelFontSize: 11 });
+      s.addText("Responded = any action, contact, claim, issue or incident logged on the patient." + note, T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
 
       // financial-category slide: state fund is the main figure, the other categories follow in a smaller font
       const FN = d.fin;
       if (FN && FN.sf && (FN.sf.total + FN.hio.total + FN.uhia.total + FN.other.total) > 0) {
-        s = slide("Patients by financial category", "State fund patients first, then the other categories, and how many of each have been contacted");
-        card(s, L.MX, L.TOP, 5.9, 2.3, "STATE FUND PATIENTS", n0(FN.sf.total), "Patients whose financial category is state fund", C.teal);
-        card(s, L.MX + 6.2, L.TOP, 5.9, 2.3, "STATE FUND PATIENTS CONTACTED", n0(FN.sf.contacted), `${pc(FN.sf.contacted, FN.sf.total)}% of state fund patients`, C.green);
+        const all4 = FN.sf.contacted + FN.hio.contacted + FN.uhia.contacted + FN.other.contacted;
+        s = slide("Contacted patients by financial category", "State fund patients first, then the other categories");
+        card(s, L.MX, L.TOP, 5.9, 2.3, "STATE FUND PATIENTS CONTACTED", n0(FN.sf.contacted), `${pc(FN.sf.contacted, all4)}% of contacted patients`, C.green);
         s.addText("Other financial categories", T({ x: L.MX, y: 4.1, w: 8, h: 0.32, fontSize: 12, bold: true, color: C.sub, valign: "middle" }));
-        const og = [["Health care organization (HIO)", FN.hio], ["Universal health insurance (UHIA)", FN.uhia], ["Private & contracted programs", FN.other]].filter((x) => x[1].total > 0);
-        const ot = og.reduce((a, x) => ({ total: a.total + x[1].total, contacted: a.contacted + x[1].contacted }), { total: 0, contacted: 0 });
-        const orows = og.map((x) => ({ cells: [x[0], n0(x[1].total), dash(x[1].contacted), pc(x[1].contacted, x[1].total) + "%"] }));
-        if (og.length > 1) orows.push({ total: true, cells: ["All other categories", n0(ot.total), dash(ot.contacted), pc(ot.contacted, ot.total) + "%"] });
-        if (orows.length) tbl(s, ["Category", "Patients", "Contacted", "Reached"], orows, { x: L.MX, y: 4.5, w: 8.2, colW: [3.8, 1.5, 1.5, 1.4], rowH: 0.36 });
-        s.addText("Contacted = a case manager has logged any contact or action on the patient. Category = the patient's financial category, otherwise the one saved on the case.", T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
+        const og = [["Health care organization (HIO)", FN.hio], ["Universal health insurance (UHIA)", FN.uhia], ["Private & contracted programs", FN.other]].filter((x) => x[1].contacted > 0);
+        const orows = og.map((x) => ({ cells: [x[0], n0(x[1].contacted), pc(x[1].contacted, all4) + "%"] }));
+        if (orows.length) tbl(s, ["Category", "Contacted", "Share"], orows, { x: L.MX, y: 4.5, w: 8.2, colW: [4.6, 1.8, 1.8], rowH: 0.36 });
+        s.addText("Category = the patient's financial category, otherwise the one saved on the case.", T({ x: L.MX, y: 6.55, w: 12, h: 0.35, fontSize: 10, italic: true, color: C.sub, valign: "middle" }));
       }
 
-      s = slide("Coverage by case manager", "Patients allocated to each case manager and how far they have been reached");
-      const rows = S.filter((r) => r.total > 0).sort((a, b) => b.total - a.total).map((r) => ({ cells: [r.name, n0(r.total), dash(r.contacted), dash(r.responded), dash(r.awaiting), dash(r.notYet), pc(r.contacted, r.total) + "%"] }));
-      rows.push({ total: true, cells: ["Total", n0(tot.total), dash(tot.contacted), dash(tot.responded), dash(tot.awaiting), dash(tot.notYet), pc(tot.contacted, tot.total) + "%"] });
-      tbl(s, ["Case manager", "Patients", "Contacted", "Responded", "Awaiting reply", "Not yet contacted", "Reached"], rows, { x: L.MX, y: L.TOP, w: 7.7, colW: [1.9, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9], rowH: 0.45 });
+      s = slide("Contacted patients by case manager", "Patients each case manager has reached and how many have responded");
       const cm = S.filter((r) => r.total > 0).sort((a, b) => b.total - a.total);
-      s.addChart(pptx.charts.BAR, [{ name: "Responded", labels: cm.map((r) => r.name), values: cm.map((r) => r.responded) }, { name: "Awaiting reply", labels: cm.map((r) => r.name), values: cm.map((r) => r.awaiting) }, { name: "Not yet contacted", labels: cm.map((r) => r.name), values: cm.map((r) => r.notYet) }], { x: 8.5, y: L.TOP - 0.1, w: 4.3, h: 5.1, barDir: "bar", barGrouping: "stacked", chartColors: [C.green, C.amber, C.grayBar], showLegend: true, legendPos: "b", legendFontSize: 10, catAxisLabelFontSize: 10, valAxisLabelFontSize: 9, catAxisOrientation: "maxMin", valGridLine: { color: "E3EBEB", size: 0.5 } });
+      const rows = cm.map((r) => ({ cells: [r.name, n0(r.contacted), dash(r.responded), dash(r.awaiting), pc(r.responded, r.contacted) + "%"] }));
+      rows.push({ total: true, cells: ["Total", n0(tot.contacted), dash(tot.responded), dash(tot.awaiting), pc(tot.responded, tot.contacted) + "%"] });
+      tbl(s, ["Case manager", "Contacted", "Responded", "Awaiting reply", "Response rate"], rows, { x: L.MX, y: L.TOP, w: 7.7, colW: [2.5, 1.3, 1.3, 1.3, 1.3], rowH: 0.45 });
+      s.addChart(pptx.charts.BAR, [{ name: "Responded", labels: cm.map((r) => r.name), values: cm.map((r) => r.responded) }, { name: "Awaiting reply", labels: cm.map((r) => r.name), values: cm.map((r) => r.awaiting) }], { x: 8.5, y: L.TOP - 0.1, w: 4.3, h: 5.1, barDir: "bar", barGrouping: "stacked", chartColors: [C.green, C.amber], showLegend: true, legendPos: "b", legendFontSize: 10, catAxisLabelFontSize: 10, valAxisLabelFontSize: 9, catAxisOrientation: "maxMin", valGridLine: { color: "E3EBEB", size: 0.5 } });
     }
 
     // 4 work recorded
@@ -1222,21 +1220,6 @@ body{margin:18px;background:#fff}.cma-card,.cma-kpi,.cma-det{break-inside:avoid}
     if (A.length) {
       s = slide("Needs attention now", "Open items that have passed their target");
       A.slice(0, 6).forEach((a, i) => card(s, L.MX + (i % 3) * 4.07, L.TOP + Math.floor(i / 3) * 2.45, 3.85, 2.2, a[0].toUpperCase(), n0(a[1]), a[2] || "", C.red));
-    }
-
-    // 7 plan
-    if (totA.notYet > 0) {
-      s = slide("Proposed plan: every patient reached", `Assumes ${d.perDay} new patient contacts per case manager per working day (Sunday–Thursday)`);
-      const start = new Date(d.start), per = d.perDay;
-      const mg = SA.filter((r) => r.notYet > 0).sort((a, b) => b.notYet - a.notYet).map((r) => { const days = Math.ceil(r.notYet / per); return { r, days, end: addWd(start, days) }; });
-      const maxDays = Math.max(...mg.map((m) => m.days)), pooled = Math.ceil(totA.notYet / (per * Math.max(1, mg.length)));
-      const ms = [[0, "Today", `${n0(totA.notYet)} to reach`]].concat([25, 50, 75, 100].map((p) => [Math.ceil((pooled * p) / 100), p + "% reached", dfmt(addWd(start, Math.ceil((pooled * p) / 100)))]));
-      s.addShape(pptx.ShapeType.line, { x: L.MX + 0.5, y: 2.15, w: L.CW - 1.0, h: 0, line: { color: C.teal, width: 2.5 } });
-      ms.forEach((m, i) => { const x = L.MX + 0.5 + (i * (L.CW - 1.0)) / 4; s.addShape(pptx.ShapeType.ellipse, { x: x - 0.14, y: 2.01, w: 0.28, h: 0.28, fill: { color: i === 4 ? C.green : C.teal }, line: { color: "FFFFFF", width: 2 } }); s.addText(m[1], T({ x: x - 0.9, y: 1.5, w: 1.8, h: 0.35, fontSize: 13, bold: true, color: C.teal, align: "center", valign: "middle" })); s.addText(m[2], T({ x: x - 0.9, y: 2.4, w: 1.8, h: 0.35, fontSize: 11, color: C.gray, align: "center", valign: "middle" })); });
-      const rows = mg.map((m) => ({ cells: [m.r.name, n0(m.r.notYet), per + " / day", Math.ceil(m.days / 5) + " wk", dfmt(m.end)] }));
-      tbl(s, ["Case manager", "Patients still to reach", "Daily target", "Weeks needed", "Complete by"], rows, { x: L.MX, y: 3.1, w: 8.2, colW: [2.4, 1.9, 1.3, 1.3, 1.3], rowH: 0.42 });
-      card(s, 9.1, 3.1, 3.6, 1.6, "ALL PATIENTS REACHED BY", dfmt(addWd(start, maxDays)), "", C.green);
-      s.addText("After the first contact, each patient is followed up again whenever 30 days pass without any contact or logged action." + (orphanRow && orphanRow.notYet > 0 ? ` ${n0(orphanRow.notYet)} patients not yet contacted have no active case manager and are not part of this plan.` : ""), T({ x: 9.1, y: 4.9, w: 3.6, h: 1.6, fontSize: 12, color: C.gray, valign: "top" }));
     }
 
     s = pptx.addSlide({ masterName: "GR_DARK" });
