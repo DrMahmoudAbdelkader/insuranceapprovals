@@ -1138,6 +1138,8 @@
                     'إجمالي القرار':    (order.total_value || 0).toLocaleString() + ' ج.م',
                     'تاريخ التسجيل':    order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-',
                     'تم بواسطة':        order.created_by_name || '-',
+                    'تاريخ النقل':      order.completed_at ? new Date(order.completed_at).toLocaleString('ar-EG') : '-',
+                    'نقل بواسطة':       order.completed_by_name || '-',
                     'ملاحظات':          order.notes || '-'
                 });
             } else {
@@ -1156,6 +1158,8 @@
                         'إجمالي القرار':    (order.total_value || 0).toLocaleString() + ' ج.م',
                         'تاريخ التسجيل':    (order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-'),
                         'تم بواسطة':        (order.created_by_name || '-'),
+                        'تاريخ النقل':      order.completed_at ? new Date(order.completed_at).toLocaleString('ar-EG') : '-',
+                        'نقل بواسطة':       order.completed_by_name || '-',
                         'ملاحظات':          (order.notes || '-')
                     });
                 });
@@ -1272,11 +1276,12 @@
             }
 
             // Always batch-fetch user names for all rows (preserves your "show all" permission)
-            const allUserIds = orders.map(o => o.created_by).filter(id => id);
+            const allUserIds = orders.flatMap(o => [o.created_by, o.completed_by]).filter(id => id);
             if (allUserIds.length > 0) {
                 const userNames = await fetchUserNamesBatch(allUserIds);
                 for (let i = 0; i < orders.length; i++) {
                     orders[i].created_by_name = userNames[orders[i].created_by] || 'غير معروف';
+                    orders[i].completed_by_name = orders[i].completed_by ? (userNames[orders[i].completed_by] || 'غير معروف') : '';
                 }
             }
 
@@ -1330,6 +1335,7 @@
         emCurrentTab = tab;
         emStatusFilter = 'all';
         emSelectedIds.clear();
+        if (tab === 'pending' && emSortField.startsWith('completed_')) { emSortField = 'created_at'; emSortDir = 'desc'; }
         renderEnhancedDecreesTable();
     }
 
@@ -1368,7 +1374,8 @@
             emSortDir = emSortDir === 'asc' ? 'desc' : 'asc';
         } else {
             emSortField = field;
-            emSortDir = field === 'created_at' ? 'desc' : 'asc';
+            // first click: numbers and dates high/new first, text A to Z, status open first
+            emSortDir = ['item_count', 'total_value', 'dispensing_date', 'created_at', 'completed_at'].includes(field) ? 'desc' : 'asc';
         }
         renderEnhancedDecreesTable();
     }
@@ -1407,6 +1414,8 @@
             case 'item_count': return order.item_count || 0;
             case 'dispensing_date': return (order.dispensing_date || '').toString();
             case 'created_by_name': return (order.created_by_name || '').toString();
+            case 'completed_by_name': return (order.completed_by_name || '').toString();
+            case 'completed_at': return order.completed_at ? new Date(order.completed_at).getTime() : '';
             case 'created_at':
             default: return order.created_at ? new Date(order.created_at).getTime() : 0;
         }
@@ -1426,7 +1435,8 @@
             const vb = emGetSortValue(b, emSortField);
             let cmp;
             if (typeof va === 'number' && typeof vb === 'number') cmp = va - vb;
-            else cmp = va.toString().localeCompare(vb.toString(), 'ar');
+            else if (va === '' || vb === '') return (va === '') - (vb === ''); // empty values always last
+            else cmp = va.toString().localeCompare(vb.toString(), 'ar', { numeric: true });
             if (cmp === 0 && emSortField === 'status') {
                 // within the same status keep newest registrations first
                 return emGetSortValue(b, 'created_at') - emGetSortValue(a, 'created_at');
@@ -1466,18 +1476,31 @@
         await emPatchOrdersStatus([id], 'pending');
     }
 
+    // Saves the status change with the submitter. If the completed_by column does not
+    // exist yet, the status is still saved without it.
+    async function emPatchWithSubmitter(url, payload, headers) {
+        try {
+            await axios.patch(url, payload, { headers });
+        } catch (e) {
+            if (!String(e.response?.data?.message || '').includes('completed_by')) throw e;
+            console.warn('completed_by column is missing: submitter was not saved');
+            const { completed_by, ...rest } = payload;
+            await axios.patch(url, rest, { headers });
+        }
+    }
+
     async function emPatchOrdersStatus(ids, status) {
         if (!ids || ids.length === 0) return;
         const SUPABASE_URL = 'https://mafonoitqwwztotgigjg.supabase.co';
         const headers = window.getHeaders ? window.getHeaders() : {};
         const payload = status === 'completed'
-            ? { status: 'completed', completed_at: new Date().toISOString() }
-            : { status: 'pending', completed_at: null };
+            ? { status: 'completed', completed_at: new Date().toISOString(), completed_by: getCurrentUserId() }
+            : { status: 'pending', completed_at: null, completed_by: null };
         try {
-            await axios.patch(
+            await emPatchWithSubmitter(
                 `${SUPABASE_URL}/rest/v1/pending_decree_orders?id=in.(${ids.join(',')})`,
                 payload,
-                { headers: headers }
+                headers
             );
             window.showToast(
                 status === 'completed'
@@ -1591,12 +1614,16 @@
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('dispensing_date')">تاريخ الصرف ${emSortIcon('dispensing_date')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_at')">تاريخ التسجيل ${emSortIcon('created_at')}</th>
                             <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('created_by_name')">تم بواسطة ${emSortIcon('created_by_name')}</th>
+                            ${isPendingTab ? '' : `
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('completed_at')">تاريخ النقل ${emSortIcon('completed_at')}</th>
+                            <th class="p-3 text-right cursor-pointer select-none" onclick="emSortBy('completed_by_name')">نقل بواسطة ${emSortIcon('completed_by_name')}</th>
+                            `}
                             <th class="p-3 text-right">إجراءات</th>
                         </tr>
                     </thead>
                     <tbody>
                         ${orders.length === 0 ? `
-                            <tr><td colspan="10" class="text-center text-gray-400 py-8">
+                            <tr><td colspan="${isPendingTab ? 10 : 12}" class="text-center text-gray-400 py-8">
                                 ${isPendingTab ? 'لا توجد خدمات قيد الانتظار' : 'لا توجد خدمات مسجلة بعد'}
                             </td></tr>
                         ` : orders.map(order => `
@@ -1619,6 +1646,10 @@
                                 <td class="p-3 whitespace-nowrap">${emFmtDate(order.dispensing_date)}</td>
                                 <td class="p-3">${new Date(order.created_at).toLocaleDateString('ar-EG')}</td>
                                 <td class="p-3">${escapeHtml(order.created_by_name || 'غير معروف')}<\/td>
+                                ${isPendingTab ? '' : `
+                                <td class="p-3 whitespace-nowrap">${order.completed_at ? new Date(order.completed_at).toLocaleString('ar-EG') : '-'}</td>
+                                <td class="p-3">${escapeHtml(order.completed_by_name || 'غير مسجل')}</td>
+                                `}
                                 <td class="p-3 whitespace-nowrap">
                                     <button onclick="viewOrderDetails(${order.id})" class="text-indigo-500 hover:text-indigo-700 text-sm ml-1">
                                         <i class="ri-eye-line"></i> عرض
@@ -1799,9 +1830,9 @@
         const headers = window.getHeaders ? window.getHeaders() : {};
 
         try {
-            await axios.patch(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${id}`, 
-                { status: 'completed', completed_at: new Date().toISOString() }, 
-                { headers: headers });
+            await emPatchWithSubmitter(`${SUPABASE_URL}/rest/v1/pending_decree_orders?id=eq.${id}`,
+                { status: 'completed', completed_at: new Date().toISOString(), completed_by: getCurrentUserId() },
+                headers);
             window.showToast('تم تسجيل الإجراء بنجاح', 'success');
             loadPendingDecreesEnhanced();
         } catch(e) {
