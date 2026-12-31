@@ -106,6 +106,7 @@
             ],
         },
 
+        hioreview: { legacyDefault: false, features: [] },
         rbrm: { legacyDefault: false, features: [{ key: 'export', label: 'تصدير ملف إعادة التسعير', def: false }] },
         // Owner-granted only. Features: apply / mapitems / runnow (see pending-billing-reconciler.js)
         pendingbillingrecon: {

@@ -68,6 +68,7 @@
         decreeOpenTracker: false,
         decreeStatusTracking: false,
         decreeTopup: false,
+        hioReview: false,
         refusedRepricing: false,
         pendingBillingRecon: false,
         sfIntegrity: false,
@@ -483,6 +484,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         { id: 'decreetopup', title: 'متابعة الخطابات الإداريه', icon: 'ri-refresh-line', allowedRoles: [] },
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
+{ id: 'hioreview', title: 'مراجعة وإرسال فواتير الهيئة', icon: 'ri-send-plane-line', allowedRoles: [] },
         { id: 'rbrm', title: 'إعادة تسعير المطالبات المرفوضة', icon: 'ri-price-tag-3-line', allowedRoles: [] },
         { id: 'hiosubmit', title: 'رفع المطالبات لموقع التأمين الصحي', icon: 'ri-upload-cloud-line', allowedRoles: [] },
         { id: 'hiosubmitted', title: 'المطالبات المرسلة (توثيق وإحصاءات)', icon: 'ri-bar-chart-box-line', allowedRoles: [] },
@@ -547,7 +549,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','hioreview','needsreview','decreevalueleft','decreedailyscan'],
         },
         {
             id: 'pharmacy_group',
@@ -671,6 +673,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             decreeopentracker: 'decreeOpenTrackerSection',
             decreestatustracking: 'decreeStatusTrackingSection',
             decreetopup: 'decreeTopupSection',
+            hioreview: 'hioReviewSection',
             rbrm: 'refusedRepricingSection',
             hiosubmit: 'hioSubmitSection',
             hiosubmitted: 'hioSubmittedSection',
@@ -839,6 +842,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         if (id === 'decreestatustracking' && window.loadDecreeStatusTracking) window.loadDecreeStatusTracking();
         if (id === 'decreetopup' && window.loadDecreeTopup) window.loadDecreeTopup();
         if (id === 'pendingbillingrecon' && window.loadPendingBillingRecon) window.loadPendingBillingRecon();
+if (id === 'hioreview' && window.loadHioReview) window.loadHioReview();
         if (id === 'rbrm' && window.loadRefusedRepricing) window.loadRefusedRepricing();
         if (id === 'hiosubmit' && window.loadHioSubmit) window.loadHioSubmit();
         if (id === 'hiosubmitted' && window.loadHioSubmitted) window.loadHioSubmitted();
@@ -1241,6 +1245,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             ['decreeStatusTracking',   'modules/decree-status-tracking.js?v=20261228a'],
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
+            ['hioReview', 'modules/hio_review.js'],
             ['refusedRepricing',       'modules/refused-repricing.js'],
             ['hioSubmit',              'modules/hio_submit.js?v=20261229e'],
         ['hioSubmitted',           'modules/hio_submitted.js?v=20261229a'],
@@ -1340,6 +1345,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             if (window.decreeOpenTrackerReady)      ensureSection('decreeOpenTrackerSection',        'متابعة فتح القرارات المعلقة');
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
+            if (window.hioReviewReady)              ensureSection('hioReviewSection', 'مراجعة وإرسال فواتير الهيئة');
             if (window.refusedRepricingReady)       ensureSection('refusedRepricingSection',          'إعادة تسعير المطالبات المرفوضة');
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
             if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'SMC-RUNS MONITOR');
