@@ -1332,6 +1332,7 @@
     // ============ TABS ============
 
     function switchEnhancedDecreeTab(tab) {
+        emAnchorId = null;
         emCurrentTab = tab;
         emStatusFilter = 'all';
         emSelectedIds.clear();
@@ -1370,6 +1371,7 @@
     // ============ SORTING ============
 
     function emSortBy(field) {
+        emAnchorId = null;
         if (emSortField === field) {
             emSortDir = emSortDir === 'asc' ? 'desc' : 'asc';
         } else {
@@ -1391,6 +1393,7 @@
 
     // Explicit status-sort buttons: dir 'asc' = open first, 'desc' = closed first, 'off' = back to newest first
     function emSortByStatus(mode) {
+        emAnchorId = null;
         if (mode === 'off') { emSortField = 'created_at'; emSortDir = 'desc'; }
         else { emSortField = 'status'; emSortDir = mode; }
         renderEnhancedDecreesTable();
@@ -1447,19 +1450,38 @@
     }
 
     function toggleEmSelectAll(checkbox) {
+        emAnchorId = null;
         const ids = emGetCurrentTabOrders().map(o => o.id);
         if (checkbox.checked) ids.forEach(id => emSelectedIds.add(id));
         else ids.forEach(id => emSelectedIds.delete(id));
         renderEnhancedDecreesTable();
     }
 
-    function toggleEmRowSelect(id, checkbox) {
-        if (checkbox.checked) emSelectedIds.add(id);
-        else emSelectedIds.delete(id);
+    // Range selection: Shift+click (like Excel), or the "from - to" button for touch screens.
+    // The range follows the order currently on screen.
+    let emAnchorId = null;
+    let emRangeMode = false;
+
+    function toggleEmRowSelect(id, checkbox, event) {
+        const ids = emGetCurrentTabOrders().map(o => o.id);
+        const from = ids.indexOf(emAnchorId);
+        const to = ids.indexOf(id);
+        const isRange = from !== -1 && (emRangeMode || event?.shiftKey);
+        const affected = isRange ? ids.slice(Math.min(from, to), Math.max(from, to) + 1) : [id];
+        affected.forEach(x => checkbox.checked ? emSelectedIds.add(x) : emSelectedIds.delete(x));
+        // In button mode each pair of clicks is one block
+        emAnchorId = (emRangeMode && isRange) ? null : id;
+        renderEnhancedDecreesTable();
+    }
+
+    function toggleEmRangeMode() {
+        emRangeMode = !emRangeMode;
+        emAnchorId = null;
         renderEnhancedDecreesTable();
     }
 
     function clearEmSelection() {
+        emAnchorId = null;
         emSelectedIds.clear();
         renderEnhancedDecreesTable();
     }
@@ -1509,6 +1531,7 @@
                 'success'
             );
             emSelectedIds.clear();
+            emAnchorId = null;
             await loadPendingDecreesEnhanced();
         } catch (e) {
             console.error('Error updating status:', e);
@@ -1599,6 +1622,12 @@
                 </div>
             ` : ''}
 
+            <div class="flex flex-wrap items-center gap-2 mb-2 text-xs">
+                <button onclick="toggleEmRangeMode()" class="px-3 py-1.5 rounded-lg border ${emRangeMode ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'}">↕ تحديد من – إلى</button>
+                <span class="text-gray-500">${!emRangeMode ? 'أو حدد أول صف ثم اضغط Shift مع آخر صف'
+                    : (emAnchorId === null ? 'حدد أول صف في المجموعة' : 'الآن حدد آخر صف في المجموعة')}</span>
+            </div>
+
             <div class="overflow-x-auto">
                 <table class="w-full text-sm">
                     <thead class="bg-gray-100">
@@ -1629,7 +1658,7 @@
                         ` : orders.map(order => `
                             <tr class="border-b hover:bg-gray-50 ${emSelectedIds.has(order.id) ? 'bg-amber-50' : ''}">
                                 <td class="p-3 text-center">
-                                    <input type="checkbox" ${emSelectedIds.has(order.id) ? 'checked' : ''} onchange="toggleEmRowSelect(${order.id}, this)">
+                                    <input type="checkbox" ${emSelectedIds.has(order.id) ? 'checked' : ''} onclick="toggleEmRowSelect(${order.id}, this, event)">
                                 </td>
                                 <td class="p-3">${escapeHtml(order.patients?.name || String(order.patient_id))}</td>
                                 <td class="p-3 font-mono">${escapeHtml(order.decree_number)}</td>
@@ -2105,6 +2134,7 @@
             window.emClearSearch = emClearSearch;
             window.toggleEmSelectAll = toggleEmSelectAll;
             window.toggleEmRowSelect = toggleEmRowSelect;
+            window.toggleEmRangeMode = toggleEmRangeMode;
             window.clearEmSelection = clearEmSelection;
             window.markPurchasingRegistered = markPurchasingRegistered;
             window.markPurchasingUnregistered = markPurchasingUnregistered;
