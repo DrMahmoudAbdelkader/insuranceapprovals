@@ -1141,22 +1141,22 @@
                     'ملاحظات':          order.notes || '-'
                 });
             } else {
-                items.forEach((item, idx) => {
+                items.forEach(item => {
                     rows.push({
-                        'المريض':           idx === 0 ? (order.patients?.name || order.patient_id) : '',
-                        'الرقم القومي':     idx === 0 ? (order.patients?.national_id || '-') : '',
-                        'رقم القرار':       idx === 0 ? order.decree_number : '',
-                        'حالة التسجيل':     idx === 0 ? statusLabel : '',
+                        'المريض':           (order.patients?.name || order.patient_id),
+                        'الرقم القومي':     (order.patients?.national_id || '-'),
+                        'رقم القرار':       order.decree_number,
+                        'حالة التسجيل':     statusLabel,
                         'تاريخ الصرف':      item.dispensing_date || order.dispensing_date || '-',
                         'الخدمة':           item.service_item_name || '-',
                         'نوع الخدمة':       item.service_type_name || '-',
                         'الكمية':           item.quantity,
                         'سعر الوحدة':       (item.unit_price || 0).toLocaleString() + ' ج.م',
                         'إجمالي الخدمة':    (item.total_value || 0).toLocaleString() + ' ج.م',
-                        'إجمالي القرار':    idx === 0 ? (order.total_value || 0).toLocaleString() + ' ج.م' : '',
-                        'تاريخ التسجيل':    idx === 0 ? (order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-') : '',
-                        'تم بواسطة':        idx === 0 ? (order.created_by_name || '-') : '',
-                        'ملاحظات':          idx === 0 ? (order.notes || '-') : ''
+                        'إجمالي القرار':    (order.total_value || 0).toLocaleString() + ' ج.م',
+                        'تاريخ التسجيل':    (order.created_at ? new Date(order.created_at).toLocaleDateString('ar-EG') : '-'),
+                        'تم بواسطة':        (order.created_by_name || '-'),
+                        'ملاحظات':          (order.notes || '-')
                     });
                 });
             }
