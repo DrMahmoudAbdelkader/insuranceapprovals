@@ -167,7 +167,58 @@
       ${tbl(['الفاتورة', 'القرار', 'الحالة', 'قبل', 'بعد', 'الوقت', 'النتيجة', 'التفاصيل'], list.slice(0, 500).map(x => tr([esc(x.receipt_id), esc(x.decree_number), esc(FS[x.status] || x.status), x.value_before == null ? '—' : n(x.value_before), x.value_after == null ? '—' : n(x.value_after), esc(new Date(x.done_at || x.queued_at).toLocaleString('en-GB')), esc(x.message),
         `<details><summary>عرض</summary>${x.status === 'QUEUED' && x.preview ? '<b>معاينة (لم ينفذ بعد)</b>' : ''}${(x.changes || x.preview?.changes || []).map(c => `<div class="rb-note">${esc(c.Action)} · ${esc(c.Status)} · ${esc(c.Item)}<br>قبل: ${esc(c.Before)}<br>بعد: ${esc(c.After)}<br>${esc(c.Detail)}</div>`).join('')}${linesHtml('البنود قبل', x.lines_before || x.preview?.lines)}${linesHtml('البنود بعد', x.lines_after)}</details>`])))}</div>`;
   }
+  /* ───── repricing: start from the app, permanent record, value per SUBMISSION period ───── */
+  const P = { account: 'new', grain: 'month', q: '', month: '', rows: [], picked: new Set() };
+  const RST = { QUEUED: 'في انتظار المعاينة', PREVIEWED: 'جاهزة للتنفيذ', DONE: 'تم التسعير', PARTIAL: 'تم جزئياً', FAILED: 'فشل', CHECK: 'تحتاج مراجعة', SKIPPED: 'لم تعدل' };
+  const money = v => v == null ? '—' : n(v);
+  const pShown = () => P.rows.filter(r => (!P.month || r.submitted.startsWith(P.month)) && (!P.q || [r.receipt_id, r.decree_number, r.national_id].some(v => String(v).includes(P.q))));
+  const opts = (map, cur) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${v}</option>`).join('');
+  async function repriceHtml() {
+    const acc = P.account === 'old' ? 'site->>account=eq.old' : 'or=(site->>account.is.null,site->>account.eq.new)';
+    const [bills, jobs, runs, per] = await Promise.all([
+      every(`rbrm_bills?select=receipt_id,decree_number,national_id,value_2023,value_2017,reduction,submitted:site->>registered_at&state=eq.OUTSTANDING&${acc}&order=receipt_id`),
+      every('rbrm_reprice_bills?select=id,receipt_id,status,message,value_before,value_after&order=id'),
+      get('rbrm_reprice_runs?select=*&order=id.desc&limit=1'),
+      api('rpc/rbrm_reprice_period', { method: 'POST', body: JSON.stringify({ p_grain: P.grain, p_account: P.account }) }).then(r => r.json())]);
+    const last = {}; jobs.forEach(j => { last[j.receipt_id] = j; });
+    P.rows = bills.map(b => ({ ...b, receipt_id: String(b.receipt_id), submitted: String(b.submitted || '').slice(0, 10), job: last[b.receipt_id] }));
+    const list = pShown(), run = runs[0];
+    return `<div class="rb-panel"><div class="rb-tools"><select data-p="account">${opts({ new: 'الحساب الجديد', old: 'الحساب القديم' }, P.account)}</select>
+      <label>شهر التقديم <input type="month" data-p="month" value="${P.month}"></label><input data-p="q" placeholder="فاتورة / قرار / رقم قومي" value="${esc(P.q === '' ? '' : P.q)}"></div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد الظاهر (حتى 500)</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">2) تنفيذ التسعير</button><button data-rp="refresh">تحديث</button><button data-rp="export">تصدير سجل التسعير</button></div>
+      ${run ? `<div class="rb-note">آخر تشغيل #${run.id} (${run.mode}): ${run.status} · ${run.processed}/${run.total} ${esc(run.error || '')}</div>` : ''}
+      ${tbl(['', 'الفاتورة', 'القرار', 'تاريخ التقديم', 'قبل', 'بعد', 'الفرق', 'الحالة', 'القيمة بالموقع قبل ← بعد', 'ملاحظة'], list.slice(0, 500).map(r => { const j = r.job || {}; return tr([`<input type="checkbox" data-rpick="${esc(r.receipt_id)}" ${P.picked.has(r.receipt_id) ? 'checked' : ''}>`, esc(r.receipt_id), esc(r.decree_number), esc(r.submitted), n(r.value_2023), n(r.value_2017), n(r.reduction), esc(RST[j.status] || '—'), j.value_before == null ? '—' : `${money(j.value_before)} ← ${money(j.value_after)}`, esc(j.message || '')]); }))}
+      <small>${n(list.length)} فاتورة</small></div>
+      <div class="rb-panel"><h3>الانخفاض حسب فترة تقديم الفاتورة</h3><select data-p="grain">${opts({ day: 'يوم', week: 'أسبوع', month: 'شهر', quarter: 'ربع سنة', year: 'سنة' }, P.grain)}</select>
+      ${tbl(['الفترة', 'فواتير مسعّرة', 'قبل', 'بعد', 'الانخفاض', '%', 'فواتير متبقية', 'انخفاض متوقع'], per.map(x => tr([day(x.period), n(x.bills), n(x.value_before), n(x.value_after), n(x.value_drop), n(x.drop_pct), n(x.pending_bills), n(x.pending_drop)])))}</div>`;
+  }
+  const pRedraw = () => repriceHtml().then(h => { if (S.tab === 'reprice') $('rbBody').innerHTML = h; }).catch(fail);
+  async function pAction(act) {
+    if (act === 'all') pShown().slice(0, 500).forEach(r => P.picked.add(r.receipt_id));
+    else if (act === 'none') P.picked.clear();
+    else if (act === 'export') return save(await every('rbrm_reprice_report?select=*&order=bill_id,line_no'), 'repricing_record.xlsx');
+    else if (act === 'preview' || act === 'apply') {
+      const ids = [...P.picked].filter(id => { const r = P.rows.find(x => x.receipt_id === id); return r && (act === 'preview' || r.job?.status === 'PREVIEWED'); });
+      if (!ids.length) return alert(act === 'apply' ? 'حدد فواتير «جاهزة للتنفيذ»' : 'حدد فواتير');
+      if (ids.length > 500) return alert('بحد أقصى 500 فاتورة في المرة');
+      if (act === 'apply' && !confirm(`تعديل أسعار ${ids.length} فاتورة على موقع SMC؟`)) return;
+      const res = await fetch(API.replace('rest/v1/', 'functions/v1/trigger-rbrm-reprice'), { method: 'POST', headers: { ...w.getHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: act, account: P.account, receipts: ids }) });
+      if (!res.ok) throw new Error(await res.text());
+    }
+    await pRedraw();
+  }
+  function repriceEvents(root) {
+    root.addEventListener('change', e => {
+      if (S.tab !== 'reprice') return; const x = e.target.dataset;
+      if (x.rpick) e.target.checked ? P.picked.add(x.rpick) : P.picked.delete(x.rpick);
+      else if (x.p) { P[x.p] = e.target.value; if (x.p === 'account') P.picked.clear(); }
+      else return;
+      pRedraw();
+    });
+    root.addEventListener('click', e => { if (S.tab === 'reprice' && e.target.dataset.rp) pAction(e.target.dataset.rp).catch(x => alert(x.message)); });
+  }
   const VIEWS = {
+    reprice: repriceHtml,
     async history() { H.rows = await every('rbrm_fix_log?select=*&order=id.desc'); return historyHtml(); },
     async old() { await loadOld('old'); watchRun(); return oldHtml(); },
     async new() { await loadOld('new'); return oldHtml(); },
@@ -250,7 +301,7 @@
     <select id="rbType"><option value="">نوع الرفض…</option><optgroup label="الحساب الجديد">${Object.entries(NT).map(([k, v]) => `<option value="new:${k}" ${S.category === k ? 'selected' : ''}>${v}</option>`).join('')}</optgroup><optgroup label="الحساب القديم">${Object.entries(OT).map(([k, v]) => `<option value="old:${k}">${v}</option>`).join('')}</optgroup></select>
     <select id="rbSize">${[25, 50, 100, 500].map(x => `<option ${x === S.size ? 'selected' : ''}>${x}</option>`).join('')}</select>
     <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reprice: 'إعادة التسعير', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     const openType = async (a, t) => { await loadOld(a); O.type = t; set({ tab: a, category: '' }); };
     sec.firstChild.onclick = e => {
@@ -273,7 +324,7 @@
     if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); }
     sec.firstChild.addEventListener('change', e => { const k = e.target.dataset.of; if (S.tab !== 'history' || !k) return; H[k === 'hsort' ? 'sort' : 'status'] = e.target.value || (k === 'hsort' ? 'new' : ''); $('rbBody').innerHTML = historyHtml(); });
     sec.firstChild.addEventListener('click', e => { if (e.target.dataset.hexport !== undefined) save(historyRows().map(x => ({ receipt_id: x.receipt_id, decree_number: x.decree_number, action: x.action, status: x.status, value_before: x.value_before, value_after: x.value_after, queued_at: x.queued_at, done_at: x.done_at, message: x.message, changes: (x.changes || []).map(c => `${c.Action} ${c.Item}: ${c.Before} => ${c.After}`).join(' | ') })), 'refused_bills_fix_history.xlsx'); });
-    oldEvents(sec.firstChild);
+    oldEvents(sec.firstChild); repriceEvents(sec.firstChild);
     go();
   }
   w.loadRefusedRepricing = open; w.refusedRepricingReady = true;
