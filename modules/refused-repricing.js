@@ -189,8 +189,8 @@
   }
   /* ───── repricing: start from the app, permanent record, investigation of every bill, value per SUBMISSION period ───── */
   const P = { account: 'new', grain: 'month', q: '', month: '', status: '', reason: '', variance: false, sort: 'reduction', asc: false, rows: [], picked: new Set(), page: 0 };
-  const RST = { NONE: 'لم تُعالَج', QUEUED: 'في انتظار التنفيذ', PREVIEWED: 'جاهزة للتنفيذ', DONE: 'تم التسعير', PARTIAL: 'تم جزئياً', FAILED: 'فشل', CHECK: 'تحتاج مراجعة', SKIPPED: 'لم تعدل', CANCELLED: 'ملغاة' };
-  const RSC = { NONE: '#64748b', QUEUED: '#2563eb', PREVIEWED: '#d97706', DONE: '#16a34a', PARTIAL: '#ea580c', FAILED: '#dc2626', CHECK: '#7c3aed', SKIPPED: '#475569', CANCELLED: '#94a3b8' };
+  const RST = { NONE: 'لم تُعالَج', QUEUED: 'في انتظار التنفيذ', PREVIEWED: 'جاهزة للتنفيذ', DONE: 'تم التسعير', PARTIAL: 'تم جزئياً', FAILED: 'فشل', CHECK: 'تحتاج مراجعة', SKIPPED: 'لم تعدل', CANCELLED: 'ملغاة', CONFIRMED: 'مسعّرة بالموقع (لا إجراء)' };
+  const RSC = { NONE: '#64748b', QUEUED: '#2563eb', PREVIEWED: '#d97706', DONE: '#16a34a', PARTIAL: '#ea580c', FAILED: '#dc2626', CHECK: '#7c3aed', SKIPPED: '#475569', CANCELLED: '#94a3b8', CONFIRMED: '#0d9488' };
   const STUCK = ['SKIPPED', 'PARTIAL', 'FAILED', 'CHECK'];
   /* why a bill is not (fully) repriced: [short label, what it means, what to do]. The worker stores the code on every attempt (reason_code). */
   const RSN = {
@@ -198,18 +198,19 @@
     QUEUED: ['بانتظار التنفيذ', 'في طابور التشغيل.', 'انتظر انتهاء التشغيل الجاري.'],
     READY: ['جاهزة للتنفيذ', 'المعاينة سليمة ولم تُنفَّذ بعد.', 'حددها ونفّذ.'],
     REPRICED: ['تم التسعير', 'عُدّلت بنود الفاتورة على الموقع وتم التحقق.', '—'],
-    AMBIGUOUS_NAME: ['اسم غير محدد', 'عدة بنود بالموقع بنفس السعر ولم يُعرف أيها المقصود (مثل تحاليل بنفس سعر 70).', 'أضف قاعدة اسم أو اسم كود (rbrm_reprice_name_rules / code_names) ثم أعد التنفيذ.'],
+    AMBIGUOUS_NAME: ['اسم غير محدد', 'بنود موجودة بقائمة 2017 لكن سطرين أو أكثر بالموقع بنفس السعر الحالي وسعرهم الجديد مختلف (مثل الكوليسترول 25 و LDL 40)، ولا يعرف التطبيق أي سطر يخص أي بند. لم يخمّن حتى لا يضع سعراً خاطئاً.', 'نفّذ rbrm_reprice_ambiguity.sql (الجزء ب يعرض، الجزء ج يضيف اسم كل بند) ثم أعد التنفيذ. أو استعلم rbrm_reprice_ambiguities.'],
     ITEM_NOT_FOUND: ['البند غير موجود بالفاتورة', 'لم يجد التطبيق بالموقع سطراً مطابقاً (اسم/تاريخ/كمية) لبند مسجل.', 'افتح الفاتورة وقارن بنود الموقع؛ قد يكون سُعِّر يدوياً أو اختلف الاسم.'],
     PRICE_MISMATCH: ['سعر الموقع يختلف عن المسجل', 'سعر البند بالموقع ليس السعر الذي سجله التطبيق فلم يُغيَّر.', 'راجع السعر الفعلي بالموقع، ثم نفّذ إن كان سليماً.'],
     EDIT_FAILED: ['فشل تعديل الموقع', 'رفض الموقع حفظ التعديل أو انقطع الاتصال.', 'أعد المحاولة؛ إن تكرر راجع رسالة المحاولة.'],
     NOT_VERIFIED: ['عُدِّل ولم يتأكد', 'تم إرسال التعديل لكن القراءة بعده لم تؤكده.', 'افتح الفاتورة بالموقع وتأكد من القيم.'],
     UNEXPECTED_CHANGES: ['تغييرات غير متوقعة', 'تغيرت بنود أخرى غير التي تُسعَّر أثناء التنفيذ.', 'راجع البنود قبل/بعد في المحاولة.'],
     CHANGED_SINCE_RECORDED: ['تغيّرت عما سجله التطبيق', 'الفاتورة على الموقع تختلف عما سجله التطبيق، فلم يُعدَّل شيء وحُفظت حالتها الفعلية.', 'راجع البنود الفعلية ثم نفّذ إن كانت سليمة.'],
-    ALREADY_AT_NEW_PRICE: ['بالفعل بالسعر الجديد', 'كل البنود بالموقع بالسعر الجديد؛ حالة الفاتورة بالتطبيق قديمة.', 'لا تعديل مطلوب: شغّل الرصد لتحديث حالتها ثم أعد إرسالها.'],
+    ALREADY_AT_NEW_PRICE: ['مسعّرة بالموقع (لا إجراء)', 'كل بنود الفاتورة المسجلة ظاهرة بالموقع بسعر 2017 بالفعل، فلم يُعدَّل شيء. حالتها «تحتاج إعادة تسعير» بالتطبيق لأن الرصد لم يُعد قراءتها بعد التسعير.', 'لا تعديل مطلوب. الرصد يحدّث حالتها تلقائياً (يومياً 03:23 UTC)، أو شغّل «Refused bills repricing monitor» يدوياً بـ dry_run = false و limit = 0. راجع جدول «قراءة الرصد» بالأسفل.'],
     ABOVE_LIST_NOT_RECORDED: ['بنود أعلى من القائمة لم تُسجَّل', 'الموقع فيه بنود أسعارها أعلى من قائمة 2017، لكن التطبيق لم يسجلها كبنود للتسعير.', 'شغّل الرصد لتسجيل البنود، ثم نفّذ.'],
     ITEMS_NOT_IN_2017_LIST: ['بنود خارج قائمة 2017', 'الفاتورة مرفوضة للتسعير لكن بنودها غير موجودة بالقائمة فلا يمكن تسعيرها تلقائياً.', 'أضف البنود للقائمة (الأسعار) أو سعّر يدوياً.'],
     ALREADY_AT_OR_BELOW_LIST: ['كل البنود ضمن القائمة', 'لا يوجد بند يتجاوز قائمة 2017 بالموقع؛ السبب الحقيقي للرفض غالباً ليس السعر أو سُعِّرت يدوياً.', 'راجع ملاحظة المراجع بالفاتورة.'],
     SITE_BILL_EMPTY: ['لم تُقرأ بنود من الموقع', 'صفحة الفاتورة لم تعرض بنوداً.', 'افتح الفاتورة بالموقع للتأكد.'],
+    MONITOR_HAS_NO_ITEMS: ['الرصد لم يقرأ بنود الفاتورة', 'لا توجد بنود مخزنة من قراءة الرصد لهذه الفاتورة، فلا يمكن مقارنتها بقائمة 2017.', 'شغّل الرصد لقراءتها ثم أعد المحاولة.'],
     NO_LINES_RECORDED: ['لا بنود مسجلة', 'لا توجد بنود للتسعير ولم تتم المقارنة بالقائمة.', 'أعد التنفيذ بعد تحميل قائمة الأسعار.'],
     UNUSABLE_LINE: ['بند غير صالح', 'كمية أو سعر بند مسجل غير صالح للتسعير الآمن.', 'صحّح البند أو سعّره يدوياً.'],
     NOT_OUTSTANDING: ['لم تعد تحتاج تسعير', 'حالة الفاتورة بالتطبيق لم تعد «تحتاج إعادة تسعير».', '—'],
@@ -223,16 +224,18 @@
   const rsnBadge = k => k ? `<span class="rb-badge" style="--c:${RSK[k] || (/^LEGACY/.test(k) ? '#64748b' : '#dc2626')}" title="${esc((RSN[k] || [])[2] || '')}">${esc(rsnLabel(k))}</span>` : '—';
   const stBadge = s => `<span class="rb-badge" style="--c:${RSC[s || 'NONE'] || '#64748b'}">${esc(RST[s || 'NONE'] || s)}</span>`;
   const legacyReason = j => { const m = String(j.message || ''); if (m.startsWith('⚠')) return 'CHANGED_SINCE_RECORDED'; if (j.status === 'QUEUED') return 'QUEUED'; if (j.status === 'PREVIEWED') return 'READY'; if (j.status === 'DONE') return 'REPRICED';
-    if (/no lines above/.test(m)) return 'LEGACY_NO_LINES'; if (j.status === 'PARTIAL' || /issue/.test(m)) return 'LEGACY_ISSUES'; return 'LEGACY_OTHER'; };
+    if (j.status === 'SKIPPED' && /ALL_OK/.test(m)) return 'ALREADY_AT_NEW_PRICE'; if (/no lines above/.test(m)) return 'LEGACY_NO_LINES'; if (j.status === 'PARTIAL' || /issue/.test(m)) return 'LEGACY_ISSUES'; return 'LEGACY_OTHER'; };
   const reasonOf = j => !j ? 'NONE' : j.reason_code || legacyReason(j);
+  /* a bill whose lines the site already shows at the 2017 price is not "not repriced": it needs no action (the monitor refreshes its state) */
+  const effSt = j => !j ? 'NONE' : j.status === 'SKIPPED' && reasonOf(j) === 'ALREADY_AT_NEW_PRICE' ? 'CONFIRMED' : j.status;
   const money = v => v == null ? '—' : n(v);
   const GAP = 0.5;                                                   // |recorded drop − actual drop| above this is flagged for a look
   const PSORT = { receipt: r => Number(r.receipt_id), decree: r => r.decree_number, submitted: r => r.submitted, v23: r => Number(r.value_2023), v17: r => Number(r.value_2017), rec: r => r.rec,
-    status: r => r.job?.status || 'NONE', reason: r => rsnLabel(r.reason), act: r => r.act, gap: r => r.gap, attempts: r => r.attempts, updated: r => r.updated };
+    status: r => r.st, reason: r => rsnLabel(r.reason), act: r => r.act, gap: r => r.gap, attempts: r => r.attempts, updated: r => r.updated };
   const cmpNull = (a, b) => a == null || a === '' ? (b == null || b === '' ? 0 : 1) : b == null || b === '' ? -1 : null;
   const pBase = () => P.rows.filter(r => (!P.month || r.submitted.startsWith(P.month)) && (!P.q || [r.receipt_id, r.decree_number, r.national_id].some(v => String(v).includes(P.q))));
   const pShown = () => {
-    const f = pBase().filter(r => (!P.status || (P.status === 'STUCK' ? STUCK.includes(r.job?.status) : (r.job?.status || 'NONE') === P.status)) && (!P.reason || r.reason === P.reason) && (!P.variance || (r.gap != null && Math.abs(r.gap) > GAP)));
+    const f = pBase().filter(r => (!P.status || (P.status === 'STUCK' ? STUCK.includes(r.st) : r.st === P.status)) && (!P.reason || r.reason === P.reason) && (!P.variance || (r.gap != null && Math.abs(r.gap) > GAP)));
     const key = PSORT[P.sort] || PSORT.rec, dir = P.asc ? 1 : -1;
     return f.sort((a, b) => { const x = key(a), y = key(b), z = cmpNull(x, y); if (z !== null) return z;
       return (typeof x === 'number' && typeof y === 'number' ? x - y : byText(x, y)) * dir || Number(b.receipt_id) - Number(a.receipt_id); });
@@ -250,10 +253,10 @@
     const last = {}, tries = {}; jobs.forEach(j => { last[j.receipt_id] = j; tries[j.receipt_id] = (tries[j.receipt_id] || 0) + 1; });
     P.rows = bills.map(b => { const job = last[b.receipt_id], rec = Number(b.reduction || 0),
       act = job && job.value_before != null && job.value_after != null && ['DONE', 'PARTIAL', 'PREVIEWED'].includes(job.status) ? Number(job.value_before) - Number(job.value_after) : null;
-      return { ...b, receipt_id: String(b.receipt_id), submitted: String(b.submitted || '').slice(0, 10), job, attempts: tries[b.receipt_id] || 0, rec, act, gap: act == null ? null : act - rec, reason: reasonOf(job), updated: job?.done_at || job?.queued_at || '' }; });
-    const base = pBase(), list = pShown(), run = runs[0], cnt = k => base.filter(r => (r.job?.status || 'NONE') === k).length, stuck = base.filter(r => STUCK.includes(r.job?.status)).length;
+      return { ...b, receipt_id: String(b.receipt_id), submitted: String(b.submitted || '').slice(0, 10), job, attempts: tries[b.receipt_id] || 0, rec, act, gap: act == null ? null : act - rec, reason: reasonOf(job), st: effSt(job), updated: job?.done_at || job?.queued_at || '' }; });
+    const base = pBase(), list = pShown(), run = runs[0], cnt = k => base.filter(r => r.st === k).length, stuck = base.filter(r => STUCK.includes(r.st)).length;
     const ready = cnt('PREVIEWED'), flagged = base.filter(r => String(r.job?.message || '').startsWith('⚠')).length, varN = base.filter(r => r.gap != null && Math.abs(r.gap) > GAP).length;
-    const byReason = {}; base.filter(r => !P.status || (P.status === 'STUCK' ? STUCK.includes(r.job?.status) : (r.job?.status || 'NONE') === P.status)).forEach(r => { byReason[r.reason] = (byReason[r.reason] || 0) + 1; });
+    const byReason = {}; base.filter(r => !P.status || (P.status === 'STUCK' ? STUCK.includes(r.st) : r.st === P.status)).forEach(r => { byReason[r.reason] = (byReason[r.reason] || 0) + 1; });
     P.page = Math.min(P.page, pagesOf(list.length, S.size) - 1);
     const sumAct = list.reduce((s, r) => s + (r.act || 0), 0), sumRec = list.filter(r => r.act != null).reduce((s, r) => s + r.rec, 0);
     return `<div class="rb-panel"><div class="rb-tools"><select data-p="account">${opts({ new: 'الحساب الجديد', old: 'الحساب القديم' }, P.account)}</select>
@@ -261,14 +264,14 @@
       <select data-p="reason"><option value="">كل الأسباب</option>${Object.keys(byReason).sort((a, b) => byReason[b] - byReason[a]).map(k => `<option value="${esc(k)}" ${P.reason === k ? 'selected' : ''}>${esc(rsnLabel(k))} (${n(byReason[k])})</option>`).join('')}</select>
       <label><input type="checkbox" data-pv ${P.variance ? 'checked' : ''}> فرق بين المسجل والفعلي فقط (${n(varN)})</label></div>
       <div class="rb-tools" style="margin:8px 0">${chip('data-pst', '', 'الكل', base.length, !P.status, '#1e40af')}${chip('data-pst', 'STUCK', 'العالقة (لم تكتمل)', stuck, P.status === 'STUCK', '#dc2626')}
-        ${['NONE', 'QUEUED', 'PREVIEWED', 'DONE', 'PARTIAL', 'SKIPPED', 'FAILED', 'CHECK'].map(k => chip('data-pst', k, RST[k], cnt(k), P.status === k, RSC[k])).join('')}</div>
+        ${['NONE', 'QUEUED', 'PREVIEWED', 'DONE', 'CONFIRMED', 'PARTIAL', 'SKIPPED', 'FAILED', 'CHECK'].map(k => chip('data-pst', k, RST[k], cnt(k), P.status === k, RSC[k])).join('')}</div>
       <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد كل النتائج (${n(list.length)})</button><button data-rp="ready">تحديد الجاهزة (${n(ready)})</button><button data-rp="flagged">تحديد المُعلَّمة ⚠ (${n(flagged)})</button><button data-rp="stuck">تحديد العالقة (${n(stuck)})</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">تنفيذ التسعير مباشرة</button><button data-rp="refresh">تحديث</button><button data-rp="exportview">تصدير القائمة الحالية</button><button data-rp="export">تصدير سجل التسعير</button></div>
       <div class="rb-note">«تنفيذ التسعير مباشرة»: يفحص كل فاتورة على الموقع أولاً؛ إن كانت كما سجلها التطبيق تُسعَّر فوراً، وإن اختلف أي بند <b>لا يُعدَّل شيء فيها</b> وتُعلَّم ⚠ مع حالتها الفعلية. الفواتير العالقة: اضغط رقم الفاتورة (أو 🔍) لترى سبب تعثرها، وكل محاولة عليها، وبنودها كما قرأها التطبيق من الموقع. «تحديد العالقة» ثم «تنفيذ» يعيد المحاولة ويُسجِّل السبب الفعلي. · في النتائج: مجموع الانخفاض الفعلي ${n(sumAct)} مقابل المسجل ${n(sumRec)} للفواتير المقروءة.</div>
       ${run ? `<div class="rb-note">آخر تشغيل #${run.id} (${run.mode}): ${run.status} · ${run.processed}/${run.total} ${esc(run.error || '')} · <a href="#" data-gohist="${run.id}">فتح هذا التشغيل في السجل</a></div>` : ''}
       ${tbl(['', thS('الفاتورة', 'receipt'), thS('القرار', 'decree'), thS('تاريخ التقديم', 'submitted'), thS('قبل', 'v23'), thS('بعد', 'v17'), thS('الفرق المسجل', 'rec'), thS('الحالة', 'status'), thS('السبب', 'reason'),
         'القيمة بالموقع قبل ← بعد', thS('الانخفاض الفعلي', 'act'), thS('فرق عن المسجل', 'gap'), thS('محاولات', 'attempts'), thS('آخر تحديث', 'updated'), ''], slicePage(list, P.page, S.size).map(r => { const j = r.job || {};
         return tr([`<input type="checkbox" data-rpick="${esc(r.receipt_id)}" ${P.picked.has(r.receipt_id) ? 'checked' : ''}>`, `<a href="#" data-inv="${esc(r.receipt_id)}">${esc(r.receipt_id)}</a>`, esc(r.decree_number), esc(r.submitted), n(r.value_2023), n(r.value_2017), n(r.rec),
-          stBadge(j.status), rsnBadge(r.reason), j.value_before == null ? '—' : `${money(j.value_before)} ← ${money(j.value_after)}`, r.act == null ? '—' : n(r.act),
+          stBadge(r.st), rsnBadge(r.reason), j.value_before == null ? '—' : `${money(j.value_before)} ← ${money(j.value_after)}`, r.act == null ? '—' : n(r.act),
           r.gap == null ? '—' : `<span style="color:${Math.abs(r.gap) > GAP ? '#b45309' : '#64748b'}">${n(r.gap)}</span>`, n(r.attempts), r.updated ? esc(new Date(r.updated).toLocaleString('en-GB')) : '—', `<button data-inv="${esc(r.receipt_id)}" title="فحص الفاتورة">🔍</button>`]); }))}
       ${pagerHtml('rp', P.page, list.length)}</div>
       <div class="rb-panel"><h3>الانخفاض حسب فترة تقديم الفاتورة</h3><select data-p="grain">${opts({ day: 'يوم', week: 'أسبوع', month: 'شهر', quarter: 'ربع سنة', year: 'سنة' }, P.grain)}</select>
@@ -286,7 +289,7 @@
       if (!f.length) alert('لا توجد فواتير مُعلَّمة ⚠ في النتائج.');
     }
     else if (act === 'stuck') {
-      const f = pShown().filter(r => STUCK.includes(r.job?.status)); f.forEach(r => P.picked.add(r.receipt_id));
+      const f = pShown().filter(r => STUCK.includes(r.st)); f.forEach(r => P.picked.add(r.receipt_id));
       if (!f.length) alert('لا توجد فواتير عالقة في النتائج.');
     }
     else if (act === 'ready') {
@@ -296,7 +299,7 @@
     else if (act === 'none') P.picked.clear();
     else if (act === 'export') return save(await every('rbrm_reprice_report?select=*&order=bill_id,line_no'), 'repricing_record.xlsx');
     else if (act === 'exportview') return save(pShown().map(r => ({ receipt_id: r.receipt_id, decree_number: r.decree_number, national_id: r.national_id, submitted: r.submitted, value_2023: r.value_2023, value_2017: r.value_2017, recorded_drop: r.rec,
-      status: RST[r.job?.status || 'NONE'], reason: rsnLabel(r.reason), reason_code: r.reason, site_value_before: r.job?.value_before, site_value_after: r.job?.value_after, actual_drop: r.act, gap: r.gap, attempts: r.attempts, updated: r.updated, message: r.job?.message })), 'repricing_list.xlsx');
+      status: RST[r.st], reason: rsnLabel(r.reason), reason_code: r.reason, site_value_before: r.job?.value_before, site_value_after: r.job?.value_after, actual_drop: r.act, gap: r.gap, attempts: r.attempts, updated: r.updated, message: r.job?.message })), 'repricing_list.xlsx');
     else if (act === 'preview' || act === 'apply') {
       const byId = new Map(P.rows.map(r => [r.receipt_id, r]));
       const ids = [...P.picked].filter(id => { const r = byId.get(id); return r && (act === 'preview' ? true : r.job?.status !== 'DONE'); });
@@ -334,28 +337,45 @@
   const PHASE = { preview: 'معاينة', apply: 'تنفيذ', diagnose: 'تشخيص (قراءة الموقع)' };
   const linesTbl = ls => tbl(['#', 'الخدمة (التطبيق)', 'اسم البند بالموقع', 'الكود', 'التاريخ', 'الكمية', 'قبل', 'بعد', 'الفرق', 'الحالة', 'تفصيل'], ls.map(l => tr([n(l.line_no), esc(l.item_name), esc(l.site_item_name), esc(l.item_code), day(l.dispensing_date), n(l.qty), money(l.cost_before), money(l.cost_after),
     l.cost_before == null || l.cost_after == null ? '—' : n(l.cost_before - l.cost_after), lsBadge(l.status), esc(l.detail)])));
+  /* the monitor's stored reading of the bill, judged against the 2017 list exactly as the monitor does (names are Arabic; a name claimed by two codes is left out) */
+  const cnorm = t => String(t || '').normalize('NFKC').replace(/^[^:：]{2,30}[:：]\s*/, '').replace(/[\u064B-\u0652\u0670\u0640]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/\s+/g, ' ').trim().toLowerCase();
+  function monitorView(items, cat) {
+    const by = new Map(); cat.forEach(c => { const k = cnorm(c.name_ar); by.set(k, (by.get(k) || new Map()).set(c.service_code, c)); });
+    const rows = items.map(i => { const qty = Number(i.Quantity) || 1, total = Number(i.Price) || 0, unit = total / qty, ent = by.get(cnorm(i.Item_Name)), e = ent && ent.size === 1 ? [...ent.values()][0] : null;
+      return { name: i.Item_Name, qty, total, unit, list: e ? Number(e.price_2017) : null, verdict: !e ? 'NOT_IN_2017_LIST' : unit > Number(e.price_2017) + 0.05 / qty ? 'ABOVE_2017_LIST' : 'AT_OR_BELOW_2017_LIST' }; });
+    return { rows, above: rows.filter(r => r.verdict === 'ABOVE_2017_LIST'), missing: rows.filter(r => r.verdict === 'NOT_IN_2017_LIST') };
+  }
+  function monitorNote(m, chk, att) {
+    if (!m.rows.length) return '<div class="rb-note">لا توجد بنود مخزنة من قراءة الرصد لهذه الفاتورة.</div>';
+    const when = chk ? chk.toLocaleString('en-GB') : 'غير معروف', stale = chk && att && chk < att;
+    if (m.above.length) return `<div class="rb-note" style="border-color:#dc2626">${stale ? 'قراءة الرصد (' + when + ') أقدم من آخر محاولة، وفيها' : 'الرصد قرأ الفاتورة (' + when + ') وما زال فيها'} <b>${n(m.above.length)}</b> بند أعلى من قائمة 2017 (الصفوف الحمراء).${stale ? ' شغّل الرصد ليعيد قراءتها بعد التسعير.' : ' هذه هي البنود التي تُبقيها «تحتاج إعادة تسعير»؛ إن لم تكن ضمن بنود التسعير المسجلة فهي فجوة رصد.'}</div>`;
+    return `<div class="rb-note" style="border-color:#16a34a">آخر قراءة للرصد (${when}): لا يوجد بند أعلى من قائمة 2017${m.missing.length ? '، و' + n(m.missing.length) + ' بند خارج القائمة' : ''}.${stale ? ' هذه القراءة أقدم من آخر محاولة، وسيحدّث الرصد حالة الفاتورة عند تشغيله التالي.' : ''}</div>`;
+  }
   async function investigate(rid) {
     const key = encodeURIComponent(rid);
     const safe = p => get(p).catch(() => []);
-    const [[b], recLines, att, plines, ev, fix] = await Promise.all([get(`rbrm_bills?receipt_id=eq.${key}`), safe(`rbrm_lines?receipt_id=eq.${key}&order=line_no`),
+    const [[b], recLines, att, plines, ev, fix, cat] = await Promise.all([get(`rbrm_bills?receipt_id=eq.${key}`), safe(`rbrm_lines?receipt_id=eq.${key}&order=line_no`),
       get(`rbrm_reprice_attempts?receipt_id=eq.${key}&order=id.desc`).catch(() => get(`rbrm_reprice_bills?select=*&receipt_id=eq.${key}&order=id.desc`)),
-      safe(`rbrm_reprice_lines?receipt_id=eq.${key}&order=bill_id.desc,phase,line_no&limit=2000`), safe(`rbrm_events?receipt_id=eq.${key}&order=at.desc`), safe(`rbrm_fix_log?receipt_id=eq.${key}&order=id.desc`)]);
+      safe(`rbrm_reprice_lines?receipt_id=eq.${key}&order=bill_id.desc,phase,line_no&limit=2000`), safe(`rbrm_events?receipt_id=eq.${key}&order=at.desc`), safe(`rbrm_fix_log?receipt_id=eq.${key}&order=id.desc`), safe('rbrm_catalog?select=service_code,name_ar,price_2017&order=service_code&limit=1000')]);
     if (!b) return alert('الفاتورة غير موجودة في جدول الفواتير');
     const s = b.site || {}, h = s.header || {}, last = att[0], code = reasonOf(last), info = RSN[code] || [code, '', ''], det = last?.reason_detail || {};
     const rec = Number(b.reduction || 0), act = last && last.value_before != null && last.value_after != null ? Number(last.value_before) - Number(last.value_after) : null;
+    const monitor = monitorView(s.items || [], cat), lastAt = last ? new Date(last.done_at || last.preview_at || last.queued_at) : null, chkAt = b.checked_at ? new Date(b.checked_at) : null;
     const byBill = {}; plines.forEach(l => (byBill[l.bill_id] = byBill[l.bill_id] || []).push(l));
     const account = (s.account || 'new') === 'old' ? 'old' : 'new';
     const d = document.createElement('div'); d.className = 'rb-draw';
     d.innerHTML = `<div><div class="rb-tools"><button data-close>إغلاق ✕</button><button data-copy>نسخ رقم الفاتورة</button>${b.state === 'OUTSTANDING' ? '<button data-retry>إعادة المحاولة الآن (تنفيذ مباشر)</button>' : ''}<button data-xl>تصدير تقرير هذه الفاتورة</button></div>
-      <h2>فاتورة ${esc(b.receipt_id)} ${badge(b.state)} ${last ? stBadge(last.status) : stBadge('NONE')}</h2>
+      <h2>فاتورة ${esc(b.receipt_id)} ${badge(b.state)} ${last ? stBadge(effSt(last)) : stBadge('NONE')}</h2>
       <div class="rb-panel rb-diag" style="border-right:5px solid ${RSK[code] || (/^LEGACY/.test(code) ? '#64748b' : '#dc2626')}"><h3>التشخيص: ${esc(info[0])}</h3><p>${esc(info[1])}</p><p><b>المطلوب:</b> ${esc(info[2])}</p>
-        ${last ? kv({ 'الحالة': RST[last.status] || last.status, 'كود السبب': last.reason_code || '(محاولة قديمة بلا كود)', 'الانخفاض المسجل': n(rec), 'الانخفاض الفعلي بالموقع': act == null ? '—' : n(act), 'الفرق': act == null ? '—' : n(act - rec), 'رسالة آخر محاولة': last.message }) : '<p>لم تُجرَ أي محاولة على هذه الفاتورة.</p>'}
+        ${last ? kv({ 'الحالة': RST[effSt(last)] || last.status, 'كود السبب': last.reason_code || '(محاولة قديمة بلا كود)', 'الانخفاض المسجل': n(rec), 'الانخفاض الفعلي بالموقع': act == null ? '—' : n(act), 'الفرق': act == null ? '—' : n(act - rec), 'رسالة آخر محاولة': last.message }) : '<p>لم تُجرَ أي محاولة على هذه الفاتورة.</p>'}
         ${det.lines ? `<div class="rb-note">نتائج البنود: ${Object.entries(det.lines).map(([k, v]) => `${esc((LS[k] || [k])[0])}: ${n(v)}`).join(' · ')}</div>` : ''}</div>
       <div class="rb-panel"><h3>البيانات</h3>${kv({ 'القرار': b.decree_number, 'الرقم القومي': b.national_id, 'الحساب': account === 'old' ? 'القديم' : 'الجديد', 'تاريخ التقديم': day(s.registered_at), 'حالة الموقع': s.status_text, 'رقم المطالبة': s.claim_no, 'قيمة القرار': h.decree_value,
         'قبل (مسجل)': n(b.value_2023), 'بعد (2017)': n(b.value_2017), 'عدد بنود التسعير': b.lines_count, 'آخر فحص': b.checked_at ? new Date(b.checked_at).toLocaleString('en-GB') : '—' })}</div>
-      <div class="rb-panel"><h3>محاولات التسعير (${n(att.length)})</h3>${tbl(['#', 'تشغيل', 'النوع', 'الحالة', 'السبب', 'قبل ← بعد (بالموقع)', 'الانخفاض الفعلي', 'بنود سُعِّرت / مشاكل', 'رسالة', 'الوقت'], att.map(a => tr([n(a.id), a.run_id ? `<a href="#" data-gohist="${a.run_id}">#${a.run_id}</a>` : '—', esc(a.run_mode || ''), stBadge(a.status), rsnBadge(reasonOf(a)), a.value_before == null ? '—' : `${money(a.value_before)} ← ${money(a.value_after)}`,
-        a.value_before == null || a.value_after == null ? '—' : n(a.value_before - a.value_after), `${n(a.lines_repriced)} / ${n(a.lines_issues)}`, esc(a.message), esc(new Date(a.done_at || a.preview_at || a.queued_at).toLocaleString('en-GB'))])))}</div>
-      <div class="rb-panel"><h3>بنود كل محاولة كما قرأها التطبيق من الموقع</h3>${att.length ? att.map((a, i) => `<details ${i === 0 ? 'open' : ''}><summary>محاولة #${a.id} · ${RST[a.status] || a.status} · ${esc(rsnLabel(reasonOf(a)))}</summary>${(byBill[a.id] || []).length ? [...new Set(byBill[a.id].map(l => l.phase))].map(ph => `<b>${PHASE[ph] || ph}</b>${linesTbl(byBill[a.id].filter(l => l.phase === ph))}`).join('') : '<div class="rb-note">لا توجد بنود محفوظة لهذه المحاولة.</div>'}</details>`).join('') : '—'}</div>
+      <div class="rb-panel"><h3>قراءة الرصد مقارنةً بقائمة 2017 (هي ما يُبقي الفاتورة «تحتاج إعادة تسعير»)</h3>${monitorNote(monitor, chkAt, lastAt)}
+        ${tbl(['الخدمة', 'الكمية', 'إجمالي السطر', 'سعر الوحدة', 'سعر 2017', 'الحكم'], monitor.rows.map(x => tr([esc(x.name), n(x.qty), n(x.total), n(x.unit), x.list == null ? '—' : n(x.list), `<span class="rb-badge" style="--c:${VERDICT[x.verdict][1]}">${VERDICT[x.verdict][0]}</span>`], x.verdict === 'ABOVE_2017_LIST' ? 'style="background:#fef2f2"' : '')))}</div>
+      <div class="rb-panel"><h3>محاولات التسعير (${n(att.length)})</h3>${tbl(['#', 'تشغيل', 'النوع', 'الحالة', 'السبب', 'قبل ← بعد (بالموقع)', 'الانخفاض الفعلي', 'بنود', 'رسالة', 'الوقت'], att.map(a => tr([n(a.id), a.run_id ? `<a href="#" data-gohist="${a.run_id}">#${a.run_id}</a>` : '—', esc(a.run_mode || ''), stBadge(effSt(a)), rsnBadge(reasonOf(a)), a.value_before == null ? '—' : `${money(a.value_before)} ← ${money(a.value_after)}`,
+        a.value_before == null || a.value_after == null ? '—' : n(a.value_before - a.value_after), `سُعِّر ${n(a.lines_repriced)} · مشاكل ${n(a.lines_issues)}`, esc(a.message), esc(new Date(a.done_at || a.preview_at || a.queued_at).toLocaleString('en-GB'))])))}</div>
+      <div class="rb-panel"><h3>بنود كل محاولة كما قرأها التطبيق من الموقع</h3>${att.length ? att.map((a, i) => `<details ${i === 0 ? 'open' : ''}><summary>محاولة #${a.id} · ${RST[effSt(a)] || a.status} · ${esc(rsnLabel(reasonOf(a)))}</summary>${(byBill[a.id] || []).length ? [...new Set(byBill[a.id].map(l => l.phase))].map(ph => `<b>${PHASE[ph] || ph}</b>${linesTbl(byBill[a.id].filter(l => l.phase === ph))}`).join('') : '<div class="rb-note">لا توجد بنود محفوظة لهذه المحاولة.</div>'}</details>`).join('') : '—'}</div>
       <div class="rb-panel"><h3>البنود التي سجلها التطبيق للتسعير</h3>${tbl(['التاريخ', 'الخدمة', 'الكود', 'الكمية', 'سعر 2023', 'سعر 2017', 'الفرق'], recLines.map(l => tr([day(l.dispensing_date), esc(l.item_name), esc(l.service_code), n(l.qty), n(l.unit_2023), n(l.price_2017), n(l.qty * Math.max(0, l.unit_2023 - l.price_2017))])))}</div>
       <div class="rb-panel"><h3>ملاحظات المراجعين (الأحدث أولاً)</h3>${(s.notes || (b.latest_note ? [b.latest_note] : [])).slice().reverse().map(t => `<div class="rb-note">${esc(t)}</div>`).join('') || 'لم تقرأ بعد'}</div>
       <div class="rb-panel"><h3>كل بنود الفاتورة كما قرأها الرصد من الموقع</h3>${tbl(['الخدمة', 'الكمية', 'الوحدة', 'إجمالي السطر', 'تاريخ الصرف', 'ملاحظات'], (s.items || []).map(i => tr([i.Item_Name, i.Quantity, i.Unit, n(i.Price), i.Dispensing_Date, i.Notes].map(esc))))}</div>
@@ -402,8 +422,8 @@
         <input data-hv="run" type="number" placeholder="رقم التشغيل" value="${esc(HV.run)}" style="width:110px"><label>من <input type="date" data-hv="from" value="${HV.from}"></label><label>إلى <input type="date" data-hv="to" value="${HV.to}"></label>
         ${hvSel('sort', HSORTS, HV.sort, 'ترتيب')}<button data-hv-dir>${HV.asc ? '▲ تصاعدي' : '▼ تنازلي'}</button><button data-hv-clear>مسح الفلاتر</button><button data-hv-export>تصدير النتائج</button></div>
       ${tbl([thH('#', 'id'), thH('الفاتورة', 'receipt_id'), 'القرار', thH('تاريخ التقديم', 'submitted_at'), 'تشغيل', 'النوع', thH('الحالة', 'status'), thH('السبب', 'reason_code'), thH('قبل', 'value_before'), 'بعد', thH('الانخفاض الفعلي', 'actual_drop'), thH('المسجل', 'recorded_drop'), 'بنود', 'رسالة', thH('الوقت', 'done_at'), ''],
-        HV.rows.map(x => tr([n(x.id), `<a href="#" data-inv="${esc(x.receipt_id)}">${esc(x.receipt_id)}</a>`, esc(x.decree_number), day(x.submitted_at), x.run_id ? `<a href="#" data-hrun="${x.run_id}">#${x.run_id}</a>` : '—', esc(x.run_mode === 'apply' ? 'تنفيذ' : x.run_mode === 'preview' ? 'معاينة' : ''), stBadge(x.status), rsnBadge(reasonOf(x)),
-          money(x.value_before), money(x.value_after), money(x.actual_drop), money(x.recorded_drop), `${n(x.lines_repriced)}/${n(x.lines_issues)}`, esc(String(x.message || '').slice(0, 140)), esc(new Date(x.done_at || x.preview_at || x.queued_at).toLocaleString('en-GB')), `<button data-inv="${esc(x.receipt_id)}">🔍</button>`])))}
+        HV.rows.map(x => tr([n(x.id), `<a href="#" data-inv="${esc(x.receipt_id)}">${esc(x.receipt_id)}</a>`, esc(x.decree_number), day(x.submitted_at), x.run_id ? `<a href="#" data-hrun="${x.run_id}">#${x.run_id}</a>` : '—', esc(x.run_mode === 'apply' ? 'تنفيذ' : x.run_mode === 'preview' ? 'معاينة' : ''), stBadge(effSt(x)), rsnBadge(reasonOf(x)),
+          money(x.value_before), money(x.value_after), money(x.actual_drop), money(x.recorded_drop), `سُعِّر ${n(x.lines_repriced)} · مشاكل ${n(x.lines_issues)}`, esc(String(x.message || '').slice(0, 140)), esc(new Date(x.done_at || x.preview_at || x.queued_at).toLocaleString('en-GB')), `<button data-inv="${esc(x.receipt_id)}">🔍</button>`])))}
       ${pagerHtml('hv', HV.page, HV.total)}</div>
       <div class="rb-panel"><h3>آخر التشغيلات</h3>${tbl(['#', 'النوع', 'الحساب', 'الحالة', 'تقدم', 'نتائج', 'طلب بواسطة', 'وقت الطلب', 'خطأ', ''], HV.runs.map(r => tr([n(r.id), r.mode === 'apply' ? 'تنفيذ' : 'معاينة', r.account === 'old' ? 'القديم' : 'الجديد', RUNS[r.status] || esc(r.status), `${n(r.processed)} / ${n(r.total)}`,
         esc(Object.entries(r.stats || {}).map(([k, v]) => `${RST[k] || k}: ${n(v)}`).join(' · ')), esc(r.requested_by), esc(new Date(r.requested_at).toLocaleString('en-GB')), esc(r.error), `<button data-hrun="${r.id}">سجلها</button>`])))}</div>`;
