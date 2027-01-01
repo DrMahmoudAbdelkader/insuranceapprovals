@@ -201,10 +201,11 @@
       api('rpc/rbrm_reprice_period', { method: 'POST', body: JSON.stringify({ p_grain: P.grain, p_account: P.account }) }).then(r => r.json())]);
     const last = {}; jobs.forEach(j => { last[j.receipt_id] = j; });
     P.rows = bills.map(b => ({ ...b, receipt_id: String(b.receipt_id), submitted: String(b.submitted || '').slice(0, 10), job: last[b.receipt_id] }));
-    const list = pShown(), run = runs[0]; P.page = Math.min(P.page, pagesOf(list.length, S.size) - 1);
+    const list = pShown(), run = runs[0], cnt = k => list.filter(r => (r.job?.status || 'NONE') === k).length, ready = cnt('PREVIEWED'), flagged = list.filter(r => String(r.job?.message || '').startsWith('⚠')).length; P.page = Math.min(P.page, pagesOf(list.length, S.size) - 1);
     return `<div class="rb-panel"><div class="rb-tools"><select data-p="account">${opts({ new: 'الحساب الجديد', old: 'الحساب القديم' }, P.account)}</select>
       <label>شهر التقديم <input type="month" data-p="month" value="${P.month}"></label><input data-p="q" placeholder="فاتورة / قرار / رقم قومي" value="${esc(P.q === '' ? '' : P.q)}"></div>
-      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد كل النتائج (${n(list.length)})</button><button data-rp="ready">تحديد الجاهزة للتنفيذ</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">2) تنفيذ التسعير</button><button data-rp="refresh">تحديث</button><button data-rp="export">تصدير سجل التسعير</button></div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد كل النتائج (${n(list.length)})</button><button data-rp="ready">تحديد الجاهزة (${n(ready)})</button><button data-rp="flagged">تحديد المُعلَّمة ⚠ (${n(flagged)})</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">تنفيذ التسعير مباشرة</button><button data-rp="refresh">تحديث</button><button data-rp="export">تصدير سجل التسعير</button></div>
+      <div class="rb-note">«تنفيذ التسعير مباشرة»: يفحص كل فاتورة على الموقع أولاً؛ إن كانت كما سجلها التطبيق تُسعَّر فوراً، وإن اختلف أي بند <b>لا يُعدَّل شيء فيها</b> وتُعلَّم ⚠ مع معاينتها الفعلية (تظهر في الملاحظة وفي سجل البنود) لتراجعها ثم تنفذها بعد ذلك (تحديد المُعلَّمة ← تنفيذ). «معاينة» اختيارية. · في النتائج: لم تُعاين ${n(cnt('NONE'))} · في الانتظار ${n(cnt('QUEUED'))} · جاهزة ${n(ready)} · مُعلَّمة ⚠ ${n(flagged)} · تم ${n(cnt('DONE'))} · جزئي ${n(cnt('PARTIAL'))} · فشل ${n(cnt('FAILED') + cnt('CHECK'))}</div>
       ${run ? `<div class="rb-note">آخر تشغيل #${run.id} (${run.mode}): ${run.status} · ${run.processed}/${run.total} ${esc(run.error || '')}</div>` : ''}
       ${tbl(['', 'الفاتورة', 'القرار', 'تاريخ التقديم', 'قبل', 'بعد', 'الفرق', 'الحالة', 'القيمة بالموقع قبل ← بعد', 'ملاحظة'], slicePage(list, P.page, S.size).map(r => { const j = r.job || {}; return tr([`<input type="checkbox" data-rpick="${esc(r.receipt_id)}" ${P.picked.has(r.receipt_id) ? 'checked' : ''}>`, esc(r.receipt_id), esc(r.decree_number), esc(r.submitted), n(r.value_2023), n(r.value_2017), n(r.reduction), esc(RST[j.status] || '—'), j.value_before == null ? '—' : `${money(j.value_before)} ← ${money(j.value_after)}`, esc(j.message || '')]); }))}
       ${pagerHtml('rp', P.page, list.length)}</div>
@@ -214,15 +215,22 @@
   const pRedraw = () => repriceHtml().then(h => { if (S.tab === 'reprice') $('rbBody').innerHTML = h; }).catch(fail);
   async function pAction(act) {
     if (act === 'all') pShown().forEach(r => P.picked.add(r.receipt_id));              // every result, on every page: no 500 limit
-    else if (act === 'ready') pShown().filter(r => r.job?.status === 'PREVIEWED').forEach(r => P.picked.add(r.receipt_id));
+    else if (act === 'flagged') {
+      const f = pShown().filter(r => String(r.job?.message || '').startsWith('⚠')); f.forEach(r => P.picked.add(r.receipt_id));
+      if (!f.length) alert('لا توجد فواتير مُعلَّمة ⚠ في النتائج.');
+    }
+    else if (act === 'ready') {
+      const ready = pShown().filter(r => r.job?.status === 'PREVIEWED'); ready.forEach(r => P.picked.add(r.receipt_id));
+      if (!ready.length) alert('لا توجد فواتير جاهزة للتنفيذ بعد: لم تتم معاينة أي فاتورة (أو المعاينة لم تكتمل).\nحدد الفواتير واضغط «1) معاينة» أولاً، وانتظر اكتمال التشغيل ثم اضغط هذا الزر.');
+    }
     else if (act === 'none') P.picked.clear();
     else if (act === 'export') return save(await every('rbrm_reprice_report?select=*&order=bill_id,line_no'), 'repricing_record.xlsx');
     else if (act === 'preview' || act === 'apply') {
       const byId = new Map(P.rows.map(r => [r.receipt_id, r]));
-      const ids = [...P.picked].filter(id => { const r = byId.get(id); return r && (act === 'preview' || r.job?.status === 'PREVIEWED'); });
-      if (!ids.length) return alert(act === 'apply' ? 'حدد فواتير «جاهزة للتنفيذ»' : 'حدد فواتير');
+      const ids = [...P.picked].filter(id => { const r = byId.get(id); return r && (act === 'preview' ? true : r.job?.status !== 'DONE'); });
+      if (!ids.length) return alert(act === 'apply' ? 'حدد فواتير لم يتم تسعيرها بعد' : 'حدد فواتير');
       if (ids.length > REPRICE_MAX) return alert(`بحد أقصى ${n(REPRICE_MAX)} فاتورة في المرة`);
-      if (act === 'apply' && !confirm(`تعديل أسعار ${n(ids.length)} فاتورة على موقع SMC؟`)) return;
+      if (act === 'apply' && !confirm(`تسعير ${n(ids.length)} فاتورة على موقع SMC مباشرة؟\nكل فاتورة تُفحص أولاً: التي تختلف عما سجله التطبيق لن تُعدَّل وتُعلَّم ⚠ لمراجعتها.`)) return;
       if (act === 'preview' && ids.length > 500 && !confirm(`معاينة ${n(ids.length)} فاتورة؟ (لا تغير شيئاً على الموقع)`)) return;
       const res = await fetch(API.replace('rest/v1/', 'functions/v1/trigger-rbrm-reprice'), { method: 'POST', headers: { ...w.getHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: act, account: P.account, receipts: ids }) });
       if (!res.ok) throw new Error(await res.text());
