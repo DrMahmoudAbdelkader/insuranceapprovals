@@ -5,7 +5,7 @@
   const ST = { NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
   const S = { tab: 'overview', page: 0, size: 50, account: '', category: '', state: '', q: '', min: '', sort: 'reduction', asc: false };
   /* paging helpers: ONE row-count choice (S.size, 0 = all) for every list; the choice is remembered in this browser */
-  const SIZES = [25, 50, 100, 250, 500, 1000, 2500, 5000, 0], MAX_PER_RUN = 500;   // MAX_PER_RUN: bills per preview / apply request (the list itself has no limit)
+  const SIZES = [25, 50, 100, 250, 500, 1000, 2500, 5000, 0], MAX_PER_RUN = 500, REPRICE_MAX = 20000;   // MAX_PER_RUN: bills per preview / apply request (the list itself has no limit)
   try { const v = localStorage.getItem('rbSize'); if (v !== null && SIZES.includes(Number(v))) S.size = Number(v); } catch (e) { /* private window */ }
   const sizeLabel = x => x ? Number(x).toLocaleString('en-US') : 'الكل';
   const slicePage = (list, page, size) => size ? list.slice(page * size, (page + 1) * size) : list;
@@ -204,7 +204,7 @@
     const list = pShown(), run = runs[0]; P.page = Math.min(P.page, pagesOf(list.length, S.size) - 1);
     return `<div class="rb-panel"><div class="rb-tools"><select data-p="account">${opts({ new: 'الحساب الجديد', old: 'الحساب القديم' }, P.account)}</select>
       <label>شهر التقديم <input type="month" data-p="month" value="${P.month}"></label><input data-p="q" placeholder="فاتورة / قرار / رقم قومي" value="${esc(P.q === '' ? '' : P.q)}"></div>
-      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد الظاهر (حتى ${MAX_PER_RUN})</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">2) تنفيذ التسعير</button><button data-rp="refresh">تحديث</button><button data-rp="export">تصدير سجل التسعير</button></div>
+      <div class="rb-tools" style="margin:8px 0"><b>المحدد: ${n(P.picked.size)}</b><button data-rp="all">تحديد كل النتائج (${n(list.length)})</button><button data-rp="ready">تحديد الجاهزة للتنفيذ</button><button data-rp="none">إلغاء</button><button data-rp="preview">1) معاينة</button><button data-rp="apply">2) تنفيذ التسعير</button><button data-rp="refresh">تحديث</button><button data-rp="export">تصدير سجل التسعير</button></div>
       ${run ? `<div class="rb-note">آخر تشغيل #${run.id} (${run.mode}): ${run.status} · ${run.processed}/${run.total} ${esc(run.error || '')}</div>` : ''}
       ${tbl(['', 'الفاتورة', 'القرار', 'تاريخ التقديم', 'قبل', 'بعد', 'الفرق', 'الحالة', 'القيمة بالموقع قبل ← بعد', 'ملاحظة'], slicePage(list, P.page, S.size).map(r => { const j = r.job || {}; return tr([`<input type="checkbox" data-rpick="${esc(r.receipt_id)}" ${P.picked.has(r.receipt_id) ? 'checked' : ''}>`, esc(r.receipt_id), esc(r.decree_number), esc(r.submitted), n(r.value_2023), n(r.value_2017), n(r.reduction), esc(RST[j.status] || '—'), j.value_before == null ? '—' : `${money(j.value_before)} ← ${money(j.value_after)}`, esc(j.message || '')]); }))}
       ${pagerHtml('rp', P.page, list.length)}</div>
@@ -213,14 +213,17 @@
   }
   const pRedraw = () => repriceHtml().then(h => { if (S.tab === 'reprice') $('rbBody').innerHTML = h; }).catch(fail);
   async function pAction(act) {
-    if (act === 'all') pShown().slice(0, MAX_PER_RUN).forEach(r => P.picked.add(r.receipt_id));
+    if (act === 'all') pShown().forEach(r => P.picked.add(r.receipt_id));              // every result, on every page: no 500 limit
+    else if (act === 'ready') pShown().filter(r => r.job?.status === 'PREVIEWED').forEach(r => P.picked.add(r.receipt_id));
     else if (act === 'none') P.picked.clear();
     else if (act === 'export') return save(await every('rbrm_reprice_report?select=*&order=bill_id,line_no'), 'repricing_record.xlsx');
     else if (act === 'preview' || act === 'apply') {
-      const ids = [...P.picked].filter(id => { const r = P.rows.find(x => x.receipt_id === id); return r && (act === 'preview' || r.job?.status === 'PREVIEWED'); });
+      const byId = new Map(P.rows.map(r => [r.receipt_id, r]));
+      const ids = [...P.picked].filter(id => { const r = byId.get(id); return r && (act === 'preview' || r.job?.status === 'PREVIEWED'); });
       if (!ids.length) return alert(act === 'apply' ? 'حدد فواتير «جاهزة للتنفيذ»' : 'حدد فواتير');
-      if (ids.length > MAX_PER_RUN) return alert('بحد أقصى 500 فاتورة في المرة');
-      if (act === 'apply' && !confirm(`تعديل أسعار ${ids.length} فاتورة على موقع SMC؟`)) return;
+      if (ids.length > REPRICE_MAX) return alert(`بحد أقصى ${n(REPRICE_MAX)} فاتورة في المرة`);
+      if (act === 'apply' && !confirm(`تعديل أسعار ${n(ids.length)} فاتورة على موقع SMC؟`)) return;
+      if (act === 'preview' && ids.length > 500 && !confirm(`معاينة ${n(ids.length)} فاتورة؟ (لا تغير شيئاً على الموقع)`)) return;
       const res = await fetch(API.replace('rest/v1/', 'functions/v1/trigger-rbrm-reprice'), { method: 'POST', headers: { ...w.getHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: act, account: P.account, receipts: ids }) });
       if (!res.ok) throw new Error(await res.text());
     }
