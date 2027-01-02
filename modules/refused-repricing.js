@@ -2,7 +2,7 @@
 (function (w) {
   'use strict';
   const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'إعادة تسعير الفواتير المرفوضة';
-  const ST = { NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
+  const ST = { ALREADY_COMPLIANT: ['مطابقة لأسعار 2017 (رفض غير صحيح)', '#0d9488'], NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
   const S = { tab: 'overview', page: 0, size: 50, account: '', category: '', state: '', q: '', min: '', sort: 'reduction', asc: false };
   /* paging helpers: ONE row-count choice (S.size, 0 = all) for every list; the choice is remembered in this browser */
   const SIZES = [25, 50, 100, 250, 500, 1000, 2500, 5000, 0], MAX_PER_RUN = 500, REPRICE_MAX = 20000;   // MAX_PER_RUN: bills per preview / apply request (the list itself has no limit)

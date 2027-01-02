@@ -1246,7 +1246,7 @@ if (id === 'hioreview' && window.loadHioReview) window.loadHioReview();
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['hioReview', 'modules/hio_review.js'],
-            ['refusedRepricing',       'modules/refused-repricing.js?v=20261231b'],   // bump ?v= when you rebuild it (row-count selector)
+            ['refusedRepricing',       'modules/refused-repricing.js?v=20270102a'],   // bump ?v= when you rebuild it (row-count selector)
             ['hioSubmit',              'modules/hio_submit.js?v=20261229e'],
         ['hioSubmitted',           'modules/hio_submitted.js?v=20261229a'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
