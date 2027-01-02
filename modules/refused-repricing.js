@@ -1,7 +1,7 @@
 /* Refused bills repricing dashboard. LOADER: window.loadRefusedRepricing(), window.refusedRepricingReady */
 (function (w) {
   'use strict';
-  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'إعادة تسعير الفواتير المرفوضة';
+  const API = 'https://mafonoitqwwztotgigjg.supabase.co/rest/v1/', SEC = 'refusedRepricingSection', ID = 'rbrm', TITLE = 'SMC Refused Bills Tracing';
   const ST = { ALREADY_COMPLIANT: ['مطابقة لأسعار 2017 (رفض غير صحيح)', '#0d9488'], NOT_CHECKED: ['لم يتم التحقق', '#64748b'], OUTSTANDING: ['تحتاج إعادة تسعير', '#dc2626'], REPRICED_AWAITING_RESUBMIT: ['تم التسعير ولم ترسل', '#d97706'], REFUSED_OTHER_REASON: ['مرفوضة لسبب آخر', '#7c3aed'], RESUBMITTED: ['أعيد إرسالها', '#2563eb'], APPROVED: ['معتمدة', '#16a34a'] };
   const S = { tab: 'overview', page: 0, size: 50, account: '', category: '', state: '', q: '', min: '', sort: 'reduction', asc: false };
   /* paging helpers: ONE row-count choice (S.size, 0 = all) for every list; the choice is remembered in this browser */
@@ -450,7 +450,44 @@
       else if (dd.hvExport !== undefined) every(hvPath()).then(rows => save(rows.map(({ preview, ...r }) => ({ ...r, reason_detail: JSON.stringify(r.reason_detail || {}) })), 'repricing_attempts.xlsx')).catch(x2 => alert(x2.message));
     });
   }
+  /* ───── tracing + financials: local and app repricing, one row per bill ───── */
+  const F = { grain: 'month', stage: 'NEEDS_REPRICING', page: 0, q: '' };
+  const SG = { NEEDS_REPRICING: 'مرفوضة وتحتاج إعادة تسعير', REPRICED_STILL_REFUSED: 'سُعِّرت وما زالت مرفوضة للسعر (لم يثبت إعادة إرسالها)', REFUSED_PRICE_AGAIN: 'أعيد إرسالها ثم رُفضت لنفس السبب', REFUSED_OTHER_AFTER_REPRICING: 'سُعِّرت ثم رُفضت لسبب آخر', REFUSED_OTHER: 'مرفوضة لسبب آخر', NOT_SENT: 'معلّقة لم ترسل', UNDER_REVIEW: 'تحت المراجعة', ACCEPTED: 'مقبولة', NOTHING_TO_REPRICE: 'رفض سعري بلا بنود أعلى من لائحة 2017', UNVERIFIED: 'تسعير لم يتم التحقق منه', NOT_READ: 'لم تُقرأ بعد', OTHER: 'حالة أخرى' };
+  const SRC = { LOCAL: 'محلي', APP: 'بالتطبيق', BOTH: 'محلي + تطبيق' };
+  const fPath = () => `rpc/rbrm_trace_list?p_stage=${F.q ? 'ALL' : F.stage}${F.q ? `&or=(receipt_id.eq.${F.q},decree_number.eq.${F.q})` : ''}`;
+  const fRow = r => ({ decree_number: r.decree_number, receipt_id: r.receipt_id, account: r.account, stage: SG[r.stage] || r.stage, code: r.code, submitted: r.submitted, value_now: r.value_now, reduction_local: r.red_local, reduction_app: r.red_app, unverified: r.unverified, category: r.category, note: r.note });
+  async function financeHtml() {
+    const d = await (await api('rpc/rbrm_financials', { method: 'POST', body: JSON.stringify({ p_grain: F.grain }) })).json(), t = d.total || {};
+    const { rows, total } = await fetchPaged(fPath(), S.size, F.page);
+    const cols = ['original_required', 'original_repriced', 'after_value', 'reduction', 'reduction_local', 'reduction_app', 'unverified'];
+    const names = ['أصل قيمة ما يحتاج تسعير', 'أصل قيمة ما سُعِّر', 'القيمة بعد التسعير', 'إجمالي الانخفاض', 'انخفاض محلي', 'انخفاض بالتطبيق', 'لم يتم التحقق منه'];
+    return `<div class="rb-panel">${kv(Object.fromEntries(cols.map((c, i) => [names[i], n(t[c])])))}
+      <small>${n(t.repriced_bills)} فاتورة مسعّرة من ${n(t.bills)}. ${Number(t.no_value) ? `${n(t.no_value)} فاتورة لم تُعرف قيمتها بعد: انخفاضها ${n(t.reduction_no_value)} محسوب في إجمالي الانخفاض وغير داخل في «أصل قيمة ما سُعِّر» و«القيمة بعد التسعير».` : ''} آخر قراءة من الموقع: ${day(d.read_at)}</small>
+      <div class="rb-tools"><button data-fr>تحديث الأرقام</button></div></div>
+      <div class="rb-panel"><h3>حسب فترة تقديم الفاتورة</h3><select data-fg>${opts({ day: 'يوم', week: 'أسبوع', month: 'شهر', quarter: 'ربع سنة', year: 'سنة' }, F.grain)}</select>
+      ${tbl(['الفترة', 'فواتير', 'فواتير مسعّرة', ...names], (d.periods || []).map(p => tr([day(p.period), n(p.bills), n(p.repriced_bills), ...cols.map(c => n(p[c]))])))}</div>
+      <div class="rb-panel"><h3>مصير الفواتير المسعّرة</h3>${tbl(['المرحلة', 'مصدر التسعير', 'فواتير', 'الانخفاض', 'القيمة الحالية'], (d.outcomes || []).map(o => tr([SG[o.stage] || o.stage, SRC[o.source], n(o.bills), n(o.reduction), n(o.value)])))}</div>
+      <div class="rb-panel"><h3>المرفوضات حسب سبب الرفض</h3>${tbl(['السبب', 'فواتير', 'القيمة'], (d.reasons || []).map(r => tr([esc(r.category.replace('Other__', '').replace(/_/g, ' ')), n(r.bills), n(r.value)])))}</div>
+      <div class="rb-panel"><h3>الفواتير حسب المرحلة</h3><div class="rb-tools">${(d.stages || []).map(s => `<button data-fs="${s.stage}" class="${!F.q && F.stage === s.stage ? 'on' : ''}">${SG[s.stage] || s.stage} (${n(s.bills)})</button>`).join('')}</div>
+      <div class="rb-tools" style="margin:8px 0"><input data-fq placeholder="رقم القرار أو الفاتورة" value="${F.q}"><button data-fx>تصدير Excel</button></div>
+      ${tbl(['القرار', 'الفاتورة', 'المرحلة', 'كود الحالة', 'القيمة الحالية', 'انخفاض محلي', 'انخفاض بالتطبيق', 'آخر ملاحظة'], rows.map(r => tr([esc(r.decree_number), esc(r.receipt_id), SG[r.stage] || r.stage, esc(r.code), n(r.value_now), n(r.red_local), n(r.red_app), esc(r.note)])))}
+      <div class="rb-tools"><button data-fp="-1" ${F.page ? '' : 'disabled'}>السابق</button><span>${n(total)} نتيجة · صفحة ${F.page + 1}</span><button data-fp="1" ${hasNext(F.page, S.size, total) ? '' : 'disabled'}>التالي</button></div></div>`;
+  }
+  const fRedraw = () => financeHtml().then(h => { if (S.tab === 'finance') $('rbBody').innerHTML = h; }).catch(fail);
+  function fClick(e) {
+    const x = e.target.dataset;
+    if (x.fs) { F.stage = x.fs; F.page = 0; F.q = ''; fRedraw(); }
+    else if (x.fp) { F.page += Number(x.fp); fRedraw(); }
+    else if (x.fr !== undefined) { e.target.disabled = true; api('rpc/rbrm_refresh', { method: 'POST', body: '{}' }).then(fRedraw).catch(fail); }
+    else if (x.fx !== undefined) every(fPath()).then(l => save(l.map(fRow), `refused_trace_${F.q || F.stage}.xlsx`)).catch(fail);
+  }
+  function fChange(e) {
+    const x = e.target.dataset;
+    if (x.fg !== undefined) { F.grain = e.target.value; fRedraw(); }
+    else if (x.fq !== undefined) { F.q = e.target.value.replace(/\D/g, ''); F.page = 0; fRedraw(); }
+  }
   const VIEWS = {
+    finance: financeHtml,
     reprice: repriceHtml,
     async history() { if (HV.src === 'old') { H.page = 0; H.rows = await every('rbrm_fix_log?select=*&order=id.desc'); return srcBar() + historyHtml(); } await hvLoad(); return hvHtml(); },
     async old() { await loadOld('old'); watchRun(); return oldHtml(); },
@@ -582,7 +619,7 @@
     <select id="rbType"><option value="">نوع الرفض…</option><optgroup label="الحساب الجديد">${Object.entries(NT).map(([k, v]) => `<option value="new:${k}" ${S.category === k ? 'selected' : ''}>${v}</option>`).join('')}</optgroup><optgroup label="الحساب القديم">${Object.entries(OT).map(([k, v]) => `<option value="old:${k}">${v}</option>`).join('')}</optgroup></select>
     <label title="عدد الصفوف المعروضة في القوائم">عدد الصفوف <select id="rbSize">${SIZES.map(x => `<option value="${x}" ${x === S.size ? 'selected' : ''}>${sizeLabel(x)}</option>`).join('')}</select></label>
     <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button><button id="rbX3" title="الفواتير المحددة، أو كل نتائج التبويب المفتوح">Excel للإرسال (المعروض)</button>' : ''}</div>
-    <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reprice: 'إعادة التسعير', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
+    <div class="rb-tabs" id="rbTabs">${Object.entries({ finance: 'التتبع المالي', overview: 'نظرة عامة', reprice: 'إعادة التسعير', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     const openType = async (a, t) => { await loadOld(a); O.type = t; set({ tab: a, category: '' }); };
     sec.firstChild.onclick = e => {
@@ -605,6 +642,7 @@
     if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); $('rbX3').onclick = () => exportSubmission().catch(e => alert(e.message)); }
     sec.firstChild.addEventListener('change', e => { const k = e.target.dataset.of; if (S.tab !== 'history' || !k) return; H[k === 'hsort' ? 'sort' : 'status'] = e.target.value || (k === 'hsort' ? 'new' : ''); H.page = 0; $('rbBody').innerHTML = historyHtml(); });
     sec.firstChild.addEventListener('click', e => { if (e.target.dataset.hexport !== undefined) save(historyRows().map(x => ({ receipt_id: x.receipt_id, decree_number: x.decree_number, action: x.action, status: x.status, value_before: x.value_before, value_after: x.value_after, queued_at: x.queued_at, done_at: x.done_at, message: x.message, changes: (x.changes || []).map(c => `${c.Action} ${c.Item}: ${c.Before} => ${c.After}`).join(' | ') })), 'refused_bills_fix_history.xlsx'); });
+    sec.firstChild.addEventListener('change', fChange); sec.firstChild.addEventListener('click', fClick);
     oldEvents(sec.firstChild); repriceEvents(sec.firstChild); hvEvents(sec.firstChild);
     sec.firstChild.addEventListener('click', e => {
       const b = e.target.closest('[data-pgk]'); if (!b) return; const d = Number(b.dataset.pgd);

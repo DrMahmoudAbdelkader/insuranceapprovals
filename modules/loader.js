@@ -194,6 +194,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
 .rcm-group[data-g="claims_group"]  .rcm-group-header { border-right-color: #d97706; }
 .rcm-group[data-g="uhia_group"]    .rcm-group-header { border-right-color: #059669; }
 .rcm-group[data-g="decrees_group"] .rcm-group-header { border-right-color: #7c3aed; }
+.rcm-group[data-g="smc_group"] .rcm-group-header { border-right-color: #0f766e; }
 .rcm-group[data-g="pharmacy_group"] .rcm-group-header { border-right-color: #0d9488; }
 .rcm-group[data-g="archive_group"] .rcm-group-header { border-right-color: #475569; }
 .rcm-group[data-g="settings_group"].rcm-group-header,
@@ -485,7 +486,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
         // Pending-billing reconciler: grant-only (allowedRoles [] fails closed). Tick it per user in إدارة المستخدمين, then tick its features (apply / mapitems / runnow).
         { id: 'pendingbillingrecon', title: 'مطابقة الخدمات المعلقة مع الفواتير', icon: 'ri-git-merge-line', allowedRoles: [] },
 { id: 'hioreview', title: 'مراجعة وإرسال فواتير الهيئة', icon: 'ri-send-plane-line', allowedRoles: [] },
-        { id: 'rbrm', title: 'إعادة تسعير المطالبات المرفوضة', icon: 'ri-price-tag-3-line', allowedRoles: [] },
+        { id: 'rbrm', title: 'SMC Refused Bills Tracing', icon: 'ri-price-tag-3-line', allowedRoles: [] },
         { id: 'hiosubmit', title: 'رفع المطالبات لموقع التأمين الصحي', icon: 'ri-upload-cloud-line', allowedRoles: [] },
         { id: 'hiosubmitted', title: 'المطالبات المرسلة (توثيق وإحصاءات)', icon: 'ri-bar-chart-box-line', allowedRoles: [] },
         { id: 'sfintegrity', title: 'SF DATA INTEGRITY CHECK', icon: 'ri-shield-check-line', allowedRoles: [] },   // owner-granted only (fail-closed)
@@ -543,13 +544,20 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'submission_group',
             label: 'Claims Submission',
             icon: 'ri-upload-cloud-line',
-            ids: ['hiosubmit', 'hiosubmitted'],
+            ids: ['hiosubmit','hiosubmitted'],
+        },
+        {
+            id: 'smc_group',
+            label: 'SMC',
+            icon: 'ri-government-line',
+            ids: ['smcsubmissions','decreestatustracking','decreeopentracker','decreetopup','decreevalueleft','decreedailyscan','rbrm','pendingbillingrecon','smclive','claimsaudit','icurevenuecycle','bmtrevenuecycle','sfintegrity','pipelinehealth'],
+            tabs: { 'التقديم والقرارات': ['smcsubmissions','decreestatustracking','decreeopentracker','decreetopup','decreevalueleft','decreedailyscan'], 'الفواتير': ['rbrm','pendingbillingrecon'], 'المراقبة والتدقيق': ['smclive','claimsaudit','icurevenuecycle','bmtrevenuecycle','sfintegrity','pipelinehealth'] },
         },
         {
             id: 'decrees_group',
             label: 'القرارات العلاجية',
             icon: 'ri-file-list-3-line',
-            ids: ['enhancedmonitor','decreeopentracker','decreerenewal','decreerequestentry','decreerenewaltracker','smcsubmissions','patientfiles','decreestatustracking','decreetopup','pendingbillingrecon','rbrm','hioreview','needsreview','decreevalueleft','decreedailyscan'],
+            ids: ['enhancedmonitor','decreerenewal','decreerequestentry','decreerenewaltracker','patientfiles','hioreview','needsreview'],
         },
         {
             id: 'pharmacy_group',
@@ -589,9 +597,9 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'audit_pages',
             label: 'Audit_Pages',
             icon: 'ri-shield-check-line',
-            ids: ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger','claimsaudit','sfintegrity','pipelinehealth','pharmacyaudit','smclive','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
-            tabs: { 'دورة الإيرادات': ['icurevenuecycle','bmtrevenuecycle','revenuecycleledger'], 'المطالبات والخزينة': ['claimsaudit','treasurymatching','patientBalances','leakagemonitor'],
-                    'الصيدلية و HIS': ['pharmacyaudit','hisaudit','histats'], 'النظام والبيانات': ['sfintegrity','pipelinehealth','smclive','dataingest'] },
+            ids: ['revenuecycleledger','pharmacyaudit','patientBalances','treasurymatching','dataingest','leakagemonitor','hisaudit','histats'],
+            tabs: { 'دورة الإيرادات': ['revenuecycleledger'], 'المطالبات والخزينة': ['treasurymatching','patientBalances','leakagemonitor'],
+                    'الصيدلية و HIS': ['pharmacyaudit','hisaudit','histats'], 'النظام والبيانات': ['dataingest'] },
         },
         {
             id: 'settings_group',
@@ -615,7 +623,7 @@ html, body { overflow: hidden !important; height: 100% !important; }
             id: 'owner_audit_group',
             label: 'المراقبة (المالك فقط)',
             icon: 'ri-pulse-line',
-            ids: ['activitymonitor', 'revenueaudit'],
+            ids: ['activitymonitor','revenueaudit'],
         },
     ];
 
@@ -1246,7 +1254,7 @@ if (id === 'hioreview' && window.loadHioReview) window.loadHioReview();
             ['decreeTopup',            'modules/decree-topup.js'],
             ['pbmMapping',            'modules/pbm-mapping.js?v=20261216b'],
             ['hioReview', 'modules/hio_review.js'],
-            ['refusedRepricing',       'modules/refused-repricing.js?v=20270102b'],   // bump ?v= when you rebuild it (row-count selector)
+            ['refusedRepricing',       'modules/refused-repricing.js?v=20270102e'],   // bump ?v= when you rebuild it (row-count selector)
             ['hioSubmit',              'modules/hio_submit.js?v=20261229e'],
         ['hioSubmitted',           'modules/hio_submitted.js?v=20261229a'],
             ['pendingBillingRecon',    'modules/pending-billing-reconciler.js?v=20261216b'],
@@ -1346,7 +1354,7 @@ if (id === 'hioreview' && window.loadHioReview) window.loadHioReview();
             if (window.decreeStatusTrackingReady)   ensureSection('decreeStatusTrackingSection',      'متابعة حالة الطلبات (SMC)');
             if (window.decreeTopupReady)            ensureSection('decreeTopupSection',               'متابعة الخطابات الإداريه');
             if (window.hioReviewReady)              ensureSection('hioReviewSection', 'مراجعة وإرسال فواتير الهيئة');
-            if (window.refusedRepricingReady)       ensureSection('refusedRepricingSection',          'إعادة تسعير المطالبات المرفوضة');
+            if (window.refusedRepricingReady)       ensureSection('refusedRepricingSection',          'SMC Refused Bills Tracing');
             if (window.pendingBillingReconReady)    ensureSection('pendingBillingReconSection',       'مطابقة الخدمات المعلقة مع الفواتير');
             if (window.sfIntegrityReady)            ensureSection('sfIntegritySection',               'SMC-RUNS MONITOR');
             if (window.pipelineHealthReady)         ensureSection('pipelineHealthSection',           'SMC-RUNS-SUCCESSFUL MONITOR');
