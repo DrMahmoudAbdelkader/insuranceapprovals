@@ -330,7 +330,7 @@
     });
   }
   /* ───── investigate ONE bill end to end: diagnosis, every attempt, every line as the site showed it, what the app recorded ───── */
-  const VERDICT = { ABOVE_2017_LIST: ['أعلى من قائمة 2017', '#dc2626'], AT_OR_BELOW_2017_LIST: ['ضمن القائمة', '#16a34a'], NOT_IN_2017_LIST: ['غير موجود بالقائمة', '#d97706'], LIST_NOT_LOADED: ['القائمة غير محمّلة', '#64748b'] };
+  const VERDICT = { ABOVE_2017_LIST: ['أعلى من قائمة 2017', '#dc2626'], AT_OR_BELOW_2017_LIST: ['ضمن القائمة', '#16a34a'], NOT_IN_2017_LIST: ['غير موجود بالقائمة', '#d97706'], LIST_NOT_LOADED: ['القائمة غير محمّلة', '#64748b'], OUT_OF_SCOPE: ['مستبعد من التسعير', '#64748b'], NOT_A_SERVICE: ['ليس خدمة', '#64748b'] };
   const LS = { REPRICED_OK: ['تم', '#16a34a'], ALREADY_AT_NEW_PRICE: ['بالسعر الجديد بالفعل', '#0d9488'], DRY_RUN_WOULD_REPRICE: ['سيُسعَّر', '#d97706'], PRICE_MISMATCH_NOT_CHANGED: ['السعر مختلف', '#dc2626'],
     ITEM_NOT_FOUND: ['غير موجود', '#dc2626'], AMBIGUOUS_NOT_CHANGED: ['اسم غير محدد', '#dc2626'], REPRICE_FAILED: ['فشل', '#dc2626'], REPRICED_BUT_NOT_VERIFIED: ['لم يتأكد', '#7c3aed'], ...VERDICT };
   const lsBadge = s => { const v = LS[s]; return v ? `<span class="rb-badge" style="--c:${v[1]}">${v[0]}</span>` : esc(s); };
@@ -339,10 +339,15 @@
     l.cost_before == null || l.cost_after == null ? '—' : n(l.cost_before - l.cost_after), lsBadge(l.status), esc(l.detail)])));
   /* the monitor's stored reading of the bill, judged against the 2017 list exactly as the monitor does (names are Arabic; a name claimed by two codes is left out) */
   const cnorm = t => String(t || '').normalize('NFKC').replace(/^[^:：]{2,30}[:：]\s*/, '').replace(/[\u064B-\u0652\u0670\u0640]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/\s+/g, ' ').trim().toLowerCase();
+  /* owner's 2017 decisions: keep in step with rbrm_owner_prices.py in the pipeline repo */
+  const OWNER_PRICES = {"كريتانيين بالسيروم": 25, "الكرياتنين بالسيرم": 25, "الكرياتنين بالسيروم": 25, "كرياتنين بالسيرم": 25, "موجات صوتية على الغدة الدرقية\\الرقبة": 260, "موجات صوتية على الغدة الدرقية\\\\الرقبة": 260, "دوبلكس على اوردة الذراع": 260, "موجات صوتية عن طريق المهبل": 240, "دوبلكس على اوردة الساق": 470, "اشعة على الصدر": 120, "ماموجرام على الثديين": 310, "موجات صوتية على الاجزاء الصغيرة": 260, "موجات صوتية على الثدى": 310, "اشعة على اليد /القدم": 120, "بي سي ار": 650, "اشعة على مفصل الركبة": 120, "اشعة مقطعية على الصدر بالصبغة": 1175, "دوبلكس على اوردة وشرايين الرقبة": 1100, "اشعة مقطعية على الصدر والبطن والحوض بالصبغة": 1525, "اشعة مقطعية على المخ بدون صبغة": 250, "تلفزيونيه على الراس والرقبه": 260, "دوبلكس على شرايين الساق": 470, "اشعة على الحوض": 120, "اشعة مقطعية على المخ بالصبغة": 1000, "رسم قلب بالمجهود": 120, "موجات صوتيه على الرحم عن طريق المهبل": 260, "اتش دي ال": 35, "اشعة على الفقرات الصدرية": 120, "اشعة على الفقرات العنقية": 120, "اشعة على الفقرات القطنية": 120, "اشعة على مفصل الحوض": 120, "اشعة مقطعية على القلب بالصبغة": 470, "دهون ثلاثيه": 40, "سي ايه 15.3": 140, "سي ايه ايه": 95, "مزرعة من السائل البلورى من الرئه": 80, "TIBC": 80};
+  const OWNER_EXCLUDED = ["عينه صغرى", "جهاز مسح ذرى بوزيترونى", "مسح ذرى بوزيترونى", "اخذ عينه تحت الاشعه", "صبغ مناعى", "بذل نخاع من النسيج"];
   function monitorView(items, cat) {
     const by = new Map(); cat.forEach(c => { const k = cnorm(c.name_ar); by.set(k, (by.get(k) || new Map()).set(c.service_code, c)); });
+    Object.entries(OWNER_PRICES).forEach(([name, price]) => by.set(cnorm(name), new Map([['owner', { name_ar: name, price_2017: price }]])));
+    const skip = new Set(OWNER_EXCLUDED.map(cnorm));
     const rows = items.map(i => { const qty = Number(i.Quantity) || 1, total = Number(i.Price) || 0, unit = total / qty, ent = by.get(cnorm(i.Item_Name)), e = ent && ent.size === 1 ? [...ent.values()][0] : null;
-      return { name: i.Item_Name, qty, total, unit, list: e ? Number(e.price_2017) : null, verdict: !e ? 'NOT_IN_2017_LIST' : unit > Number(e.price_2017) + 0.05 / qty ? 'ABOVE_2017_LIST' : 'AT_OR_BELOW_2017_LIST' }; });
+      return { name: i.Item_Name, qty, total, unit, list: e ? Number(e.price_2017) : null, verdict: skip.has(cnorm(i.Item_Name)) ? 'OUT_OF_SCOPE' : !e ? 'NOT_IN_2017_LIST' : unit > Number(e.price_2017) + 0.05 / qty ? 'ABOVE_2017_LIST' : 'AT_OR_BELOW_2017_LIST' }; });
     return { rows, above: rows.filter(r => r.verdict === 'ABOVE_2017_LIST'), missing: rows.filter(r => r.verdict === 'NOT_IN_2017_LIST') };
   }
   function monitorNote(m, chk, att) {
