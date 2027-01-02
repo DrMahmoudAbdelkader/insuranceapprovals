@@ -518,6 +518,52 @@
     document.body.appendChild(d);
   }
   async function exportBills() { save((await every(`rbrm_bills?select=*&order=receipt_id${filter()}`)).map(({ site, ...b }) => ({ ...b, state: ST[b.state][0], site_status: site?.status_text, site_value: site?.value, claim_no: site?.claim_no })), 'refused_bills.xlsx'); }
+  /* ───── export the bills on screen as input for the submission script (SMC_Unified.py excel --account … --excel …) ───── */
+  const READY = ['REPRICED_AWAITING_RESUBMIT', 'ALREADY_COMPLIANT'];
+  const money2 = v => { const x = Number(String(v ?? '').replace(/,/g, '')); return v == null || v === '' || Number.isNaN(x) ? '' : x; };
+  /* -> { new: { Submit, All_Viewed }, old: {…} }. Submit = the first sheet, the only one the script reads. Ticked bills are the user's own choice. */
+  function submissionSheets(list, bills, ticked, account) {
+    const by = new Map(bills.map(b => [String(b.receipt_id), b])), out = {}, seen = new Set();
+    list.forEach(item => {
+      const id = String(item.receipt_id); if (seen.has(id)) return; seen.add(id);
+      const b = by.get(id) || item, acc = (b.account || (by.has(id) ? 'new' : account)) === 'old' ? 'old' : 'new';
+      const row = { Decree_Number: String(b.decree_number || ''), Receipt_ID: id, Bill_Value: money2(b.value ?? b.bill_value), National_ID: String(b.national_id || ''), Patient_Name: b.patient_name || '',
+        Account: acc, Claim_No: String(b.claim_no || ''), State: (ST[b.state] || [b.state || ''])[0], Site_Status_Code: b.status || '', Site_Status: b.status_text || '', Bill_Date: String(b.registered_at || '').slice(0, 10),
+        Invoice_Date: b.invoice_date || '', Decree_Date: b.decree_date || '', Decree_Value: money2(b.decree_value), Lines_Count: b.lines_count ?? '', Value_Before_Reprice: money2(b.value_2023),
+        Value_After_Reprice: money2(b.value_2017), Reduction: money2(b.reduction), Refusal_Type: b.category || '', Latest_Note: String(b.latest_note || '').slice(0, 32000), Last_Checked: String(b.checked_at || '').slice(0, 10) };
+      const o = out[acc] || (out[acc] = { Submit: [], All_Viewed: [] });
+      o.All_Viewed.push(row);
+      if (row.Decree_Number && (ticked ? !DONE.includes(b.state) : READY.includes(b.state))) o.Submit.push(row);
+    });
+    return out;
+  }
+  /* the bills of the open tab: the ticked ones, else every result of its filters (all pages) */
+  async function viewedBills() {
+    const pick = (rows, set) => { const t = rows.filter(r => set.has(r.receipt_id)); return { list: t.length ? t : rows, ticked: !!t.length }; };
+    if (S.tab === 'reprice') return { ...pick(pShown(), P.picked), account: P.account };
+    if (S.tab === 'old' || S.tab === 'new') return { ...pick(shown(), O.picked), account: O.account };
+    let list;
+    if (S.tab === 'history') list = HV.src === 'old' ? historyRows() : await every(hvPath());
+    else if (S.tab === 'validate') list = (await every('rbrm_export?select=*&state=eq.OUTSTANDING&order=' + encodeURIComponent('"Bill_No (Receipt_ID)"') + ',line_no')).map(r => ({ receipt_id: r['Bill_No (Receipt_ID)'] }));
+    else list = await every(`rbrm_bills?select=receipt_id&order=receipt_id${filter()}${S.tab === 'done' ? `&state=in.(${DONE})` : S.tab === 'bills' && !S.state ? `&state=not.in.(${DONE})` : ''}`);
+    return { list, ticked: false, account: S.tab === 'history' && HV.src === 'old' ? 'old' : S.account || 'new' };
+  }
+  async function exportSubmission() {
+    if (!w.XLSX) return alert('XLSX library not loaded');
+    const { list, ticked, account } = await viewedBills();
+    if (!list.length) return alert('لا توجد فواتير معروضة للتصدير.');
+    const site = ['value', 'patient_name', 'claim_no', 'status', 'status_text', 'registered_at', 'category', 'account'].map(k => `${k}:site->>${k}`),
+      head = ['invoice_date', 'decree_date', 'decree_value'].map(k => `${k}:site->header->>${k}`);
+    const bills = await every(`rbrm_bills?select=receipt_id,decree_number,national_id,state,lines_count,value_2023,value_2017,reduction,latest_note,checked_at,${[...site, ...head]}&order=receipt_id`);
+    const sheets = submissionSheets(list, bills, ticked, account), stamp = new Date().toISOString().slice(0, 10), done = [];
+    Object.entries(sheets).forEach(([acc, o]) => {
+      const wb = w.XLSX.utils.book_new(), cols = Object.keys(o.All_Viewed[0]);
+      Object.entries(o).forEach(([name, rows]) => w.XLSX.utils.book_append_sheet(wb, w.XLSX.utils.json_to_sheet(rows, { header: cols }), name));
+      w.XLSX.writeFile(wb, `bills_to_submit_${acc}_${stamp}.xlsx`);
+      done.push(`الحساب ${acc === 'old' ? 'القديم' : 'الجديد'}: ${n(o.Submit.length)} للإرسال من ${n(o.All_Viewed.length)} معروضة`);
+    });
+    alert(done.join('\n') + '\n\nالورقة الأولى (Submit) فقط هي التي يرسلها السكربت.');
+  }
   async function exportReprice() {
     const ids = new Set((await every(`rbrm_bills?select=receipt_id&order=receipt_id${filter()}`)).map(b => b.receipt_id));
     const rows = await every('rbrm_export?select=*&order=' + encodeURIComponent('"Bill_No (Receipt_ID)"') + ',line_no');
@@ -535,7 +581,7 @@
     <select id="rbAcc"><option value="">كل الحسابات</option><option value="new">الحساب الجديد</option><option value="old">الحساب القديم</option></select>
     <select id="rbType"><option value="">نوع الرفض…</option><optgroup label="الحساب الجديد">${Object.entries(NT).map(([k, v]) => `<option value="new:${k}" ${S.category === k ? 'selected' : ''}>${v}</option>`).join('')}</optgroup><optgroup label="الحساب القديم">${Object.entries(OT).map(([k, v]) => `<option value="old:${k}">${v}</option>`).join('')}</optgroup></select>
     <label title="عدد الصفوف المعروضة في القوائم">عدد الصفوف <select id="rbSize">${SIZES.map(x => `<option value="${x}" ${x === S.size ? 'selected' : ''}>${sizeLabel(x)}</option>`).join('')}</select></label>
-    <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button>' : ''}</div>
+    <button id="rbClear">مسح الفلاتر</button><button id="rbRefresh">تحديث</button>${out ? '<button id="rbX1">تصدير الفواتير</button><button id="rbX2">ملف إعادة التسعير</button><button id="rbX3" title="الفواتير المحددة، أو كل نتائج التبويب المفتوح">Excel للإرسال (المعروض)</button>' : ''}</div>
     <div class="rb-tabs" id="rbTabs">${Object.entries({ overview: 'نظرة عامة', reprice: 'إعادة التسعير', new: 'مرفوضات الحساب الجديد', old: 'مرفوضات الحساب القديم', done: 'معتمدة / أعيد إرسالها', history: 'سجل الإصلاحات', reasons: 'أسباب الرفض', validate: 'التحقق من الأسعار', bills: 'الفواتير', services: 'الخدمات', changes: 'سجل التغييرات', prices: 'قائمة أسعار 2017' }).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join('')}</div><div id="rbBody" style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)"></div></div>`;
     const set = o => { Object.assign(S, { page: 0 }, o); go(); };
     const openType = async (a, t) => { await loadOld(a); O.type = t; set({ tab: a, category: '' }); };
@@ -556,7 +602,7 @@
     $('rbAcc').value = S.account; $('rbAcc').onchange = e => set({ account: e.target.value, tab: 'bills' });
     $('rbRefresh').onclick = go;
     $('rbType').onchange = e => { const [a, t] = e.target.value.split(':'); if (!t) return; openType(a, t).catch(fail); };
-    if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); }
+    if (out) { $('rbX1').onclick = () => exportBills().catch(fail); $('rbX2').onclick = () => exportReprice().catch(fail); $('rbX3').onclick = () => exportSubmission().catch(e => alert(e.message)); }
     sec.firstChild.addEventListener('change', e => { const k = e.target.dataset.of; if (S.tab !== 'history' || !k) return; H[k === 'hsort' ? 'sort' : 'status'] = e.target.value || (k === 'hsort' ? 'new' : ''); H.page = 0; $('rbBody').innerHTML = historyHtml(); });
     sec.firstChild.addEventListener('click', e => { if (e.target.dataset.hexport !== undefined) save(historyRows().map(x => ({ receipt_id: x.receipt_id, decree_number: x.decree_number, action: x.action, status: x.status, value_before: x.value_before, value_after: x.value_after, queued_at: x.queued_at, done_at: x.done_at, message: x.message, changes: (x.changes || []).map(c => `${c.Action} ${c.Item}: ${c.Before} => ${c.After}`).join(' | ') })), 'refused_bills_fix_history.xlsx'); });
     oldEvents(sec.firstChild); repriceEvents(sec.firstChild); hvEvents(sec.firstChild);
