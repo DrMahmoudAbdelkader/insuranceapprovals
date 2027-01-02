@@ -461,11 +461,12 @@
     const { rows, total } = await fetchPaged(fPath(), S.size, F.page);
     const cols = ['original_required', 'original_repriced', 'after_value', 'reduction', 'reduction_local', 'reduction_app', 'unverified'];
     const names = ['أصل قيمة ما يحتاج تسعير', 'أصل قيمة ما سُعِّر', 'القيمة بعد التسعير', 'إجمالي الانخفاض', 'انخفاض محلي', 'انخفاض بالتطبيق', 'لم يتم التحقق منه'];
+    const order = ['original_repriced', 'after_value', 'reduction', 'original_required', 'reduction_local', 'reduction_app', 'unverified'];    // period table only
     return `<div class="rb-panel">${kv(Object.fromEntries(cols.map((c, i) => [names[i], n(t[c])])))}
       <small>${n(t.repriced_bills)} فاتورة مسعّرة من ${n(t.bills)}. ${Number(t.no_value) ? `${n(t.no_value)} فاتورة لم تُعرف قيمتها بعد: انخفاضها ${n(t.reduction_no_value)} محسوب في إجمالي الانخفاض وغير داخل في «أصل قيمة ما سُعِّر» و«القيمة بعد التسعير».` : ''} آخر قراءة من الموقع: ${day(d.read_at)}</small>
       <div class="rb-tools"><button data-fr>تحديث الأرقام</button></div></div>
       <div class="rb-panel"><h3>حسب فترة تقديم الفاتورة</h3><select data-fg>${opts({ day: 'يوم', week: 'أسبوع', month: 'شهر', quarter: 'ربع سنة', year: 'سنة' }, F.grain)}</select>
-      ${tbl(['الفترة', 'فواتير', 'فواتير مسعّرة', ...names], (d.periods || []).map(p => tr([day(p.period), n(p.bills), n(p.repriced_bills), ...cols.map(c => n(p[c]))])))}</div>
+      ${tbl(['الفترة', 'فواتير', 'فواتير مسعّرة', ...order.map(c => names[cols.indexOf(c)])], (d.periods || []).map(p => tr([day(p.period), n(p.bills), n(p.repriced_bills), ...order.map(c => n(p[c]))])))}</div>
       <div class="rb-panel"><h3>مصير الفواتير المسعّرة</h3>${tbl(['المرحلة', 'مصدر التسعير', 'فواتير', 'الانخفاض', 'القيمة الحالية'], (d.outcomes || []).map(o => tr([SG[o.stage] || o.stage, SRC[o.source], n(o.bills), n(o.reduction), n(o.value)])))}</div>
       <div class="rb-panel"><h3>المرفوضات حسب سبب الرفض</h3>${tbl(['السبب', 'فواتير', 'القيمة'], (d.reasons || []).map(r => tr([esc(r.category.replace('Other__', '').replace(/_/g, ' ')), n(r.bills), n(r.value)])))}</div>
       <div class="rb-panel"><h3>الفواتير حسب المرحلة</h3><div class="rb-tools">${(d.stages || []).map(s => `<button data-fs="${s.stage}" class="${!F.q && F.stage === s.stage ? 'on' : ''}">${SG[s.stage] || s.stage} (${n(s.bills)})</button>`).join('')}</div>
