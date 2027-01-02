@@ -1255,7 +1255,7 @@ if (id === 'hioreview' && window.loadHioReview) window.loadHioReview();
             ['pharmacyRawImport',      'modules/pharmacy-raw-import.js?v=20261220a'],   // the three raw pharmacy exports (log, sales bills, per-patient items)
             ['paTable',                'modules/pa-table.js?v=20261223a'],            // sortable / filterable table used by the Pharmacy Audit screens
             ['pharmacyAudit',          'modules/pharmacy-audit.js?v=20261224a'],
-            ['smcLive',                'modules/smc-live-dashboard.js?v=20261219'],
+            ['smcLive',                'modules/smc-live-dashboard.js?v=20270102'],
             ['patientFiles',           'modules/patient-files.js'],
             ['caseManagement',         'modules/case-management.js'],
             ['caseManagementAnalytics', 'modules/case-management-analytics.js'],
